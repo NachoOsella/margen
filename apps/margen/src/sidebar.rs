@@ -5,6 +5,7 @@ use rune::{Color, Current, El, ScrollSpec, col, el, icon, row, spacer, text};
 
 use crate::State;
 use crate::commands::Command;
+use crate::i18n::{Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::vault::{attachment_badge, display_name};
@@ -26,30 +27,34 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .px(6.0)
         .items_center()
         .child(
-            placeholder_button(theme, "sidebar-files", "Files", &icons::FILES)
+            placeholder_button(theme, "sidebar-files", t(Msg::Files), &icons::FILES)
                 .fill(theme.item_active)
                 .hover_fill(theme.border),
         )
         .child(placeholder_button(
             theme,
             "sidebar-search",
-            "Search",
+            t(Msg::Search),
             &icons::SEARCH,
         ))
         .child(placeholder_button(
             theme,
             "sidebar-bookmarks",
-            "Bookmarks",
+            t(Msg::Bookmarks),
             &icons::BOOKMARK,
         ))
         .child(spacer())
         .child(
-            icon_button(theme, "sidebar-toggle", "Collapse sidebar", &icons::SIDEBAR).on_press_tx(
-                |s: &mut State, tx: &mut rune::Tx| {
-                    s.sidebar_open = false;
-                    tx.focus("sidebar-rail-toggle", tx.focus_visible());
-                },
-            ),
+            icon_button(
+                theme,
+                "sidebar-toggle",
+                t(Msg::CollapseSidebar),
+                &icons::SIDEBAR,
+            )
+            .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                s.sidebar_open = false;
+                tx.focus("sidebar-rail-toggle", tx.focus_visible());
+            }),
         );
 
     let toolbar = row()
@@ -60,31 +65,41 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .items_center()
         .justify_center()
         .child(
-            placeholder_button(theme, "explorer-new-note", "New note", &icons::NEW_NOTE)
-                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            placeholder_button(
+                theme,
+                "explorer-new-note",
+                t(Msg::NewNote),
+                &icons::NEW_NOTE,
+            )
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         )
         .child(
             placeholder_button(
                 theme,
                 "explorer-new-folder",
-                "New folder",
+                t(Msg::NewFolder),
                 &icons::NEW_FOLDER,
             )
             .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         )
         .child(
-            placeholder_button(theme, "explorer-sort", "Sort files", &icons::SORT)
+            placeholder_button(theme, "explorer-sort", t(Msg::SortFiles), &icons::SORT)
                 .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         )
         .child(
-            placeholder_button(theme, "explorer-collapse", "Collapse all", &icons::COLLAPSE)
-                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            placeholder_button(
+                theme,
+                "explorer-collapse",
+                t(Msg::CollapseAll),
+                &icons::COLLAPSE,
+            )
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         );
 
     let mut tree = col()
         .key("file-tree")
         .role("tree")
-        .label("Vault files")
+        .label(t(Msg::VaultFiles))
         .focus_group()
         .w_full();
     append_nodes(&mut tree, theme, state, state.tree.children(), 0);
@@ -99,7 +114,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .child(
             el().key("vault-switcher")
                 .role("button")
-                .label("Switch vault")
+                .label(t(Msg::SwitchVault))
                 .disabled(true)
                 .size(18.0, 18.0)
                 .radius(3.0)
@@ -113,11 +128,11 @@ pub fn view(theme: &Theme, state: &State) -> El {
         )
         .child(spacer())
         .child(
-            placeholder_button(theme, "help", "Help", &icons::HELP)
+            placeholder_button(theme, "help", t(Msg::Help), &icons::HELP)
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
         )
         .child(
-            icon_button(theme, "settings", "Settings", &icons::SETTINGS)
+            icon_button(theme, "settings", t(Msg::Settings), &icons::SETTINGS)
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
                 .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.open_settings(tx)),
         );

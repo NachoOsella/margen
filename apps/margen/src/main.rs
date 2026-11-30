@@ -10,6 +10,7 @@
 mod commands;
 mod editor_view;
 mod hotkeys;
+mod i18n;
 mod icons;
 mod motion;
 mod palette;
@@ -104,7 +105,7 @@ impl Tab {
         self.note
             .as_ref()
             .map(|note| vault::note_title(&note.path))
-            .unwrap_or_else(|| "New tab".to_owned())
+            .unwrap_or_else(|| i18n::t(i18n::Msg::NewTab).to_owned())
     }
 
     pub fn can_back(&self) -> bool {
@@ -1163,6 +1164,7 @@ fn init() -> State {
 }
 
 fn view(state: &State, cx: &mut Cx<State>) -> El {
+    i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
     cx.focus_ring(2.0, 2.0, theme.accent);
     let mut shell = row().w_full().h_full().fill(theme.bg_primary);
@@ -1388,6 +1390,15 @@ fn scene_settings_light(state: &mut State) {
     state.settings.open = true;
 }
 
+fn scene_settings_spanish(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.preview_setting(|config| config.general.language = core_config::Language::Es);
+    state.settings.open = true;
+}
+
 fn scene_settings_editor(state: &mut State) {
     if !state.sync {
         return;
@@ -1439,6 +1450,7 @@ fn main() {
             ("split", scene_split),
             ("settings", scene_settings),
             ("settings-light", scene_settings_light),
+            ("settings-es", scene_settings_spanish),
             ("settings-editor", scene_settings_editor),
             ("settings-hotkeys", scene_settings_hotkeys),
             ("palette-switcher", scene_switcher),

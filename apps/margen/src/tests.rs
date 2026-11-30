@@ -1449,7 +1449,10 @@ fn shift_enter_asks_for_note_creation() {
     });
     rt.frame(0.0);
     assert!(!rt.state.palette.is_open());
-    assert_eq!(rt.state.notice.as_deref(), Some(commands::CREATE_NOTICE));
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(crate::i18n::t(crate::i18n::Msg::CreateNotice))
+    );
     assert!(rt.find("note-notice").is_some());
 }
 
@@ -1530,7 +1533,10 @@ fn an_empty_switcher_offers_to_create_the_query() {
     );
     press(&mut rt, Key::Enter);
     assert!(!rt.state.palette.is_open());
-    assert_eq!(rt.state.notice.as_deref(), Some(commands::CREATE_NOTICE));
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(crate::i18n::t(crate::i18n::Msg::CreateNotice))
+    );
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use rune::{Color, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::editor_view;
+use crate::i18n::{Msg, fill, t};
 use crate::icons;
 use crate::reading;
 use crate::statusbar;
@@ -48,7 +49,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         workspace = workspace.child(
             el().key("note-notice")
                 .role("status")
-                .label("Could not open note")
+                .label(t(Msg::CouldNotOpenNote))
                 .pin(None, Some(52.0), Some(12.0), None)
                 .max_w(420.0)
                 .px(12.0)
@@ -99,7 +100,7 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
     let mut tabs = row()
         .key(pane_key(pane_index, "tab-list-content"))
         .role("tablist")
-        .label("Open notes")
+        .label(t(Msg::OpenNotes))
         .w_full()
         .min_w(theme::TAB_MIN_WIDTH * pane.tabs.len() as f32)
         .h_full()
@@ -133,7 +134,7 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
             icon_button(
                 theme,
                 &pane_key(pane_index, "new-tab"),
-                "New tab",
+                t(Msg::NewTab),
                 &icons::PLUS,
             )
             .size(28.0, 28.0)
@@ -145,7 +146,7 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
         .child(
             el().key(pane_key(pane_index, "tab-list-menu"))
                 .role("button")
-                .label("All tabs")
+                .label(t(Msg::AllTabs))
                 .focusable(true)
                 .size(24.0, 24.0)
                 .radius(4.0)
@@ -228,7 +229,7 @@ fn tab_view(
         .child(
             el().key(format!("pane:{pane_index}:tab-close:{}", tab.id))
                 .role("button")
-                .label(format!("Close {title}"))
+                .label(fill(Msg::CloseTabNamed, &title))
                 .size(20.0, 20.0)
                 .radius(3.0)
                 .center()
@@ -288,7 +289,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 .child(nav_button(
                     theme,
                     pane_key(pane_index, "back"),
-                    "Back",
+                    t(Msg::Back),
                     &icons::ARROW_LEFT,
                     state.can_back(pane_index),
                     move |state: &mut State, tx: &mut Tx| state.go_back(pane_index, tx),
@@ -296,7 +297,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 .child(nav_button(
                     theme,
                     pane_key(pane_index, "forward"),
-                    "Forward",
+                    t(Msg::Forward),
                     &icons::ARROW_RIGHT,
                     state.can_forward(pane_index),
                     move |state: &mut State, tx: &mut Tx| state.go_forward(pane_index, tx),
@@ -313,7 +314,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     icon_button(
                         theme,
                         &pane_key(pane_index, "reading-mode"),
-                        "Toggle reading view",
+                        t(Msg::ToggleReadingViewButton),
                         &icons::BOOK_OPEN,
                     )
                     .size(24.0, 24.0)
@@ -325,7 +326,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     icon_button(
                         theme,
                         &pane_key(pane_index, "view-more"),
-                        "More options",
+                        t(Msg::MoreOptions),
                         &icons::MORE,
                     )
                     .size(24.0, 24.0)
@@ -426,7 +427,7 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
     }
     if state.loading {
         return col().w_full().h_full().center().child(
-            text("Loading vault...")
+            text(t(Msg::LoadingVault))
                 .font(theme.ui(400.0))
                 .color(theme.text_faint),
         );
@@ -437,7 +438,7 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
         .center()
         .gap(8.0)
         .child(
-            text("New tab")
+            text(t(Msg::NewTab))
                 .font(theme::h3())
                 .color(theme.text_muted)
                 .mb(8.0),
@@ -445,21 +446,21 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
         .child(empty_action(
             theme,
             pane_key(pane_index, "empty-new-note"),
-            "Create new note (Ctrl N)",
+            t(Msg::CreateNewNoteShortcut),
             false,
             |_, _| {},
         ))
         .child(empty_action(
             theme,
             pane_key(pane_index, "empty-go-to-file"),
-            "Go to file (Ctrl O)",
+            t(Msg::GoToFileShortcut),
             false,
             |_, _| {},
         ))
         .child(empty_action(
             theme,
             pane_key(pane_index, "empty-close"),
-            "Close",
+            t(Msg::Close),
             true,
             |state, tx| state.close_active_tab(tx),
         ))
@@ -499,7 +500,7 @@ fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El 
     let mut menu = el()
         .key(pane_key(pane_index, "tab-menu"))
         .role("menu")
-        .label("Open tabs")
+        .label(t(Msg::OpenTabs))
         .pin(None, Some(44.0), Some(8.0), None)
         .w(240.0)
         .py(4.0)
@@ -547,7 +548,7 @@ fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El 
 fn more_menu(theme: &Theme, pane: usize) -> El {
     el().key(pane_key(pane, "more-menu"))
         .role("menu")
-        .label("Pane options")
+        .label(t(Msg::PaneOptions))
         .pin(None, Some(84.0), Some(8.0), None)
         .w(180.0)
         .py(4.0)
@@ -557,7 +558,7 @@ fn more_menu(theme: &Theme, pane: usize) -> El {
         .child(
             el().key(pane_key(pane, "split-right"))
                 .role("menuitem")
-                .label("Split right")
+                .label(t(Msg::SplitRight))
                 .focusable(true)
                 .w_full()
                 .px(10.0)
@@ -567,7 +568,7 @@ fn more_menu(theme: &Theme, pane: usize) -> El {
                     state.split_right(pane, tx);
                 })
                 .child(
-                    text("Split right")
+                    text(t(Msg::SplitRight))
                         .font(theme.ui(400.0))
                         .color(theme.text_normal),
                 ),

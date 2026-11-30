@@ -72,7 +72,7 @@ pub(crate) fn properties(
         .w_full()
         .mb(20.0)
         .child(
-            text("Properties")
+            text(crate::i18n::t(crate::i18n::Msg::Properties))
                 .font(theme::property_heading())
                 .color(theme.text_normal)
                 .mb(4.0),
@@ -106,7 +106,7 @@ pub(crate) fn properties(
         );
     }
     block.child(
-        text("+ Add property")
+        text(crate::i18n::t(crate::i18n::Msg::AddProperty))
             .font(theme.ui(400.0))
             .color(theme.text_faint)
             .py(6.0),
@@ -133,9 +133,13 @@ fn property_value(
     links: &LinkSeq,
 ) -> El {
     match value {
-        PropertyValue::Empty => text("Empty").font(theme.ui(400.0)).color(theme.text_faint),
+        PropertyValue::Empty => text(crate::i18n::t(crate::i18n::Msg::Empty))
+            .font(theme.ui(400.0))
+            .color(theme.text_faint),
         PropertyValue::List(items) if items.is_empty() => {
-            text("Empty").font(theme.ui(400.0)).color(theme.text_faint)
+            text(crate::i18n::t(crate::i18n::Msg::Empty))
+                .font(theme.ui(400.0))
+                .color(theme.text_faint)
         }
         PropertyValue::List(items) => property_list(theme, state, pane, source, items, links),
         _ => property_flow(theme, state, pane, source, &value.text(), links),
@@ -549,7 +553,7 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
     let checked = task == TaskState::Checked;
     el().key(key)
         .role("checkbox")
-        .label("Task")
+        .label(crate::i18n::t(crate::i18n::Msg::Task))
         .checked(checked)
         .disabled(true)
         .size(14.0, 14.0)
@@ -1110,7 +1114,10 @@ impl Flow {
                         let _ = tx.open_url(rest);
                     }
                     "missing" => {
-                        state.show_notice(format!("Could not open {rest}"));
+                        state.show_notice(crate::i18n::fill(
+                            crate::i18n::Msg::CouldNotOpenTarget,
+                            rest,
+                        ));
                     }
                     "exact" => {
                         let (target, heading) = rest

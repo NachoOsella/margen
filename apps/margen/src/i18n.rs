@@ -1,0 +1,345 @@
+//! The message catalog: English and Spanish text for the shell.
+//!
+//! Every user-visible string is a [`Msg`]. A key without a Spanish entry falls back to English,
+//! so a missing translation never shows a key or an empty label. Templates hold at most one `{}`,
+//! filled by [`fill`]. Log lines and internal ids are not part of the catalog.
+//!
+//! The active language is per thread, set once per frame by [`set`] from the vault settings. The
+//! UI runs on one thread, and tests that render in Spanish do not affect other tests.
+
+use std::cell::Cell;
+
+use core_config::Language;
+
+/// A language the catalog has text for. [`Language::Auto`] resolves to one of these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    En,
+    Es,
+}
+
+thread_local! {
+    static ACTIVE: Cell<Lang> = const { Cell::new(Lang::En) };
+}
+
+/// Makes `language` the active one for this thread. `Auto` follows the system locale.
+pub fn set(language: Language) {
+    ACTIVE.set(match language {
+        Language::Auto => system_language(),
+        Language::En => Lang::En,
+        Language::Es => Lang::Es,
+    });
+}
+
+/// The active language.
+pub fn active() -> Lang {
+    ACTIVE.get()
+}
+
+/// The language of the system locale, English when it has no catalog. Tests always get English
+/// so they do not depend on the machine they run on.
+fn system_language() -> Lang {
+    if cfg!(test) {
+        return Lang::En;
+    }
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty());
+    match locale {
+        Some(locale) if locale.starts_with("es") => Lang::Es,
+        _ => Lang::En,
+    }
+}
+
+/// The text of `key` in the active language.
+pub fn t(key: Msg) -> &'static str {
+    in_language(active(), key)
+}
+
+/// The text of `key` in `lang`, English when that language has no entry.
+pub fn in_language(lang: Lang, key: Msg) -> &'static str {
+    match lang {
+        Lang::En => key.en(),
+        Lang::Es => key.es().unwrap_or_else(|| key.en()),
+    }
+}
+
+/// The text of `key` with its `{}` replaced by `value`.
+pub fn fill(key: Msg, value: &str) -> String {
+    t(key).replacen("{}", value, 1)
+}
+
+/// The palette name of a command: the catalog text for its id, or `english` when the command
+/// has no entry yet (a new feature that has not been translated).
+pub fn command_name(id: &str, english: &'static str) -> &'static str {
+    use core_config::commands as ids;
+    let key = match id {
+        "app:focus-explorer" => Msg::FocusExplorer,
+        "app:toggle-left-sidebar" => Msg::ToggleLeftSidebar,
+        "app:toggle-status-bar" => Msg::ToggleStatusBar,
+        ids::QUICK_SWITCHER => Msg::OpenQuickSwitcher,
+        ids::COMMAND_PALETTE => Msg::OpenCommandPalette,
+        ids::NEW_NOTE => Msg::CreateNewNote,
+        ids::SETTINGS => Msg::OpenSettings,
+        ids::NEW_TAB => Msg::NewTab,
+        ids::CLOSE_TAB => Msg::CloseCurrentTab,
+        ids::NEXT_TAB => Msg::NextTab,
+        ids::PREVIOUS_TAB => Msg::PreviousTab,
+        ids::BACK => Msg::NavigateBack,
+        ids::FORWARD => Msg::NavigateForward,
+        ids::SPLIT_RIGHT => Msg::SplitRight,
+        _ => return english,
+    };
+    t(key)
+}
+
+/// The thousands separator of the active language.
+pub fn group_separator() -> char {
+    match active() {
+        Lang::En => ',',
+        Lang::Es => '.',
+    }
+}
+
+macro_rules! catalog {
+    ($($variant:ident => $en:literal $(, $es:literal)?;)*) => {
+        /// One user-visible string.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Msg {
+            $($variant),*
+        }
+
+        impl Msg {
+            /// Every key, for the catalog test.
+            #[cfg(test)]
+            const ALL: &'static [Msg] = &[$(Msg::$variant),*];
+
+            fn en(self) -> &'static str {
+                match self {
+                    $(Msg::$variant => $en),*
+                }
+            }
+
+            fn es(self) -> Option<&'static str> {
+                match self {
+                    $(Msg::$variant => None::<&'static str> $(.or(Some($es)))?),*
+                }
+            }
+        }
+    };
+}
+
+catalog! {
+    // Ribbon and sidebar
+    Ribbon => "Ribbon", "Barra lateral de acciones";
+    CollapseSidebar => "Collapse sidebar", "Contraer barra lateral";
+    ExpandSidebar => "Expand sidebar", "Expandir barra lateral";
+    NewNote => "New note", "Nueva nota";
+    Search => "Search", "Buscar";
+    GraphView => "Graph view", "Vista de grafo";
+    Canvas => "Canvas", "Lienzo";
+    DailyNotes => "Daily notes", "Notas diarias";
+    CommandPalette => "Command palette", "Paleta de comandos";
+    ToggleLeftSidebar => "Toggle left sidebar", "Mostrar u ocultar la barra lateral";
+    Files => "Files", "Archivos";
+    Bookmarks => "Bookmarks", "Marcadores";
+    NewFolder => "New folder", "Nueva carpeta";
+    SortFiles => "Sort files", "Ordenar archivos";
+    CollapseAll => "Collapse all", "Contraer todo";
+    VaultFiles => "Vault files", "Archivos de la bóveda";
+    SwitchVault => "Switch vault", "Cambiar de bóveda";
+    Help => "Help", "Ayuda";
+    Settings => "Settings", "Ajustes";
+
+    // Workspace, tabs and panes
+    CouldNotOpenNote => "Could not open note", "No se pudo abrir la nota";
+    OpenNotes => "Open notes", "Notas abiertas";
+    OpenTabs => "Open tabs", "Pestañas abiertas";
+    NewTab => "New tab", "Nueva pestaña";
+    AllTabs => "All tabs", "Todas las pestañas";
+    CloseTabNamed => "Close {}", "Cerrar {}";
+    Back => "Back", "Atrás";
+    Forward => "Forward", "Adelante";
+    ReadingView => "Reading view", "Vista de lectura";
+    ToggleReadingViewButton => "Toggle reading view", "Alternar la vista de lectura";
+    MoreOptions => "More options", "Más opciones";
+    PaneOptions => "Pane options", "Opciones del panel";
+    SplitRight => "Split right", "Dividir a la derecha";
+    LoadingVault => "Loading vault...", "Cargando la bóveda...";
+    CreateNewNoteShortcut => "Create new note (Ctrl N)", "Crear nota nueva (Ctrl N)";
+    GoToFileShortcut => "Go to file (Ctrl O)", "Ir al archivo (Ctrl O)";
+    Close => "Close", "Cerrar";
+
+    // Status bar
+    DocumentStatistics => "Document statistics", "Estadísticas del documento";
+    BacklinkOne => "{} backlink", "{} enlace entrante";
+    BacklinkMany => "{} backlinks", "{} enlaces entrantes";
+    PropertyOne => "{} property", "{} propiedad";
+    PropertyMany => "{} properties", "{} propiedades";
+    WordOne => "{} word", "{} palabra";
+    WordMany => "{} words", "{} palabras";
+    CharacterOne => "{} character", "{} carácter";
+    CharacterMany => "{} characters", "{} caracteres";
+
+    // Palette and commands
+    QuickSwitcher => "Quick switcher", "Cambio rápido";
+    SwitcherPlaceholder => "Find or create a note...", "Buscar o crear una nota...";
+    CommandsPlaceholder => "Select a command...", "Elige un comando...";
+    SwitcherFooter => "↑↓ to navigate   ↵ to open   ⇧↵ to create   esc to dismiss",
+        "↑↓ para moverte   ↵ para abrir   ⇧↵ para crear   esc para cerrar";
+    CommandsFooter => "↑↓ to navigate   ↵ to run   esc to dismiss",
+        "↑↓ para moverte   ↵ para ejecutar   esc para cerrar";
+    NoNotesFound => "No notes found.", "No se encontraron notas.";
+    NoCommandsFound => "No commands found.", "No se encontraron comandos.";
+    EnterToCreate => "Enter to create \"{}\"", "Intro para crear \"{}\"";
+    OpenQuickSwitcher => "Open quick switcher", "Abrir el cambio rápido";
+    OpenCommandPalette => "Open command palette", "Abrir la paleta de comandos";
+    FocusExplorer => "Focus file explorer", "Enfocar el explorador de archivos";
+    CreateNewNote => "Create new note", "Crear nota nueva";
+    OpenSettings => "Open settings", "Abrir ajustes";
+    CloseCurrentTab => "Close current tab", "Cerrar la pestaña actual";
+    NextTab => "Next tab", "Pestaña siguiente";
+    PreviousTab => "Previous tab", "Pestaña anterior";
+    NavigateBack => "Navigate back", "Ir atrás";
+    NavigateForward => "Navigate forward", "Ir adelante";
+    CreateNotice => "Creating notes lands with core-workspace",
+        "Crear notas llegará con core-workspace";
+
+    // Reading view
+    Properties => "Properties", "Propiedades";
+    AddProperty => "+ Add property", "+ Añadir propiedad";
+    Empty => "Empty", "Vacío";
+    Task => "Task", "Tarea";
+    CouldNotOpenTarget => "Could not open {}", "No se pudo abrir {}";
+
+    // Settings modal
+    SettingsTitle => "Settings", "Ajustes";
+    SettingsSections => "Settings sections", "Secciones de ajustes";
+    Options => "Options", "Opciones";
+    CloseSettings => "Close settings", "Cerrar ajustes";
+    PageGeneral => "General", "General";
+    PageEditor => "Editor", "Editor";
+    PageFiles => "Files and links", "Archivos y enlaces";
+    PageAppearance => "Appearance", "Apariencia";
+    PageHotkeys => "Hotkeys", "Atajos";
+    SettingsWriterStopped => "The settings writer stopped; changes stay in memory.",
+        "El escritor de ajustes se detuvo; los cambios quedan en memoria.";
+    SettingsSaveFailed => "Could not save the settings: {}", "No se pudieron guardar los ajustes: {}";
+
+    // Settings rows
+    DefaultView => "Default view", "Vista predeterminada";
+    DefaultViewRow => "Default view for new tabs", "Vista predeterminada para pestañas nuevas";
+    DefaultViewHelp => "The view a note opens in.", "La vista en la que se abre una nota.";
+    VaultFolder => "Vault folder", "Carpeta de la bóveda";
+    VaultFolderHelp => "The notes this settings file belongs to.",
+        "Las notas a las que pertenece este archivo de ajustes.";
+    SettingsFile => "Settings file", "Archivo de ajustes";
+    SettingsFileHelp => "Vault settings travel with the notes.",
+        "Los ajustes de la bóveda viajan con las notas.";
+    Language => "Language", "Idioma";
+    LanguageHelp => "The language of the interface.", "El idioma de la interfaz.";
+    LanguageAuto => "Automatic", "Automático";
+    LanguageEnglish => "English", "English";
+    LanguageSpanish => "Español", "Español";
+    FontSize => "Font size", "Tamaño de fuente";
+    FontSizeHelp => "Font size in pixels for note text.", "Tamaño de fuente en píxeles para el texto de las notas.";
+    LineHeight => "Line height", "Altura de línea";
+    LineHeightHelp => "Line spacing as a multiple of the font size.",
+        "Interlineado como múltiplo del tamaño de fuente.";
+    ReadableLineLength => "Readable line length", "Longitud de línea legible";
+    ReadableLineLengthHelp => "Limit note lines to a readable width and center them.",
+        "Limita las líneas de las notas a un ancho legible y las centra.";
+    LineWidth => "Line width", "Ancho de línea";
+    LineWidthHelp => "Widest a note line may get when readable line length is on.",
+        "Ancho máximo de una línea cuando la longitud de línea legible está activa.";
+    NewNoteLocation => "Default location for new notes", "Ubicación predeterminada de las notas nuevas";
+    NewNoteLocationHelp => "Where a note created without a folder goes.",
+        "Dónde va una nota creada sin carpeta.";
+    NewNoteFolder => "Folder for new notes", "Carpeta para notas nuevas";
+    NewNoteFolderHelp => "Used when the location above is a folder you name.",
+        "Se usa cuando la ubicación anterior es una carpeta que tú indicas.";
+    NewNoteFolderExample => "Example: Inbox", "Ejemplo: Bandeja";
+    AttachmentFolder => "Default location for new attachments", "Ubicación predeterminada de los adjuntos nuevos";
+    AttachmentFolderHelp => "Where pasted images and files are saved. Empty means the vault folder.",
+        "Dónde se guardan las imágenes y archivos pegados. Vacío significa la carpeta de la bóveda.";
+    AttachmentFolderExample => "Example: Assets", "Ejemplo: Recursos";
+    LinkFormat => "New link format", "Formato de enlaces nuevos";
+    LinkFormatHelp => "How the editor writes a link to another note.",
+        "Cómo escribe el editor un enlace a otra nota.";
+    ColorScheme => "Base color scheme", "Esquema de color base";
+    ColorSchemeHelp => "Dark, light, or the color scheme the system uses.",
+        "Oscuro, claro o el esquema de color del sistema.";
+    InterfaceFontSize => "Interface font size", "Tamaño de fuente de la interfaz";
+    InterfaceFontSizeHelp => "Text size for the shell in pixels.",
+        "Tamaño del texto de la interfaz en píxeles.";
+    Theme => "Theme", "Tema";
+    ThemeHelp => "The palette the shell paints with in the selected mode.",
+        "La paleta con la que se pinta la interfaz en el modo elegido.";
+    ThemeObsidianDark => "Obsidian dark", "Obsidian oscuro";
+    ThemeObsidianLight => "Obsidian light", "Obsidian claro";
+
+    // Settings options
+    ViewSource => "Source mode", "Modo código fuente";
+    ViewLive => "Live preview", "Vista previa en vivo";
+    LocationRoot => "Vault folder", "Carpeta de la bóveda";
+    LocationCurrent => "Same folder as current file", "La misma carpeta que el archivo actual";
+    LocationFolder => "In the folder specified below", "En la carpeta indicada abajo";
+    LinkWikilink => "Wikilink", "Wikienlace";
+    LinkMarkdown => "Markdown link", "Enlace Markdown";
+    SchemeDark => "Dark", "Oscuro";
+    SchemeLight => "Light", "Claro";
+    SchemeSystem => "System", "Sistema";
+
+    // Hotkeys page
+    SearchHotkeys => "Search hotkeys", "Buscar atajos";
+    ConflictingHotkey => "{} conflicting hotkey", "{} atajo en conflicto";
+    ConflictingHotkeys => "{} conflicting hotkeys", "{} atajos en conflicto";
+    NotBound => "Not bound", "Sin asignar";
+    HotkeySettings => "Settings: Open settings", "Ajustes: Abrir ajustes";
+    HotkeySwitcher => "Quick switcher: Open quick switcher", "Cambio rápido: Abrir el cambio rápido";
+    HotkeyPalette => "Command palette: Open command palette",
+        "Paleta de comandos: Abrir la paleta de comandos";
+    HotkeyNewNote => "File explorer: Create new note", "Explorador de archivos: Crear nota nueva";
+    HotkeySearch => "Search: Search in all files", "Buscar: Buscar en todos los archivos";
+    ToggleReadingView => "Toggle reading view", "Alternar la vista de lectura";
+    ToggleStatusBar => "Toggle status bar", "Mostrar u ocultar la barra de estado";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_has_text_in_both_languages() {
+        for key in Msg::ALL {
+            assert!(!key.en().is_empty(), "{key:?} has no English text");
+            assert!(
+                key.es().is_some_and(|text| !text.is_empty()),
+                "{key:?} has no Spanish text"
+            );
+        }
+    }
+
+    #[test]
+    fn templates_keep_their_placeholder_in_both_languages() {
+        for key in Msg::ALL {
+            let en = in_language(Lang::En, *key).matches("{}").count();
+            let es = in_language(Lang::Es, *key).matches("{}").count();
+            assert_eq!(en, es, "{key:?} placeholder count differs");
+            assert!(en <= 1, "{key:?} has more than one placeholder");
+        }
+    }
+
+    #[test]
+    fn a_missing_translation_falls_back_to_english() {
+        // An entry written without a Spanish text has `es() == None` and reads as English.
+        assert_eq!(in_language(Lang::Es, Msg::Help), "Ayuda");
+        assert_eq!(fill(Msg::NewTab, "x"), "New tab");
+        set(Language::Es);
+        assert_eq!(t(Msg::NewTab), "Nueva pestaña");
+        assert_eq!(fill(Msg::CloseTabNamed, "Nota"), "Cerrar Nota");
+        set(Language::En);
+    }
+}

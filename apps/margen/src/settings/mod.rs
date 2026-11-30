@@ -19,6 +19,7 @@ use core_config::{SettingValue, Settings, commands as command_ids};
 use core_vault::{LocalFs, Storage, VaultPath};
 use rune::{El, Key, KeyEvent, Mods, TextEdit, Tx, col, el, icon, row, spacer, text};
 
+use crate::i18n::{self, Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::vault::{LoadedSettings, block_on};
@@ -45,11 +46,11 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::General => "General",
-            Page::Editor => "Editor",
-            Page::Files => "Files and links",
-            Page::Appearance => "Appearance",
-            Page::Hotkeys => "Hotkeys",
+            Page::General => t(Msg::PageGeneral),
+            Page::Editor => t(Msg::PageEditor),
+            Page::Files => t(Msg::PageFiles),
+            Page::Appearance => t(Msg::PageAppearance),
+            Page::Hotkeys => t(Msg::PageHotkeys),
         }
     }
 
@@ -76,6 +77,7 @@ pub enum Menu {
     NewNoteLocation,
     LinkFormat,
     ThemeMode,
+    Language,
 }
 
 impl Menu {
@@ -86,15 +88,17 @@ impl Menu {
             Menu::NewNoteLocation => "settings:dropdown:new-note-location",
             Menu::LinkFormat => "settings:dropdown:link-format",
             Menu::ThemeMode => "settings:dropdown:theme-mode",
+            Menu::Language => "settings:dropdown:language",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Menu::ViewMode => "Default view",
-            Menu::NewNoteLocation => "Default location for new notes",
-            Menu::LinkFormat => "New link format",
-            Menu::ThemeMode => "Base color scheme",
+            Menu::ViewMode => t(Msg::DefaultView),
+            Menu::NewNoteLocation => t(Msg::NewNoteLocation),
+            Menu::LinkFormat => t(Msg::LinkFormat),
+            Menu::ThemeMode => t(Msg::ColorScheme),
+            Menu::Language => t(Msg::Language),
         }
     }
 }
@@ -105,53 +109,53 @@ impl Menu {
 /// palette then share one list, and the palette owns which of them have an action.
 pub struct Command {
     pub id: &'static str,
-    pub name: &'static str,
+    pub name: Msg,
 }
 
 const COMMANDS: &[Command] = &[
     Command {
         id: command_ids::SETTINGS,
-        name: "Settings: Open settings",
+        name: Msg::HotkeySettings,
     },
     Command {
         id: command_ids::QUICK_SWITCHER,
-        name: "Quick switcher: Open quick switcher",
+        name: Msg::HotkeySwitcher,
     },
     Command {
         id: command_ids::COMMAND_PALETTE,
-        name: "Command palette: Open command palette",
+        name: Msg::HotkeyPalette,
     },
     Command {
         id: command_ids::NEW_NOTE,
-        name: "File explorer: Create new note",
+        name: Msg::HotkeyNewNote,
     },
     Command {
         id: command_ids::SEARCH,
-        name: "Search: Search in all files",
+        name: Msg::HotkeySearch,
     },
     Command {
         id: command_ids::TOGGLE_READING_VIEW,
-        name: "Toggle reading view",
+        name: Msg::ToggleReadingView,
     },
     Command {
         id: command_ids::CLOSE_TAB,
-        name: "Close current tab",
+        name: Msg::CloseCurrentTab,
     },
     Command {
         id: command_ids::NEXT_TAB,
-        name: "Next tab",
+        name: Msg::NextTab,
     },
     Command {
         id: command_ids::BACK,
-        name: "Navigate back",
+        name: Msg::NavigateBack,
     },
     Command {
         id: command_ids::FORWARD,
-        name: "Navigate forward",
+        name: Msg::NavigateForward,
     },
     Command {
         id: command_ids::SPLIT_RIGHT,
-        name: "Split right",
+        name: Msg::SplitRight,
     },
 ];
 
@@ -240,7 +244,7 @@ impl SettingsUi {
         };
         let path: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
         if !saver.save(path, value) {
-            self.error = Some("The settings writer stopped; changes stay in memory.".to_owned());
+            self.error = Some(t(Msg::SettingsWriterStopped).to_owned());
         }
     }
 
@@ -252,7 +256,7 @@ impl SettingsUi {
         for result in results {
             changed = true;
             if let Err(error) = result {
-                self.error = Some(format!("Could not save the settings: {error}"));
+                self.error = Some(i18n::fill(Msg::SettingsSaveFailed, &error.to_string()));
             }
         }
         changed
@@ -403,7 +407,7 @@ fn modal(theme: &Theme, state: &State) -> El {
     col()
         .key("settings:modal")
         .role("dialog")
-        .label("Settings")
+        .label(t(Msg::SettingsTitle))
         .modal_tx(true, |state: &mut State, tx: &mut Tx| {
             state.close_settings(tx)
         })
@@ -431,7 +435,7 @@ fn nav(theme: &Theme, state: &State) -> El {
     let mut tabs = col()
         .key("settings:nav")
         .role("tablist")
-        .label("Settings sections")
+        .label(t(Msg::SettingsSections))
         .focus_group()
         .w_full()
         .gap(1.0);
@@ -445,7 +449,7 @@ fn nav(theme: &Theme, state: &State) -> El {
         .min_h(0.0)
         .fill(theme.bg_secondary)
         .child(
-            text("Options")
+            text(t(Msg::Options))
                 .font(theme::settings_caption().tracking(0.4))
                 .color(theme.text_faint)
                 .pl(theme::SETTINGS_NAV_PAD)
@@ -511,7 +515,7 @@ fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
 fn close_button(theme: &Theme) -> El {
     el().key("settings:close")
         .role("button")
-        .label("Close settings")
+        .label(t(Msg::CloseSettings))
         .focusable(true)
         .pin(None, Some(12.0), Some(12.0), None)
         .size(24.0, 24.0)

@@ -20,6 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::State;
 use crate::commands::{self, Command};
+use crate::i18n::{Msg, fill, t};
 use crate::theme::{self, Theme};
 
 /// Which list the modal shows.
@@ -35,29 +36,29 @@ impl Mode {
     /// The dialog and listbox name.
     pub fn title(self) -> &'static str {
         match self {
-            Self::Switcher => "Quick switcher",
-            Self::Commands => "Command palette",
+            Self::Switcher => t(Msg::QuickSwitcher),
+            Self::Commands => t(Msg::CommandPalette),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Switcher => "Find or create a note...",
-            Self::Commands => "Select a command...",
+            Self::Switcher => t(Msg::SwitcherPlaceholder),
+            Self::Commands => t(Msg::CommandsPlaceholder),
         }
     }
 
     fn footer(self) -> &'static str {
         match self {
-            Self::Switcher => "↑↓ to navigate   ↵ to open   ⇧↵ to create   esc to dismiss",
-            Self::Commands => "↑↓ to navigate   ↵ to run   esc to dismiss",
+            Self::Switcher => t(Msg::SwitcherFooter),
+            Self::Commands => t(Msg::CommandsFooter),
         }
     }
 
     fn empty(self) -> &'static str {
         match self {
-            Self::Switcher => "No notes found.",
-            Self::Commands => "No commands found.",
+            Self::Switcher => t(Msg::NoNotesFound),
+            Self::Commands => t(Msg::NoCommandsFound),
         }
     }
 }
@@ -301,8 +302,9 @@ pub fn view(theme: &Theme, state: &State) -> El {
 
 /// The "Enter to create ..." row under a switcher query that matches no note.
 fn create_hint(theme: &Theme, query: &str) -> El {
-    let label = format!("Enter to create \"{query}\"");
-    let start = "Enter to create \"".len();
+    let label = fill(Msg::EnterToCreate, query);
+    // The template ends in `"{}"`, so the query starts after the text before the placeholder.
+    let start = t(Msg::EnterToCreate).find("{}").unwrap_or(0);
     let spans = vec![
         Span::new(start, start + query.len())
             .weight(600.0)
@@ -325,7 +327,7 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
     let query = state.palette.query.text.as_str();
     let name = match entry {
         Entry::Note(note) => note.title.as_str(),
-        Entry::Command(id) => state.command(id).map_or(*id, |command| command.name),
+        Entry::Command(id) => state.command(id).map_or(*id, |command| command.title()),
     };
     let spans = highlight_spans(name, query, theme.accent);
     let title = match entry {
@@ -487,7 +489,7 @@ enum Pick {
 /// Creating through the workspace crate is not wired yet.
 fn create_notice(state: &mut State) {
     state.palette.close();
-    state.show_notice(commands::CREATE_NOTICE.to_owned());
+    state.show_notice(crate::i18n::t(Msg::CreateNotice).to_owned());
 }
 
 /// Byte ranges of `value` the query matched, from nucleo's own alignment, so the highlight is the

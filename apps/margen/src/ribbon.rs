@@ -2,6 +2,7 @@
 
 use rune::{El, col};
 
+use crate::i18n::{Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::widgets::{icon_button, placeholder_button};
@@ -10,7 +11,7 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
     col()
         .key("ribbon")
         .role("toolbar")
-        .label("Ribbon")
+        .label(t(Msg::Ribbon))
         .w(theme::RIBBON_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
@@ -22,9 +23,9 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
                 theme,
                 "sidebar-rail-toggle",
                 if sidebar_open {
-                    "Collapse sidebar"
+                    t(Msg::CollapseSidebar)
                 } else {
-                    "Expand sidebar"
+                    t(Msg::ExpandSidebar)
                 },
                 &icons::SIDEBAR,
             )
@@ -40,30 +41,35 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
             }),
         )
         .child(
-            placeholder_button(theme, "ribbon-new-note", "New note", &icons::FILE_PLUS)
+            placeholder_button(theme, "ribbon-new-note", t(Msg::NewNote), &icons::FILE_PLUS)
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-search", "Search", &icons::SEARCH)
+            placeholder_button(theme, "ribbon-search", t(Msg::Search), &icons::SEARCH)
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-graph", "Graph view", &icons::GRAPH)
+            placeholder_button(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH)
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-canvas", "Canvas", &icons::LAYOUT_GRID)
+            placeholder_button(theme, "ribbon-canvas", t(Msg::Canvas), &icons::LAYOUT_GRID)
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-daily", "Daily notes", &icons::CALENDAR)
+            placeholder_button(theme, "ribbon-daily", t(Msg::DailyNotes), &icons::CALENDAR)
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            icon_button(theme, "ribbon-command", "Command palette", &icons::TERMINAL)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
-                    state.open_palette(crate::palette::Mode::Commands);
-                }),
+            icon_button(
+                theme,
+                "ribbon-command",
+                t(Msg::CommandPalette),
+                &icons::TERMINAL,
+            )
+            .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+            .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
+                state.open_palette(crate::palette::Mode::Commands);
+            }),
         )
 }

@@ -12,8 +12,6 @@ use rune::Tx;
 use crate::State;
 
 /// Shown when a command would create a note: the workspace crate owns creation.
-pub const CREATE_NOTICE: &str = "Creating notes lands with core-workspace";
-
 /// One row of the command palette.
 pub struct Command {
     /// The command id, as `core-config` binds it.
@@ -42,6 +40,11 @@ impl Command {
         self
     }
 
+    /// The name in the active language.
+    pub fn title(&self) -> &'static str {
+        crate::i18n::command_name(self.id, self.name)
+    }
+
     /// Runs the action. Callers go through [`run`] so the palette closes first.
     pub fn run(&self, state: &mut State, tx: &mut Tx) {
         (self.run)(state, tx);
@@ -53,7 +56,7 @@ pub fn shell_commands() -> Vec<Command> {
     vec![
         Command::new("app:focus-explorer", "Focus file explorer", focus_explorer),
         Command::new(ids::NEW_NOTE, "Create new note", |state, _| {
-            state.show_notice(CREATE_NOTICE.to_owned());
+            state.show_notice(crate::i18n::t(crate::i18n::Msg::CreateNotice).to_owned());
         }),
         Command::new(ids::SETTINGS, "Open settings", |state, tx| {
             state.open_settings(tx);
@@ -115,7 +118,7 @@ pub fn matches(state: &State) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = state
         .commands
         .iter()
-        .filter(|command| is_subsequence(query, command.name))
+        .filter(|command| is_subsequence(query, command.title()))
         .map(|command| command.id)
         .collect();
     found.sort_by_key(|id| {

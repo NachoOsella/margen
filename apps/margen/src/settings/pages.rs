@@ -1,9 +1,10 @@
 //! The five settings pages and the dropdown menus that belong to them.
 
-use core_config::{LinkFormat, NewNoteLocation, Platform, ThemeMode, ViewMode};
+use core_config::{Language, LinkFormat, NewNoteLocation, Platform, ThemeMode, ViewMode};
 use rune::{Color, El, ScrollSpec, Tx, col, row, text};
 
 use crate::State;
+use crate::i18n::{self, Msg, t};
 use crate::settings::controls::{self, Slider};
 use crate::settings::{Menu, commands};
 use crate::theme::{self, Theme};
@@ -27,6 +28,8 @@ const NEW_NOTE_LOCATIONS: [NewNoteLocation; 3] = [
     NewNoteLocation::Folder,
 ];
 const LINK_FORMATS: [LinkFormat; 2] = [LinkFormat::Wikilink, LinkFormat::Markdown];
+const LANGUAGES: [Language; 3] = [Language::Auto, Language::En, Language::Es];
+const LANGUAGE: [&str; 2] = ["general", "language"];
 const THEME_MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
 
 /// The scrolling page: its title, any load diagnostics, and the rows of the selected section.
@@ -92,12 +95,12 @@ fn general(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "view-mode",
-            "Default view for new tabs",
-            "The view a note opens in.",
+            t(Msg::DefaultViewRow),
+            t(Msg::DefaultViewHelp),
             controls::dropdown_trigger(
                 theme,
                 trigger,
-                "Default view",
+                t(Msg::DefaultView),
                 view_mode_label(view),
                 state.settings.open_menu == Some(Menu::ViewMode),
             )
@@ -107,16 +110,32 @@ fn general(theme: &Theme, state: &State) -> El {
         ))
         .child(controls::setting_row(
             theme,
+            "language",
+            t(Msg::Language),
+            t(Msg::LanguageHelp),
+            controls::dropdown_trigger(
+                theme,
+                Menu::Language.trigger(),
+                t(Msg::Language),
+                language_label(state.settings.config.general.language),
+                state.settings.open_menu == Some(Menu::Language),
+            )
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                open_menu(state, tx, Menu::Language);
+            }),
+        ))
+        .child(controls::setting_row(
+            theme,
             "vault-folder",
-            "Vault folder",
-            "The notes this settings file belongs to.",
+            t(Msg::VaultFolder),
+            t(Msg::VaultFolderHelp),
             controls::static_value(theme, &state.vault_root().display().to_string()),
         ))
         .child(controls::setting_row(
             theme,
             "settings-file",
-            "Settings file",
-            "Vault settings travel with the notes.",
+            t(Msg::SettingsFile),
+            t(Msg::SettingsFileHelp),
             controls::static_value(theme, core_config::VAULT_SETTINGS_PATH),
         ))
 }
@@ -132,13 +151,13 @@ fn editor(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "font-size",
-            "Font size",
-            "Font size in pixels for note text.",
+            t(Msg::FontSize),
+            t(Msg::FontSizeHelp),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:font-size",
-                    label: "Font size",
+                    label: t(Msg::FontSize),
                     value: size,
                     min: 10.0,
                     max: 32.0,
@@ -157,13 +176,13 @@ fn editor(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "line-height",
-            "Line height",
-            "Line spacing as a multiple of the font size.",
+            t(Msg::LineHeight),
+            t(Msg::LineHeightHelp),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:line-height",
-                    label: "Line height",
+                    label: t(Msg::LineHeight),
                     value: line_height,
                     min: 1.0,
                     max: 2.5,
@@ -182,12 +201,12 @@ fn editor(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "readable-line-length",
-            "Readable line length",
-            "Limit note lines to a readable width and center them.",
+            t(Msg::ReadableLineLength),
+            t(Msg::ReadableLineLengthHelp),
             controls::toggle(
                 theme,
                 "settings:toggle:readable-line-length",
-                "Readable line length",
+                t(Msg::ReadableLineLength),
                 readable,
                 move |state| {
                     let next = !state.settings.config.editor.readable_line_length;
@@ -200,13 +219,13 @@ fn editor(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "line-width",
-            "Line width",
-            "Widest a note line may get when readable line length is on.",
+            t(Msg::LineWidth),
+            t(Msg::LineWidthHelp),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:line-width",
-                    label: "Line width",
+                    label: t(Msg::LineWidth),
                     value: width,
                     min: 400.0,
                     max: 1200.0,
@@ -235,12 +254,12 @@ fn files(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "new-note-location",
-            "Default location for new notes",
-            "Where a note created without a folder goes.",
+            t(Msg::NewNoteLocation),
+            t(Msg::NewNoteLocationHelp),
             controls::dropdown_trigger(
                 theme,
                 location_trigger,
-                "Default location for new notes",
+                t(Msg::NewNoteLocation),
                 new_note_location_label(location),
                 state.settings.open_menu == Some(Menu::NewNoteLocation),
             )
@@ -251,14 +270,14 @@ fn files(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "new-note-folder",
-            "Folder for new notes",
-            "Used when the location above is a folder you name.",
+            t(Msg::NewNoteFolder),
+            t(Msg::NewNoteFolderHelp),
             controls::text_field(
                 theme,
                 "settings:text:new-note-folder",
-                "Folder for new notes",
+                t(Msg::NewNoteFolder),
                 &state.settings.new_note_folder,
-                "Example: Inbox",
+                t(Msg::NewNoteFolderExample),
                 location == NewNoteLocation::Folder,
                 |state| &mut state.settings.new_note_folder,
                 |state| {
@@ -275,14 +294,14 @@ fn files(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "attachment-folder",
-            "Default location for new attachments",
-            "Where pasted images and files are saved. Empty means the vault folder.",
+            t(Msg::AttachmentFolder),
+            t(Msg::AttachmentFolderHelp),
             controls::text_field(
                 theme,
                 "settings:text:attachment-folder",
-                "Default location for new attachments",
+                t(Msg::AttachmentFolder),
                 &state.settings.attachment_folder,
-                "Example: Assets",
+                t(Msg::AttachmentFolderExample),
                 true,
                 |state| &mut state.settings.attachment_folder,
                 |state| {
@@ -303,12 +322,12 @@ fn files(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "link-format",
-            "New link format",
-            "How the editor writes a link to another note.",
+            t(Msg::LinkFormat),
+            t(Msg::LinkFormatHelp),
             controls::dropdown_trigger(
                 theme,
                 link_trigger,
-                "New link format",
+                t(Msg::LinkFormat),
                 link_format_label(link),
                 state.settings.open_menu == Some(Menu::LinkFormat),
             )
@@ -325,21 +344,21 @@ fn appearance(theme: &Theme, state: &State) -> El {
     let trigger = Menu::ThemeMode.trigger();
     // Custom theme files are not loaded yet, so the shell always paints a built-in palette.
     let theme_name = if theme.dark {
-        "Obsidian dark"
+        t(Msg::ThemeObsidianDark)
     } else {
-        "Obsidian light"
+        t(Msg::ThemeObsidianLight)
     };
     col()
         .w_full()
         .child(controls::setting_row(
             theme,
             "theme-mode",
-            "Base color scheme",
-            "Dark, light, or the color scheme the system uses.",
+            t(Msg::ColorScheme),
+            t(Msg::ColorSchemeHelp),
             controls::dropdown_trigger(
                 theme,
                 trigger,
-                "Base color scheme",
+                t(Msg::ColorScheme),
                 theme_mode_label(mode),
                 state.settings.open_menu == Some(Menu::ThemeMode),
             )
@@ -350,13 +369,13 @@ fn appearance(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "ui-font-size",
-            "Interface font size",
-            "Text size for the shell in pixels.",
+            t(Msg::InterfaceFontSize),
+            t(Msg::InterfaceFontSizeHelp),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:ui-font-size",
-                    label: "Interface font size",
+                    label: t(Msg::InterfaceFontSize),
                     value: ui_size,
                     min: 11.0,
                     max: 20.0,
@@ -377,8 +396,8 @@ fn appearance(theme: &Theme, state: &State) -> El {
         .child(controls::setting_row(
             theme,
             "theme",
-            "Theme",
-            "The palette the shell paints with in the selected mode.",
+            t(Msg::Theme),
+            t(Msg::ThemeHelp),
             controls::static_value(theme, theme_name),
         ))
 }
@@ -392,9 +411,9 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         controls::text_field(
             theme,
             "settings:hotkeys-search",
-            "Search hotkeys",
+            t(Msg::SearchHotkeys),
             &state.settings.hotkey_filter,
-            "Search hotkeys",
+            t(Msg::SearchHotkeys),
             true,
             |state| &mut state.settings.hotkey_filter,
             |_state| {},
@@ -416,14 +435,13 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
             .fill(theme.code_bg)
             .border(1.0, theme.warning.alpha(0.45))
             .child(
-                text(format!(
-                    "{} conflicting {}",
-                    conflicts.len(),
+                text(i18n::fill(
                     if conflicts.len() == 1 {
-                        "hotkey"
+                        Msg::ConflictingHotkey
                     } else {
-                        "hotkeys"
-                    }
+                        Msg::ConflictingHotkeys
+                    },
+                    &conflicts.len().to_string(),
                 ))
                 .font(theme::settings_name())
                 .color(theme.warning)
@@ -467,7 +485,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         }
         if shown.is_empty() {
             chips = chips.child(
-                text("Not bound")
+                text(t(Msg::NotBound))
                     .font(theme::settings_description())
                     .color(theme.text_faint)
                     .nowrap(),
@@ -483,7 +501,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
 fn hotkey_commands(state: &State) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = commands()
         .iter()
-        .map(|command| (command.id.to_owned(), command.name.to_owned()))
+        .map(|command| (command.id.to_owned(), t(command.name).to_owned()))
         .collect();
     for (id, _) in state.settings.config.hotkeys.iter() {
         if !entries.iter().any(|(known, _)| known == id) {
@@ -570,6 +588,15 @@ pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
                 )
             })
             .collect(),
+        Menu::Language => LANGUAGES
+            .iter()
+            .map(|language| {
+                (
+                    language_label(*language).to_owned(),
+                    *language == config.general.language,
+                )
+            })
+            .collect(),
         Menu::ThemeMode => THEME_MODES
             .iter()
             .map(|mode| {
@@ -612,6 +639,14 @@ pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
                 config.files.link_format = value;
             });
         }
+        Menu::Language => {
+            let Some(value) = LANGUAGES.get(index).copied() else {
+                return;
+            };
+            state.set_setting(&LANGUAGE, language_value(value).into(), |config| {
+                config.general.language = value;
+            });
+        }
         Menu::ThemeMode => {
             let Some(value) = THEME_MODES.get(index).copied() else {
                 return;
@@ -623,11 +658,27 @@ pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
     }
 }
 
+fn language_label(value: Language) -> &'static str {
+    match value {
+        Language::Auto => t(Msg::LanguageAuto),
+        Language::En => t(Msg::LanguageEnglish),
+        Language::Es => t(Msg::LanguageSpanish),
+    }
+}
+
+fn language_value(value: Language) -> &'static str {
+    match value {
+        Language::Auto => "auto",
+        Language::En => "en",
+        Language::Es => "es",
+    }
+}
+
 fn view_mode_label(value: ViewMode) -> &'static str {
     match value {
-        ViewMode::Source => "Source mode",
-        ViewMode::Live => "Live preview",
-        ViewMode::Reading => "Reading view",
+        ViewMode::Source => t(Msg::ViewSource),
+        ViewMode::Live => t(Msg::ViewLive),
+        ViewMode::Reading => t(Msg::ReadingView),
     }
 }
 
@@ -641,9 +692,9 @@ fn view_mode_value(value: ViewMode) -> &'static str {
 
 fn new_note_location_label(value: NewNoteLocation) -> &'static str {
     match value {
-        NewNoteLocation::Root => "Vault folder",
-        NewNoteLocation::Current => "Same folder as current file",
-        NewNoteLocation::Folder => "In the folder specified below",
+        NewNoteLocation::Root => t(Msg::LocationRoot),
+        NewNoteLocation::Current => t(Msg::LocationCurrent),
+        NewNoteLocation::Folder => t(Msg::LocationFolder),
     }
 }
 
@@ -657,8 +708,8 @@ fn new_note_location_value(value: NewNoteLocation) -> &'static str {
 
 fn link_format_label(value: LinkFormat) -> &'static str {
     match value {
-        LinkFormat::Wikilink => "Wikilink",
-        LinkFormat::Markdown => "Markdown link",
+        LinkFormat::Wikilink => t(Msg::LinkWikilink),
+        LinkFormat::Markdown => t(Msg::LinkMarkdown),
     }
 }
 
@@ -671,9 +722,9 @@ fn link_format_value(value: LinkFormat) -> &'static str {
 
 fn theme_mode_label(value: ThemeMode) -> &'static str {
     match value {
-        ThemeMode::Dark => "Dark",
-        ThemeMode::Light => "Light",
-        ThemeMode::System => "System",
+        ThemeMode::Dark => t(Msg::SchemeDark),
+        ThemeMode::Light => t(Msg::SchemeLight),
+        ThemeMode::System => t(Msg::SchemeSystem),
     }
 }
 
