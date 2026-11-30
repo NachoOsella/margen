@@ -14,6 +14,9 @@ Formatting reference for the vault. Every construct below is used by a real note
        2. Regenerate the dashboard
      - A reference link if the note is only evidence
 
+- [x] Keep the parser and the reading view in step
+- [ ] Add a fixture when a construct changes
+
 ## Text and links
 
 An outdated dashboard row is a formatting problem, not a data problem. ~~The folder tree is the source of truth~~ The frontmatter is.
@@ -23,6 +26,10 @@ An outdated dashboard row is a formatting problem, not a data problem. ~~The fol
 - Plain link: [[2026-08-12]]
 
 Strikethrough survives a round trip, and so does a footnote.[^why]
+
+```sh
+rg -l '^status: (drafting|outlining|pitched)$' Pitches | wc -l
+```
 
 [^why]: Footnotes render at the bottom of the reading view, not inside the editor.
 
