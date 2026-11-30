@@ -310,13 +310,27 @@ impl<S: Storage> Workspace<S> {
 
             // Parse the planned source again: a target can close the link early or need YAML
             // quoting that the scalar style cannot give it. The planned note is only accepted
-            // when it parses back to the same links with the intended targets.
-            let reparsed = core_markdown::link_occurrences(&core_markdown::parse(&updated));
+            // when it keeps its frontmatter, parses back to the same links with the intended
+            // targets, and leaves every link in its original scalar style.
+            let before = core_markdown::parse(text);
+            let after = core_markdown::parse(&updated);
+            let reparsed = core_markdown::link_occurrences(&after);
+            if before.frontmatter.is_some() != after.frontmatter.is_some() {
+                unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                    path: source.clone(),
+                    target: String::new(),
+                    reason: "the rewritten note lost its YAML frontmatter",
+                });
+                break;
+            }
             if let Some(problem) = reparsed
                 .iter()
                 .enumerate()
                 .find(|(index, occurrence)| {
                     expected_targets.get(*index) != Some(&occurrence.target)
+                        || records
+                            .get(*index)
+                            .is_none_or(|(original, _)| original.style != occurrence.style)
                 })
                 .map(|(index, occurrence)| {
                     expected_targets
