@@ -36,16 +36,19 @@ impl std::error::Error for TransportError {}
 
 /// A device flow failure GitHub will not resolve by polling again.
 ///
-/// Only the error code is kept. GitHub's `error_description` is remote text and may echo request
-/// content, so it never reaches an error or a log.
+/// The variant is a fixed classification rather than the remote text: GitHub's `error` and
+/// `error_description` fields are untrusted and may echo request content, so no error or log
+/// carries them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceFlowError {
     /// The device code was not issued by GitHub, or the client id does not match it.
     IncorrectDeviceCode,
     /// The client is not allowed to use the device flow grant.
     UnsupportedGrantType,
-    /// Any other error code the OAuth endpoint reports.
-    Other { code: String },
+    /// GitHub reported an error code this client does not classify.
+    Unknown,
+    /// The response was not the JSON the device flow expects.
+    InvalidResponse,
 }
 
 impl fmt::Display for DeviceFlowError {
@@ -57,7 +60,10 @@ impl fmt::Display for DeviceFlowError {
             Self::UnsupportedGrantType => {
                 f.write_str("GitHub does not accept the device flow grant for this client")
             }
-            Self::Other { code } => write!(f, "GitHub reported {code}"),
+            Self::Unknown => f.write_str("GitHub reported an unrecognized device flow error"),
+            Self::InvalidResponse => {
+                f.write_str("GitHub returned an unexpected device flow response")
+            }
         }
     }
 }

@@ -283,10 +283,12 @@ fn parse_oauth(response: &HttpResponse) -> Result<OAuthBody> {
     let success = (200..300).contains(&response.status);
     match serde_json::from_slice::<OAuthBody>(&response.body) {
         // A 200 with an error field is a normal answer the caller interprets; a non-2xx with one
-        // is still a flow failure, but the code describes it better than the status does.
+        // is still a flow failure, but the classification describes it better than the status.
         Ok(body) if success || body.error.is_some() => Ok(body),
         Ok(_) => Err(status_error(response.status)),
-        Err(error) if success => Err(GithubError::Json(error)),
+        // serde includes the offending value in its message, and that value may be a token or a
+        // device code. Report a fixed variant instead.
+        Err(_) if success => Err(GithubError::DeviceFlow(DeviceFlowError::InvalidResponse)),
         Err(_) => Err(status_error(response.status)),
     }
 }
@@ -295,9 +297,7 @@ fn flow_error(code: &str) -> GithubError {
     let error = match code {
         "incorrect_device_code" => DeviceFlowError::IncorrectDeviceCode,
         "unsupported_grant_type" => DeviceFlowError::UnsupportedGrantType,
-        other => DeviceFlowError::Other {
-            code: other.to_owned(),
-        },
+        _ => DeviceFlowError::Unknown,
     };
     GithubError::DeviceFlow(error)
 }

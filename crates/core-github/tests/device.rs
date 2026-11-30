@@ -133,23 +133,53 @@ fn device_code_failures_github_will_not_resolve_are_errors() {
 }
 
 #[test]
-fn an_unknown_oauth_error_keeps_the_code_and_drops_the_remote_text() {
+fn an_unknown_oauth_error_is_fixed_and_hides_remote_text() {
     let http = MockHttp::new();
     http.push(json(
         200,
-        json!({ "error": "invalid_client", "error_description": "remote detail that may leak" }),
+        json!({ "error": "secret-device-code", "error_description": "remote detail that may leak" }),
     ));
     let error = pollster::block_on(flow(&http).request_code(&["repo"]))
         .expect_err("an unknown client fails");
-    let GithubError::DeviceFlow(DeviceFlowError::Other { code }) = &error else {
-        panic!("the error keeps the code");
-    };
-    assert_eq!(code, "invalid_client");
-    assert!(
-        !error.to_string().contains("remote detail"),
-        "the description is remote text and never reaches the error"
-    );
-    assert!(!format!("{error:?}").contains("remote detail"));
+    assert!(matches!(
+        error,
+        GithubError::DeviceFlow(DeviceFlowError::Unknown)
+    ));
+
+    let displayed = error.to_string();
+    let debugged = format!("{error:?}");
+    for rendered in [&displayed, &debugged] {
+        assert!(
+            !rendered.contains("secret-device-code"),
+            "the remote error code is untrusted and never reaches an error"
+        );
+        assert!(!rendered.contains("remote detail"));
+    }
+}
+
+#[test]
+fn invalid_device_flow_json_is_fixed_and_hides_echoed_values() {
+    let http = MockHttp::new();
+    http.push(json(
+        200,
+        json!({ "access_token": "gho_x", "interval": "gho_x" }),
+    ));
+    let error = pollster::block_on(flow(&http).poll(&device_code()))
+        .expect_err("the token cannot deserialize into an interval");
+
+    assert!(matches!(
+        error,
+        GithubError::DeviceFlow(DeviceFlowError::InvalidResponse)
+    ));
+    let displayed = error.to_string();
+    let debugged = format!("{error:?}");
+    for rendered in [&displayed, &debugged] {
+        assert!(
+            !rendered.contains("gho_x"),
+            "serde echoes the offending value, so its message is dropped"
+        );
+        assert!(!rendered.contains("expected u64"));
+    }
 }
 
 #[test]

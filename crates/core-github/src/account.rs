@@ -14,22 +14,23 @@ pub struct User {
     pub name: Option<String>,
 }
 
-/// The permissions the token has on a repository, as GitHub reports them.
+/// The authenticated account's access to a repository, as GitHub reports it.
 ///
-/// This is account metadata for the setup wizard. It is not a guarantee about a later call: the
-/// token can be revoked or narrowed, and a missing object means GitHub did not report
+/// This is account access, not a token grant: it describes what the account may do on the
+/// repository, while a fine-grained token can be narrower than that role. It is metadata for the
+/// setup wizard, not a guarantee about a later call; a missing object means GitHub did not report
 /// permissions, not that every action fails.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub struct Permissions {
-    /// Whether the token can change repository settings.
+    /// Whether the account can change repository settings.
     pub admin: bool,
-    /// Whether the token can push to the repository.
+    /// Whether the account can push to the repository.
     pub push: bool,
-    /// Whether the token can read from the repository.
+    /// Whether the account can read from the repository.
     pub pull: bool,
 }
 
-/// A repository and the token's permissions on it.
+/// A repository and the authenticated account's access to it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct RepoInfo {
     /// The repository name.
@@ -40,7 +41,7 @@ pub struct RepoInfo {
     pub private: bool,
     /// The default branch.
     pub default_branch: String,
-    /// The token's permissions; `None` when GitHub did not report them.
+    /// The account's access to the repository; `None` when GitHub did not report it.
     #[serde(default)]
     pub permissions: Option<Permissions>,
 }
