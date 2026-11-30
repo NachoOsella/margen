@@ -4808,6 +4808,7 @@ fn an_external_edit_reloads_a_clean_editor() {
     });
     assert_eq!(editor_body(&rt), "second\n");
     assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+}
 
 fn synced_with_downloads() -> sync::Event {
     sync::Event::Synced(Box::new(sync::SyncSummary {
