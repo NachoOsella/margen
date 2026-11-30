@@ -3460,6 +3460,7 @@ fn the_window_size_reaches_the_device_file() {
     device::write(&path, state.panels()).expect("write");
     assert_eq!(device::window_size(&path), Some((1320.0, 760.0)));
     let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn starting_a_study_session_never_writes_a_note_that_is_being_edited() {
