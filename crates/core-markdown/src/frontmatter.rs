@@ -8,9 +8,9 @@ use crate::model::PropertyValue;
 
 /// Split the note into properties and the span of the raw frontmatter block.
 ///
-/// A frontmatter block opens with a `---` line at the very start of the file and closes with a
-/// `---` or `...` line. An unterminated block is not frontmatter: it stays in the body, as
-/// Obsidian treats it.
+/// A frontmatter block opens with a `---` line at the very start of the file, after an optional
+/// UTF-8 BOM, and closes with a `---` or `...` line. An unterminated block is not frontmatter: it
+/// stays in the body, as Obsidian treats it.
 pub(crate) fn split(source: &str) -> (Vec<(String, PropertyValue)>, Option<Range<usize>>) {
     let Some((yaml, span)) = locate(source) else {
         return (Vec::new(), None);
@@ -19,6 +19,12 @@ pub(crate) fn split(source: &str) -> (Vec<(String, PropertyValue)>, Option<Range
 }
 
 fn locate(source: &str) -> Option<(&str, Range<usize>)> {
+    // Editors on Windows may save a BOM. It belongs to the frontmatter span, so offsets stay
+    // relative to the source the caller parsed.
+    let (bom, source) = match source.strip_prefix('\u{feff}') {
+        Some(rest) => (source.len() - rest.len(), rest),
+        None => (0, source),
+    };
     let rest = source.strip_prefix("---")?;
     let first_line_end = rest.find('\n')?;
     if !rest[..first_line_end].trim().is_empty() {
@@ -29,7 +35,10 @@ fn locate(source: &str) -> Option<(&str, Range<usize>)> {
     let mut offset = 0;
     for line in after_open.split_inclusive('\n') {
         if matches!(line.trim_end(), "---" | "...") {
-            return Some((&after_open[..offset], 0..open_end + offset + line.len()));
+            return Some((
+                &after_open[..offset],
+                0..bom + open_end + offset + line.len(),
+            ));
         }
         offset += line.len();
     }

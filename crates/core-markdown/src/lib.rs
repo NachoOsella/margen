@@ -20,10 +20,11 @@
 //! - GFM tables, task items, strikethrough and footnotes.
 //! - Frontmatter in a leading `---` block, exposed as ordered properties.
 //! - Wikilinks `[[note]]`, `[[note#heading]]`, `[[note|alias]]` and embeds `![[note]]`.
-//! - Tags `#tag` and `#tag/sub` in body text, but not in code or headings.
+//! - Tags `#tag` and `#tag/sub` in text, but not in code, math or URLs.
 //! - Callouts `> [!note] title`, with the `+` and `-` fold markers.
+//! - Formulas `$...$` and `$$...$$`, kept verbatim as math inlines.
 //!
-//! Formulas (`$...$`) stay text, and cloze is not modelled yet; both are P1 in the PRD.
+//! Cloze is not modelled yet; the study features that need it are P1 in the PRD.
 
 mod frontmatter;
 mod model;
@@ -60,12 +61,15 @@ pub fn outgoing_links(document: &crate::Document) -> Vec<&str> {
 
 /// Tags in the note body, in document order, without duplicates and without the leading `#`.
 ///
-/// Tags in frontmatter are properties, not tags in the body; read `document.properties` for those.
+/// Tag identity is case-insensitive, as in Obsidian: `#Draft` and `#draft` count once and the
+/// first spelling is kept. Tags in frontmatter are properties, not body tags; read
+/// `document.properties` for those.
 pub fn tags(document: &crate::Document) -> Vec<&str> {
     let mut tags = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for inline in walk::inlines(document) {
         if let crate::Inline::Tag { name } = inline
-            && !tags.contains(&name.as_str())
+            && seen.insert(name.to_lowercase())
         {
             tags.push(name.as_str());
         }

@@ -27,6 +27,7 @@ pub(crate) fn document(source: &str) -> Document {
 
     let mut builder = Builder {
         events: &events,
+        source,
         position: 0,
         slugs: Vec::new(),
     };
@@ -46,17 +47,27 @@ fn options() -> Options {
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_FOOTNOTES);
     options.insert(Options::ENABLE_WIKILINKS);
+    options.insert(Options::ENABLE_MATH);
     options
 }
 
-/// The parser splits text at escapes and entities. Adjacent text is merged so tag scanning sees
-/// whole words, and every event is owned so the document outlives the source slice.
+/// The parser splits text at brackets, escapes and entities. Adjacent literal runs are merged so
+/// tag scanning sees whole words, while decoded runs stay on their own: their source slice differs
+/// from their text, which is how the builder knows not to read a tag out of `&#35;` or `\#`.
+/// Every event is owned so the document outlives the source slice.
 fn collect_events(body: &str, offset: usize) -> Vec<(Event<'static>, Range<usize>)> {
     let mut events: Vec<(Event<'static>, Range<usize>)> = Vec::new();
-    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
-        let range = range.start + offset..range.end + offset;
+    let mut previous_literal = false;
+    for (event, raw_range) in Parser::new_ext(body, options()).into_offset_iter() {
+        let literal = match &event {
+            Event::Text(text) => body.get(raw_range.clone()) == Some(&**text),
+            _ => false,
+        };
+        let range = raw_range.start + offset..raw_range.end + offset;
         match (&event, events.last_mut()) {
-            (Event::Text(text), Some((Event::Text(previous), previous_range))) => {
+            (Event::Text(text), Some((Event::Text(previous), previous_range)))
+                if literal && previous_literal && previous_range.end == range.start =>
+            {
                 let mut merged = String::with_capacity(previous.len() + text.len());
                 merged.push_str(previous);
                 merged.push_str(text);
@@ -65,12 +76,15 @@ fn collect_events(body: &str, offset: usize) -> Vec<(Event<'static>, Range<usize
             }
             _ => events.push((event.into_static(), range)),
         }
+        previous_literal = literal;
     }
     events
 }
 
 struct Builder<'a> {
     events: &'a [(Event<'static>, Range<usize>)],
+    /// The full source the caller parsed; event ranges index into it.
+    source: &'a str,
     position: usize,
     /// Heading slugs already used in this note, so repeated headings get distinct ids.
     slugs: Vec<String>,
@@ -113,20 +127,21 @@ impl<'a> Builder<'a> {
                 Event::Start(tag) => match tag {
                     Tag::Paragraph => {
                         self.position += 1;
-                        let inlines = self.inlines(TagEnd::Paragraph, true);
+                        let inlines = self.inlines(TagEnd::Paragraph);
                         blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
                     }
                     Tag::Heading { level, .. } => {
                         let level = *level;
                         self.position += 1;
-                        let inlines = self.inlines(TagEnd::Heading(level), false);
+                        let inlines = self.inlines(TagEnd::Heading(level));
                         let kind = heading(level, inlines, &mut self.slugs);
                         blocks.push(self.block(start, kind));
                     }
                     Tag::BlockQuote(_) => {
                         self.position += 1;
                         let inner = self.blocks(Some(&TagEnd::BlockQuote(None)));
-                        blocks.push(self.block(start, callout(inner)));
+                        let kind = self.callout(inner);
+                        blocks.push(self.block(start, kind));
                     }
                     Tag::List(start_number) => {
                         let start_number = *start_number;
@@ -165,8 +180,16 @@ impl<'a> Builder<'a> {
                         let raw = self.block_text(TagEnd::HtmlBlock);
                         blocks.push(self.block(start, BlockKind::Html(raw)));
                     }
-                    // An extension this crate does not model: skip the opener and keep the content.
-                    _ => self.position += 1,
+                    other if is_block_start(other) => {
+                        // An extension this crate does not model: skip the opener, keep the content.
+                        self.position += 1;
+                    }
+                    // A tight list item has no paragraph wrapper, so a run can start with any
+                    // inline opener: `- [[note]]`, `- ![[image]]`, `- **bold**`.
+                    _ => {
+                        let inlines = self.inline_run();
+                        blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
+                    }
                 },
                 Event::Rule => {
                     let span = range.clone();
@@ -247,7 +270,7 @@ impl<'a> Builder<'a> {
         let state = task_state(*checked);
         let start = paragraph.start;
         self.position += 2;
-        let inlines = self.inlines(TagEnd::Paragraph, true);
+        let inlines = self.inlines(TagEnd::Paragraph);
         blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
         Some(state)
     }
@@ -282,7 +305,7 @@ impl<'a> Builder<'a> {
                 }
                 Event::Start(Tag::TableCell) => {
                     self.position += 1;
-                    let cell = self.inlines(TagEnd::TableCell, true);
+                    let cell = self.inlines(TagEnd::TableCell);
                     if let Some(row) = row.as_mut() {
                         row.push(cell);
                     }
@@ -301,7 +324,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The raw text of a code or HTML block, up to `end`.
+    /// The raw text of a code or HTML block, up to `end`. Only the line ending that closes the
+    /// last line is dropped; blank lines inside the block stay.
     fn block_text(&mut self, end: TagEnd) -> String {
         let mut text = String::new();
         while let Some(event) = self.peek_event() {
@@ -317,12 +341,12 @@ impl<'a> Builder<'a> {
                 _ => self.position += 1,
             }
         }
-        text.trim_end_matches(['\r', '\n']).to_string()
+        trim_one_line_ending(text)
     }
 
     /// Inline events until `end`, which is consumed. A block boundary stops the run without
     /// consuming it, so malformed nesting cannot swallow the rest of the note.
-    fn inlines(&mut self, end: TagEnd, allow_tags: bool) -> Vec<Inline> {
+    fn inlines(&mut self, end: TagEnd) -> Vec<Inline> {
         let mut inlines = Vec::new();
         while let Some((event, _)) = self.peek() {
             match event {
@@ -332,7 +356,7 @@ impl<'a> Builder<'a> {
                 }
                 Event::End(tag_end) if is_block_end(tag_end) => return inlines,
                 Event::Start(tag) if is_block_start(tag) => return inlines,
-                _ => self.inline_event(&mut inlines, allow_tags),
+                _ => self.inline_event(&mut inlines),
             }
         }
         inlines
@@ -344,20 +368,26 @@ impl<'a> Builder<'a> {
             match event {
                 Event::Start(tag) if is_block_start(tag) => break,
                 Event::End(tag_end) if is_block_end(tag_end) => break,
-                _ => self.inline_event(&mut inlines, true),
+                _ => self.inline_event(&mut inlines),
             }
         }
         inlines
     }
 
-    fn inline_event(&mut self, out: &mut Vec<Inline>, allow_tags: bool) {
-        let Some((event, _)) = self.peek() else {
+    fn inline_event(&mut self, out: &mut Vec<Inline>) {
+        let Some((event, range)) = self.peek() else {
             return;
         };
         match event {
             Event::Text(text) => {
-                crate::tags::push_text(out, text, allow_tags);
+                let span = range.clone();
                 self.position += 1;
+                if self.source.get(span.clone()) == Some(&**text) {
+                    crate::tags::push_text(out, text, escaped(self.source, span.start));
+                } else {
+                    // An entity or a decoded escape: never a tag, whatever it decodes to.
+                    crate::tags::push_decoded(out, text);
+                }
             }
             Event::Code(code) => {
                 out.push(Inline::Code(code.to_string()));
@@ -365,6 +395,20 @@ impl<'a> Builder<'a> {
             }
             Event::InlineHtml(html) => {
                 out.push(Inline::Html(html.to_string()));
+                self.position += 1;
+            }
+            Event::InlineMath(math) => {
+                out.push(Inline::Math {
+                    text: math.to_string(),
+                    display: false,
+                });
+                self.position += 1;
+            }
+            Event::DisplayMath(math) => {
+                out.push(Inline::Math {
+                    text: math_block(math),
+                    display: true,
+                });
                 self.position += 1;
             }
             Event::FootnoteReference(label) => {
@@ -383,17 +427,15 @@ impl<'a> Builder<'a> {
             }
             Event::Start(Tag::Emphasis) => {
                 self.position += 1;
-                out.push(Inline::Emphasis(self.inlines(TagEnd::Emphasis, allow_tags)));
+                out.push(Inline::Emphasis(self.inlines(TagEnd::Emphasis)));
             }
             Event::Start(Tag::Strong) => {
                 self.position += 1;
-                out.push(Inline::Strong(self.inlines(TagEnd::Strong, allow_tags)));
+                out.push(Inline::Strong(self.inlines(TagEnd::Strong)));
             }
             Event::Start(Tag::Strikethrough) => {
                 self.position += 1;
-                out.push(Inline::Strike(
-                    self.inlines(TagEnd::Strikethrough, allow_tags),
-                ));
+                out.push(Inline::Strike(self.inlines(TagEnd::Strikethrough)));
             }
             Event::Start(Tag::Link {
                 link_type,
@@ -403,7 +445,7 @@ impl<'a> Builder<'a> {
                 let wiki = wikilink_alias(link_type);
                 let destination = dest_url.to_string();
                 self.position += 1;
-                let children = self.inlines(TagEnd::Link, allow_tags);
+                let children = self.inlines(TagEnd::Link);
                 out.push(match wiki {
                     Some(has_alias) => wikilink(destination, has_alias, false, children),
                     None => Inline::Link {
@@ -420,7 +462,7 @@ impl<'a> Builder<'a> {
                 let wiki = wikilink_alias(link_type);
                 let destination = dest_url.to_string();
                 self.position += 1;
-                let children = self.inlines(TagEnd::Image, allow_tags);
+                let children = self.inlines(TagEnd::Image);
                 out.push(match wiki {
                     Some(has_alias) => wikilink(destination, has_alias, true, children),
                     None => Inline::Image {
@@ -499,35 +541,46 @@ fn wikilink_alias(link_type: &LinkType) -> Option<bool> {
     }
 }
 
-/// Turn a blockquote into a callout when its first paragraph opens with `[!type]`.
-fn callout(mut blocks: Vec<Block>) -> BlockKind {
-    let Some(header) = blocks.first().and_then(|block| match &block.kind {
-        BlockKind::Paragraph(inlines) => callout_header(inlines),
-        _ => None,
-    }) else {
-        return BlockKind::Quote(blocks);
-    };
-    let paragraph = blocks.remove(0);
-    if !header.body.is_empty() {
-        blocks.insert(
-            0,
-            Block {
-                span: paragraph.span,
-                kind: BlockKind::Paragraph(header.body),
-            },
-        );
+impl Builder<'_> {
+    /// Turn a blockquote into a callout when its first paragraph opens with `[!type]`.
+    fn callout(&self, mut blocks: Vec<Block>) -> BlockKind {
+        let Some(header) = blocks.first().and_then(|block| match &block.kind {
+            BlockKind::Paragraph(inlines) => {
+                // `> \[!note]` is an escaped bracket, not a callout. The paragraph span points at
+                // the content of the line, backslash included.
+                let line = self.source.get(block.span.clone()).unwrap_or_default();
+                if line.trim_start().starts_with("[!") {
+                    callout_header(inlines)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }) else {
+            return BlockKind::Quote(blocks);
+        };
+        let paragraph = blocks.remove(0);
+        if !header.body.is_empty() {
+            blocks.insert(
+                0,
+                Block {
+                    span: paragraph.span,
+                    kind: BlockKind::Paragraph(header.body),
+                },
+            );
+        }
+        let title = if crate::text::inlines_text(&header.title).trim().is_empty() {
+            vec![Inline::Text(capitalize(&header.kind))]
+        } else {
+            header.title
+        };
+        BlockKind::Callout(Callout {
+            kind: header.kind,
+            title,
+            folded: header.folded,
+            blocks,
+        })
     }
-    let title = if crate::text::inlines_text(&header.title).trim().is_empty() {
-        vec![Inline::Text(capitalize(&header.kind))]
-    } else {
-        header.title
-    };
-    BlockKind::Callout(Callout {
-        kind: header.kind,
-        title,
-        folded: header.folded,
-        blocks,
-    })
 }
 
 struct CalloutHeader {
@@ -558,9 +611,11 @@ fn callout_header(inlines: &[Inline]) -> Option<CalloutHeader> {
         (None, Some(rest)) => (Some(false), rest),
         (None, None) => (None, rest),
     };
+    // A title line can end with a hard break: two trailing spaces put the callout body on the next
+    // line, and the title stops at the break.
     let line_end = inlines
         .iter()
-        .position(|inline| matches!(inline, Inline::SoftBreak))
+        .position(|inline| matches!(inline, Inline::SoftBreak | Inline::LineBreak))
         .unwrap_or(inlines.len());
     // Keep the space before a trailing link or emphasis; trim it when the line ends here.
     let rest = if line_end == 1 {
@@ -569,7 +624,7 @@ fn callout_header(inlines: &[Inline]) -> Option<CalloutHeader> {
         rest.trim_start()
     };
     let mut title = Vec::new();
-    crate::tags::push_text(&mut title, rest, true);
+    crate::tags::push_text(&mut title, rest, false);
     title.extend(inlines[1..line_end].iter().cloned());
     let body = if line_end < inlines.len() {
         inlines[line_end + 1..].to_vec()
@@ -686,4 +741,43 @@ fn is_block_end(tag_end: &TagEnd) -> bool {
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
     )
+}
+
+/// Whether the character at `offset` was backslash-escaped. `pulldown-cmark` leaves the backslash
+/// out of the escaped character's range, so the source byte before the range is the marker.
+fn escaped(source: &str, offset: usize) -> bool {
+    let mut backslashes = 0;
+    for byte in source[..offset].bytes().rev() {
+        if byte == b'\\' {
+            backslashes += 1;
+        } else {
+            break;
+        }
+    }
+    backslashes % 2 == 1
+}
+
+/// Math display text without the line ending that belongs to the `$$` fences.
+fn math_block(text: &str) -> String {
+    let text = text
+        .strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+        .unwrap_or(text);
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    text.to_string()
+}
+
+/// Drop the single line ending that closes the last line of a block. Blank lines after it are part
+/// of the block's text.
+fn trim_one_line_ending(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
 }

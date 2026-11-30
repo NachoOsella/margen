@@ -84,17 +84,132 @@ fn tags_need_a_word_boundary_and_a_non_numeric_name() {
 }
 
 #[test]
-fn tags_stay_out_of_code_and_headings() {
-    let source = "# Heading with #notatag\n\nText with `#code` and #realtag.\n\n```sh\n#nottag and [[not/a/link]]\n```\n";
+fn code_and_math_stay_out_of_the_tag_and_link_index() {
+    let source = "# Heading with #headingtag\n\nText with `#code` and #realtag.\n\n$#notatag [[not/a/link]]$\n\n```sh\n#nottag and [[another/link]]\n```\n";
     let document = parse(source);
 
-    assert_eq!(tags(&document), ["realtag"]);
+    assert_eq!(tags(&document), ["headingtag", "realtag"]);
     assert!(outgoing_links(&document).is_empty());
-    let BlockKind::CodeBlock(code) = &document.blocks[2].kind else {
+    let BlockKind::CodeBlock(code) = &document.blocks[3].kind else {
         panic!("expected a code block");
     };
     assert_eq!(code.lang.as_deref(), Some("sh"));
-    assert_eq!(code.text, "#nottag and [[not/a/link]]");
+    assert_eq!(code.text, "#nottag and [[another/link]]");
+}
+
+#[test]
+fn tight_list_items_keep_inline_openers() {
+    let document = parse("- [[Note]]\n- ![[image.png]]\n- **bold**\n- *emphasis* text\n");
+
+    let BlockKind::List(list) = &document.blocks[0].kind else {
+        panic!("expected a list");
+    };
+    assert_eq!(list.items.len(), 4);
+    let item = |index: usize| match &list.items[index].blocks[0].kind {
+        BlockKind::Paragraph(inlines) => inlines.clone(),
+        other => panic!("expected a paragraph, got {other:?}"),
+    };
+
+    assert_eq!(
+        item(0),
+        [Inline::WikiLink {
+            target: "Note".to_string(),
+            heading: None,
+            alias: None,
+            embed: false,
+        }]
+    );
+    assert_eq!(
+        item(1),
+        [Inline::WikiLink {
+            target: "image.png".to_string(),
+            heading: None,
+            alias: None,
+            embed: true,
+        }]
+    );
+    assert_eq!(
+        item(2),
+        [Inline::Strong(vec![Inline::Text("bold".to_string())])]
+    );
+    assert_eq!(
+        item(3),
+        [
+            Inline::Emphasis(vec![Inline::Text("emphasis".to_string())]),
+            Inline::Text(" text".to_string()),
+        ]
+    );
+    assert_eq!(outgoing_links(&document), ["Note", "image.png"]);
+}
+
+#[test]
+fn escaped_and_entity_hashes_are_not_tags() {
+    let document = parse("\\#escaped &#35;entity \\#tag #real\n\n\\#start\n");
+    assert_eq!(tags(&document), ["real"]);
+}
+
+#[test]
+fn url_fragments_are_not_tags() {
+    let source = "See https://x.org/?x=#frag and www.example.com/#anchor and #real\n\n<https://example.com/page#also>\n";
+    let document = parse(source);
+    assert_eq!(tags(&document), ["real"]);
+}
+
+#[test]
+fn tags_deduplicate_ignoring_case() {
+    let document = parse("#Draft #draft #DRAFT #other/Path #other/path\n");
+    assert_eq!(tags(&document), ["Draft", "other/Path"]);
+}
+
+#[test]
+fn numeric_only_tags_are_rejected_in_any_script() {
+    let document = parse("#2026 #\u{662} #2026-08\n");
+    assert_eq!(tags(&document), ["2026-08"]);
+}
+
+#[test]
+fn math_is_kept_literal() {
+    let document =
+        parse("Inline $E = mc^2$ and $#notatag [[nolink]]$.\n\n$$\n\\int_0^1 x^2 dx\n$$\n");
+
+    let inline = paragraph(&document, 0);
+    assert_eq!(
+        inline[1],
+        Inline::Math {
+            text: "E = mc^2".to_string(),
+            display: false,
+        }
+    );
+    assert_eq!(
+        inline[3],
+        Inline::Math {
+            text: "#notatag [[nolink]]".to_string(),
+            display: false,
+        }
+    );
+    assert_eq!(
+        paragraph(&document, 1),
+        [Inline::Math {
+            text: "\\int_0^1 x^2 dx".to_string(),
+            display: true,
+        }]
+    );
+    assert!(tags(&document).is_empty());
+    assert!(outgoing_links(&document).is_empty());
+}
+
+#[test]
+fn callout_titles_end_at_hard_breaks_and_escaped_markers_stay_quotes() {
+    let document = parse("> [!note] Title  \n> body\n\n> \\[!note] Escaped\n> body\n");
+    let callouts = callouts(&document);
+
+    assert_eq!(callouts.len(), 1);
+    assert_eq!(callouts[0].title_text(), "Title");
+    assert_eq!(callouts[0].blocks.len(), 1);
+    assert!(
+        matches!(document.blocks[1].kind, BlockKind::Quote(_)),
+        "an escaped bracket does not open a callout"
+    );
 }
 
 #[test]
@@ -186,6 +301,20 @@ fn frontmatter_maps_yaml_values() {
             "2".to_string()
         ]))
     );
+    assert_eq!(document.body(source), "Body\n");
+}
+
+#[test]
+fn frontmatter_accepts_a_utf8_bom() {
+    let source = "\u{feff}---\ntitle: Note\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document.property("title"),
+        Some(&PropertyValue::Text("Note".to_string()))
+    );
+    let span = document.frontmatter.clone().expect("frontmatter span");
+    assert_eq!(&source[span], "\u{feff}---\ntitle: Note\n---\n");
     assert_eq!(document.body(source), "Body\n");
 }
 
@@ -286,6 +415,20 @@ fn block_spans_cover_the_source_text() {
         "Paragraph *emphasised* text.\n"
     );
     assert_eq!(&source[document.blocks[2].span.clone()], "- one\n- two\n");
+}
+
+#[test]
+fn code_blocks_keep_blank_lines_at_the_end() {
+    let document = parse("```\nline\n\n\n```\n\n```\nonly\n```\n");
+    let codes: Vec<&str> = document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::CodeBlock(code) => Some(code.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, ["line\n\n", "only"]);
 }
 
 #[test]

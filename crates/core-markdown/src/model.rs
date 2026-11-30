@@ -244,6 +244,13 @@ pub enum Inline {
         src: String,
         alt: String,
     },
+    /// TeX between `$...$` (`display: false`) or `$$...$$` (`display: true`). The content is kept
+    /// verbatim: no tags or links are extracted from it. A display formula that stands on its own
+    /// arrives as a paragraph holding a single `display: true` math inline.
+    Math {
+        text: String,
+        display: bool,
+    },
     /// A `[^label]` footnote reference.
     FootnoteReference {
         label: String,

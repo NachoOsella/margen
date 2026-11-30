@@ -84,6 +84,7 @@ impl Inline {
             }
             Inline::LineBreak | Inline::SoftBreak => out.push('\n'),
             Inline::Image { alt, .. } => out.push_str(alt),
+            Inline::Math { text, .. } => out.push_str(text),
             Inline::FootnoteReference { .. } => {}
         }
     }

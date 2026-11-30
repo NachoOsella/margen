@@ -11,6 +11,7 @@ const ACTIVE_PROJECTS: &str =
 const PITCH: &str =
     include_str!("../../../fixtures/sample-vault/Pitches/Self-hosting is a design problem.md");
 const THIS_WEEK: &str = include_str!("../../../fixtures/sample-vault/index/this-week.md");
+const BY_AREA: &str = include_str!("../../../fixtures/sample-vault/index/by-area.md");
 const KITCHEN_SINK: &str =
     include_str!("../../../fixtures/sample-vault/System & Maintenance/Markdown kitchen sink.md");
 const SKILL: &str = include_str!("../../../fixtures/sample-vault/index/SKILL.md");
@@ -157,6 +158,28 @@ fn active_projects_links_and_tags_come_from_the_body() {
             "2026-08-11",
             "2026-08-10",
             "2026-07-19",
+        ]
+    );
+    assert_eq!(tags(&document), ["index"]);
+}
+
+#[test]
+fn by_area_keeps_the_links_that_open_its_list_items() {
+    let document = parse(BY_AREA);
+
+    assert_eq!(
+        outgoing_links(&document),
+        [
+            "Local LLMs make note-taking private again",
+            "Self-hosting is a design problem",
+            "The productivity workflow after infinite context",
+            "Affordances tell users what is possible",
+            "Hierarchy is a promise about what matters",
+            "Accessibility is a floor not a ceiling",
+            "Values I keep coming back to",
+            "Weekly maintenance checklist",
+            "Research replaces guessing with witnesses",
+            "Sabbatical notes",
         ]
     );
     assert_eq!(tags(&document), ["index"]);
