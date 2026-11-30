@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use core_index::LinkOccurrence;
+use core_index::{Index, LinkOccurrence};
 use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::error::{Result, WorkspaceError};
@@ -28,8 +28,9 @@ pub struct RenameReport {
 
 /// Rewrites that were planned but not applied yet.
 ///
-/// Entries carry the exact source they were prepared from, so applying a plan never replaces a
-/// file that changed in the meantime.
+/// Entries carry the exact source they were prepared from and the note each link resolved to, so
+/// applying a plan never replaces a file that changed and can replan a link whose target was taken
+/// by another note in the meantime.
 #[derive(Clone, Debug, Default)]
 pub struct RewritePlan {
     rewrites: Vec<PendingRewrite>,
@@ -57,6 +58,9 @@ struct PendingRewrite {
     path: VaultPath,
     expected: String,
     contents: String,
+    /// The note each link in `contents` resolved to when the plan was made. `None` links were
+    /// unresolved and stay untouched.
+    destinations: Vec<Option<VaultPath>>,
 }
 
 /// What [`Workspace::apply_rewrites`] did.
@@ -70,6 +74,58 @@ pub struct RewriteReport {
     pub failed: Vec<(VaultPath, WorkspaceError)>,
     /// The rewrites that can be retried.
     pub retry: RewritePlan,
+}
+
+/// Checks that `after` keeps the links of `before` and that every link with an intended
+/// destination still resolves to it from `source`.
+fn verify_links(
+    source: &VaultPath,
+    before: &str,
+    after: &str,
+    destinations: &[Option<VaultPath>],
+    index: &Index,
+) -> std::result::Result<(), (String, &'static str)> {
+    let before_document = core_markdown::parse(before);
+    let after_document = core_markdown::parse(after);
+    if before_document.frontmatter.is_some() != after_document.frontmatter.is_some() {
+        return Err((
+            String::new(),
+            "the rewritten note changed its YAML frontmatter",
+        ));
+    }
+
+    let before_links = core_markdown::link_occurrences(&before_document);
+    let after_links = core_markdown::link_occurrences(&after_document);
+    if before_links.len() != after_links.len() || after_links.len() != destinations.len() {
+        return Err((
+            String::new(),
+            "the rewritten note does not parse the same links",
+        ));
+    }
+
+    for ((before_link, after_link), destination) in
+        before_links.iter().zip(&after_links).zip(destinations)
+    {
+        if before_link.heading != after_link.heading
+            || before_link.alias != after_link.alias
+            || before_link.embed != after_link.embed
+            || before_link.style != after_link.style
+        {
+            return Err((
+                after_link.target.clone(),
+                "the rewritten link changed beyond its target",
+            ));
+        }
+        if let Some(destination) = destination
+            && index.resolve(source, &after_link.target) != Some(destination)
+        {
+            return Err((
+                after_link.target.clone(),
+                "the rewritten link does not resolve to the intended note",
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<S: Storage> Workspace<S> {
@@ -226,14 +282,18 @@ impl<S: Storage> Workspace<S> {
                 .get(source_old)
                 .cloned()
                 .unwrap_or_else(|| source_old.clone());
-            let mut expected_targets: Vec<String> = records
+            let destinations: Vec<Option<VaultPath>> = records
                 .iter()
-                .map(|(occurrence, _)| occurrence.target.clone())
+                .map(|(_, destination)| {
+                    destination
+                        .as_ref()
+                        .map(|old| mapping.get(old).cloned().unwrap_or_else(|| old.clone()))
+                })
                 .collect();
             let mut edits = Vec::new();
             let mut changed = false;
 
-            for (index, (occurrence, destination)) in records.iter().enumerate() {
+            for (occurrence, destination) in records {
                 let Some(destination) = destination else {
                     continue;
                 };
@@ -281,7 +341,6 @@ impl<S: Storage> Workspace<S> {
                 let Some(range) = target_range(text, occurrence) else {
                     continue;
                 };
-                expected_targets[index] = raw;
                 edits.push((range, replacement));
             }
 
@@ -305,65 +364,14 @@ impl<S: Storage> Workspace<S> {
             for (range, replacement) in edits.iter().rev() {
                 updated.replace_range(range.clone(), replacement);
             }
-
-            // Parse the planned source again: a target can close the link early or need YAML
-            // quoting that the scalar style cannot give it. The planned note is only accepted
-            // when it keeps its frontmatter, parses back to the same links with the intended
-            // targets, and leaves every link in its original scalar style.
-            let before = core_markdown::parse(text);
-            let after = core_markdown::parse(&updated);
-            let reparsed = core_markdown::link_occurrences(&after);
-            if before.frontmatter.is_some() != after.frontmatter.is_some() {
-                unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
-                    path: source.clone(),
-                    target: String::new(),
-                    reason: "the rewritten note lost its YAML frontmatter",
-                });
-                break;
-            }
-            if let Some(problem) = reparsed
-                .iter()
-                .enumerate()
-                .find(|(index, occurrence)| {
-                    let Some((original, _)) = records.get(*index) else {
-                        return true;
-                    };
-                    expected_targets.get(*index) != Some(&occurrence.target)
-                        || original.heading != occurrence.heading
-                        || original.alias != occurrence.alias
-                        || original.embed != occurrence.embed
-                        || original.style != occurrence.style
-                })
-                .map(|(index, occurrence)| {
-                    expected_targets
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_else(|| occurrence.target.clone())
-                })
-                .or_else(|| (reparsed.len() != expected_targets.len()).then(String::new))
+            if let Err((target, reason)) =
+                verify_links(&source, text, &updated, &destinations, &self.index)
             {
                 unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
                     path: source.clone(),
-                    target: problem,
-                    reason: "the rewritten note does not parse its links as intended",
+                    target,
+                    reason,
                 });
-                break;
-            }
-            for (occurrence, (_, destination)) in reparsed.iter().zip(records) {
-                let Some(destination) = destination else {
-                    continue;
-                };
-                let expected = mapping.get(destination).unwrap_or(destination);
-                if self.index.resolve(&source, &occurrence.target) != Some(expected) {
-                    unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
-                        path: source.clone(),
-                        target: occurrence.target.clone(),
-                        reason: "the rewritten link does not resolve to the intended note",
-                    });
-                    break;
-                }
-            }
-            if unsafe_target.is_some() {
                 break;
             }
 
@@ -371,6 +379,7 @@ impl<S: Storage> Workspace<S> {
                 path: source,
                 expected: text.clone(),
                 contents: updated,
+                destinations,
             });
         }
 
@@ -412,12 +421,93 @@ impl<S: Storage> Workspace<S> {
     /// Applies a plan produced by [`Workspace::rename`], skipping files that changed since.
     ///
     /// Every note is compared with the source the plan was built from through
-    /// [`Storage::replace_if`]. A note that is gone or differs is reported in
-    /// [`RewriteReport::conflicts`] and left untouched; a note the storage refuses to write is
-    /// reported in [`RewriteReport::failed`] and kept in [`RewriteReport::retry`].
+    /// [`Storage::replace_if`]. Before writing, each link's intended destination is resolved
+    /// against the current index: a link that another note now shadows is replanned to keep
+    /// pointing at the intended note, or reported as a conflict when that is impossible. A note
+    /// that is gone or differs is reported in [`RewriteReport::conflicts`] and left untouched; a
+    /// note the storage refuses to write is reported in [`RewriteReport::failed`] and kept in
+    /// [`RewriteReport::retry`].
     pub async fn apply_rewrites(&mut self, plan: RewritePlan) -> RewriteReport {
         let mut report = RewriteReport::default();
-        for rewrite in plan.rewrites {
+        for mut rewrite in plan.rewrites {
+            match self.storage.read(&rewrite.path).await {
+                Ok(bytes) if bytes == rewrite.expected.as_bytes() => {}
+                Ok(_) | Err(VaultError::NotFound { .. }) => {
+                    report.conflicts.push(rewrite.path);
+                    continue;
+                }
+                Err(error) => {
+                    report.failed.push((rewrite.path.clone(), error.into()));
+                    report.retry.rewrites.push(rewrite);
+                    continue;
+                }
+            }
+
+            let mut contents = rewrite.contents.clone();
+            let parsed = core_markdown::link_occurrences(&core_markdown::parse(&contents));
+            if parsed.len() != rewrite.destinations.len() {
+                report.conflicts.push(rewrite.path);
+                continue;
+            }
+
+            let mut edits = Vec::new();
+            let mut conflict = false;
+            for (occurrence, destination) in parsed.iter().zip(&rewrite.destinations) {
+                let Some(destination) = destination else {
+                    continue;
+                };
+                if self.index.resolve(&rewrite.path, &occurrence.target) == Some(destination) {
+                    continue;
+                }
+
+                let raw = target_for(&self.index, &rewrite.path, destination, &occurrence.target);
+                if unsafe_wikilink_reason(&raw).is_some()
+                    || self.index.resolve(&rewrite.path, &raw) != Some(destination)
+                {
+                    conflict = true;
+                    break;
+                }
+                let replacement = match occurrence.style {
+                    Some(style) => match escape_yaml_target(&raw, style) {
+                        Some(escaped) => escaped,
+                        None => {
+                            conflict = true;
+                            break;
+                        }
+                    },
+                    None => raw.clone(),
+                };
+                let Some(range) = target_range(&contents, occurrence) else {
+                    conflict = true;
+                    break;
+                };
+                edits.push((range, replacement));
+            }
+            if conflict {
+                report.conflicts.push(rewrite.path);
+                continue;
+            }
+
+            if !edits.is_empty() {
+                edits.sort_by_key(|(range, _)| range.start);
+                for (range, replacement) in edits.iter().rev() {
+                    contents.replace_range(range.clone(), replacement);
+                }
+            }
+            if verify_links(
+                &rewrite.path,
+                &rewrite.contents,
+                &contents,
+                &rewrite.destinations,
+                &self.index,
+            )
+            .is_err()
+            {
+                report.conflicts.push(rewrite.path);
+                continue;
+            }
+            rewrite.contents = contents;
+
             match self
                 .storage
                 .replace_if(

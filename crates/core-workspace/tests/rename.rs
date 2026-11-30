@@ -3,7 +3,7 @@
 mod support;
 
 use core_vault::VaultError;
-use core_workspace::{Workspace, WorkspaceError};
+use core_workspace::{Change, Workspace, WorkspaceError};
 use support::{MemoryStorage, block_on, path};
 
 #[test]
@@ -545,5 +545,48 @@ fn rename_escapes_a_frontmatter_link_under_a_quoted_key() {
             .backlink_count(&path("Notes/New \"quote\".md")),
         1
     );
+    assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn rename_does_not_steal_a_name_folded_by_the_index() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("A/ΟΣ.md", "Existing note.\n")
+        .with_file("Daily/One.md", "See [[οσ]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    block_on(workspace.rename(&path("Old.md"), &path("ΟΣ.md"))).unwrap();
+
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "See [[A/ΟΣ]].\n");
+    assert_eq!(workspace.index().backlink_count(&path("A/ΟΣ.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("ΟΣ.md")), 0);
+    assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn apply_rewrites_replans_a_link_stolen_before_the_retry() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Daily/One.md", "[[Old]]\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    storage.fail_next_write("Daily/One.md");
+
+    let mut report = block_on(workspace.rename(&path("Old.md"), &path("B/New.md"))).unwrap();
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.retry.len(), 1);
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
+
+    // A root note takes the [[New]] name before the retry.
+    storage.write("New.md", "Root new.\n");
+    block_on(workspace.apply(&[Change::Created(path("New.md"))])).unwrap();
+
+    let retry = std::mem::take(&mut report.retry);
+    let applied = block_on(workspace.apply_rewrites(retry));
+
+    assert_eq!(applied.rewritten, vec![path("Daily/One.md")]);
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[B/New]]\n");
+    assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("New.md")), 0);
     assert!(workspace.index().unresolved_links().is_empty());
 }

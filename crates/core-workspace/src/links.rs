@@ -102,24 +102,13 @@ fn note_stem(path: &VaultPath) -> &str {
     }
 }
 
-/// The names a link target and a resolver can match: its basename and the basename without one
-/// `.md`, both lowercase. These mirror the name keys the index resolves by, so a note named
-/// `Report.md.md` is found through `Report.md` as well as `Report.md.md`.
+/// The resolver's folded lookup keys for a link target or file name.
+///
+/// The path is dropped first; [`core_index::name_keys`] then applies the same folding and
+/// `.md` handling the index resolves by, including final sigma.
 pub(crate) fn name_forms(target: &str) -> Vec<String> {
     let basename = target.rsplit('/').next().unwrap_or(target);
-    let mut forms = vec![basename.to_lowercase()];
-    if let Some(stem) = strip_one_markdown(basename) {
-        forms.push(stem.to_lowercase());
-    }
-    forms
-}
-
-/// The name without one trailing `.md`, keeping the case of the rest.
-fn strip_one_markdown(name: &str) -> Option<&str> {
-    let suffix = name.get(name.len().checked_sub(3)?..)?;
-    suffix
-        .eq_ignore_ascii_case(".md")
-        .then(|| &name[..name.len() - 3])
+    core_index::name_keys(basename)
 }
 
 /// Why a rewritten target cannot appear inside a wikilink.
