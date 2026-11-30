@@ -86,7 +86,7 @@ impl From<Vec<String>> for SettingValue {
 /// Missing tables on the way are created. A path segment that is not a table, or a key that is a
 /// section rather than a setting, is a [`ConfigError::Edit`]; text that is not TOML is a
 /// [`ConfigError::Parse`]. The setting keeps its indentation, the comments above it and the
-/// trailing comment on its line.
+/// trailing comment on its line. A file that uses CRLF throughout still does after the edit.
 pub fn set(source: &str, path: &[&str], value: impl Into<SettingValue>) -> Result<String> {
     let (segments, key) = split_path(path)?;
     let full = path.join(".");
@@ -117,15 +117,18 @@ pub fn set(source: &str, path: &[&str], value: impl Into<SettingValue>) -> Resul
             table.insert(key, Item::Value(value));
         }
     }
-    Ok(document.to_string())
+    Ok(with_line_endings(source, document.to_string()))
 }
 
 /// Removes one setting so its default applies again and returns the whole document.
 ///
-/// Removing a key that is already absent, or from a section that does not exist, leaves the
-/// document unchanged. A path segment that is not a table is a [`ConfigError::Edit`].
+/// Removing a key that is already absent, or from a section that does not exist, returns the
+/// source unchanged. A path segment that is not a table, or a key that is a section rather than
+/// a setting, is a [`ConfigError::Edit`]: removing `[editor]` would drop every setting inside it.
+/// Line endings are preserved the same way as in [`set`].
 pub fn remove(source: &str, path: &[&str]) -> Result<String> {
     let (segments, key) = split_path(path)?;
+    let full = path.join(".");
     let mut document = parse(source)?;
     let mut table: &mut dyn TableLike = document.as_table_mut();
     let mut walked = String::new();
@@ -142,8 +145,35 @@ pub fn remove(source: &str, path: &[&str]) -> Result<String> {
             .as_table_like_mut()
             .ok_or_else(|| ConfigError::Edit(format!("`{walked}` is not a table")))?;
     }
+    let Some(item) = table.get(key) else {
+        return Ok(source.to_owned());
+    };
+    if item.is_table_like() || item.is_array_of_tables() {
+        return Err(ConfigError::Edit(format!(
+            "`{full}` is a section or a list, not a setting"
+        )));
+    }
     table.remove(key);
-    Ok(document.to_string())
+    Ok(with_line_endings(source, document.to_string()))
+}
+
+/// `toml_edit` writes LF; a file that uses CRLF throughout keeps CRLF.
+fn with_line_endings(source: &str, output: String) -> String {
+    if uses_crlf(source) {
+        output.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        output
+    }
+}
+
+/// Whether every line break in `source` is a CRLF.
+fn uses_crlf(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    source.contains('\n')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| *byte != b'\n' || (index > 0 && bytes[index - 1] == b'\r'))
 }
 
 fn parse(source: &str) -> Result<DocumentMut> {

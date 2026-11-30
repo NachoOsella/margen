@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use toml::Table;
 
 use crate::error::{ConfigError, Result};
-use crate::keys::Keybindings;
+use crate::keys::{Keybindings, Platform};
 use crate::reader;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::warn::{Loaded, Warnings};
@@ -257,7 +257,8 @@ impl Files {
 /// [`Self::theme`] names a palette. The two built-in names, `obsidian-dark` and
 /// `obsidian-light`, mean "no custom theme", and [`ThemeMode`] then picks between them. Any
 /// other name refers to a custom theme file the caller loads with
-/// [`load_theme`](crate::load_theme) on top of [`Self::builtin_theme`].
+/// [`load_theme`](crate::load_theme), passing [`Self::builtin_theme`] as the fallback. A `base`
+/// in the theme file wins over that fallback.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Appearance {
     /// Theme name. See the type documentation.
@@ -380,6 +381,7 @@ pub struct Settings {
     pub daily_notes: DailyNotes,
     pub files: Files,
     pub appearance: Appearance,
+    /// Hotkeys as written, with `Mod` still symbolic.
     pub hotkeys: Keybindings,
 }
 
@@ -399,10 +401,14 @@ impl Default for Settings {
 impl Settings {
     /// Reads a settings file.
     ///
+    /// `platform` only decides which hotkey conflicts are reported; the bindings themselves stay
+    /// symbolic (`Mod`), so the same file works on every platform. A native app passes
+    /// [`Platform::current`]; a `wasm32` build passes the browser's platform from its adapter.
+    ///
     /// Missing file: the caller handles the I/O error and uses `Settings::default()`, or
     /// [`Loaded::new`] when it also wants an empty warning list. Text that is not TOML is the
     /// only failure.
-    pub fn parse(source: &str) -> Result<Loaded<Self>> {
+    pub fn parse(source: &str, platform: Platform) -> Result<Loaded<Self>> {
         let mut root: Table =
             toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
         let mut warnings = Warnings::default();
@@ -414,7 +420,7 @@ impl Settings {
         let mut hotkeys = Keybindings::defaults();
         hotkeys.overlay(Keybindings::read(&mut warnings, &mut root));
         reader::unknown(&mut warnings, "", &root);
-        for conflict in hotkeys.conflicts() {
+        for conflict in hotkeys.conflicts(platform) {
             warnings.add(conflict.warning());
         }
 

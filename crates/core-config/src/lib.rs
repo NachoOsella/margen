@@ -7,7 +7,7 @@
 //! `wasm32-unknown-unknown` alike.
 //!
 //! ```
-//! use core_config::{KeySequence, Settings};
+//! use core_config::{KeySequence, Platform, Settings};
 //!
 //! let loaded = Settings::parse(
 //!     r#"
@@ -17,6 +17,7 @@
 //! [hotkeys]
 //! "switcher:open" = "Mod+K"
 //! "#,
+//!     Platform::Other,
 //! )
 //! .expect("valid TOML");
 //!
@@ -73,13 +74,16 @@
 //!   still opens. The file itself is never rewritten on load.
 //! - An invalid value falls back to its default and is reported as a warning, so one typo never
 //!   makes a vault unusable.
-//! - Hotkey conflicts are detected after the file's bindings replace the defaults.
+//! - Hotkey conflicts are detected after the file's bindings replace the defaults, for the
+//!   [`Platform`] passed to [`Settings::parse`].
 //!
 //! # Writing policy
 //!
 //! [`edit::set`] and [`edit::remove`] change one value and keep the rest of the file, comments
-//! included. [`Settings::to_toml`] and [`DeviceSettings::to_toml`] write a complete file from the
-//! parsed values, which is what a first launch needs; they drop comments.
+//! and line endings included. [`Settings::to_toml`] and [`DeviceSettings::to_toml`] write a
+//! complete file from the parsed values, which is what a first launch needs; they drop comments.
+//! Hotkeys are written with `Mod` symbolic, never as the resolved Control or Command key, so a
+//! settings file keeps working on another platform.
 //!
 //! # Defaults
 //!

@@ -54,6 +54,14 @@ impl Rgba {
         let invalid = || ColorError {
             value: value.to_owned(),
         };
+        // Check every digit up front: `u8::from_str_radix` would otherwise accept a sign such as
+        // the `+` in `#+10000`.
+        if !digits
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        {
+            return Err(invalid());
+        }
         let mut channels = [0u8, 0, 0, 255];
         match digits.len() {
             3 | 4 => {
@@ -63,9 +71,6 @@ impl Rgba {
                 }
             }
             6 | 8 => {
-                if !digits.is_ascii() {
-                    return Err(invalid());
-                }
                 for index in 0..digits.len() / 2 {
                     channels[index] = u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16)
                         .map_err(|_| invalid())?;
@@ -133,6 +138,8 @@ pub struct Theme {
     pub bg_primary: Rgba,
     /// Ribbon, sidebars and the tab bar.
     pub bg_secondary: Rgba,
+    /// Inline code and fenced code block background.
+    pub code_bg: Rgba,
     /// Pane dividers, table rules and control outlines.
     pub border: Rgba,
     pub text_normal: Rgba,
@@ -158,6 +165,7 @@ impl Theme {
         Self {
             bg_primary: Rgba::rgb(0x1e, 0x1e, 0x1e),
             bg_secondary: Rgba::rgb(0x26, 0x26, 0x26),
+            code_bg: Rgba::rgb(0x2a, 0x2a, 0x2a),
             border: Rgba::rgb(0x36, 0x36, 0x36),
             text_normal: Rgba::rgb(0xda, 0xda, 0xda),
             text_muted: Rgba::rgb(0xb3, 0xb3, 0xb3),
@@ -172,13 +180,14 @@ impl Theme {
 
     /// Obsidian's default light theme.
     ///
-    /// The neutrals are Obsidian's documented base colors: white, `#f6f6f6`, `#e4e4e4`,
-    /// `#222222`, `#5c5c5c` and `#ababab`. The accent is Obsidian's purple `#7852ee`, which keeps
-    /// AA contrast on white where the lighter dark-theme accent does not.
+    /// The neutrals are Obsidian's documented base colors: white, `#f6f6f6`, `#f5f5f5` for code,
+    /// `#e4e4e4`, `#222222`, `#5c5c5c` and `#ababab`. The accent is Obsidian's purple `#7852ee`,
+    /// which keeps AA contrast on white where the lighter dark-theme accent does not.
     pub fn obsidian_light() -> Self {
         Self {
             bg_primary: Rgba::rgb(0xff, 0xff, 0xff),
             bg_secondary: Rgba::rgb(0xf6, 0xf6, 0xf6),
+            code_bg: Rgba::rgb(0xf5, 0xf5, 0xf5),
             border: Rgba::rgb(0xe4, 0xe4, 0xe4),
             text_normal: Rgba::rgb(0x22, 0x22, 0x22),
             text_muted: Rgba::rgb(0x5c, 0x5c, 0x5c),
@@ -204,6 +213,7 @@ impl Theme {
         Some(match name {
             "bg_primary" => &mut self.bg_primary,
             "bg_secondary" => &mut self.bg_secondary,
+            "code_bg" => &mut self.code_bg,
             "border" => &mut self.border,
             "text_normal" => &mut self.text_normal,
             "text_muted" => &mut self.text_muted,
@@ -218,9 +228,9 @@ impl Theme {
     }
 }
 
-/// Loads a custom theme, falling back to a built-in palette for every token it does not set.
+/// Loads a custom theme, falling back to `fallback` for every token it does not set.
 ///
-/// The file names its base and overrides tokens under `[colors]`:
+/// The file may name its base and overrides tokens under `[colors]`:
 ///
 /// ```toml
 /// base = "obsidian-dark"
@@ -229,29 +239,28 @@ impl Theme {
 /// accent = "#ff7b72"
 /// ```
 ///
-/// `base` defaults to [`DEFAULT_THEME`]. An unknown base, an unknown token and a malformed color
-/// become warnings instead of failing the load.
-pub fn load_theme(source: &str) -> Result<Loaded<Theme>> {
+/// A `base` naming a built-in palette wins over `fallback`. Without one, the caller's selection
+/// is used, usually `Appearance::builtin_theme`, so a custom theme follows the light or dark
+/// mode. An unknown base, an unknown token and a malformed color become warnings instead of
+/// failing the load.
+pub fn load_theme(source: &str, fallback: &Theme) -> Result<Loaded<Theme>> {
     let mut root: Table =
         toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
     let mut warnings = Warnings::default();
 
-    let base = reader::take(
-        &mut warnings,
-        "",
-        &mut root,
-        "base",
-        DEFAULT_THEME.to_owned(),
-    );
-    let mut theme = match Theme::builtin(&base) {
-        Some(theme) => theme,
-        None => {
-            warnings.invalid(
-                "base",
-                format!("unknown built-in theme `{base}`; using {DEFAULT_THEME}"),
-            );
-            Theme::obsidian_dark()
-        }
+    let base = reader::take::<Option<String>>(&mut warnings, "", &mut root, "base", None);
+    let mut theme = match &base {
+        None => fallback.clone(),
+        Some(name) => match Theme::builtin(name) {
+            Some(theme) => theme,
+            None => {
+                warnings.invalid(
+                    "base",
+                    format!("unknown built-in theme `{name}`; using the fallback"),
+                );
+                fallback.clone()
+            }
+        },
     };
 
     let mut colors = reader::table(&mut warnings, "", &mut root, "colors");
@@ -263,11 +272,13 @@ pub fn load_theme(source: &str) -> Result<Loaded<Theme>> {
         };
         match value.as_str().map(Rgba::parse) {
             Some(Ok(color)) => *token = color,
-            Some(Err(error)) => warnings.invalid(key, format!("{error}; using the base value")),
+            Some(Err(error)) => {
+                warnings.invalid(key, format!("{error}; keeping the fallback value"))
+            }
             None => warnings.invalid(
                 key,
                 format!(
-                    "expected a hex color string, found {}; using the base value",
+                    "expected a hex color string, found {}; keeping the fallback value",
                     value.type_str()
                 ),
             ),

@@ -2,11 +2,13 @@
 //! and the default map that mirrors Obsidian's shortcuts.
 //!
 //! A chord is one key press such as `Ctrl+K`. A hotkey is a sequence of chords such as
-//! `Ctrl+K Ctrl+T`. `Mod` is the platform's primary modifier: Command on macOS, Control
-//! elsewhere. Chords are normalized when they are parsed, so two ways of writing the same press
-//! compare equal and conflicts are detected on what the keyboard actually sends.
+//! `Ctrl+K Ctrl+T`. `Mod` is the platform's primary modifier, Command on macOS and Control
+//! elsewhere, and it stays symbolic: settings files store `Mod+O`, and the platform resolves it
+//! only when a key is matched or two bindings are checked for conflicts. A vault that syncs
+//! between a Linux laptop and a Mac therefore keeps its shortcuts, and Margen Web can pass the
+//! browser's platform explicitly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -36,7 +38,7 @@ pub mod commands {
     pub const BACK: &str = "app:go-back";
     /// Go forward to the next note.
     pub const FORWARD: &str = "app:go-forward";
-    /// Open a split to the right.
+    /// Open a split to the right. Obsidian has no default hotkey for it.
     pub const SPLIT_RIGHT: &str = "workspace:split-vertical";
     /// Open the settings.
     pub const SETTINGS: &str = "app:open-settings";
@@ -44,9 +46,8 @@ pub mod commands {
 
 /// Which platform's primary modifier `Mod` means.
 ///
-/// Parsing uses [`Platform::current`] by default. [`Chord::parse_with`] exists so a caller that
-/// knows better, such as Margen Web reading the browser's OS, can be explicit, and so the tests
-/// can cover both platforms on one machine.
+/// A native app passes [`Platform::current`]; `wasm32` builds cannot know the browser's operating
+/// system at compile time, so Margen Web passes `MacOs` or `Other` from the platform adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     /// `Mod` is Command.
@@ -69,10 +70,28 @@ impl Platform {
 /// The modifier keys held for one chord.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Modifiers {
+    /// The symbolic `Mod`. It is resolved with [`Self::resolved`] at match or conflict time, so
+    /// it can be written back to a file unchanged.
+    pub primary: bool,
     pub control: bool,
     pub command: bool,
     pub alt: bool,
     pub shift: bool,
+}
+
+impl Modifiers {
+    /// Resolves `Mod` for `platform`, leaving every other modifier as written.
+    pub fn resolved(&self, platform: Platform) -> Self {
+        let mut resolved = *self;
+        if resolved.primary {
+            resolved.primary = false;
+            match platform {
+                Platform::MacOs => resolved.command = true,
+                Platform::Other => resolved.control = true,
+            }
+        }
+        resolved
+    }
 }
 
 /// A key on the keyboard, named the way a hotkey writes it.
@@ -97,6 +116,24 @@ pub enum Key {
     ArrowRight,
     /// A function key from `F1` to `F24`.
     Function(u8),
+}
+
+fn lowercase(character: char) -> char {
+    // `to_lowercase` can expand to several characters (for example `İ`); a key is one character,
+    // so those keep their original form instead of losing information.
+    let mut lower = character.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) => single,
+        _ => character,
+    }
+}
+
+fn uppercase(character: char) -> char {
+    let mut upper = character.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(single), None) => single,
+        _ => character,
+    }
 }
 
 impl Key {
@@ -131,7 +168,7 @@ impl Key {
         }
         let mut characters = token.chars();
         match (characters.next(), characters.next()) {
-            (Some(character), None) => Some(Self::Character(character.to_ascii_lowercase())),
+            (Some(character), None) => Some(Self::Character(lowercase(character))),
             _ => None,
         }
     }
@@ -140,10 +177,7 @@ impl Key {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Character(character) if character.is_ascii_alphabetic() => {
-                write!(f, "{}", character.to_ascii_uppercase())
-            }
-            Self::Character(character) => write!(f, "{character}"),
+            Self::Character(character) => write!(f, "{}", uppercase(*character)),
             Self::Tab => f.write_str("Tab"),
             Self::Enter => f.write_str("Enter"),
             Self::Escape => f.write_str("Escape"),
@@ -165,6 +199,9 @@ impl fmt::Display for Key {
 }
 
 /// One key press: the modifiers held and the key itself.
+///
+/// The chord keeps `Mod` as written. Compare chords with [`Self::matches`], which resolves
+/// `Mod` for one platform, rather than with `==`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Chord {
     modifiers: Modifiers,
@@ -177,32 +214,38 @@ impl Chord {
         Self { modifiers, key }
     }
 
-    /// Parses a chord for the current platform, so `Mod` follows the host.
+    /// Parses a chord exactly as written. `Mod` stays symbolic.
     pub fn parse(input: &str) -> std::result::Result<Self, ChordError> {
-        Self::parse_with(input, Platform::current())
-    }
-
-    /// Parses a chord, resolving `Mod` for `platform`.
-    pub fn parse_with(input: &str, platform: Platform) -> std::result::Result<Self, ChordError> {
         let input = input.trim();
         if input.is_empty() {
             return Err(ChordError::Empty);
         }
+        if input.chars().any(char::is_control) {
+            return Err(ChordError::ControlCharacter);
+        }
         // A plus key is written as a trailing `+`, which would otherwise split into an empty
         // token: `Ctrl++` is Control and plus.
-        let (modifier_text, key) = if input == "+" {
+        let (modifier_text, key_text) = if input == "+" {
             ("", "+")
         } else if let Some(prefix) = input.strip_suffix("++") {
+            if prefix.is_empty() {
+                return Err(ChordError::EmptyToken);
+            }
             (prefix, "+")
         } else {
             input.rsplit_once('+').unwrap_or(("", input))
         };
-        if key.is_empty() {
+        if key_text.is_empty() {
             return Err(ChordError::MissingKey);
         }
+        // A separator with nothing in front of it, as in `+K`, is an empty modifier, not a key.
+        if modifier_text.is_empty() && input != key_text {
+            return Err(ChordError::EmptyToken);
+        }
         Ok(Self {
-            modifiers: parse_modifiers(modifier_text, platform)?,
-            key: Key::parse(key).ok_or_else(|| ChordError::UnknownToken(key.to_owned()))?,
+            modifiers: parse_modifiers(modifier_text)?,
+            key: Key::parse(key_text)
+                .ok_or_else(|| ChordError::UnknownToken(key_text.to_owned()))?,
         })
     }
 
@@ -211,13 +254,28 @@ impl Chord {
         self.key
     }
 
-    /// The modifiers held with it.
+    /// The modifiers held with it, with `Mod` still symbolic.
     pub fn modifiers(&self) -> Modifiers {
         self.modifiers
     }
+
+    /// The chord with `Mod` resolved for `platform`. The stored chord is unchanged.
+    pub fn resolved(&self, platform: Platform) -> Self {
+        Self {
+            modifiers: self.modifiers.resolved(platform),
+            key: self.key,
+        }
+    }
+
+    /// Whether both chords are the same press on `platform`.
+    ///
+    /// `Mod+K` matches `Ctrl+K` on Linux and Windows and `Cmd+K` on macOS.
+    pub fn matches(&self, other: &Self, platform: Platform) -> bool {
+        self.resolved(platform) == other.resolved(platform)
+    }
 }
 
-fn parse_modifiers(input: &str, platform: Platform) -> std::result::Result<Modifiers, ChordError> {
+fn parse_modifiers(input: &str) -> std::result::Result<Modifiers, ChordError> {
     let mut modifiers = Modifiers::default();
     if input.is_empty() {
         return Ok(modifiers);
@@ -227,14 +285,11 @@ fn parse_modifiers(input: &str, platform: Platform) -> std::result::Result<Modif
             return Err(ChordError::EmptyToken);
         }
         match token.to_ascii_lowercase().as_str() {
+            "mod" => modifiers.primary = true,
             "ctrl" | "control" => modifiers.control = true,
             "cmd" | "command" | "super" | "meta" | "win" | "windows" => {
                 modifiers.command = true;
             }
-            "mod" => match platform {
-                Platform::MacOs => modifiers.command = true,
-                Platform::Other => modifiers.control = true,
-            },
             "alt" | "option" | "opt" => modifiers.alt = true,
             "shift" => modifiers.shift = true,
             _ => return Err(ChordError::UnknownToken(token.to_owned())),
@@ -246,6 +301,7 @@ fn parse_modifiers(input: &str, platform: Platform) -> std::result::Result<Modif
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let named = [
+            (self.modifiers.primary, "Mod"),
             (self.modifiers.control, "Ctrl"),
             (self.modifiers.command, "Cmd"),
             (self.modifiers.alt, "Alt"),
@@ -281,10 +337,12 @@ impl FromStr for Chord {
 pub enum ChordError {
     /// No chord was given.
     Empty,
-    /// An empty token between separators, as in `Ctrl++K`.
+    /// An empty modifier token, as in `+K`, `++` or `Ctrl++K`.
     EmptyToken,
     /// Modifiers with no key, as in `Ctrl+`.
     MissingKey,
+    /// A control character such as a tab or a null byte.
+    ControlCharacter,
     /// A token that is neither a modifier nor a known key.
     UnknownToken(String),
 }
@@ -295,9 +353,8 @@ impl fmt::Display for ChordError {
             Self::Empty => f.write_str("a hotkey cannot be empty"),
             Self::EmptyToken => f.write_str("a hotkey cannot have an empty modifier"),
             Self::MissingKey => f.write_str("a hotkey needs a key after its modifiers"),
-            Self::UnknownToken(token) => {
-                write!(f, "unknown key or modifier `{token}`")
-            }
+            Self::ControlCharacter => f.write_str("a hotkey cannot contain control characters"),
+            Self::UnknownToken(token) => write!(f, "unknown key or modifier `{token}`"),
         }
     }
 }
@@ -305,27 +362,37 @@ impl fmt::Display for ChordError {
 impl std::error::Error for ChordError {}
 
 /// One hotkey: a sequence of one or more chords pressed in order.
+///
+/// Like [`Chord`], a sequence keeps `Mod` symbolic. Use [`Self::matches`] to compare two hotkeys
+/// for one platform.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeySequence {
     chords: Vec<Chord>,
 }
 
 impl KeySequence {
-    /// Parses a hotkey for the current platform, so `Mod` follows the host.
-    pub fn parse(input: &str) -> std::result::Result<Self, ChordError> {
-        Self::parse_with(input, Platform::current())
+    /// A hotkey from its chords, or `None` when the list is empty.
+    pub fn new(chords: Vec<Chord>) -> Option<Self> {
+        if chords.is_empty() {
+            None
+        } else {
+            Some(Self { chords })
+        }
     }
 
-    /// Parses a hotkey, resolving `Mod` for `platform`.
-    ///
-    /// Chords are separated by whitespace, as in `Ctrl+K Ctrl+T`.
-    pub fn parse_with(input: &str, platform: Platform) -> std::result::Result<Self, ChordError> {
+    /// Parses a hotkey exactly as written. Chords are separated by spaces, as in
+    /// `Ctrl+K Ctrl+T`, and `Mod` stays symbolic.
+    pub fn parse(input: &str) -> std::result::Result<Self, ChordError> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Err(ChordError::Empty);
+        }
+        if input.chars().any(char::is_control) {
+            return Err(ChordError::ControlCharacter);
+        }
         let mut chords = Vec::new();
         for token in input.split_whitespace() {
-            chords.push(Chord::parse_with(token, platform)?);
-        }
-        if chords.is_empty() {
-            return Err(ChordError::Empty);
+            chords.push(Chord::parse(token)?);
         }
         Ok(Self { chords })
     }
@@ -333,6 +400,38 @@ impl KeySequence {
     /// The chords pressed in order.
     pub fn chords(&self) -> &[Chord] {
         &self.chords
+    }
+
+    /// The sequence with `Mod` resolved for `platform`. The stored sequence is unchanged.
+    pub fn resolved(&self, platform: Platform) -> Self {
+        Self {
+            chords: self
+                .chords
+                .iter()
+                .map(|chord| chord.resolved(platform))
+                .collect(),
+        }
+    }
+
+    /// Whether both hotkeys are the same presses on `platform`.
+    pub fn matches(&self, other: &Self, platform: Platform) -> bool {
+        self.chords.len() == other.chords.len()
+            && self
+                .chords
+                .iter()
+                .zip(&other.chords)
+                .all(|(chord, other)| chord.matches(other, platform))
+    }
+
+    /// Whether this hotkey begins with every chord of `prefix` on `platform`.
+    ///
+    /// A command bound to `Ctrl+K` and one bound to `Ctrl+K Ctrl+T` share the start.
+    pub fn starts_with(&self, prefix: &Self, platform: Platform) -> bool {
+        self.chords.len() >= prefix.chords.len()
+            && self.chords[..prefix.chords.len()]
+                .iter()
+                .zip(&prefix.chords)
+                .all(|(chord, prefix)| chord.matches(prefix, platform))
     }
 }
 
@@ -360,7 +459,8 @@ impl FromStr for KeySequence {
 ///
 /// A command maps to every hotkey the user assigned, and each hotkey may be a chord sequence.
 /// A command with no hotkeys is still listed so that unbinding a default survives a round trip
-/// and can be written back as an empty array.
+/// and can be written back as an empty array. Bindings keep `Mod` symbolic; only matching and
+/// conflict detection resolve it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keybindings {
     bindings: BTreeMap<String, Vec<KeySequence>>,
@@ -417,24 +517,60 @@ impl Keybindings {
         self.bindings.is_empty()
     }
 
-    /// Every hotkey claimed by more than one command.
+    /// Every pair of commands whose hotkeys overlap on `platform`.
     ///
-    /// A command that lists the same hotkey twice is not a conflict with itself.
-    pub fn conflicts(&self) -> Vec<Conflict> {
-        let mut owners: BTreeMap<&KeySequence, BTreeSet<&str>> = BTreeMap::new();
-        for (command, sequences) in &self.bindings {
-            for sequence in sequences {
-                owners.entry(sequence).or_default().insert(command);
+    /// Two hotkeys conflict when they are the same presses, or when the shorter one is a strict
+    /// prefix of the longer one: on `Ctrl+K` the app cannot know whether the user is about to
+    /// finish `Ctrl+K Ctrl+T`. Hotkeys that only share a first chord and then differ do not
+    /// conflict. Each pair is reported once.
+    pub fn conflicts(&self, platform: Platform) -> Vec<Conflict> {
+        let entries: Vec<(&str, KeySequence)> = self
+            .bindings
+            .iter()
+            .flat_map(|(command, sequences)| {
+                sequences
+                    .iter()
+                    .map(move |sequence| (command.as_str(), sequence.resolved(platform)))
+            })
+            .collect();
+        let mut conflicts = Vec::new();
+        for (index, (command, sequence)) in entries.iter().enumerate() {
+            for (other, other_sequence) in &entries[index + 1..] {
+                if command == other {
+                    continue;
+                }
+                if sequence == other_sequence {
+                    let (first, second) = if command <= other {
+                        (*command, *other)
+                    } else {
+                        (*other, *command)
+                    };
+                    conflicts.push(Conflict {
+                        sequence: sequence.clone(),
+                        command: first.to_owned(),
+                        other: second.to_owned(),
+                        longer: None,
+                    });
+                } else if sequence.starts_with(other_sequence, platform) {
+                    conflicts.push(Conflict {
+                        sequence: other_sequence.clone(),
+                        command: (*other).to_owned(),
+                        other: (*command).to_owned(),
+                        longer: Some(sequence.clone()),
+                    });
+                } else if other_sequence.starts_with(sequence, platform) {
+                    conflicts.push(Conflict {
+                        sequence: sequence.clone(),
+                        command: (*command).to_owned(),
+                        other: (*other).to_owned(),
+                        longer: Some(other_sequence.clone()),
+                    });
+                }
             }
         }
-        owners
-            .into_iter()
-            .filter(|(_, commands)| commands.len() > 1)
-            .map(|(sequence, commands)| Conflict {
-                sequence: sequence.clone(),
-                commands: commands.into_iter().map(str::to_owned).collect(),
-            })
-            .collect()
+        conflicts.sort();
+        conflicts.dedup();
+        conflicts
     }
 
     /// Replaces the commands in `self` with the commands in `other`.
@@ -504,41 +640,50 @@ impl serde::Serialize for Keybindings {
     }
 }
 
-/// One hotkey claimed by more than one command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Two commands whose hotkeys overlap on one platform.
+///
+/// The conflict is built from resolved hotkeys, so `sequence` reads `Ctrl+K` on Linux and
+/// Windows and `Cmd+K` on macOS. It is a diagnostic, not a value to write back: files keep `Mod`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Conflict {
-    /// The hotkey that is claimed twice.
+    /// The shorter hotkey both commands claim.
     pub sequence: KeySequence,
-    /// The commands that claim it, sorted by id.
-    pub commands: Vec<String>,
+    /// The command bound to `sequence`.
+    pub command: String,
+    /// The other command, bound to `sequence` too or to a hotkey that starts with it.
+    pub other: String,
+    /// The other command's hotkey when it extends `sequence` instead of equalling it.
+    pub longer: Option<KeySequence>,
 }
 
 impl Conflict {
     /// The warning this conflict produces, for the settings screen.
     pub fn warning(&self) -> Warning {
-        let command_list = self
-            .commands
-            .iter()
-            .map(|command| format!("`{command}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Warning::new(
-            WarningKind::Conflict,
-            self.sequence.to_string(),
-            format!("bound to {command_list}"),
-        )
+        let detail = match &self.longer {
+            None => format!("bound to `{}` and `{}`", self.command, self.other),
+            Some(longer) => format!(
+                "`{}` binds it and `{}` binds `{longer}`, which starts the same way",
+                self.command, self.other
+            ),
+        };
+        Warning::new(WarningKind::Conflict, self.sequence.to_string(), detail)
     }
 }
 
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let command_list = self
-            .commands
-            .iter()
-            .map(|command| format!("`{command}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, "`{}` is bound to {command_list}", self.sequence)
+        match &self.longer {
+            None => write!(
+                f,
+                "`{}` is bound to `{}` and `{}`",
+                self.sequence, self.command, self.other
+            ),
+            Some(longer) => write!(
+                f,
+                "`{}` is bound to `{}`, and `{}` binds `{longer}`",
+                self.sequence, self.command, self.other
+            ),
+        }
     }
 }
 
@@ -551,8 +696,7 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::SEARCH, &["Mod+Shift+F"]),
     (commands::CLOSE_TAB, &["Mod+W"]),
     (commands::NEXT_TAB, &["Ctrl+Tab"]),
-    (commands::BACK, &["Alt+Left"]),
-    (commands::FORWARD, &["Alt+Right"]),
-    (commands::SPLIT_RIGHT, &["Mod+\\"]),
+    (commands::BACK, &["Mod+Alt+Left"]),
+    (commands::FORWARD, &["Mod+Alt+Right"]),
     (commands::SETTINGS, &["Mod+,"]),
 ];

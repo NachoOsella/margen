@@ -9,6 +9,7 @@ fn dark_theme_matches_the_shells_tokens() {
     let theme = Theme::obsidian_dark();
     assert_eq!(theme.bg_primary.to_hex(), "#1e1e1e");
     assert_eq!(theme.bg_secondary.to_hex(), "#262626");
+    assert_eq!(theme.code_bg.to_hex(), "#2a2a2a");
     assert_eq!(theme.border.to_hex(), "#363636");
     assert_eq!(theme.text_normal.to_hex(), "#dadada");
     assert_eq!(theme.text_muted.to_hex(), "#b3b3b3");
@@ -25,6 +26,7 @@ fn light_theme_uses_obsidians_light_neutrals() {
     let theme = Theme::obsidian_light();
     assert_eq!(theme.bg_primary.to_hex(), "#ffffff");
     assert_eq!(theme.bg_secondary.to_hex(), "#f6f6f6");
+    assert_eq!(theme.code_bg.to_hex(), "#f5f5f5");
     assert_eq!(theme.border.to_hex(), "#e4e4e4");
     assert_eq!(theme.text_normal.to_hex(), "#222222");
     assert_eq!(theme.text_muted.to_hex(), "#5c5c5c");
@@ -60,7 +62,8 @@ fn parses_hex_colors() {
 #[test]
 fn rejects_text_that_is_not_a_hex_color() {
     for value in [
-        "", "#", "#12", "#12345", "#1234567", "#zzzzzz", "##fff", "red",
+        "", "#", "#12", "#12345", "#1234567", "#zzzzzz", "##fff", "red", "#+10000", "#-100",
+        "#0x1122", "# 112233",
     ] {
         assert!(
             Rgba::parse(value).is_err(),
@@ -81,7 +84,9 @@ base = "obsidian-light"
 accent = "#ff0000"
 link = "#00ff00"
 bg_primary = "#fafafa"
+code_bg = "#eeeeee"
 "##,
+        &Theme::obsidian_dark(),
     )
     .expect("valid TOML");
 
@@ -91,20 +96,32 @@ bg_primary = "#fafafa"
     assert_eq!(theme.accent, Rgba::rgb(0xff, 0, 0));
     assert_eq!(theme.link, Rgba::rgb(0, 0xff, 0));
     assert_eq!(theme.bg_primary, Rgba::rgb(0xfa, 0xfa, 0xfa));
+    assert_eq!(theme.code_bg, Rgba::rgb(0xee, 0xee, 0xee));
     assert_eq!(theme.text_normal, base.text_normal);
     assert_eq!(theme.border, base.border);
 }
 
 #[test]
-fn defaults_a_custom_theme_to_the_dark_palette() {
-    let loaded = load_theme("[colors]\nborder = \"#123456\"\n").expect("valid TOML");
+fn falls_back_to_the_selected_palette_without_a_base() {
+    let fallback = Theme::obsidian_light();
+    let loaded = load_theme("[colors]\nborder = \"#123456\"\n", &fallback).expect("valid TOML");
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert_eq!(loaded.value.border, Rgba::rgb(0x12, 0x34, 0x56));
-    assert_eq!(loaded.value.bg_primary, Theme::obsidian_dark().bg_primary);
+    assert_eq!(loaded.value.bg_primary, fallback.bg_primary);
+    assert_eq!(loaded.value.text_normal, fallback.text_normal);
+}
+
+#[test]
+fn an_explicit_base_wins_over_the_fallback() {
+    let loaded =
+        load_theme("base = \"obsidian-dark\"\n", &Theme::obsidian_light()).expect("valid TOML");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.value, Theme::obsidian_dark());
 }
 
 #[test]
 fn reports_unknown_tokens_colors_and_bases() {
+    let fallback = Theme::obsidian_light();
     let loaded = load_theme(
         r##"
 base = "nord"
@@ -115,12 +132,12 @@ accent = "not-a-color"
 made_up = "#ffffff"
 bg_secondary = 12
 "##,
+        &fallback,
     )
     .expect("invalid theme values are warnings");
 
-    let base = Theme::obsidian_dark();
-    assert_eq!(loaded.value.accent, base.accent);
-    assert_eq!(loaded.value.bg_secondary, base.bg_secondary);
+    assert_eq!(loaded.value.accent, fallback.accent);
+    assert_eq!(loaded.value.bg_secondary, fallback.bg_secondary);
     for key in [
         "base",
         "name",
@@ -145,9 +162,10 @@ bg_secondary = 12
 }
 
 #[test]
-fn a_colors_table_of_the_wrong_type_keeps_the_base() {
-    let loaded = load_theme("colors = \"#ffffff\"\n").expect("valid TOML");
-    assert_eq!(loaded.value, Theme::obsidian_dark());
+fn a_colors_table_of_the_wrong_type_keeps_the_fallback() {
+    let fallback = Theme::obsidian_light();
+    let loaded = load_theme("colors = \"#ffffff\"\n", &fallback).expect("valid TOML");
+    assert_eq!(loaded.value, fallback);
     assert_eq!(
         loaded
             .warnings
@@ -160,5 +178,5 @@ fn a_colors_table_of_the_wrong_type_keeps_the_base() {
 
 #[test]
 fn text_that_is_not_toml_is_an_error() {
-    assert!(load_theme("[colors\naccent = ").is_err());
+    assert!(load_theme("[colors\naccent = ", &Theme::obsidian_dark()).is_err());
 }

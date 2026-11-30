@@ -1,7 +1,11 @@
 use core_config::{
-    ConfigError, KeySequence, LinkFormat, NewNoteLocation, Settings, ThemeMode, ViewMode, Warning,
-    WarningKind, commands,
+    ConfigError, KeySequence, LinkFormat, NewNoteLocation, Platform, Settings, ThemeMode, ViewMode,
+    Warning, WarningKind, commands,
 };
+
+fn load(source: &str) -> core_config::Loaded<Settings> {
+    Settings::parse(source, Platform::Other).expect("valid TOML")
+}
 
 fn warning<'a>(warnings: &'a [Warning], key: &str) -> &'a Warning {
     warnings
@@ -22,7 +26,7 @@ fn hotkey(settings: &Settings, command: &str) -> KeySequence {
 
 #[test]
 fn reads_defaults_from_an_empty_file() {
-    let loaded = Settings::parse("").expect("empty text is valid TOML");
+    let loaded = load("");
     assert!(loaded.warnings.is_empty());
     let settings = loaded.value;
     assert_eq!(settings, Settings::default());
@@ -58,9 +62,8 @@ fn ships_obsidians_default_hotkeys() {
         (commands::SEARCH, "Mod+Shift+F"),
         (commands::CLOSE_TAB, "Mod+W"),
         (commands::NEXT_TAB, "Ctrl+Tab"),
-        (commands::BACK, "Alt+Left"),
-        (commands::FORWARD, "Alt+Right"),
-        (commands::SPLIT_RIGHT, "Mod+\\"),
+        (commands::BACK, "Mod+Alt+Left"),
+        (commands::FORWARD, "Mod+Alt+Right"),
         (commands::SETTINGS, "Mod+,"),
     ];
     for (command, sequence) in expected {
@@ -70,12 +73,20 @@ fn ships_obsidians_default_hotkeys() {
             "`{command}`"
         );
     }
-    assert!(settings.hotkeys.conflicts().is_empty());
+    // Split right exists as a command but ships without a hotkey, as in Obsidian.
+    assert!(
+        settings
+            .hotkeys
+            .bindings_for(commands::SPLIT_RIGHT)
+            .is_empty()
+    );
+    assert!(settings.hotkeys.conflicts(Platform::Other).is_empty());
+    assert!(settings.hotkeys.conflicts(Platform::MacOs).is_empty());
 }
 
 #[test]
 fn overrides_only_what_the_file_names() {
-    let loaded = Settings::parse(
+    let loaded = load(
         r##"
 [editor]
 font_size = 18
@@ -105,10 +116,9 @@ code_font_size = 12.5
 [hotkeys]
 "switcher:open" = "Mod+K"
 "workspace:next-tab" = []
-"editor:demo" = ["Ctrl+K Ctrl+T", "Alt+D"]
+"editor:demo" = ["Ctrl+J Ctrl+T", "Alt+D"]
 "##,
-    )
-    .expect("valid TOML");
+    );
 
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     let settings = loaded.value;
@@ -148,7 +158,7 @@ code_font_size = 12.5
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(demo, ["Ctrl+K Ctrl+T", "Alt+D"]);
+    assert_eq!(demo, ["Ctrl+J Ctrl+T", "Alt+D"]);
     // Commands the file does not mention keep their default.
     assert_eq!(
         settings.hotkeys.bindings_for(commands::COMMAND_PALETTE),
@@ -158,7 +168,7 @@ code_font_size = 12.5
 
 #[test]
 fn invalid_values_fall_back_to_defaults_with_a_warning() {
-    let loaded = Settings::parse(
+    let loaded = load(
         r#"
 [editor]
 font_size = "big"
@@ -175,8 +185,7 @@ link_format = "html"
 "switcher:open" = 3
 "editor:demo" = ["Ctrl+K", 7]
 "#,
-    )
-    .expect("invalid values are not a parse error");
+    );
 
     let settings = &loaded.value;
     assert_eq!(settings.editor.font_size, 16.0);
@@ -209,7 +218,7 @@ link_format = "html"
 
 #[test]
 fn unknown_keys_warn_and_still_load() {
-    let loaded = Settings::parse(
+    let loaded = load(
         r#"
 plugins = true
 
@@ -222,8 +231,7 @@ modee = "dark"
 [unknown_section]
 anything = 1
 "#,
-    )
-    .expect("unknown keys are forward compatible");
+    );
 
     let keys: Vec<&str> = loaded
         .warnings
@@ -248,15 +256,14 @@ anything = 1
 
 #[test]
 fn a_section_of_the_wrong_type_falls_back_to_defaults() {
-    let loaded = Settings::parse(
+    let loaded = load(
         r#"
 editor = "small"
 
 [appearance]
 mode = "light"
 "#,
-    )
-    .expect("valid TOML");
+    );
 
     assert_eq!(loaded.value.editor, core_config::Editor::default());
     assert_eq!(loaded.value.appearance.mode, ThemeMode::Light);
@@ -272,9 +279,41 @@ mode = "light"
 }
 
 #[test]
+fn a_prefix_hotkey_conflict_is_reported() {
+    let loaded = load(
+        r#"
+[hotkeys]
+"editor:demo" = "Mod+O Mod+P"
+"#,
+    );
+
+    let conflicts = loaded.value.hotkeys.conflicts(Platform::Other);
+    assert_eq!(conflicts.len(), 1, "{:?}", conflicts);
+    assert_eq!(conflicts[0].command, commands::QUICK_SWITCHER);
+    assert_eq!(conflicts[0].other, "editor:demo");
+    assert_eq!(
+        conflicts[0].longer,
+        Some(
+            KeySequence::parse("Mod+O Mod+P")
+                .expect("a valid hotkey")
+                .resolved(Platform::Other)
+        )
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == WarningKind::Conflict
+                && warning.detail.contains("editor:demo")),
+        "{:?}",
+        loaded.warnings
+    );
+}
+
+#[test]
 fn text_that_is_not_toml_is_an_error() {
     assert!(matches!(
-        Settings::parse("[editor\nfont_size = 16"),
+        Settings::parse("[editor\nfont_size = 16", Platform::Other),
         Err(ConfigError::Parse(_))
     ));
 }
@@ -294,12 +333,21 @@ fn settings_round_trip_through_toml() {
     settings.hotkeys.bind(commands::NEXT_TAB, Vec::new());
 
     let text = settings.to_toml().expect("settings serialize");
-    let loaded = Settings::parse(&text).expect("written settings parse");
-
-    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-    assert_eq!(loaded.value, settings);
+    // `Mod` stays symbolic so the file works on every platform.
+    assert!(text.contains("\"switcher:open\" = \"Mod+O\""));
+    assert!(text.contains("\"app:go-back\" = \"Mod+Alt+Left\""));
+    assert!(!text.contains("Ctrl+O"));
     assert!(text.contains("\"workspace:next-tab\" = []"));
     assert!(text.contains("\"editor:demo\" = \"Ctrl+K Ctrl+T\""));
+
+    let loaded = load(&text);
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.value, settings);
+
+    // The same file parses unchanged for macOS; only conflict resolution would differ.
+    let on_mac = Settings::parse(&text, Platform::MacOs).expect("the written settings parse");
+    assert!(on_mac.warnings.is_empty(), "{:?}", on_mac.warnings);
+    assert_eq!(on_mac.value, settings);
 }
 
 #[test]
@@ -345,7 +393,7 @@ fn names_a_custom_theme_only_when_it_is_not_built_in() {
 
 #[test]
 fn accepts_integers_where_a_float_is_expected() {
-    let loaded = Settings::parse(
+    let loaded = load(
         r#"
 [editor]
 font_size = 18
@@ -354,8 +402,7 @@ line_width = 800
 [appearance]
 ui_font_size = 14
 "#,
-    )
-    .expect("valid TOML");
+    );
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert_eq!(loaded.value.editor.font_size, 18.0);
     assert_eq!(loaded.value.editor.line_width, 800.0);
