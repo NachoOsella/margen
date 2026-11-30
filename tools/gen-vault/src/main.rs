@@ -151,6 +151,7 @@ struct Report {
     check: Option<IndexReport>,
 }
 
+#[derive(Debug)]
 struct IndexReport {
     notes: usize,
     links: usize,
@@ -605,6 +606,20 @@ mod tests {
         assert_eq!(check.notes, 1);
         assert_eq!(check.links, 0);
         assert_eq!(check.unresolved, 0);
+    }
+
+    #[test]
+    fn check_fails_when_a_written_link_does_not_resolve() {
+        let vault = tempfile::tempdir().unwrap();
+        let plan = plan_note(1, 0);
+        fs::create_dir_all(vault.path().join(plan.folder)).unwrap();
+        fs::write(vault.path().join(&plan.path), "See [[Missing note]].\n").unwrap();
+
+        let error = index_vault(vault.path(), std::slice::from_ref(&plan)).unwrap_err();
+        assert!(
+            error.to_string().contains("do not resolve"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
