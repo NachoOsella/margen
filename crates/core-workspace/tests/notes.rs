@@ -317,3 +317,100 @@ fn create_note_and_folder_reject_a_file_parent() {
     ));
     assert_eq!(storage.paths(), ["Note.md"]);
 }
+
+#[test]
+fn create_note_skips_a_name_another_window_created_first() {
+    let storage = MemoryStorage::new();
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    // Another window creates the first free name after this workspace looked.
+    storage.write("Untitled.md", "theirs\n");
+
+    let path = block_on(workspace.create_note(None)).unwrap();
+
+    assert_eq!(path.as_str(), "Untitled 1.md");
+    assert_eq!(storage.file("Untitled.md").unwrap(), "theirs\n");
+    assert_eq!(storage.file("Untitled 1.md").unwrap(), "");
+}
+
+#[test]
+fn daily_note_opens_a_note_another_window_created_first() {
+    let storage = MemoryStorage::new()
+        .with_file(".app/settings.toml", "[daily_notes]\ntemplate = \"T.md\"\n")
+        .with_file("T.md", "{{date}}\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    // The file exists on disk but not in the workspace cache yet.
+    storage.write("1970-01-01.md", "written elsewhere\n");
+
+    let note = block_on(workspace.daily_note(Timestamp::from_unix_seconds(0))).unwrap();
+
+    assert!(!note.created);
+    assert_eq!(note.path.as_str(), "1970-01-01.md");
+    assert_eq!(
+        storage.file("1970-01-01.md").unwrap(),
+        "written elsewhere\n"
+    );
+    assert_eq!(
+        workspace.index().note(&note.path).unwrap().source(),
+        "written elsewhere\n"
+    );
+}
+
+#[test]
+fn create_note_counts_folders_as_occupied_names() {
+    let storage = MemoryStorage::new()
+        .with_folder("Untitled.md")
+        .with_file("Untitled 1.md", "existing\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let path = block_on(workspace.create_note(None)).unwrap();
+
+    assert_eq!(path.as_str(), "Untitled 2.md");
+    assert_eq!(storage.file("Untitled 1.md").unwrap(), "existing\n");
+}
+
+#[test]
+fn create_attachment_stores_bytes_without_replacing_existing_files() {
+    let storage = MemoryStorage::new()
+        .with_file(
+            ".app/settings.toml",
+            "[files]\nattachment_folder = \"Assets\"\n",
+        )
+        .with_file("Assets/image.png", "original");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let path = block_on(workspace.create_attachment("image.png", b"new bytes")).unwrap();
+    assert_eq!(path.as_str(), "Assets/image 1.png");
+    assert_eq!(storage.file("Assets/image.png").unwrap(), "original");
+    assert_eq!(storage.file("Assets/image 1.png").unwrap(), "new bytes");
+    assert!(workspace.contains(&path));
+
+    // A file created after the last look occupies its name too.
+    storage.write("Assets/image 2.png", "other");
+    let next = block_on(workspace.create_attachment("image.png", b"third")).unwrap();
+    assert_eq!(next.as_str(), "Assets/image 3.png");
+}
+
+#[test]
+fn create_attachment_indexes_a_utf8_markdown_attachment() {
+    let storage = MemoryStorage::new();
+    let mut workspace = block_on(Workspace::load(storage)).unwrap();
+
+    let path = block_on(workspace.create_attachment("Imported.md", b"# Imported\n")).unwrap();
+
+    assert_eq!(path.as_str(), "Imported.md");
+    assert!(workspace.index().contains(&path));
+    assert_eq!(workspace.index().note(&path).unwrap().title, "Imported");
+}
+
+#[test]
+fn attachment_path_does_not_reserve_the_name() {
+    let storage = MemoryStorage::new();
+    let workspace = block_on(Workspace::load(storage)).unwrap();
+
+    let first = workspace.attachment_path("image.png").unwrap();
+    let second = workspace.attachment_path("image.png").unwrap();
+
+    assert_eq!(first, second);
+}

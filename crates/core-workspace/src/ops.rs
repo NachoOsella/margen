@@ -1,6 +1,7 @@
 //! Creating and trashing entries, daily notes, templates and attachments.
 
 use std::collections::BTreeSet;
+use std::io;
 
 use core_vault::{Storage, VaultError, VaultPath};
 
@@ -22,16 +23,29 @@ impl<S: Storage> Workspace<S> {
     /// Creates an empty note named `Untitled`, or `Untitled 1`, `Untitled 2`... when those names
     /// are taken in `folder`. A missing folder is created. `None` means the vault root.
     ///
+    /// The note is created with [`Storage::create_new`], so a name that appeared since the
+    /// workspace last looked is skipped instead of overwritten.
+    ///
     /// # Errors
     ///
     /// Fails when `folder` is an existing file or the storage cannot write the note.
     pub async fn create_note(&mut self, folder: Option<&VaultPath>) -> Result<VaultPath> {
         self.check_folder(folder)?;
-        let path = self.unique_child(folder, "Untitled", ChildKind::Note)?;
-        self.storage.write_atomic(&path, b"").await?;
-        self.index.upsert(path.clone(), "");
-        self.insert_path(&path, false);
-        Ok(path)
+        let mut taken = BTreeSet::new();
+        loop {
+            let path = self.unique_child(folder, "Untitled", ChildKind::Note, &taken)?;
+            match self.storage.create_new(&path, b"").await {
+                Ok(()) => {
+                    self.index.upsert(path.clone(), "");
+                    self.insert_path(&path, false);
+                    return Ok(path);
+                }
+                Err(VaultError::AlreadyExists { .. }) => {
+                    taken.insert(path.file_name().to_lowercase());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Creates a folder named `Untitled`, or `Untitled 1`... when those names are taken in
@@ -42,10 +56,20 @@ impl<S: Storage> Workspace<S> {
     /// Fails when `parent` is an existing file or the storage cannot create the folder.
     pub async fn create_folder(&mut self, parent: Option<&VaultPath>) -> Result<VaultPath> {
         self.check_folder(parent)?;
-        let path = self.unique_child(parent, "Untitled", ChildKind::Folder)?;
-        self.storage.create_dir(&path).await?;
-        self.insert_path(&path, true);
-        Ok(path)
+        let mut taken = BTreeSet::new();
+        loop {
+            let path = self.unique_child(parent, "Untitled", ChildKind::Folder, &taken)?;
+            match self.storage.create_dir(&path).await {
+                Ok(()) => {
+                    self.insert_path(&path, true);
+                    return Ok(path);
+                }
+                Err(VaultError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    taken.insert(path.file_name().to_lowercase());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Moves a note or folder into the vault's trash and drops it from the index.
@@ -64,12 +88,13 @@ impl<S: Storage> Workspace<S> {
     /// when it does not exist.
     ///
     /// The template is read before anything is written, so a missing template fails without
-    /// creating a note. An existing note is returned untouched.
+    /// creating a note. An existing note is returned untouched, including one another window
+    /// created after this workspace last looked.
     ///
     /// # Errors
     ///
     /// Fails when the settings produce an invalid path, the template cannot be read, or the
-    /// storage cannot write the note.
+    /// storage cannot write or read the note.
     pub async fn daily_note(&mut self, now: Timestamp) -> Result<DailyNote> {
         let daily = &self.settings.daily_notes;
         let date = now.format_date(&daily.date_format);
@@ -107,13 +132,27 @@ impl<S: Storage> Workspace<S> {
             let template_source = self.storage.read_to_string(&template).await?;
             render_template(&template_source, &title_of(&path), now)
         };
-        self.storage.write_atomic(&path, source.as_bytes()).await?;
-        self.index.upsert(path.clone(), &source);
-        self.insert_path(&path, false);
-        Ok(DailyNote {
-            path,
-            created: true,
-        })
+
+        match self.storage.create_new(&path, source.as_bytes()).await {
+            Ok(()) => {
+                self.index.upsert(path.clone(), &source);
+                self.insert_path(&path, false);
+                Ok(DailyNote {
+                    path,
+                    created: true,
+                })
+            }
+            Err(VaultError::AlreadyExists { .. }) => {
+                // Another window or editor created it between the check and the write. Open it
+                // unchanged and pick up whatever it contains.
+                self.reload(&path).await?;
+                Ok(DailyNote {
+                    path,
+                    created: false,
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Inserts a rendered template into a note at byte offset `at`.
@@ -163,15 +202,61 @@ impl<S: Storage> Workspace<S> {
     ///
     /// `image.png` becomes `image 1.png`, `image 2.png`... when earlier names exist. Directory
     /// components in `file_name` are dropped. The vault root is used when the configured folder
-    /// is empty. Nothing is written; the caller stores the bytes at the returned path and reports
-    /// the new file with [`Change::Created`](crate::Change), or lets the watcher report it, before
-    /// asking for another name.
+    /// is empty. Files and folders both occupy a name.
+    ///
+    /// This method does not reserve the name and writes nothing: two calls before either file is
+    /// stored return the same path. Use [`Workspace::create_attachment`] to create the file
+    /// exclusively, or store the bytes and report the new file before asking for another name.
     ///
     /// # Errors
     ///
     /// Fails when the name is empty, hidden or not a valid vault path, or the configured folder
     /// is an existing file.
     pub fn attachment_path(&self, file_name: &str) -> Result<VaultPath> {
+        self.attachment_path_excluding(file_name, &BTreeSet::new())
+    }
+
+    /// Stores an attachment under the first free name in the configured attachment folder.
+    ///
+    /// The file is created with [`Storage::create_new`], so an existing file is never replaced;
+    /// a name that appeared since the last look is skipped. A UTF-8 Markdown attachment is indexed
+    /// like a note.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the name is invalid, the configured folder is an existing file or the storage
+    /// cannot write the attachment.
+    pub async fn create_attachment(
+        &mut self,
+        file_name: &str,
+        contents: &[u8],
+    ) -> Result<VaultPath> {
+        let mut taken = BTreeSet::new();
+        loop {
+            let path = self.attachment_path_excluding(file_name, &taken)?;
+            match self.storage.create_new(&path, contents).await {
+                Ok(()) => {
+                    self.insert_path(&path, false);
+                    if path.is_markdown()
+                        && let Ok(source) = std::str::from_utf8(contents)
+                    {
+                        self.index.upsert(path.clone(), source);
+                    }
+                    return Ok(path);
+                }
+                Err(VaultError::AlreadyExists { .. }) => {
+                    taken.insert(path.file_name().to_lowercase());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn attachment_path_excluding(
+        &self,
+        file_name: &str,
+        taken: &BTreeSet<String>,
+    ) -> Result<VaultPath> {
         let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
         if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
             return Err(VaultError::InvalidPath {
@@ -186,7 +271,7 @@ impl<S: Storage> Workspace<S> {
         };
         self.check_folder(folder.as_ref())?;
 
-        let existing = self.child_names(folder.as_ref(), false);
+        let existing = self.child_names(folder.as_ref());
         let (stem, extension) = split_name(name);
         let mut count = 0;
         loop {
@@ -195,20 +280,21 @@ impl<S: Storage> Workspace<S> {
                 (count, Some(extension)) => format!("{stem} {count}.{extension}"),
                 (count, None) => format!("{stem} {count}"),
             };
-            if !existing.contains(&candidate.to_lowercase()) {
+            let key = candidate.to_lowercase();
+            if !existing.contains(&key) && !taken.contains(&key) {
                 return join_child(folder.as_ref(), &candidate);
             }
             count += 1;
         }
     }
 
-    /// Lowercase names of the direct children of `folder` of one kind.
-    fn child_names(&self, folder: Option<&VaultPath>, folders: bool) -> BTreeSet<String> {
+    /// Lowercase names of the direct children of `folder`.
+    ///
+    /// Files and folders both count, because they share one name space on disk.
+    fn child_names(&self, folder: Option<&VaultPath>) -> BTreeSet<String> {
         self.entries
             .iter()
-            .filter(|(path, is_dir)| {
-                **is_dir == folders && path.parent() == folder.map(VaultPath::as_str)
-            })
+            .filter(|(path, _)| path.parent() == folder.map(VaultPath::as_str))
             .map(|(path, _)| path.file_name().to_lowercase())
             .collect()
     }
@@ -219,8 +305,9 @@ impl<S: Storage> Workspace<S> {
         folder: Option<&VaultPath>,
         base: &str,
         kind: ChildKind,
+        taken: &BTreeSet<String>,
     ) -> Result<VaultPath> {
-        let existing = self.child_names(folder, kind == ChildKind::Folder);
+        let existing = self.child_names(folder);
         let extension = if kind == ChildKind::Folder { "" } else { ".md" };
         let mut count = 0;
         loop {
@@ -228,7 +315,8 @@ impl<S: Storage> Workspace<S> {
                 0 => format!("{base}{extension}"),
                 count => format!("{base} {count}{extension}"),
             };
-            if !existing.contains(&name.to_lowercase()) {
+            let key = name.to_lowercase();
+            if !existing.contains(&key) && !taken.contains(&key) {
                 return join_child(folder, &name);
             }
             count += 1;
