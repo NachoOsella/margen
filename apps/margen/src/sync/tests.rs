@@ -647,3 +647,29 @@ fn a_save_started_before_sign_out_cannot_recreate_the_credential() {
     assert!(file.exists());
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// Every event that carries an error ends in the panel's one redaction step, so a token-shaped
+/// string the panel never held is masked whichever task thread produced it.
+#[test]
+fn every_error_event_masks_a_token_shaped_string() {
+    let leaked = "line 3: token = gho_16C7e42F292c6912E7710c838347Ae178B4a";
+    let events = [
+        Event::LinkLoaded(Err(leaked.to_owned())),
+        Event::CodeFailed(leaked.to_owned()),
+        Event::PollFailed(leaked.to_owned()),
+        Event::TokenStoreFailed(leaked.to_owned()),
+        Event::LinkSaved(Err(leaked.to_owned())),
+        Event::Forgotten(Err(leaked.to_owned())),
+        Event::ScanFailed(leaked.to_owned()),
+        Event::SyncFailed(leaked.to_owned()),
+        Event::PublicConfirmed(Err(leaked.to_owned())),
+    ];
+    for event in events {
+        let mut ui = SyncUi::new();
+        let label = format!("{event:?}");
+        ui.apply(event);
+        let shown = ui.error.expect("the error is shown");
+        assert!(!shown.contains("gho_16C7"), "{label}: {shown}");
+        assert!(shown.contains("<redacted>"), "{label}: {shown}");
+    }
+}

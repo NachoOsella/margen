@@ -16,8 +16,11 @@ const MIN_SECRET: usize = 6;
 ///
 /// Empty and very short secrets are ignored. The replacement is applied to the whole message,
 /// including text that came from a remote server or an operating-system error.
+///
+/// Anything shaped like a GitHub token is replaced too, so a token the panel never held (a
+/// malformed line in the credential file, a rotated token quoted by the server) cannot paint.
 pub fn redacted(message: impl Into<String>, secrets: &[&str]) -> String {
-    let mut message = message.into();
+    let mut message = mask_token_shapes(&message.into());
     for secret in secrets {
         if secret.len() < MIN_SECRET {
             continue;
@@ -27,6 +30,43 @@ pub fn redacted(message: impl Into<String>, secrets: &[&str]) -> String {
         }
     }
     message
+}
+
+/// GitHub's documented token prefixes: OAuth, personal, user-to-server, server-to-server,
+/// refresh, and fine-grained personal access tokens.
+const TOKEN_PREFIXES: [&str; 6] = ["gho_", "ghp_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+
+/// Fewest characters after the prefix that make a string a token and not a word.
+const MIN_TOKEN_BODY: usize = 8;
+
+fn mask_token_shapes(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while !rest.is_empty() {
+        let hit = TOKEN_PREFIXES
+            .iter()
+            .filter(|prefix| rest.starts_with(**prefix))
+            .map(|prefix| prefix.len())
+            .max();
+        let boundary = out
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if let Some(prefix) = hit.filter(|_| boundary) {
+            let body = rest[prefix..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len() - prefix);
+            if body >= MIN_TOKEN_BODY {
+                out.push_str(PLACEHOLDER);
+                rest = &rest[prefix + body..];
+                continue;
+            }
+        }
+        let width = rest.chars().next().map_or(1, char::len_utf8);
+        out.push_str(&rest[..width]);
+        rest = &rest[width..];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -53,6 +93,22 @@ mod tests {
         assert_eq!(
             cleaned,
             "<redacted> twice: <redacted>, and device <redacted>"
+        );
+    }
+
+    #[test]
+    fn a_token_shaped_string_is_replaced_without_knowing_it() {
+        for token in [
+            "gho_16C7e42F292c6912E7710c838347Ae178B4a",
+            "ghp_abcdefghijklmnop1234",
+            "github_pat_11ABCDEFG0abcdefghij_klmnop",
+        ] {
+            let cleaned = redacted(format!("bad line: token = {token}, retry"), &[]);
+            assert_eq!(cleaned, "bad line: token = <redacted>, retry");
+        }
+        assert_eq!(
+            redacted("ghost_town and gho_ short", &[]),
+            "ghost_town and gho_ short"
         );
     }
 
