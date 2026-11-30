@@ -1,0 +1,11 @@
+[package]
+name = "core-editor"
+description = "Rune-free editing model for Margen's Markdown live-preview editor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# `ropey` is pure Rust and builds for `wasm32-unknown-unknown`. It holds the text and makes large
+# notes cheap to edit.
+ropey = "1.6.1"

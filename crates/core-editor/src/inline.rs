@@ -1,0 +1,260 @@
+use std::ops::Range;
+
+use crate::Buffer;
+use crate::change::{Bias, ChangeSet, Plan};
+use crate::command::{Outcome, finish};
+use crate::selection::Selections;
+use crate::text::word_range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Style {
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Highlight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Marker {
+    ch: char,
+    len: usize,
+}
+
+impl Marker {
+    fn text(self) -> String {
+        std::iter::repeat_n(self.ch, self.len).collect()
+    }
+}
+
+impl Style {
+    /// Markers that wrap this style, most common first. The first one is used when wrapping.
+    fn markers(self) -> &'static [(char, usize)] {
+        match self {
+            Style::Bold => &[('*', 2), ('_', 2)],
+            Style::Italic => &[('*', 1), ('_', 1)],
+            Style::Strike => &[('~', 2)],
+            Style::Code => &[('`', 1)],
+            Style::Highlight => &[('=', 2)],
+        }
+    }
+}
+
+enum Wrap {
+    /// The markers sit inside the selection; remove the given number of characters per side.
+    Inside { remove: usize },
+    /// The markers sit just outside the selection.
+    Outside { remove: usize },
+}
+
+pub(crate) fn toggle(
+    buffer: &mut Buffer,
+    selections: &Selections,
+    style: Style,
+) -> Option<Outcome> {
+    let mut changes = ChangeSet::default();
+    let mut plans = Vec::with_capacity(selections.len());
+    for selection in selections.iter() {
+        let collapsed = selection.is_empty();
+        let range = if collapsed {
+            word_range(buffer, selection.head)
+        } else {
+            selection.range()
+        };
+        // A collapsed caret stays a caret; the word only decides what gets wrapped or unwrapped.
+        let caret = if collapsed {
+            let bias = if selection.head >= range.end {
+                Bias::Start
+            } else {
+                Bias::After
+            };
+            (
+                Plan::At(selection.head, bias),
+                Plan::At(selection.head, bias),
+            )
+        } else {
+            (
+                Plan::At(range.start, Bias::After),
+                Plan::At(range.end, Bias::Start),
+            )
+        };
+
+        match find_wrap(buffer, &range, style) {
+            Some(Wrap::Inside { remove }) => {
+                changes.replace(range.start..range.start + remove, "");
+                changes.replace(range.end - remove..range.end, "");
+                plans.push(caret);
+            }
+            Some(Wrap::Outside { remove }) => {
+                changes.replace(range.start - remove..range.start, "");
+                changes.replace(range.end..range.end + remove, "");
+                plans.push(caret);
+            }
+            None => {
+                let marker = Marker {
+                    ch: style.markers()[0].0,
+                    len: style.markers()[0].1,
+                };
+                let text = marker.text();
+                if range.is_empty() {
+                    changes.insert(range.start, &format!("{text}{text}"));
+                    let between = Plan::Inside(range.start, marker.len);
+                    plans.push((between, between));
+                } else {
+                    changes.insert(range.start, &text);
+                    changes.insert(range.end, &text);
+                    if collapsed {
+                        plans.push(caret);
+                    } else {
+                        plans.push((
+                            Plan::Inside(range.start, marker.len),
+                            Plan::At(range.end, Bias::Start),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    finish(buffer, changes, &plans, selections.primary_index())
+}
+
+fn find_wrap(buffer: &Buffer, range: &Range<usize>, style: Style) -> Option<Wrap> {
+    for &(ch, len) in style.markers() {
+        let marker = Marker { ch, len };
+        if let Some(remove) = wrapped_inside(buffer, range, marker, style) {
+            return Some(Wrap::Inside { remove });
+        }
+        if let Some(remove) = wrapped_outside(buffer, range, marker, style) {
+            return Some(Wrap::Outside { remove });
+        }
+    }
+    None
+}
+
+fn run_before(buffer: &Buffer, pos: usize, ch: char) -> usize {
+    let mut run = 0;
+    while pos > run && buffer.char_at(pos - run - 1).is_some_and(|c| c == ch) {
+        run += 1;
+    }
+    run
+}
+
+fn run_after(buffer: &Buffer, pos: usize, ch: char) -> usize {
+    let mut run = 0;
+    while buffer.char_at(pos + run).is_some_and(|c| c == ch) {
+        run += 1;
+    }
+    run
+}
+
+/// Whether a marker run of `len` is one that wrapping would remove for this style.
+fn is_wrapping_run(style: Style, len: usize, run: usize) -> bool {
+    if run < len {
+        return false;
+    }
+    if style == Style::Italic {
+        // `*` and `_` stack: a run of three is bold plus italic, so toggling italic removes one.
+        run % 2 == 1
+    } else {
+        true
+    }
+}
+
+/// How many marker characters to remove from each side when toggling this style off.
+fn removal_len(style: Style, run: usize) -> usize {
+    if style == Style::Code {
+        // A code span may use any number of backticks; remove the whole run.
+        return run;
+    }
+    if style == Style::Italic { 1 } else { 2 }
+}
+
+fn wrapped_inside(
+    buffer: &Buffer,
+    range: &Range<usize>,
+    marker: Marker,
+    style: Style,
+) -> Option<usize> {
+    if range.end - range.start < marker.len * 2 {
+        return None;
+    }
+    let before = run_after(buffer, range.start, marker.ch);
+    let after = run_before(buffer, range.end, marker.ch);
+    if !is_wrapping_run(style, marker.len, before) || !is_wrapping_run(style, marker.len, after) {
+        return None;
+    }
+    if marker.ch == '_' {
+        let before_start = range.start.checked_sub(1).and_then(|at| buffer.char_at(at));
+        let after_end = buffer.char_at(range.end);
+        if before_start.is_some_and(char::is_alphanumeric)
+            || after_end.is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+    }
+    let remove = removal_len(style, before.min(after));
+    (range.end - range.start >= remove * 2).then_some(remove)
+}
+
+fn wrapped_outside(
+    buffer: &Buffer,
+    range: &Range<usize>,
+    marker: Marker,
+    style: Style,
+) -> Option<usize> {
+    let before = run_before(buffer, range.start, marker.ch);
+    let after = run_after(buffer, range.end, marker.ch);
+    if !is_wrapping_run(style, marker.len, before) || !is_wrapping_run(style, marker.len, after) {
+        return None;
+    }
+    if marker.ch == '_' {
+        let before_start = range
+            .start
+            .checked_sub(before + 1)
+            .and_then(|at| buffer.char_at(at));
+        let after_end = buffer.char_at(range.end + after);
+        if before_start.is_some_and(char::is_alphanumeric)
+            || after_end.is_some_and(char::is_alphanumeric)
+        {
+            return None;
+        }
+    }
+    Some(removal_len(style, before.min(after)))
+}
+
+pub(crate) fn insert_link(buffer: &mut Buffer, selections: &Selections) -> Option<Outcome> {
+    let mut changes = ChangeSet::default();
+    let mut plans = Vec::with_capacity(selections.len());
+    for selection in selections.iter() {
+        if selection.is_empty() {
+            changes.insert(selection.head, "[[]]");
+            let caret = Plan::Inside(selection.head, 2);
+            plans.push((caret, caret));
+        } else {
+            changes.insert(selection.start(), "[[");
+            changes.insert(selection.end(), "]]");
+            plans.push((
+                Plan::Inside(selection.start(), 2),
+                Plan::At(selection.end(), Bias::Start),
+            ));
+        }
+    }
+    finish(buffer, changes, &plans, selections.primary_index())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Style, is_wrapping_run};
+
+    #[test]
+    fn italic_runs_stack_on_bold() {
+        assert!(is_wrapping_run(Style::Italic, 1, 1));
+        assert!(!is_wrapping_run(Style::Italic, 1, 2));
+        assert!(is_wrapping_run(Style::Italic, 1, 3));
+        assert!(is_wrapping_run(Style::Bold, 2, 2));
+        assert!(is_wrapping_run(Style::Bold, 2, 3));
+        assert!(!is_wrapping_run(Style::Bold, 2, 1));
+        assert!(is_wrapping_run(Style::Code, 1, 2));
+        assert_eq!(Style::Bold.markers()[0], ('*', 2));
+    }
+}
