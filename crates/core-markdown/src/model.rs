@@ -229,6 +229,21 @@ pub struct LinkOccurrence {
     pub embed: bool,
     /// Byte range of the full `[[...]]` or `![[...]]` in the source, delimiters included.
     pub span: Range<usize>,
+    /// YAML scalar style of the frontmatter value that holds the link; `None` for body links.
+    ///
+    /// A rewriter needs this to escape the replacement for the scalar it lands in: a quote is
+    /// literal in a single-quoted value but must be escaped in a double-quoted one.
+    pub style: Option<ScalarStyle>,
+}
+
+/// The YAML scalar style a frontmatter value was written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarStyle {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
 }
 
 /// Inline content. Wikilinks and tags are first-class so views and the index do not re-parse text.

@@ -1,8 +1,8 @@
 //! Syntax the sample vault does not exercise, kept close to the rules the PRD states.
 
 use core_markdown::{
-    Alignment, BlockKind, Callout, Inline, LinkOccurrence, PropertyValue, TaskState, char_count,
-    headings, link_occurrences, outgoing_links, parse, slugify, tags, word_count,
+    Alignment, BlockKind, Callout, Inline, LinkOccurrence, PropertyValue, ScalarStyle, TaskState,
+    char_count, headings, link_occurrences, outgoing_links, parse, slugify, tags, word_count,
 };
 
 fn callouts(document: &core_markdown::Document) -> Vec<&Callout> {
@@ -35,6 +35,7 @@ fn occurrence(
         alias: alias.map(str::to_string),
         embed,
         span,
+        style: None,
     }
 }
 
@@ -194,10 +195,35 @@ fn frontmatter_values_expose_link_occurrences() {
     assert_eq!(&source[occurrences[3].span.clone()], "![[image.png]]");
     assert_eq!(&source[occurrences[4].span.clone()], "[[Body link]]");
     assert_eq!(document.frontmatter_links.len(), 4);
+    assert_eq!(occurrences[0].style, Some(ScalarStyle::DoubleQuoted));
+    assert_eq!(occurrences[1].style, Some(ScalarStyle::DoubleQuoted));
+    assert_eq!(occurrences[4].style, None);
 
     let frontmatter = document.frontmatter.clone().expect("frontmatter span");
     assert!(occurrences[0].span.start > frontmatter.start);
     assert!(occurrences[2].span.end < frontmatter.end);
+}
+
+#[test]
+fn frontmatter_links_report_their_scalar_style() {
+    let source = "---\nplain: see [[Plain]]\ndouble: \"[[Double]]\"\nsingle: '[[Single]]'\nblock: |\n  [[Block]]\n---\nBody [[Body]].\n";
+    let document = parse(source);
+    let occurrences = link_occurrences(&document);
+    let styles: Vec<(&str, Option<ScalarStyle>)> = occurrences
+        .iter()
+        .map(|occurrence| (occurrence.target.as_str(), occurrence.style))
+        .collect();
+
+    assert_eq!(
+        styles,
+        [
+            ("Plain", Some(ScalarStyle::Plain)),
+            ("Double", Some(ScalarStyle::DoubleQuoted)),
+            ("Single", Some(ScalarStyle::SingleQuoted)),
+            ("Block", Some(ScalarStyle::Literal)),
+            ("Body", None),
+        ]
+    );
 }
 
 #[test]

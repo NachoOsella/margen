@@ -102,6 +102,7 @@ pub fn link_occurrences(document: &crate::Document) -> Vec<crate::LinkOccurrence
                 alias: alias.clone(),
                 embed: *embed,
                 span: span.clone(),
+                style: None,
             });
         }
     }

@@ -455,6 +455,17 @@ fn parse_float(value: &str) -> Option<f64> {
     }
 }
 
+/// Maps saphyr's scalar style to the public style a rewriter can inspect.
+fn public_style(style: ScalarStyle) -> crate::ScalarStyle {
+    match style {
+        ScalarStyle::Plain => crate::ScalarStyle::Plain,
+        ScalarStyle::SingleQuoted => crate::ScalarStyle::SingleQuoted,
+        ScalarStyle::DoubleQuoted => crate::ScalarStyle::DoubleQuoted,
+        ScalarStyle::Literal => crate::ScalarStyle::Literal,
+        ScalarStyle::Folded => crate::ScalarStyle::Folded,
+    }
+}
+
 /// Wikilinks in the source text of a string scalar.
 ///
 /// A wikilink needs no YAML escaping, so the raw source is the authority: quotes, tags and anchors
@@ -543,7 +554,13 @@ fn scan_text(text: &str, base: usize, style: ScalarStyle, links: &mut Vec<LinkOc
         // The span is the raw construct; the link text is the decoded one, so `''` and `\u0027`
         // in a quoted scalar reach the index as the characters they stand for.
         let inner = decoded(&text[open + 2..inner_end], style);
-        push_link(&inner, embed, base + start..base + end, links);
+        push_link(
+            &inner,
+            embed,
+            base + start..base + end,
+            Some(public_style(style)),
+            links,
+        );
         index = end;
     }
 }
@@ -613,7 +630,13 @@ fn hex_escape(characters: &mut impl Iterator<Item = char>, digits: usize) -> cha
     char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
-fn push_link(inner: &str, embed: bool, span: Range<usize>, links: &mut Vec<LinkOccurrence>) {
+fn push_link(
+    inner: &str,
+    embed: bool,
+    span: Range<usize>,
+    style: Option<crate::ScalarStyle>,
+    links: &mut Vec<LinkOccurrence>,
+) {
     let (target, heading, alias) = crate::wikilink::split_inner(inner);
     if !target.is_empty() || heading.is_some() {
         links.push(LinkOccurrence {
@@ -622,6 +645,7 @@ fn push_link(inner: &str, embed: bool, span: Range<usize>, links: &mut Vec<LinkO
             alias,
             embed,
             span,
+            style,
         });
     }
 }
