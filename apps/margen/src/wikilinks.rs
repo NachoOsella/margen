@@ -588,6 +588,7 @@ pub fn scene(state: &mut State) {
         source: DEMO_SOURCE.to_owned(),
         document: core_markdown::parse(DEMO_SOURCE),
     });
+    state.panes[0].tabs[0].editor.mode = crate::editor_view::Mode::Reading;
     state.expanded.clear();
 }
 
