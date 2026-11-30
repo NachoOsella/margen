@@ -1,6 +1,14 @@
 [package]
 name = "core-config"
-description = "Vault and device TOML configuration and theme tokens for Margen."
+description = "Vault and device TOML configuration, theme tokens and hotkeys for Margen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+# All three are pure Rust and build for `wasm32-unknown-unknown`. `toml` reads a file field by
+# field, `serde` deserializes each value, and `toml_edit` writes one value back without losing the
+# comments and formatting the user typed.
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+toml_edit = "0.25"

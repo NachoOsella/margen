@@ -1,0 +1,438 @@
+//! Vault settings: the TOML file in `.app/` that travels with the notes.
+//!
+//! Every default follows Obsidian unless Margen's shell needs another value, so a vault without
+//! a settings file looks like Obsidian with its default theme.
+
+use serde::{Deserialize, Serialize};
+use toml::Table;
+
+use crate::error::{ConfigError, Result};
+use crate::keys::Keybindings;
+use crate::reader;
+use crate::theme::{DEFAULT_THEME, Theme};
+use crate::warn::{Loaded, Warnings};
+
+/// Which view a note opens in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    /// Raw Markdown.
+    Source,
+    /// Markdown with live preview, Obsidian's default editing view.
+    #[default]
+    Live,
+    /// Rendered notes.
+    Reading,
+}
+
+/// Whether the palette is dark, light, or follows the operating system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// The dark palette.
+    #[default]
+    Dark,
+    /// The light palette.
+    Light,
+    /// The palette that matches the operating system.
+    System,
+}
+
+/// Where a note created without a target folder goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewNoteLocation {
+    /// The vault root, Obsidian's default.
+    #[default]
+    Root,
+    /// The folder of the note in the active tab.
+    Current,
+    /// The folder named by [`Files::new_note_folder`].
+    Folder,
+}
+
+/// How the editor writes a link to another note.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkFormat {
+    /// `[[Note]]`, Obsidian's default.
+    #[default]
+    Wikilink,
+    /// `[Note](Note.md)`.
+    Markdown,
+}
+
+/// Editor metrics and the default view.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Editor {
+    /// Note text size in logical pixels.
+    pub font_size: f32,
+    /// Line height as a multiple of the font size. Obsidian's 16/24 pair is 1.5.
+    pub line_height: f32,
+    /// Widest a line of note text may get, in logical pixels.
+    pub line_width: f32,
+    /// Centers note text and limits it to [`Self::line_width`], as Obsidian does by default.
+    pub readable_line_length: bool,
+    /// The view a note opens in.
+    pub view_mode: ViewMode,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            font_size: 16.0,
+            line_height: 1.5,
+            line_width: 700.0,
+            readable_line_length: true,
+            view_mode: ViewMode::Live,
+        }
+    }
+}
+
+impl Editor {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "editor");
+        let editor = Self {
+            font_size: reader::take_positive(
+                warnings,
+                "editor",
+                &mut table,
+                "font_size",
+                defaults.font_size,
+            ),
+            line_height: reader::take_positive(
+                warnings,
+                "editor",
+                &mut table,
+                "line_height",
+                defaults.line_height,
+            ),
+            line_width: reader::take_positive(
+                warnings,
+                "editor",
+                &mut table,
+                "line_width",
+                defaults.line_width,
+            ),
+            readable_line_length: reader::take(
+                warnings,
+                "editor",
+                &mut table,
+                "readable_line_length",
+                defaults.readable_line_length,
+            ),
+            view_mode: reader::take(
+                warnings,
+                "editor",
+                &mut table,
+                "view_mode",
+                defaults.view_mode,
+            ),
+        };
+        reader::unknown(warnings, "editor", &table);
+        editor
+    }
+}
+
+/// Daily notes: where today's note lives and what it starts with.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DailyNotes {
+    /// Vault-relative folder for new daily notes. Empty means the vault root, as in Obsidian.
+    pub folder: String,
+    /// Date format for the file name, using Obsidian's moment tokens such as `YYYY-MM-DD`.
+    pub date_format: String,
+    /// Vault-relative template note inserted into a new daily note. Empty means no template.
+    pub template: String,
+}
+
+impl Default for DailyNotes {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            date_format: "YYYY-MM-DD".to_owned(),
+            template: String::new(),
+        }
+    }
+}
+
+impl DailyNotes {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "daily_notes");
+        let daily_notes = Self {
+            folder: reader::take(
+                warnings,
+                "daily_notes",
+                &mut table,
+                "folder",
+                defaults.folder,
+            ),
+            date_format: reader::take(
+                warnings,
+                "daily_notes",
+                &mut table,
+                "date_format",
+                defaults.date_format,
+            ),
+            template: reader::take(
+                warnings,
+                "daily_notes",
+                &mut table,
+                "template",
+                defaults.template,
+            ),
+        };
+        reader::unknown(warnings, "daily_notes", &table);
+        daily_notes
+    }
+}
+
+/// Files and links: where attachments go, where new notes go and how links are written.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Files {
+    /// Vault-relative folder for pasted images and attachments. Empty means the vault root.
+    pub attachment_folder: String,
+    /// Where a note created without a target folder goes.
+    pub new_note_location: NewNoteLocation,
+    /// Vault-relative folder used when [`Self::new_note_location`] is `folder`.
+    pub new_note_folder: String,
+    /// How the editor writes links to other notes.
+    pub link_format: LinkFormat,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self {
+            attachment_folder: String::new(),
+            new_note_location: NewNoteLocation::Root,
+            new_note_folder: String::new(),
+            link_format: LinkFormat::Wikilink,
+        }
+    }
+}
+
+impl Files {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "files");
+        let files = Self {
+            attachment_folder: reader::take(
+                warnings,
+                "files",
+                &mut table,
+                "attachment_folder",
+                defaults.attachment_folder,
+            ),
+            new_note_location: reader::take(
+                warnings,
+                "files",
+                &mut table,
+                "new_note_location",
+                defaults.new_note_location,
+            ),
+            new_note_folder: reader::take(
+                warnings,
+                "files",
+                &mut table,
+                "new_note_folder",
+                defaults.new_note_folder,
+            ),
+            link_format: reader::take(
+                warnings,
+                "files",
+                &mut table,
+                "link_format",
+                defaults.link_format,
+            ),
+        };
+        reader::unknown(warnings, "files", &table);
+        files
+    }
+}
+
+/// Theme, palette mode and fonts.
+///
+/// The note text size is [`Editor::font_size`]; the sizes here are for UI text and code.
+/// [`Self::theme`] names a palette. The two built-in names, `obsidian-dark` and
+/// `obsidian-light`, mean "no custom theme", and [`ThemeMode`] then picks between them. Any
+/// other name refers to a custom theme file the caller loads with
+/// [`load_theme`](crate::load_theme) on top of [`Self::builtin_theme`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Appearance {
+    /// Theme name. See the type documentation.
+    pub theme: String,
+    /// Dark, light, or the operating system's preference.
+    pub mode: ThemeMode,
+    /// UI font family. Empty means the platform UI font.
+    pub ui_font: String,
+    /// Note text font family. Empty means the UI font.
+    pub text_font: String,
+    /// Code font family. Empty means the platform monospace font.
+    pub code_font: String,
+    /// UI text size in logical pixels.
+    pub ui_font_size: f32,
+    /// Code text size in logical pixels.
+    pub code_font_size: f32,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: DEFAULT_THEME.to_owned(),
+            mode: ThemeMode::Dark,
+            ui_font: String::new(),
+            text_font: String::new(),
+            code_font: String::new(),
+            ui_font_size: 13.0,
+            code_font_size: 13.0,
+        }
+    }
+}
+
+impl Appearance {
+    /// Whether the palette should be dark. `system_dark` is the operating system's preference
+    /// and is only consulted when the mode is [`ThemeMode::System`].
+    pub fn is_dark(&self, system_dark: bool) -> bool {
+        match self.mode {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark,
+        }
+    }
+
+    /// The custom theme this configuration names, if it is not a built-in palette.
+    ///
+    /// The caller resolves the name, usually to a file in the vault, and passes the result of
+    /// [`Self::builtin_theme`] as its base.
+    pub fn custom_theme(&self) -> Option<&str> {
+        if self.theme.is_empty() || Theme::builtin(&self.theme).is_some() {
+            None
+        } else {
+            Some(&self.theme)
+        }
+    }
+
+    /// The built-in palette for the configured mode.
+    pub fn builtin_theme(&self, system_dark: bool) -> Theme {
+        if self.is_dark(system_dark) {
+            Theme::obsidian_dark()
+        } else {
+            Theme::obsidian_light()
+        }
+    }
+
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "appearance");
+        let appearance = Self {
+            theme: reader::take(warnings, "appearance", &mut table, "theme", defaults.theme),
+            mode: reader::take(warnings, "appearance", &mut table, "mode", defaults.mode),
+            ui_font: reader::take(
+                warnings,
+                "appearance",
+                &mut table,
+                "ui_font",
+                defaults.ui_font,
+            ),
+            text_font: reader::take(
+                warnings,
+                "appearance",
+                &mut table,
+                "text_font",
+                defaults.text_font,
+            ),
+            code_font: reader::take(
+                warnings,
+                "appearance",
+                &mut table,
+                "code_font",
+                defaults.code_font,
+            ),
+            ui_font_size: reader::take_positive(
+                warnings,
+                "appearance",
+                &mut table,
+                "ui_font_size",
+                defaults.ui_font_size,
+            ),
+            code_font_size: reader::take_positive(
+                warnings,
+                "appearance",
+                &mut table,
+                "code_font_size",
+                defaults.code_font_size,
+            ),
+        };
+        reader::unknown(warnings, "appearance", &table);
+        appearance
+    }
+}
+
+/// Vault settings, read from `.app/settings.toml`.
+///
+/// [`Self::default`] already contains the default hotkeys. A file only overrides what it names,
+/// so a settings file can stay short. Unknown keys and invalid values never fail the load: they
+/// are collected in [`Loaded::warnings`] and the default stays in effect.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Settings {
+    pub editor: Editor,
+    pub daily_notes: DailyNotes,
+    pub files: Files,
+    pub appearance: Appearance,
+    pub hotkeys: Keybindings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            editor: Editor::default(),
+            daily_notes: DailyNotes::default(),
+            files: Files::default(),
+            appearance: Appearance::default(),
+            // `Keybindings::default()` is empty; the settings ship with Obsidian's shortcuts.
+            hotkeys: Keybindings::defaults(),
+        }
+    }
+}
+
+impl Settings {
+    /// Reads a settings file.
+    ///
+    /// Missing file: the caller handles the I/O error and uses `Settings::default()`, or
+    /// [`Loaded::new`] when it also wants an empty warning list. Text that is not TOML is the
+    /// only failure.
+    pub fn parse(source: &str) -> Result<Loaded<Self>> {
+        let mut root: Table =
+            toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        let mut warnings = Warnings::default();
+
+        let editor = Editor::read(&mut warnings, &mut root);
+        let daily_notes = DailyNotes::read(&mut warnings, &mut root);
+        let files = Files::read(&mut warnings, &mut root);
+        let appearance = Appearance::read(&mut warnings, &mut root);
+        let mut hotkeys = Keybindings::defaults();
+        hotkeys.overlay(Keybindings::read(&mut warnings, &mut root));
+        reader::unknown(&mut warnings, "", &root);
+        for conflict in hotkeys.conflicts() {
+            warnings.add(conflict.warning());
+        }
+
+        Ok(Loaded {
+            value: Self {
+                editor,
+                daily_notes,
+                files,
+                appearance,
+                hotkeys,
+            },
+            warnings: warnings.finish(),
+        })
+    }
+
+    /// Writes the whole settings file, defaults included. Editing one value while keeping the
+    /// user's comments is [`edit::set`](crate::edit::set).
+    pub fn to_toml(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(|error| ConfigError::Serialize(error.to_string()))
+    }
+}

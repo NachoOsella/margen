@@ -1,5 +1,114 @@
-//! Configuration: load and validate the TOML files that describe a vault and a device, and the
-//! theme tokens the UI paints with.
+//! Configuration for Margen: the TOML files that describe a vault and a device, the theme tokens
+//! the shell paints with, and the hotkeys that run commands.
 //!
-//! Vault settings live in the vault's `.app/` folder and travel with it; window size, recent
-//! vaults and credentials stay on the device.
+//! Vault settings live in `.app/settings.toml` inside the vault and travel with it. Device
+//! settings, such as the window size and the recent vaults, stay on the machine; the caller
+//! chooses where that file lives. The crate does no I/O, so it builds for native and
+//! `wasm32-unknown-unknown` alike.
+//!
+//! ```
+//! use core_config::{KeySequence, Settings};
+//!
+//! let loaded = Settings::parse(
+//!     r#"
+//! [editor]
+//! font_size = 18
+//!
+//! [hotkeys]
+//! "switcher:open" = "Mod+K"
+//! "#,
+//! )
+//! .expect("valid TOML");
+//!
+//! assert_eq!(loaded.value.editor.font_size, 18.0);
+//! assert_eq!(loaded.value.editor.line_width, 700.0);
+//! assert_eq!(
+//!     loaded.value.hotkeys.bindings_for("switcher:open"),
+//!     [KeySequence::parse("Mod+K").unwrap()]
+//! );
+//! assert!(!loaded.has_warnings());
+//! ```
+//!
+//! # Vault settings file
+//!
+//! ```toml
+//! [editor]
+//! font_size = 16.0              # note text, logical pixels
+//! line_height = 1.5             # multiple of the font size
+//! line_width = 700.0            # readable line length
+//! readable_line_length = true
+//! view_mode = "live"            # source | live | reading
+//!
+//! [daily_notes]
+//! folder = ""                   # empty means the vault root
+//! date_format = "YYYY-MM-DD"    # moment tokens, as in Obsidian
+//! template = ""                 # empty means no template
+//!
+//! [files]
+//! attachment_folder = ""        # empty means the vault root
+//! new_note_location = "root"    # root | current | folder
+//! new_note_folder = ""
+//! link_format = "wikilink"      # wikilink | markdown
+//!
+//! [appearance]
+//! theme = "obsidian-dark"
+//! mode = "dark"                 # dark | light | system
+//! ui_font = ""                  # empty means the platform font
+//! text_font = ""
+//! code_font = ""
+//! ui_font_size = 13.0
+//! code_font_size = 13.0
+//!
+//! [hotkeys]
+//! "switcher:open" = "Mod+O"                         # one hotkey
+//! "editor:demo" = ["Ctrl+K Ctrl+T", "Alt+D"]        # alternatives
+//! "workspace:next-tab" = []                         # unbind a default
+//! ```
+//!
+//! # Reading policy
+//!
+//! - A missing file means the defaults: the caller handles the I/O error and uses
+//!   [`Settings::default`]. Text that is not TOML is the only failure.
+//! - Unknown keys are ignored and reported as [`Warning`]s, so a file written by a newer version
+//!   still opens. The file itself is never rewritten on load.
+//! - An invalid value falls back to its default and is reported as a warning, so one typo never
+//!   makes a vault unusable.
+//! - Hotkey conflicts are detected after the file's bindings replace the defaults.
+//!
+//! # Writing policy
+//!
+//! [`edit::set`] and [`edit::remove`] change one value and keep the rest of the file, comments
+//! included. [`Settings::to_toml`] and [`DeviceSettings::to_toml`] write a complete file from the
+//! parsed values, which is what a first launch needs; they drop comments.
+//!
+//! # Defaults
+//!
+//! The defaults mirror Obsidian: 16 px note text with a 1.5 line height, readable line length at
+//! 700 px, live preview, daily notes at the vault root with `YYYY-MM-DD`, new notes in the vault
+//! root, wikilinks, Obsidian's dark palette and hotkeys such as `Mod+O` for the quick switcher.
+//! `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are configurable
+//! from files as the PRD requires.
+
+mod device;
+pub mod edit;
+mod error;
+mod keys;
+mod reader;
+mod settings;
+mod theme;
+mod warn;
+
+pub use device::{DeviceSettings, Sidebar, Window};
+pub use edit::SettingValue;
+pub use error::{ConfigError, Result};
+pub use keys::commands;
+pub use keys::{Chord, ChordError, Conflict, Key, KeySequence, Keybindings, Modifiers, Platform};
+pub use settings::{
+    Appearance, DailyNotes, Editor, Files, LinkFormat, NewNoteLocation, Settings, ThemeMode,
+    ViewMode,
+};
+pub use theme::{ColorError, DEFAULT_THEME, Rgba, Theme, load_theme};
+pub use warn::{Loaded, Warning, WarningKind};
+
+/// Vault settings path, relative to the vault root. The file syncs with the notes.
+pub const VAULT_SETTINGS_PATH: &str = ".app/settings.toml";

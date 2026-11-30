@@ -1,0 +1,282 @@
+//! Theme tokens: Obsidian's default dark and light palettes, and custom themes that override a
+//! few tokens over a built-in base.
+//!
+//! The token names match the ones the shell paints with, so a theme file and the code that draws
+//! a theme agree. Colors are sRGB hex strings; converting them to the engine's linear light is
+//! the view's job, not the core's.
+
+use std::fmt;
+use std::str::FromStr;
+
+use toml::Table;
+
+use crate::error::{ConfigError, Result};
+use crate::reader;
+use crate::warn::{Loaded, Warnings};
+
+/// Name of the built-in dark palette, used when the settings name no theme.
+pub const DEFAULT_THEME: &str = "obsidian-dark";
+
+/// One sRGB color with an alpha channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rgba {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    /// Opaque unless the theme asks for transparency.
+    pub alpha: u8,
+}
+
+impl Rgba {
+    /// An opaque color.
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
+        Self {
+            red,
+            green,
+            blue,
+            alpha: 255,
+        }
+    }
+
+    /// A color with an explicit alpha channel.
+    pub const fn with_alpha(red: u8, green: u8, blue: u8, alpha: u8) -> Self {
+        Self {
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
+
+    /// Parses `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`, with or without the leading `#`.
+    pub fn parse(value: &str) -> std::result::Result<Self, ColorError> {
+        let digits = value.strip_prefix('#').unwrap_or(value);
+        let invalid = || ColorError {
+            value: value.to_owned(),
+        };
+        let mut channels = [0u8, 0, 0, 255];
+        match digits.len() {
+            3 | 4 => {
+                for (index, character) in digits.chars().enumerate() {
+                    let nibble = character.to_digit(16).ok_or_else(invalid)?;
+                    channels[index] = (nibble * 17) as u8;
+                }
+            }
+            6 | 8 => {
+                if !digits.is_ascii() {
+                    return Err(invalid());
+                }
+                for index in 0..digits.len() / 2 {
+                    channels[index] = u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16)
+                        .map_err(|_| invalid())?;
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(Self {
+            red: channels[0],
+            green: channels[1],
+            blue: channels[2],
+            alpha: channels[3],
+        })
+    }
+
+    /// The color as `#rrggbb`, or `#rrggbbaa` when it is not opaque.
+    pub fn to_hex(self) -> String {
+        if self.alpha == 255 {
+            format!("#{:02x}{:02x}{:02x}", self.red, self.green, self.blue)
+        } else {
+            format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                self.red, self.green, self.blue, self.alpha
+            )
+        }
+    }
+}
+
+impl fmt::Display for Rgba {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for Rgba {
+    type Err = ColorError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+/// Text that is not a hex color.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorError {
+    value: String,
+}
+
+impl fmt::Display for ColorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "expected a hex color such as #1e1e1e, found `{}`",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for ColorError {}
+
+/// Everything the shell paints, named as Obsidian names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    /// Editor and note surface.
+    pub bg_primary: Rgba,
+    /// Ribbon, sidebars and the tab bar.
+    pub bg_secondary: Rgba,
+    /// Pane dividers, table rules and control outlines.
+    pub border: Rgba,
+    pub text_normal: Rgba,
+    pub text_muted: Rgba,
+    pub text_faint: Rgba,
+    /// Interactive purple: caret, links and the quote rule.
+    pub accent: Rgba,
+    pub link: Rgba,
+    pub item_active: Rgba,
+    pub item_hover: Rgba,
+    pub tab_active: Rgba,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::obsidian_dark()
+    }
+}
+
+impl Theme {
+    /// Obsidian's default dark theme, the values Margen's shell was built against.
+    pub fn obsidian_dark() -> Self {
+        Self {
+            bg_primary: Rgba::rgb(0x1e, 0x1e, 0x1e),
+            bg_secondary: Rgba::rgb(0x26, 0x26, 0x26),
+            border: Rgba::rgb(0x36, 0x36, 0x36),
+            text_normal: Rgba::rgb(0xda, 0xda, 0xda),
+            text_muted: Rgba::rgb(0xb3, 0xb3, 0xb3),
+            text_faint: Rgba::rgb(0x66, 0x66, 0x66),
+            accent: Rgba::rgb(0xa8, 0x8b, 0xfa),
+            link: Rgba::rgb(0xa8, 0x8b, 0xfa),
+            item_active: Rgba::rgb(0x36, 0x36, 0x36),
+            item_hover: Rgba::rgb(0x2a, 0x2a, 0x2a),
+            tab_active: Rgba::rgb(0x1e, 0x1e, 0x1e),
+        }
+    }
+
+    /// Obsidian's default light theme.
+    ///
+    /// The neutrals are Obsidian's documented base colors: white, `#f6f6f6`, `#e4e4e4`,
+    /// `#222222`, `#5c5c5c` and `#ababab`. The accent is Obsidian's purple `#7852ee`, which keeps
+    /// AA contrast on white where the lighter dark-theme accent does not.
+    pub fn obsidian_light() -> Self {
+        Self {
+            bg_primary: Rgba::rgb(0xff, 0xff, 0xff),
+            bg_secondary: Rgba::rgb(0xf6, 0xf6, 0xf6),
+            border: Rgba::rgb(0xe4, 0xe4, 0xe4),
+            text_normal: Rgba::rgb(0x22, 0x22, 0x22),
+            text_muted: Rgba::rgb(0x5c, 0x5c, 0x5c),
+            text_faint: Rgba::rgb(0xab, 0xab, 0xab),
+            accent: Rgba::rgb(0x78, 0x52, 0xee),
+            link: Rgba::rgb(0x78, 0x52, 0xee),
+            item_active: Rgba::rgb(0xe4, 0xe4, 0xe4),
+            item_hover: Rgba::rgb(0xef, 0xef, 0xef),
+            tab_active: Rgba::rgb(0xff, 0xff, 0xff),
+        }
+    }
+
+    /// A built-in palette by the name a settings file uses, or `None` for a custom theme.
+    pub fn builtin(name: &str) -> Option<Self> {
+        match name {
+            DEFAULT_THEME => Some(Self::obsidian_dark()),
+            "obsidian-light" => Some(Self::obsidian_light()),
+            _ => None,
+        }
+    }
+
+    fn token_mut(&mut self, name: &str) -> Option<&mut Rgba> {
+        Some(match name {
+            "bg_primary" => &mut self.bg_primary,
+            "bg_secondary" => &mut self.bg_secondary,
+            "border" => &mut self.border,
+            "text_normal" => &mut self.text_normal,
+            "text_muted" => &mut self.text_muted,
+            "text_faint" => &mut self.text_faint,
+            "accent" => &mut self.accent,
+            "link" => &mut self.link,
+            "item_active" => &mut self.item_active,
+            "item_hover" => &mut self.item_hover,
+            "tab_active" => &mut self.tab_active,
+            _ => return None,
+        })
+    }
+}
+
+/// Loads a custom theme, falling back to a built-in palette for every token it does not set.
+///
+/// The file names its base and overrides tokens under `[colors]`:
+///
+/// ```toml
+/// base = "obsidian-dark"
+///
+/// [colors]
+/// accent = "#ff7b72"
+/// ```
+///
+/// `base` defaults to [`DEFAULT_THEME`]. An unknown base, an unknown token and a malformed color
+/// become warnings instead of failing the load.
+pub fn load_theme(source: &str) -> Result<Loaded<Theme>> {
+    let mut root: Table =
+        toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+    let mut warnings = Warnings::default();
+
+    let base = reader::take(
+        &mut warnings,
+        "",
+        &mut root,
+        "base",
+        DEFAULT_THEME.to_owned(),
+    );
+    let mut theme = match Theme::builtin(&base) {
+        Some(theme) => theme,
+        None => {
+            warnings.invalid(
+                "base",
+                format!("unknown built-in theme `{base}`; using {DEFAULT_THEME}"),
+            );
+            Theme::obsidian_dark()
+        }
+    };
+
+    let mut colors = reader::table(&mut warnings, "", &mut root, "colors");
+    for (name, value) in std::mem::take(&mut colors) {
+        let key = reader::path("colors", &name);
+        let Some(token) = theme.token_mut(&name) else {
+            warnings.unknown(key);
+            continue;
+        };
+        match value.as_str().map(Rgba::parse) {
+            Some(Ok(color)) => *token = color,
+            Some(Err(error)) => warnings.invalid(key, format!("{error}; using the base value")),
+            None => warnings.invalid(
+                key,
+                format!(
+                    "expected a hex color string, found {}; using the base value",
+                    value.type_str()
+                ),
+            ),
+        }
+    }
+
+    reader::unknown(&mut warnings, "", &root);
+    Ok(Loaded {
+        value: theme,
+        warnings: warnings.finish(),
+    })
+}
