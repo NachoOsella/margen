@@ -1720,6 +1720,74 @@ impl State {
         }
     }
 
+    /// Starts rebuilding the tree and index after a sync that changed local files.
+    pub(crate) fn refresh_after_sync(&mut self) {
+        let open: Vec<String> = self
+            .panes
+            .iter()
+            .flat_map(|pane| &pane.tabs)
+            .filter_map(|tab| tab.note.as_ref().map(|note| note.path.clone()))
+            .collect();
+        if self.sync {
+            let refreshed = vault::refresh_vault(&self.root, &open);
+            self.apply_vault_refresh(refreshed);
+        } else {
+            self.loader.start_refresh(self.root.clone(), open);
+        }
+    }
+
+    /// Installs a refreshed tree and index. A clean tab whose file changed reloads; a tab with
+    /// unsaved edits keeps its buffer and a notice, and its next save reports the conflict.
+    fn apply_vault_refresh(&mut self, refreshed: Result<vault::LoadedRefresh, String>) {
+        let refreshed = match refreshed {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                self.notice = Some(error);
+                return;
+            }
+        };
+        self.embeds.adopt(&self.root, &refreshed.tree);
+        self.tree = refreshed.tree;
+        self.tree_index = refreshed.tree_index;
+        self.install_index(refreshed.index);
+        self.graph.reset_data(std::sync::Arc::new(refreshed.graph));
+        let mut kept = Vec::new();
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                let Some(path) = tab.note.as_ref().map(|note| note.path.clone()) else {
+                    continue;
+                };
+                let Some(note) = refreshed.notes.iter().find(|note| note.path == path) else {
+                    continue;
+                };
+                if note.source == tab.editor.saved {
+                    continue;
+                }
+                let editing = tab.editor.dirty || tab.editor.conflict || tab.editor.in_flight > 0;
+                if editing {
+                    kept.push(path);
+                } else {
+                    tab.editor.load(note);
+                    tab.note = Some(LoadedNote {
+                        path: note.path.clone(),
+                        source: note.source.clone(),
+                        document: core_markdown::parse(&note.source),
+                    });
+                }
+            }
+        }
+        if let Some(path) = kept.first() {
+            self.notice = Some(crate::i18n::fill(
+                crate::i18n::Msg::UnsavedChangesKept,
+                path,
+            ));
+        }
+        self.revision += 1;
+        if self.palette.is_open() {
+            self.refresh_palette();
+        }
+    }
+
     /// Install an index revision and re-run the search pane against it.
     fn install_index(&mut self, index: Index) {
         self.index = Arc::new(index);
@@ -1731,6 +1799,10 @@ impl State {
         match message {
             LoadMessage::Vault(loaded) => {
                 self.apply_vault(*loaded);
+                true
+            }
+            LoadMessage::Refresh(refreshed) => {
+                self.apply_vault_refresh(*refreshed);
                 true
             }
             LoadMessage::Device(settings) => {

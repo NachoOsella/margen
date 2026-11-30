@@ -4808,4 +4808,83 @@ fn an_external_edit_reloads_a_clean_editor() {
     });
     assert_eq!(editor_body(&rt), "second\n");
     assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+
+fn synced_with_downloads() -> sync::Event {
+    sync::Event::Synced(Box::new(sync::SyncSummary {
+        downloaded: 1,
+        ..sync::SyncSummary::default()
+    }))
+}
+
+fn finish_sync(state: &mut State) {
+    state.sync_ui.apply(synced_with_downloads());
+    state.poll_sync();
+}
+
+#[test]
+fn a_sync_that_pulls_a_note_makes_it_findable_and_updates_a_clean_open_note() {
+    let root = sample_root();
+    let mut state = State::open(vec![root.clone()], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    assert!(state.tree_index.node("Pulled.md").is_none());
+
+    std::fs::write(root.join("Pulled.md"), "zebrafish pulled from the remote\n").unwrap();
+    let original = std::fs::read_to_string(root.join("Welcome.md")).unwrap();
+    std::fs::write(
+        root.join("Welcome.md"),
+        format!("{original}\npulled paragraph\n"),
+    )
+    .unwrap();
+    finish_sync(&mut state);
+
+    assert!(
+        state.tree_index.node("Pulled.md").is_some(),
+        "the explorer lists it"
+    );
+    let hits = state.index.search("zebrafish", 10).unwrap();
+    assert_eq!(hits.len(), 1, "search finds it");
+    let body = state.panes[0].tabs[0].editor.body().to_owned();
+    assert!(body.contains("pulled paragraph"), "the clean tab reloaded");
+    assert!(!state.panes[0].tabs[0].editor.dirty);
+}
+
+#[test]
+fn a_sync_keeps_the_buffer_of_a_note_with_unsaved_edits_and_says_so() {
+    let root = sample_root();
+    let mut state = State::open(vec![root.clone()], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    state.panes[0].tabs[0].editor.dirty = true;
+    let buffer = state.panes[0].tabs[0].editor.body().to_owned();
+
+    let original = std::fs::read_to_string(root.join("Welcome.md")).unwrap();
+    std::fs::write(
+        root.join("Welcome.md"),
+        format!("{original}\nremote edit\n"),
+    )
+    .unwrap();
+    finish_sync(&mut state);
+
+    assert_eq!(
+        state.panes[0].tabs[0].editor.body(),
+        buffer,
+        "the buffer is untouched"
+    );
+    assert!(state.panes[0].tabs[0].editor.dirty);
+    assert!(
+        state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Welcome.md")),
+        "{:?}",
+        state.notice
+    );
+}
+
+#[test]
+fn a_sync_that_changed_nothing_does_not_refresh() {
+    let mut state = State::open(vec![sample_root()], true);
+    let before = state.index_revision;
+    state.sync_ui.apply(sync::Event::Synced(Box::default()));
+    state.poll_sync();
+    assert_eq!(state.index_revision, before);
 }

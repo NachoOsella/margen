@@ -41,6 +41,53 @@ pub struct LoadedVault {
     pub legacy_trash: bool,
 }
 
+/// The vault as it is on disk after a sync: a fresh tree and index, and the open notes' text.
+pub struct LoadedRefresh {
+    pub tree: VaultTree,
+    pub tree_index: TreeIndex,
+    pub index: Index,
+    pub graph: GraphData,
+    /// The open notes that could still be read, as they are on disk now.
+    pub notes: Vec<LoadedNote>,
+}
+
+/// Rebuilds the tree and index, and rereads the notes open in tabs. Runs off the UI thread.
+pub fn refresh_vault(root: &Path, open: &[String]) -> Result<LoadedRefresh, String> {
+    let fs = LocalFs::open(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let entries = block_on(fs.list()).map_err(|error| error.to_string())?;
+    let tree = VaultTree::build_with(
+        &entries,
+        TreeOptions {
+            include_attachments: true,
+        },
+    );
+    let tree_index = build_tree_index(&tree);
+    let mut paths = Vec::new();
+    collect_notes(tree.children(), &mut paths);
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Ok(vault_path) = VaultPath::new(path) else {
+            continue;
+        };
+        if let Ok(source) = read_source(&fs, &vault_path) {
+            sources.push((vault_path, source));
+        }
+    }
+    let index = Index::from_sources(sources);
+    let graph = GraphData::from_index(&index);
+    let notes = open
+        .iter()
+        .filter_map(|path| read_note(&fs, path).ok())
+        .collect();
+    Ok(LoadedRefresh {
+        tree,
+        tree_index,
+        index,
+        graph,
+        notes,
+    })
+}
+
 /// The vault's `[settings]` file, read on the loader thread.
 ///
 /// `config` is always usable: a missing file means the defaults. `writable` is false when the
@@ -318,6 +365,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 pub enum LoadMessage {
     Vault(Box<Result<LoadedVault, String>>),
     Device(Box<core_config::DeviceSettings>),
+    Refresh(Box<Result<LoadedRefresh, String>>),
     Note {
         request: u64,
         result: Result<LoadedNote, String>,
@@ -359,6 +407,17 @@ impl Loader {
         });
         if let Err(error) = result {
             self.deliver(LoadMessage::Vault(Box::new(Err(error.to_string()))));
+        }
+    }
+
+    /// Rebuilds the tree and index after a sync, off the UI thread.
+    pub fn start_refresh(&self, root: PathBuf, open: Vec<String>) {
+        let loader = self.clone();
+        let result = task::spawn("margen-refresh", move || {
+            loader.deliver(LoadMessage::Refresh(Box::new(refresh_vault(&root, &open))));
+        });
+        if let Err(error) = result {
+            self.deliver(LoadMessage::Refresh(Box::new(Err(error.to_string()))));
         }
     }
 

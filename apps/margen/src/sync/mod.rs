@@ -194,6 +194,8 @@ pub struct SyncUi {
     pub notice: Option<String>,
     /// The public repository waiting for the person's confirmation.
     pub public_repository: Option<String>,
+    /// Set when the last sync changed files in the vault, so the app reloads its tree and index.
+    refresh_wanted: bool,
     /// Conflict copies from the last sync.
     pub copies: Vec<String>,
     /// The code the person types at [`SyncUi::verification_uri`].
@@ -244,6 +246,7 @@ impl SyncUi {
             error: None,
             notice: None,
             public_repository: None,
+            refresh_wanted: false,
             copies: Vec::new(),
             user_code: None,
             verification_uri: None,
@@ -426,6 +429,9 @@ impl SyncUi {
                 let summary = *summary;
                 self.phase = Phase::Idle;
                 self.credential.last_synced_at = Some(summary.finished_at);
+                self.refresh_wanted = summary.downloaded > 0
+                    || summary.deleted_locally > 0
+                    || !summary.copies.is_empty();
                 self.copies = summary.copies.clone();
                 self.notice = Some(summary.describe());
                 self.error = None;
@@ -637,6 +643,11 @@ impl SyncUi {
         self.worker.take()
     }
 
+    /// Whether the last sync changed local files; reading it clears it.
+    pub(crate) fn take_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_wanted)
+    }
+
     /// Refreshes the clock the last-sync line is relative to.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
@@ -747,6 +758,9 @@ impl State {
             }
         }
         self.sync_ui.tick(engine::unix_now());
+        if self.sync_ui.take_refresh() {
+            self.refresh_after_sync();
+        }
         changed
     }
 
