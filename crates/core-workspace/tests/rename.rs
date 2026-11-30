@@ -415,3 +415,17 @@ fn rename_refuses_an_unlinkable_note_name_without_links() {
     assert!(storage.contains("Notes/Old.md"));
     assert!(!storage.contains("Notes/Bad|Name.md"));
 }
+
+#[test]
+fn rename_repoints_dot_slash_links_when_a_note_changes_folder() {
+    let storage = MemoryStorage::new()
+        .with_file("A/Sibling.md", "Sibling.\n")
+        .with_file("A/One.md", "See [[./Sibling]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let report = block_on(workspace.rename(&path("A/One.md"), &path("B/One.md"))).unwrap();
+
+    assert_eq!(storage.file("B/One.md").unwrap(), "See [[A/Sibling]].\n");
+    assert!(report.rewritten.contains(&path("B/One.md")));
+    assert_eq!(workspace.index().backlink_count(&path("A/Sibling.md")), 1);
+}
