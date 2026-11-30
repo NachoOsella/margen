@@ -2051,14 +2051,18 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "core-config",
+ "core-editor",
  "core-github",
  "core-index",
  "core-markdown",
+ "core-review",
+ "core-study",
  "core-sync",
  "core-vault",
  "nucleo-matcher",
  "rune",
  "serde_json",
+ "time",
  "tokio",
  "unicode-segmentation",
 ]

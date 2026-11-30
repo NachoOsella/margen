@@ -669,6 +669,19 @@ fn inside(text: &str, range: &Range<usize>) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
+/// The search pane's command: `Mod+Shift+F` opens the sidebar on the search view.
+pub fn commands() -> Vec<crate::commands::Command> {
+    vec![crate::commands::Command::new(
+        core_config::commands::SEARCH,
+        "Search in all files",
+        |state, tx| {
+            state.sidebar_open = true;
+            state.sidebar_panel = crate::sidebar::Panel::Search;
+            tx.focus("search-input", true);
+        },
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,17 +757,4 @@ mod tests {
             run(&index, "\"open", SearchOptions::default()).expect_err("the quote never closes");
         assert!(error.to_string().contains("not closed"), "{error}");
     }
-}
-
-/// The search pane's command: `Mod+Shift+F` opens the sidebar on the search view.
-pub fn commands() -> Vec<crate::commands::Command> {
-    vec![crate::commands::Command::new(
-        core_config::commands::SEARCH,
-        "Search in all files",
-        |state, tx| {
-            state.sidebar_open = true;
-            state.sidebar_panel = crate::sidebar::Panel::Search;
-            tx.focus("search-input", true);
-        },
-    )]
 }
