@@ -263,7 +263,11 @@ pub(crate) fn escape_yaml_target(target: &str, style: ScalarStyle) -> Option<Str
             Some(escaped)
         }
         ScalarStyle::Plain => (!plain_needs_quotes(target)).then(|| target.to_owned()),
-        ScalarStyle::Unknown => (!target.contains(['\'', '"', '\\'])).then(|| target.to_owned()),
+        // Flow collections and tagged values are not recognized as plain, single or double
+        // quoted. Write only what is safe in every one of those forms.
+        ScalarStyle::Unknown => (!target.contains(['\'', '"', '\\'])
+            && !plain_needs_quotes(target))
+        .then(|| target.to_owned()),
     }
 }
 
@@ -477,6 +481,7 @@ mod tests {
             escape_yaml_target("Notes/New", ScalarStyle::Unknown).unwrap(),
             "Notes/New"
         );
+        assert_eq!(escape_yaml_target("-Draft", ScalarStyle::Unknown), None);
     }
 
     #[test]
