@@ -20,7 +20,8 @@ files Obsidian would. All content is fictional.
   dashboards, whose display titles are spaced out (see `active-projects`).
 - `Assets/.gitkeep` keeps the otherwise empty folder in version control and is
   not an Obsidian note.
-- The `categories` property of the pitch notes is `[[Pitches]]`, which points at
-  a folder and stays unresolved on purpose, exactly as in the reference.
+- The `categories` property of the pitch notes is `[[Pitches]]`, which resolves
+  to `References/Pitches.md`, the category note. `References` is collapsed in
+  the reference, so the visible tree does not change.
 
 Do not load this vault as a user vault in a release build.
