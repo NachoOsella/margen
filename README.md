@@ -35,6 +35,18 @@ cargo run -p gen-vault -- /tmp/vault --check    # synthetic vault, indexed after
 
 Debug builds always accept Rune's headless flags (`--snap`, `--tree`, `--script`); release builds need Rune's `tooling` feature. The core crates under `crates/` must not depend on Rune and must keep building for `wasm32-unknown-unknown`.
 
+### Fast development loop
+
+In parallel worktrees, use `margen-cargo` to share build slots and keep a separate target directory per checkout. In a standalone checkout without the wrapper, use `cargo` instead.
+
+```sh
+margen-cargo check -p margen                    # type-check app edits, without linking
+margen-cargo check -p margen --tests            # type-check edits to the tests
+margen-cargo test -p margen <test-name>         # build the app test harness and run matches
+```
+
+The test harness does not need a preceding `build -p margen`. A test-name filter skips unrelated tests at runtime, not at compile time. Keep the target directory warm and save workspace-wide checks for verification. Use `--timings` to distinguish Cargo's build time from time spent waiting for a wrapper slot.
+
 ### Performance
 
 `cargo run -p margen` leaves the workspace crates unoptimised but compiles Rune and its dependencies at `opt-level = 2` (`[profile.dev.package."*"]` in the root manifest). Springs, layout and the renderer at `opt-level = 0` take several times the CPU per frame and make motion feel sluggish, so a plain debug build is not what users feel. `cargo run --release -p margen` is the build to judge smoothness and latency by. For numbers, `cargo run -p margen -- --snap target/snap.png --frames 60` prints per-frame CPU times, and `RUNE_COMMIT_BUDGET_MS=8` prints any commit over budget with where its time went.
