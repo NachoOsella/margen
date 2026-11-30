@@ -3460,4 +3460,45 @@ fn the_window_size_reaches_the_device_file() {
     device::write(&path, state.panels()).expect("write");
     assert_eq!(device::window_size(&path), Some((1320.0, 760.0)));
     let _ = std::fs::remove_dir_all(&dir);
+
+#[test]
+fn starting_a_study_session_never_writes_a_note_that_is_being_edited() {
+    let note = "#flashcards\n\nMutex :: A lock\n";
+    let (mut rt, file) = live_vault(note);
+    focus_editor(&mut rt);
+    set_caret(&mut rt, note.len());
+    type_text(&mut rt, "Semaphore :: A counter\n");
+
+    rt.state.start_study(study::Scope::Vault);
+    rt.frame(0.0);
+    let keys = |rt: &Runtime<State>| match &rt.state.study.overlay {
+        Some(study::Overlay::Card(session)) => {
+            session.cards.iter().map(|card| card.key.clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let first: Vec<String> = keys(&rt);
+    assert_eq!(first.len(), 1, "the saved note holds one card");
+
+    // The overlay takes the keys, so the typing continues once it is closed; the session's
+    // refresh and any later session read the note, never write it.
+    rt.state.close_study();
+    rt.frame(0.0);
+    focus_editor(&mut rt);
+    let end = editor_body(&rt).len();
+    set_caret(&mut rt, end);
+    type_text(&mut rt, "Latch :: A gate\n");
+    settle_save(&mut rt);
+    rt.state.flush_tabs_blocking();
+    let saved = std::fs::read_to_string(&file).expect("the note");
+    assert_eq!(saved, format!("{note}Semaphore :: A counter\nLatch :: A gate\n"));
+    assert!(!rt.state.panes[0].tabs[0].editor.conflict);
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+
+    rt.state.close_study();
+    rt.state.start_study(study::Scope::Vault);
+    rt.frame(0.0);
+    let again = keys(&rt);
+    assert_eq!(again.len(), 3);
+    assert!(again.contains(&first[0]), "the first card keeps its id");
 }

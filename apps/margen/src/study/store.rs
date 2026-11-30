@@ -2,15 +2,16 @@
 //! takes the clock as an argument, so it runs the same on a worker thread and in a test.
 //!
 //! Cards come from `core-study`, the schedule from `core-review`; this module only moves bytes:
-//! it reads notes, writes the block ids a card needs, rebuilds states from
-//! `.app/study/reviews.jsonl` and appends one record per rating.
+//! it reads notes, gives each card an identity, rebuilds states from `.app/study/reviews.jsonl`
+//! and appends one record per rating. Notes are only read: a card without a block id in its note
+//! gets one recorded in `.app/study/cards.tsv`, so a session never races the editor for a note.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::Path;
 
 use core_review::{DailyQueue, QueueConfig, REVIEWS_PATH, Rating, Record, ReviewLog, Scheduler};
-use core_study::{Card, extract, insert_missing_ids};
+use core_study::{Card, CardKind, extract};
 use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultError, VaultPath};
 use time::OffsetDateTime;
 
@@ -76,9 +77,10 @@ pub fn load(
     };
     let mut loaded = Loaded::default();
     let mut cards: BTreeMap<String, CardView> = BTreeMap::new();
-    let mut used = HashSet::new();
+    let sidecar = read_sidecar(&fs)?;
+    let mut fresh = Vec::new();
     for note in notes {
-        match note_cards(&fs, &note, &mut used, write_ids) {
+        match note_cards(&fs, &note, &sidecar, &mut fresh) {
             Ok(found) => {
                 for card in found {
                     cards.entry(card.key.clone()).or_insert(card);
@@ -86,6 +88,14 @@ pub fn load(
             }
             Err(error) => loaded.skipped.push(format!("{note}: {error}")),
         }
+    }
+
+    // Ids are derived from the card text, so a failed write only means they are derived again.
+    if write_ids
+        && !fresh.is_empty()
+        && let Err(error) = save_sidecar(&fs, &fresh)
+    {
+        loaded.skipped.push(format!("{SIDECAR_PATH}: {error}"));
     }
 
     let log = read_log(&fs)?;
@@ -123,43 +133,166 @@ pub fn refresh_note(root: &Path, note: &str) -> Result<Vec<CardView>, String> {
     let fs = open(root)?;
     let path = VaultPath::new(note).map_err(|error| error.to_string())?;
     let source = block_on(fs.read_to_string(&path)).map_err(|error| error.to_string())?;
-    Ok(extract(&source, &path)
-        .iter()
-        .filter_map(CardView::new)
-        .collect())
+    let sidecar = read_sidecar(&fs)?;
+    Ok(identify(&source, &path, &sidecar, &mut Vec::new()))
 }
 
-/// Reads one note, writes the block ids its cards lack and returns its cards. The write only
-/// lands when the note still holds the bytes that were read; otherwise the note is skipped and
-/// the external edit stays untouched.
+/// Reads one note and returns its cards. The note is never written.
 fn note_cards(
     fs: &LocalFs,
     note: &str,
-    used: &mut HashSet<String>,
-    write_ids: bool,
+    sidecar: &Sidecar,
+    fresh: &mut Vec<Entry>,
 ) -> Result<Vec<CardView>, String> {
     let path = VaultPath::new(note).map_err(|error| error.to_string())?;
     let bytes = block_on(fs.read(&path)).map_err(|error| error.to_string())?;
-    let source = String::from_utf8(bytes.clone()).map_err(|_| "not valid UTF-8".to_owned())?;
+    let source = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_owned())?;
     // A note that never mentions the tag cannot hold cards, so most of a vault costs one read.
     if !source.contains("flashcards") {
         return Ok(Vec::new());
     }
-    let update = insert_missing_ids(&source, &path, used);
-    // Ids are a hash of the note and card, so a count without the write shows the same cards.
-    let source = if update.source == source || !write_ids {
-        update.source
-    } else {
-        match block_on(fs.replace_if(&path, &bytes, update.source.as_bytes())) {
-            Ok(ReplaceOutcome::Replaced) => update.source,
-            Ok(ReplaceOutcome::Changed) => return Err("changed while reading".to_owned()),
-            Err(error) => return Err(error.to_string()),
+    Ok(identify(&source, &path, sidecar, fresh))
+}
+
+/// Card ids the sidecar knows, by note and then by the hash of the card block.
+type Sidecar = HashMap<String, HashMap<String, String>>;
+
+/// One sidecar line: note path, block hash, id.
+type Entry = (String, String, String);
+
+/// The cards of `source` with an id each. An id written in the note is kept as it is. A card
+/// without one takes the id the sidecar holds for its block, or a new id derived from the block
+/// text and pushed to `fresh` for the caller to record. Cards that share a line share its id.
+fn identify(
+    source: &str,
+    note: &VaultPath,
+    sidecar: &Sidecar,
+    fresh: &mut Vec<Entry>,
+) -> Vec<CardView> {
+    let lines: Vec<&str> = source.lines().collect();
+    let known = sidecar.get(note.as_str());
+    let mut taken: HashSet<String> = known
+        .map(|known| known.values().cloned().collect())
+        .unwrap_or_default();
+    let mut occurrences: HashMap<String, usize> = HashMap::new();
+    let mut by_line: HashMap<usize, String> = HashMap::new();
+    let mut views = Vec::new();
+    for mut card in extract(source, note) {
+        if card.id.is_none() {
+            let id = match by_line.get(&card.lines.start) {
+                Some(id) => id.clone(),
+                None => {
+                    let text = block_text(&card, &lines);
+                    let count = occurrences.entry(text.clone()).or_default();
+                    let hash = block_hash(note.as_str(), card.kind, &text, *count);
+                    *count += 1;
+                    let id = match known.and_then(|known| known.get(&hash)) {
+                        Some(id) => id.clone(),
+                        None => {
+                            let id = new_id(&hash, &taken);
+                            taken.insert(id.clone());
+                            fresh.push((note.as_str().to_owned(), hash, id.clone()));
+                            id
+                        }
+                    };
+                    by_line.insert(card.lines.start, id.clone());
+                    id
+                }
+            };
+            card.id = Some(id);
         }
+        views.extend(CardView::new(&card));
+    }
+    views
+}
+
+/// What identifies a card block: its question, so editing an answer keeps the history. A reversed
+/// card has no single question, and a cloze line is its own text.
+fn block_text(card: &Card, lines: &[&str]) -> String {
+    match card.kind {
+        CardKind::Reversed => {
+            let (low, high) = if card.front <= card.back {
+                (&card.front, &card.back)
+            } else {
+                (&card.back, &card.front)
+            };
+            format!("{low}\u{1f}{high}")
+        }
+        CardKind::Cloze => lines
+            .get(card.lines.start)
+            .map_or_else(String::new, |line| (*line).to_owned()),
+        _ => card.front.clone(),
+    }
+}
+
+/// FNV-1a over the note, the card kind, the block text and how many equal blocks came before, in
+/// hex. Stable across platforms and releases, so every device derives the same id.
+fn block_hash(note: &str, kind: CardKind, text: &str, occurrence: usize) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let parts = [note, &format!("{kind:?}"), text, &occurrence.to_string()];
+    for part in parts {
+        for byte in part.bytes().chain(std::iter::once(0x1f)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// An id for a block hash that no other card of the note uses. The `s-` prefix keeps it apart from
+/// the `c-` ids written in notes.
+fn new_id(hash: &str, taken: &HashSet<String>) -> String {
+    for length in [8, 12, 16] {
+        let id = format!("s-{}", &hash[..length]);
+        if !taken.contains(&id) {
+            return id;
+        }
+    }
+    (0u32..)
+        .map(|salt| format!("s-{hash}{salt}"))
+        .find(|id| !taken.contains(id))
+        .expect("an unused id exists")
+}
+
+const SIDECAR_PATH: &str = ".app/study/cards.tsv";
+
+fn sidecar_path() -> VaultPath {
+    VaultPath::new(SIDECAR_PATH).expect("the sidecar path is valid")
+}
+
+/// The recorded ids. A missing file is empty and a malformed line is ignored: the ids are derived
+/// from the cards, so a damaged sidecar costs nothing but the lookup.
+fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
+    let bytes = match block_on(fs.read(&sidecar_path())) {
+        Ok(bytes) => bytes,
+        Err(VaultError::NotFound { .. }) => return Ok(Sidecar::new()),
+        Err(error) => return Err(format!("{SIDECAR_PATH}: {error}")),
     };
-    Ok(extract(&source, &path)
+    let mut sidecar = Sidecar::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let mut fields = line.split('\t');
+        if let (Some(note), Some(hash), Some(id), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        {
+            sidecar
+                .entry(note.to_owned())
+                .or_default()
+                .entry(hash.to_owned())
+                .or_insert_with(|| id.to_owned());
+        }
+    }
+    Ok(sidecar)
+}
+
+/// Appends the entries the file lacks. Paths that hold a tab or a line break cannot be written in
+/// a line and are left to be derived again.
+fn save_sidecar(fs: &LocalFs, entries: &[Entry]) -> Result<(), String> {
+    let lines: Vec<String> = entries
         .iter()
-        .filter_map(CardView::new)
-        .collect())
+        .filter(|(note, _, _)| !note.contains(['\t', '\n', '\r']))
+        .map(|(note, hash, id)| format!("{note}\t{hash}\t{id}"))
+        .collect();
+    update(fs, &sidecar_path(), |current| append_lines(current, &lines))
 }
 
 fn list_notes(fs: &LocalFs) -> Result<Vec<String>, String> {
@@ -192,15 +325,80 @@ fn read_log(fs: &LocalFs) -> Result<ReviewLog, String> {
     }
 }
 
-/// Adds one review to the log. The whole file is parsed and written back by `core-review`, which
-/// keeps lines it does not understand. One writer thread calls this, so appends do not race each
-/// other.
+/// Adds one review to the log by appending its line to the bytes on disk. Existing lines are never
+/// parsed, dropped or reordered, so a line this version does not understand survives and a second
+/// app on the same vault loses nothing: the write only lands on the bytes that were read, and
+/// otherwise the log is read again and the line appended to what the other writer left.
 pub fn append_review(root: &Path, record: Record) -> Result<(), String> {
     let fs = open(root)?;
-    let mut log = read_log(&fs)?;
-    log.push(record).map_err(|error| error.to_string())?;
-    block_on(fs.write_atomic(&log_path(), log.to_jsonl().as_bytes()))
-        .map_err(|error| format!("review log: {error}"))
+    let line = record.to_jsonl().map_err(|error| error.to_string())?;
+    update(&fs, &log_path(), |current| {
+        append_lines(current, &[line.trim_end().to_owned()])
+    })
+    .map_err(|error| format!("review log: {error}"))
+}
+
+/// `current` plus the lines it does not hold yet, or `None` when it holds them all.
+fn append_lines(current: &[u8], lines: &[String]) -> Option<Vec<u8>> {
+    let held: HashSet<&[u8]> = current.split(|byte| *byte == b'\n').collect();
+    let mut next = current.to_vec();
+    let mut changed = false;
+    for line in lines.iter().filter(|line| !held.contains(line.as_bytes())) {
+        if !next.is_empty() && !next.ends_with(b"\n") {
+            next.push(b'\n');
+        }
+        next.extend_from_slice(line.as_bytes());
+        next.push(b'\n');
+        changed = true;
+    }
+    changed.then_some(next)
+}
+
+/// Attempts at one update before giving up. Another writer has to land between every read and
+/// write to use them all.
+const UPDATE_ATTEMPTS: usize = 8;
+
+/// Replaces a file with what `edit` makes of its current bytes (empty when it does not exist).
+/// `edit` returns `None` when nothing needs writing. The write only lands on the bytes `edit`
+/// saw; when another writer got in first the file is read again and `edit` runs again.
+fn update(
+    fs: &LocalFs,
+    path: &VaultPath,
+    mut edit: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+) -> Result<(), String> {
+    let mut seen = false;
+    for _ in 0..UPDATE_ATTEMPTS {
+        match block_on(fs.read(path)) {
+            Ok(current) => {
+                seen = true;
+                let Some(next) = edit(&current) else {
+                    return Ok(());
+                };
+                match block_on(fs.replace_if(path, &current, &next)) {
+                    Ok(ReplaceOutcome::Replaced) => return Ok(()),
+                    Ok(ReplaceOutcome::Changed) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            // A file that was there a moment ago is being replaced by another writer: wait for it
+            // instead of creating a second file that the other writer then cannot restore over.
+            Err(VaultError::NotFound { .. }) if seen => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(VaultError::NotFound { .. }) => {
+                let Some(next) = edit(&[]) else {
+                    return Ok(());
+                };
+                match block_on(fs.create_new(path, &next)) {
+                    Ok(()) => return Ok(()),
+                    Err(VaultError::AlreadyExists { .. }) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("it kept changing while it was written".to_owned())
 }
 
 /// Builds the record for a rating. The id is random per process (std's hasher keys), so two
@@ -277,15 +475,71 @@ mod tests {
         assert_eq!(loaded.new, 2);
         assert_eq!(loaded.due, 0);
         assert_eq!(loaded.cards.len(), 2);
-        assert!(loaded.cards[0].key.starts_with("Locks.md#^c-"));
-        assert!(
-            vault.read("Locks.md").contains(" ^c-"),
-            "ids are in the note"
-        );
+        assert!(loaded.cards[0].key.starts_with("Locks.md#^s-"));
+        assert_eq!(vault.read("Locks.md"), NOTE, "notes are never written");
+        assert_eq!(vault.read(SIDECAR_PATH).lines().count(), 2);
         assert_eq!(vault.read("Plain.md"), "No cards here :: but no tag\n");
 
         let again = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
         assert_eq!(again.cards, loaded.cards, "ids are stable across loads");
+    }
+
+    #[test]
+    fn ids_written_in_a_note_are_kept_and_edits_keep_the_sidecar_id() {
+        let vault = Temp::new("ids");
+        vault.write("Own.md", "#flashcards\n\nA :: B ^c-1234\n");
+        vault.write("Locks.md", NOTE);
+        let config = QueueConfig::default();
+        let first = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        assert!(first.cards.iter().any(|card| card.key == "Own.md#^c-1234"));
+        assert_eq!(vault.read(SIDECAR_PATH).lines().count(), 2, "only Locks.md");
+
+        // An edited answer keeps the card and its id.
+        vault.write("Locks.md", &NOTE.replace("A lock", "A mutual lock"));
+        let edited = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        assert_eq!(edited.cards, {
+            let mut expected = first.cards.clone();
+            for card in &mut expected {
+                if card.back == "A lock" {
+                    card.back = "A mutual lock".to_owned();
+                }
+            }
+            expected
+        });
+    }
+
+    #[test]
+    fn two_interleaved_writers_keep_every_review() {
+        let vault = vault();
+        let first = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let fs = open(&vault.0).unwrap();
+        let log = log_path();
+        let ours = record(&first.cards[0].key, Rating::Good, NOW, 0).unwrap();
+        let theirs = record(&first.cards[1].key, Rating::Again, NOW, 0).unwrap();
+        let theirs_line = theirs.to_jsonl().unwrap();
+
+        // The other app lands between our read and our write: the first attempt sees `Changed`,
+        // the retry reads their line and appends after it.
+        let mut interleaved = false;
+        let our_line = ours.to_jsonl().unwrap();
+        update(&fs, &log, |current| {
+            if !interleaved {
+                interleaved = true;
+                let written = append_lines(&[], &[theirs_line.trim_end().to_owned()]).unwrap();
+                std::fs::create_dir_all(vault.0.join(".app/study")).unwrap();
+                std::fs::write(vault.0.join(REVIEWS_PATH), written).unwrap();
+            }
+            append_lines(current, &[our_line.trim_end().to_owned()])
+        })
+        .unwrap();
+
+        let text = vault.read(REVIEWS_PATH);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains(theirs_line.trim_end()) && text.contains(our_line.trim_end()));
+        assert!(
+            text.starts_with(theirs_line.trim_end()),
+            "the existing line stays first"
+        );
     }
 
     #[test]
@@ -375,8 +629,14 @@ mod tests {
         vault.write("Locks.md", &edited);
         let fresh = refresh_note(&vault.0, "Locks.md").unwrap();
         assert_eq!(fresh.len(), 2);
-        assert_eq!(fresh[0].key, first.cards[0].key, "the id keeps the key");
-        assert_eq!(fresh[0].back, "A mutual exclusion lock");
+        let mutex = fresh.iter().find(|card| card.front == "Mutex").unwrap();
+        let before = first
+            .cards
+            .iter()
+            .find(|card| card.front == "Mutex")
+            .unwrap();
+        assert_eq!(mutex.key, before.key, "the id keeps the key");
+        assert_eq!(mutex.back, "A mutual exclusion lock");
 
         vault.write("Locks.md", "#flashcards\n");
         assert!(refresh_note(&vault.0, "Locks.md").unwrap().is_empty());

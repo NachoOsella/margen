@@ -117,7 +117,11 @@ fn a_note_edited_mid_session_updates_or_drops_its_cards() {
     let mut rt = session(&vault);
     rt.state.start_study(Scope::Vault);
     rt.frame(0.0);
-    let edited = read(&vault, "Locks.md").replace("A counter", "A permit counter");
+    let Some(Overlay::Card(card)) = &rt.state.study.overlay else {
+        panic!("cards are due");
+    };
+    let next = card.cards[1].back.clone();
+    let edited = read(&vault, "Locks.md").replace(&next, "A permit counter");
     std::fs::write(vault.0.join("Locks.md"), edited).unwrap();
     press(&mut rt, " ");
     press(&mut rt, "3");
@@ -167,4 +171,54 @@ fn the_commands_and_the_due_count_are_in_the_palette() {
         !read(&vault, "Locks.md").contains('^'),
         "counting never edits notes"
     );
+}
+
+#[test]
+fn a_rating_is_in_the_log_before_the_next_card_even_with_a_background_worker() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state.start_study(Scope::Vault);
+    rt.frame(0.0);
+    rt.state.study.inline = false;
+    for _ in 0..2 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(&rt.state.study.overlay, Some(Overlay::Card(card)) if card.confirmed) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the card is confirmed"
+            );
+            rt.state.drain_study(0.0);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        rt.state.reveal_card();
+        rt.state.rate_card(Rating::Good, 0.0);
+    }
+    // Nothing waits for a worker: quitting now loses nothing.
+    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 2);
+}
+
+#[test]
+fn a_card_is_not_rateable_until_its_note_is_read_again() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state.start_study(Scope::Vault);
+    rt.frame(0.0);
+    rt.state.study.inline = false;
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+
+    // The refresh is queued but unread, and the note is gone: a fast key must not rate it.
+    std::fs::remove_file(vault.0.join("Locks.md")).unwrap();
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while matches!(rt.state.study.overlay, Some(Overlay::Card(_))) {
+        assert!(std::time::Instant::now() < deadline, "the refresh arrives");
+        rt.state.drain_study(0.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(matches!(rt.state.study.overlay, Some(Overlay::Summary(_))));
+    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 1);
 }

@@ -1,9 +1,10 @@
 //! The study session: flashcards from a note or the whole vault, reviewed in an overlay.
 //!
 //! Cards come from `core-study` and the schedule from `core-review`; [`store`] moves the bytes.
-//! Every disk step (extracting cards, writing block ids, appending to `.app/study/reviews.jsonl`)
-//! runs on one worker thread, in order, so the UI thread never waits for it and two ratings never
-//! race on the log. Headless runs execute the same jobs inline so a snapshot is deterministic.
+//! Loading cards and re-reading a note run on one worker thread, so the UI thread does not wait for
+//! them. A rating is appended to `.app/study/reviews.jsonl` before the next card appears: it is a
+//! few bytes, and a review that only lived in a queue was lost when the app quit. Headless runs
+//! execute the worker jobs inline so a snapshot is deterministic.
 //!
 //! The review log is private data. Nothing here logs card text, ratings or the log's contents.
 
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_review::{QueueConfig, Rating, Record};
+use core_review::{QueueConfig, Rating};
 use rune::{Key, KeyEvent, Tx, Waker};
 use time::OffsetDateTime;
 
@@ -38,10 +39,6 @@ enum Job {
         note: String,
         generation: u64,
     },
-    Append {
-        root: PathBuf,
-        record: Record,
-    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +61,6 @@ enum Message {
         note: String,
         result: Result<Vec<CardView>, String>,
     },
-    Saved(Result<(), String>),
 }
 
 #[derive(Default)]
@@ -107,7 +103,6 @@ fn run(job: Job) -> Message {
             result: store::refresh_note(&root, &note),
             note,
         },
-        Job::Append { root, record } => Message::Saved(store::append_review(&root, record)),
     }
 }
 
@@ -129,6 +124,9 @@ pub struct Session {
     pub cards: Vec<CardView>,
     pub index: usize,
     pub revealed: bool,
+    /// Whether the current card was read from its note after the session reached it. A card is
+    /// not rateable before that, so a rating never lands on a card that was just deleted.
+    confirmed: bool,
     /// Clock reading when the current card appeared, in seconds.
     shown_at: f64,
     pub rated: [usize; 4],
@@ -271,28 +269,23 @@ impl State {
         }
     }
 
-    /// Rates the current card: the record is queued for the log and the next card appears. A
-    /// rating before the answer is shown is ignored.
+    /// Rates the current card: the record is written to the log and the next card appears. A
+    /// rating before the answer is shown, or before the card is confirmed, is ignored.
     pub fn rate_card(&mut self, rating: Rating, clock: f64) {
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
         };
-        if !session.revealed {
+        if !session.revealed || !session.confirmed {
             return;
         }
         let Some(card) = session.current() else {
             return;
         };
         let elapsed_ms = ((clock - session.shown_at).max(0.0) * 1000.0) as u64;
-        match store::record(&card.key, rating, now(), elapsed_ms) {
-            Ok(record) => {
-                let job = Job::Append {
-                    root: self.root.clone(),
-                    record,
-                };
-                self.study.submit(job);
-            }
-            Err(error) => self.study.save_error = Some(error),
+        let saved = store::record(&card.key, rating, now(), elapsed_ms)
+            .and_then(|record| store::append_review(&self.root, record));
+        if let Err(error) = saved {
+            self.study.save_error = Some(error);
         }
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
@@ -303,6 +296,7 @@ impl State {
         }
         session.index += 1;
         session.revealed = false;
+        session.confirmed = false;
         session.shown_at = clock;
         self.after_card_change();
     }
@@ -332,10 +326,6 @@ impl State {
         let changed = !messages.is_empty();
         for message in messages {
             match message {
-                Message::Saved(Ok(())) => {}
-                Message::Saved(Err(error)) => {
-                    self.study.save_error = Some(error);
-                }
                 Message::Loaded {
                     generation,
                     purpose: Purpose::Count,
@@ -367,6 +357,7 @@ impl State {
                                 cards: loaded.cards,
                                 index: 0,
                                 revealed: false,
+                                confirmed: true,
                                 shown_at: clock,
                                 rated: [0; 4],
                                 dropped: 0,
@@ -412,6 +403,13 @@ impl State {
         if session.index >= session.cards.len() {
             let summary = session.summary();
             self.study.overlay = Some(Overlay::Summary(summary));
+            return;
+        }
+        // The card now current is confirmed only when this note is its own; otherwise a card from
+        // another note moved up and its note is read next.
+        session.confirmed = session.current().is_some_and(|card| card.note == note);
+        if !session.confirmed {
+            self.after_card_change();
         }
     }
 
