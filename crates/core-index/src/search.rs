@@ -1,9 +1,11 @@
 //! Full-text search with the operators the search panel exposes.
 //!
 //! A query is a list of terms that must all match: bare words and `"exact phrases"` are
-//! case-insensitive substrings, `/regex/` runs on the original text, and `tag:`, `path:` and
+//! case-insensitive substrings unless [`SearchOptions::match_case`] asks for the query's case,
+//! `/regex/` runs on the original text and follows the same option, and `tag:`, `path:` and
 //! `file:` narrow the candidate notes. Matching happens on a case-folded copy of the note that
-//! maps back to the source, so every reported range slices the original text.
+//! maps back to the source, so every reported range slices the original text; a case-sensitive
+//! term scans the source directly.
 //!
 //! Each hit carries up to three matching lines. A snippet shows at most [`MAX_SNIPPET_BYTES`]
 //! bytes around the first match on that line and reports the byte ranges to highlight.
@@ -31,18 +33,47 @@ const MAX_MATCHES: usize = 500;
 /// Score added for every term that also matches the note title.
 const TITLE_BONUS: u32 = 25;
 
+/// How a query is matched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Match the case the query is written in.
+    ///
+    /// Bare words, quoted phrases and regular expressions then match their own case; a `tag:`,
+    /// `path:` or `file:` filter stays case-insensitive, since tags and paths name the same
+    /// note in any case.
+    pub match_case: bool,
+}
+
 impl Index {
     /// Search the vault. With an empty query or a limit of zero, the result is empty.
     ///
     /// Hits are ordered by score, then by title. A hit with no text terms, such as `tag:#ux`,
-    /// carries no snippets.
+    /// carries no snippets. Text terms match case-insensitively; [`Index::search_with`] can
+    /// match the query's case instead.
     ///
     /// # Errors
     ///
     /// Returns [`QueryError`] when a quote, a regex delimiter or the regex itself is invalid, or
     /// when a `tag:`, `path:` or `file:` filter has no value.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, QueryError> {
-        let query = Query::parse(query)?;
+        self.search_with(query, limit, SearchOptions::default())
+    }
+
+    /// [`Index::search`] with `options`.
+    ///
+    /// The limit applies after case matching, so a `match_case` query lists `limit` files that
+    /// really match in that case.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Index::search`].
+    pub fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        options: SearchOptions,
+    ) -> Result<Vec<SearchHit>, QueryError> {
+        let query = Query::parse(query, options)?;
         if query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -71,13 +102,13 @@ impl Index {
             let mut score = 0;
             let mut matched = true;
             for term in &query.text {
-                let count = term.count(note);
+                let count = term.count(note, query.match_case);
                 if count == 0 {
                     matched = false;
                     break;
                 }
                 score += count as u32;
-                if term.matches_title(&note.title, &title_folded) {
+                if term.matches_title(&note.title, &title_folded, query.match_case) {
                     score += TITLE_BONUS;
                 }
             }
@@ -160,18 +191,25 @@ struct Query {
     tags: Vec<String>,
     paths: Vec<String>,
     files: Vec<String>,
+    match_case: bool,
 }
 
 #[derive(Debug)]
 enum TextTerm {
-    /// A bare word or a quoted phrase, folded.
-    Text(String),
+    /// A bare word or a quoted phrase, folded and as written.
+    Text {
+        folded: String,
+        literal: String,
+    },
     Regex(Regex),
 }
 
 impl Query {
-    fn parse(source: &str) -> Result<Self, QueryError> {
-        let mut query = Self::default();
+    fn parse(source: &str, options: SearchOptions) -> Result<Self, QueryError> {
+        let mut query = Self {
+            match_case: options.match_case,
+            ..Self::default()
+        };
         let mut rest = source;
         while let Some(first) = rest.chars().next() {
             if first.is_whitespace() {
@@ -197,7 +235,7 @@ impl Query {
                     return Err(QueryError::InvalidRegex("the pattern is empty".into()));
                 }
                 let regex = RegexBuilder::new(pattern)
-                    .case_insensitive(true)
+                    .case_insensitive(!options.match_case)
                     .build()
                     .map_err(|error| QueryError::InvalidRegex(error.to_string()))?;
                 query.text.push(TextTerm::Regex(regex));
@@ -239,7 +277,10 @@ impl Query {
     fn push_text(&mut self, value: &str) {
         let value = value.trim();
         if !value.is_empty() {
-            self.text.push(TextTerm::Text(fold(value)));
+            self.text.push(TextTerm::Text {
+                folded: fold(value),
+                literal: value.to_owned(),
+            });
         }
     }
 
@@ -280,7 +321,7 @@ impl Query {
     fn ranges(&self, note: &Note) -> Vec<Range<usize>> {
         self.text
             .iter()
-            .flat_map(|term| term.ranges(note))
+            .flat_map(|term| term.ranges(note, self.match_case))
             .collect()
     }
 }
@@ -293,24 +334,35 @@ enum Filter {
 }
 
 impl TextTerm {
-    fn count(&self, note: &Note) -> usize {
+    fn count(&self, note: &Note, match_case: bool) -> usize {
         match self {
-            Self::Text(term) => note
+            Self::Text { folded, literal } if match_case => note
+                .source
+                .match_indices(literal.as_str())
+                .take(MAX_MATCHES)
+                .count(),
+            Self::Text { folded, .. } => note
                 .folded
                 .text()
-                .match_indices(term.as_str())
+                .match_indices(folded.as_str())
                 .take(MAX_MATCHES)
                 .count(),
             Self::Regex(regex) => regex.find_iter(&note.source).take(MAX_MATCHES).count(),
         }
     }
 
-    fn ranges(&self, note: &Note) -> Vec<Range<usize>> {
+    fn ranges(&self, note: &Note, match_case: bool) -> Vec<Range<usize>> {
         match self {
-            Self::Text(term) => note
+            Self::Text { literal, .. } if match_case => note
+                .source
+                .match_indices(literal.as_str())
+                .take(MAX_MATCHES)
+                .map(|(start, found)| start..start + found.len())
+                .collect(),
+            Self::Text { folded, .. } => note
                 .folded
                 .text()
-                .match_indices(term.as_str())
+                .match_indices(folded.as_str())
                 .take(MAX_MATCHES)
                 .map(|(start, found)| {
                     note.folded
@@ -325,9 +377,10 @@ impl TextTerm {
         }
     }
 
-    fn matches_title(&self, title: &str, title_folded: &str) -> bool {
+    fn matches_title(&self, title: &str, title_folded: &str, match_case: bool) -> bool {
         match self {
-            Self::Text(term) => title_folded.contains(term.as_str()),
+            Self::Text { literal, .. } if match_case => title.contains(literal.as_str()),
+            Self::Text { folded, .. } => title_folded.contains(folded.as_str()),
             Self::Regex(regex) => regex.is_match(title),
         }
     }
@@ -590,6 +643,129 @@ mod tests {
                 .collect();
             assert_eq!(matched, ["ΟΣ"], "{query}");
         }
+    }
+
+    fn case_sensitive() -> SearchOptions {
+        SearchOptions { match_case: true }
+    }
+
+    #[test]
+    fn match_case_keeps_only_the_query_case_before_scoring() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Notes/Local.md"),
+            "Local models keep notes private.\n\nThe local install is three commands.\n",
+        );
+        index.upsert(path("Notes/lower.md"), "local only, twice local.\n");
+        index.upsert(path("Notes/LOCAL.md"), "LOCAL only.\n");
+
+        let folded = index.search("local", 10).unwrap();
+        assert_eq!(folded.len(), 3, "the default ignores case");
+
+        let exact = index.search_with("local", 10, case_sensitive()).unwrap();
+        assert_eq!(exact.len(), 2, "the all-caps note is gone");
+        assert!(!paths(&exact).contains(&"Notes/LOCAL.md"));
+        let hit = exact
+            .iter()
+            .find(|hit| hit.path.as_str() == "Notes/Local.md")
+            .expect("the mixed-case note keeps its lowercase match");
+        assert_eq!(hit.score, 1, "only the lowercase occurrence counts");
+        let matched: Vec<&str> = hit
+            .snippets
+            .iter()
+            .flat_map(|snippet| {
+                snippet
+                    .ranges
+                    .iter()
+                    .map(|range| &snippet.text[range.clone()])
+            })
+            .collect();
+        assert_eq!(matched, ["local"], "the capitalized word is not a match");
+    }
+
+    #[test]
+    fn match_case_applies_to_phrases_and_regexes() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Phrase.md"),
+            "Local models run here.\n\nlocal models run there.\n",
+        );
+
+        let folded = index.search("\"local models\"", 10).unwrap();
+        assert_eq!(folded[0].snippets.len(), 2);
+
+        let exact = index
+            .search_with("\"Local models\"", 10, case_sensitive())
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].snippets.len(), 1);
+        assert_eq!(exact[0].snippets[0].line, 1);
+
+        assert_eq!(
+            index
+                .search_with("/local models/", 10, case_sensitive())
+                .unwrap()[0]
+                .snippets
+                .len(),
+            1
+        );
+        assert_eq!(
+            index.search("/local models/", 10).unwrap()[0]
+                .snippets
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn filters_stay_case_insensitive_under_match_case() {
+        let index = index();
+        assert_eq!(
+            paths(
+                &index
+                    .search_with("tag:#PRIVACY", 10, case_sensitive())
+                    .unwrap()
+            ),
+            ["Notes/UX/Privacy.md"]
+        );
+        assert_eq!(
+            paths(
+                &index
+                    .search_with("path:NOTES", 10, case_sensitive())
+                    .unwrap()
+            ),
+            ["Notes/UX/Privacy.md"]
+        );
+        assert_eq!(
+            paths(
+                &index
+                    .search_with("file:LOCAL", 10, case_sensitive())
+                    .unwrap()
+            ),
+            ["Pitches/Local LLMs.md"]
+        );
+    }
+
+    #[test]
+    fn the_limit_applies_after_case_filtering() {
+        let mut index = Index::new();
+        for (file, source) in [
+            ("One.md", "local one\n"),
+            ("Two.md", "local two\n"),
+            ("Three.md", "LOCAL three\n"),
+        ] {
+            index.upsert(path(file), source);
+        }
+        let hits = index.search_with("local", 1, case_sensitive()).unwrap();
+        assert_eq!(hits.len(), 1, "one case-matching file survives the limit");
+        assert_ne!(hits[0].path.as_str(), "Three.md");
+        assert_eq!(
+            index
+                .search_with("local", 2, case_sensitive())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

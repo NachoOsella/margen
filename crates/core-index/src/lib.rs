@@ -32,7 +32,8 @@
 //! for [`Index::backlinks`], [`Index::tags`], [`Index::quick_switch`] or [`Index::search`].
 //!
 //! Search combines terms with AND. It understands bare words, `"exact phrases"`, `/regex/`,
-//! `tag:#tag`, `path:folder` and `file:name`.
+//! `tag:#tag`, `path:folder` and `file:name`, and [`SearchOptions::match_case`] makes the text
+//! terms match the case they are written in.
 
 mod fold;
 mod links;
@@ -48,7 +49,7 @@ pub use links::{Backlink, UnresolvedLink};
 pub use note::{Heading, Note};
 pub use paths::name_keys;
 pub use quick::QuickMatch;
-pub use search::{QueryError, SearchHit, Snippet};
+pub use search::{QueryError, SearchHit, SearchOptions, Snippet};
 pub use tags::TagCount;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
