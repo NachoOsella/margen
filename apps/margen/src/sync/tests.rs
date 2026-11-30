@@ -551,6 +551,8 @@ fn an_authorized_token_unlocks_sync_without_a_restart() {
 
     let event = block_on(store_token(
         engine::tests::Fake::default(),
+        &CredentialGate::default(),
+        0,
         &root,
         pending.clone(),
     ));
@@ -576,6 +578,8 @@ fn a_failed_token_write_leaves_the_panel_signed_out_with_the_error() {
     ui.apply(Event::Polled(authorized()));
     let event = block_on(store_token(
         engine::tests::Fake::default(),
+        &CredentialGate::default(),
+        0,
         &missing,
         token_credential(),
     ));
@@ -618,4 +622,28 @@ fn a_failed_confirmation_does_not_start_a_sync() {
     let effects = ui.apply(Event::PublicConfirmed(Err("disk full".to_owned())));
     assert!(effects.is_empty());
     assert!(ui.error.is_some());
+}
+
+#[test]
+fn a_save_started_before_sign_out_cannot_recreate_the_credential() {
+    let root = std::env::temp_dir().join(format!("margen-gate-{}", std::process::id()));
+    std::fs::create_dir_all(root.join(".app/local")).unwrap();
+    let file = root.join(core_config::GITHUB_CREDENTIAL_PATH);
+    let gate = CredentialGate::default();
+
+    // A save is queued, the person signs out, then the save runs.
+    let queued = gate.generation();
+    gate.write(queued, &root, &credential()).unwrap();
+    assert!(file.exists());
+    let late = gate.generation();
+    gate.forget(&root).unwrap();
+    assert!(!file.exists());
+    assert_eq!(gate.write(late, &root, &credential()), Ok(false));
+    assert!(!file.exists(), "the late save was dropped");
+
+    // A write that starts after the sign-out is a new sign-in and goes through.
+    let fresh = gate.generation();
+    assert_eq!(gate.write(fresh, &root, &credential()), Ok(true));
+    assert!(file.exists());
+    std::fs::remove_dir_all(&root).ok();
 }

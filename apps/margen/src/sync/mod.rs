@@ -856,6 +856,44 @@ impl State {
 #[derive(Clone, Default)]
 pub struct Worker {
     inner: Arc<Mutex<WorkerInner>>,
+    credential: CredentialGate,
+}
+
+/// Serialises every write and removal of the credential file.
+///
+/// Sign-out bumps the generation under the lock. A write that was started before it carries an
+/// older generation and is dropped, so a late save cannot bring the file back.
+#[derive(Clone, Default)]
+pub struct CredentialGate {
+    generation: Arc<Mutex<u64>>,
+}
+
+impl CredentialGate {
+    /// The generation a write started now belongs to.
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap()
+    }
+
+    /// Writes the credential unless a sign-out happened since `generation` was read.
+    pub fn write(
+        &self,
+        generation: u64,
+        root: &Path,
+        credential: &GithubCredential,
+    ) -> Result<bool, String> {
+        let current = self.generation.lock().unwrap();
+        if *current != generation {
+            return Ok(false);
+        }
+        engine::write_credential(root, credential).map(|()| true)
+    }
+
+    /// Removes the credential file and supersedes every write started before.
+    pub fn forget(&self, root: &Path) -> Result<(), String> {
+        let mut current = self.generation.lock().unwrap();
+        *current += 1;
+        engine::forget_credential(root)
+    }
 }
 
 #[derive(Default)]
@@ -1006,6 +1044,8 @@ fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
 /// the panel never holds a token the file does not, or the reverse.
 async fn store_token<H: core_github::HttpClient>(
     http: H,
+    gate: &CredentialGate,
+    generation: u64,
     root: &Path,
     credential: GithubCredential,
 ) -> Event {
@@ -1014,8 +1054,9 @@ async fn store_token<H: core_github::HttpClient>(
         Ok(login) => {
             let mut stored = credential.clone();
             stored.login = Some(login);
-            match engine::write_credential(root, &stored) {
-                Ok(()) => Event::TokenStored(stored),
+            match gate.write(generation, root, &stored) {
+                Ok(true) => Event::TokenStored(stored),
+                Ok(false) => Event::TokenStoreFailed("signed out while signing in".to_owned()),
                 Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
             }
         }
@@ -1025,12 +1066,21 @@ async fn store_token<H: core_github::HttpClient>(
 
 fn spawn_store(worker: Worker, root: PathBuf, credential: GithubCredential) {
     let task = worker.clone();
+    let gate = worker.credential.clone();
+    let generation = gate.generation();
     let result = rune::task::spawn("margen-sync-token", move || {
-        let event =
-            match http().and_then(|http| blocking(store_token(http, &root, credential.clone()))) {
-                Ok(event) => event,
-                Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
-            };
+        let event = match http().and_then(|http| {
+            blocking(store_token(
+                http,
+                &gate,
+                generation,
+                &root,
+                credential.clone(),
+            ))
+        }) {
+            Ok(event) => event,
+            Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
+        };
         task.deliver(event);
     });
     if let Err(error) = result {
@@ -1040,8 +1090,12 @@ fn spawn_store(worker: Worker, root: PathBuf, credential: GithubCredential) {
 
 fn spawn_save(worker: Worker, root: PathBuf, credential: GithubCredential) {
     let task = worker.clone();
+    let gate = worker.credential.clone();
+    let generation = gate.generation();
     let result = rune::task::spawn("margen-sync-save", move || {
-        let saved = engine::write_credential(&root, &credential)
+        let saved = gate
+            .write(generation, &root, &credential)
+            .map(|_| ())
             .map_err(|message| redact_with(&credential, message));
         task.deliver(Event::LinkSaved(saved));
     });
@@ -1052,8 +1106,9 @@ fn spawn_save(worker: Worker, root: PathBuf, credential: GithubCredential) {
 
 fn spawn_forget(worker: Worker, root: PathBuf) {
     let task = worker.clone();
+    let gate = worker.credential.clone();
     let result = rune::task::spawn("margen-sync-forget", move || {
-        task.deliver(Event::Forgotten(engine::forget_credential(&root)));
+        task.deliver(Event::Forgotten(gate.forget(&root)));
     });
     if let Err(error) = result {
         worker.deliver(Event::Forgotten(Err(error.to_string())));
