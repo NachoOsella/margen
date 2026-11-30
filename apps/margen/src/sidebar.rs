@@ -1,20 +1,15 @@
 //! The left sidebar: view tabs, explorer actions, the vault tree and the vault footer.
 
-use std::collections::HashSet;
-
+use core_vault::Node;
 use rune::{Color, Current, El, ScrollSpec, col, el, icon, row, spacer, text};
 
+use crate::State;
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::tree::{Kind, Node};
+use crate::vault::{attachment_badge, display_name};
 use crate::widgets::{icon_button, placeholder_button};
 
-pub fn view(
-    theme: &Theme,
-    roots: &'static [Node],
-    active: &'static str,
-    collapsed: &HashSet<&'static str>,
-) -> El {
+pub fn view(theme: &Theme, state: &State) -> El {
     let header = row()
         .h(theme::SIDEBAR_HEADER_HEIGHT)
         .w_full()
@@ -40,7 +35,7 @@ pub fn view(
         .child(spacer())
         .child(
             icon_button(theme, "sidebar-toggle", "Collapse sidebar", &icons::SIDEBAR).on_press_tx(
-                |s: &mut crate::State, tx: &mut rune::Tx| {
+                |s: &mut State, tx: &mut rune::Tx| {
                     s.sidebar_open = false;
                     tx.focus("sidebar-rail-toggle", tx.focus_visible());
                 },
@@ -82,12 +77,7 @@ pub fn view(
         .label("Vault files")
         .focus_group()
         .w_full();
-    for entry in roots {
-        tree.push_child(entry_row(theme, collapsed, active, entry, 0));
-        if entry.kind == Kind::Folder && !collapsed.contains(entry.key) {
-            tree.extend_children(children(theme, collapsed, active, entry.children, 1));
-        }
-    }
+    append_nodes(&mut tree, theme, state, state.tree.children(), 0);
 
     let footer = row()
         .h(theme::SIDEBAR_FOOTER_HEIGHT)
@@ -95,6 +85,7 @@ pub fn view(
         .px(12.0)
         .items_center()
         .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .child(
             el().key("vault-switcher")
                 .role("button")
@@ -140,44 +131,24 @@ pub fn view(
         .child(footer)
 }
 
-fn children(
-    theme: &Theme,
-    collapsed: &HashSet<&'static str>,
-    active: &'static str,
-    entries: &'static [Node],
-    depth: usize,
-) -> Vec<El> {
-    let mut rows = Vec::new();
-    for entry in entries {
-        rows.push(entry_row(theme, collapsed, active, entry, depth));
-        if entry.kind == Kind::Folder && !collapsed.contains(entry.key) {
-            rows.extend(children(
-                theme,
-                collapsed,
-                active,
-                entry.children,
-                depth + 1,
-            ));
+fn append_nodes(parent: &mut El, theme: &Theme, state: &State, nodes: &[Node], depth: usize) {
+    for node in nodes {
+        parent.push_child(entry_row(theme, state, node, depth));
+        if node.is_dir && state.expanded.contains(node.path.as_str()) {
+            append_nodes(parent, theme, state, &node.children, depth + 1);
         }
     }
-    rows
 }
 
-fn entry_row(
-    theme: &Theme,
-    collapsed: &HashSet<&'static str>,
-    active: &'static str,
-    entry: &'static Node,
-    depth: usize,
-) -> El {
-    let folder = entry.kind == Kind::Folder;
-    let open = folder && !collapsed.contains(entry.key);
-    let selected = entry.key == active;
+fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
+    let path = node.path.as_str().to_owned();
+    let selected = state.open.as_ref().is_some_and(|note| note.path == path);
+    let open = node.is_dir && state.expanded.contains(&path);
     let indent = depth as f32 * theme::TREE_INDENT;
 
     let mut content = row().h_full().grow(1.0).min_w(0.0).items_center().gap(2.0);
-    content = content.child(match entry.kind {
-        Kind::Folder => icon(
+    content = content.child(if node.is_dir {
+        icon(
             if open {
                 &icons::CHEVRON_DOWN
             } else {
@@ -185,11 +156,12 @@ fn entry_row(
             },
             theme::TREE_ICON,
         )
-        .color(theme.text_faint),
-        _ => el().w(theme::TREE_ICON).h(theme::TREE_ICON),
+        .color(theme.text_faint)
+    } else {
+        el().w(theme::TREE_ICON).h(theme::TREE_ICON)
     });
     content = content.child(
-        text(entry.name)
+        text(display_name(&path, node.is_dir))
             .font(theme::ui(400.0))
             .color(if selected {
                 theme.text_normal
@@ -199,14 +171,14 @@ fn entry_row(
             .grow(1.0)
             .truncate(),
     );
-    if entry.kind == Kind::Pdf {
+    if let Some(badge) = attachment_badge(&path) {
         content = content.child(
             el().border(1.0, theme.border)
                 .radius(2.0)
                 .px(3.0)
                 .py(1.0)
                 .child(
-                    text("PDF")
+                    text(badge)
                         .font(rune::TextStyle::new(8.0, 500.0))
                         .color(theme.text_faint),
                 ),
@@ -214,9 +186,9 @@ fn entry_row(
     }
 
     let mut row = row()
-        .key(entry.key)
+        .key(path.clone())
         .role("treeitem")
-        .label(entry.name)
+        .label(display_name(&path, node.is_dir))
         .focusable(true)
         .level(depth as u32 + 1)
         .w_full()
@@ -229,13 +201,19 @@ fn entry_row(
         })
         .hover_fill(theme.item_hover)
         .items_center();
-    if folder {
-        row = row.expanded(open).on_press(move |s: &mut crate::State| {
-            if !s.collapsed.remove(entry.key) {
-                s.collapsed.insert(entry.key);
-            }
+
+    if node.is_dir {
+        let toggle = path.clone();
+        row = row.expanded(open).on_press(move |s: &mut State| {
+            s.toggle_folder(&toggle);
+        });
+    } else if node.path.is_markdown() {
+        let target = path.clone();
+        row = row.on_press(move |s: &mut State| {
+            s.request_open(&target);
         });
     }
+
     if selected {
         row = row.current(Current::Page).focus_selected(true);
     }

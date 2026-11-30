@@ -3,8 +3,12 @@
 use rune::{El, row, text};
 
 use crate::theme::{self, Theme};
+use crate::vault::LoadedNote;
 
-pub fn view(theme: &Theme) -> El {
+pub fn view(theme: &Theme, note: &LoadedNote) -> El {
+    let properties = note.document.properties.len();
+    let words = note.document.word_count(&note.source);
+    let characters = note.document.char_count(&note.source);
     row()
         .key("status-bar")
         .role("status")
@@ -18,10 +22,9 @@ pub fn view(theme: &Theme) -> El {
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
-        .child(item(theme, "7 backlinks"))
-        .child(item(theme, "6 properties"))
-        .child(item(theme, "297 words"))
-        .child(item(theme, "1,726 characters"))
+        .child(item(theme, &counted(properties, "property", "properties")))
+        .child(item(theme, &counted(words, "word", "words")))
+        .child(item(theme, &counted(characters, "character", "characters")))
 }
 
 fn item(theme: &Theme, label: &str) -> El {
@@ -29,4 +32,21 @@ fn item(theme: &Theme, label: &str) -> El {
         .font(theme::status())
         .color(theme.text_faint)
         .nowrap()
+}
+
+fn counted(value: usize, singular: &str, plural: &str) -> String {
+    let noun = if value == 1 { singular } else { plural };
+    format!("{} {noun}", grouped(value))
+}
+
+fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(character);
+    }
+    out
 }

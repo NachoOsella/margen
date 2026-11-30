@@ -163,3 +163,87 @@ pub static TERMINAL: Icon = Icon {
     view: 16.0,
     body: r#"<path d="m4 5 3 3-3 3M8.5 11H12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static CHECK: Icon = Icon {
+    name: "margen-check",
+    view: 16.0,
+    body: r#"<path d="m3.5 8.2 2.9 2.8 6.1-6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static PROP_LIST: Icon = Icon {
+    name: "margen-prop-list",
+    view: 16.0,
+    body: r#"<circle cx="3.2" cy="4" r="0.8" fill="currentColor"/>
+        <circle cx="3.2" cy="8" r="0.8" fill="currentColor"/>
+        <circle cx="3.2" cy="12" r="0.8" fill="currentColor"/>
+        <path d="M6 4h7M6 8h7M6 12h5" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static PROP_TEXT: Icon = Icon {
+    name: "margen-prop-text",
+    view: 16.0,
+    body: r#"<path d="M2.5 4h11M2.5 8h11M2.5 12h7" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static PROP_NUMBER: Icon = Icon {
+    name: "margen-prop-number",
+    view: 16.0,
+    body: r#"<path d="M6.2 2.5 4.9 13.5M11 2.5 9.7 13.5M2.5 6h11M2 10.5h11" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static PROP_BOOL: Icon = Icon {
+    name: "margen-prop-bool",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="5" width="11" height="6" rx="3" stroke="currentColor"/>
+        <circle cx="11" cy="8" r="1.8" fill="currentColor"/>"#,
+};
+
+pub static PROP_EMPTY: Icon = Icon {
+    name: "margen-prop-empty",
+    view: 16.0,
+    body: r#"<path d="M4 8h8" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static CALLOUT_INFO: Icon = Icon {
+    name: "margen-callout-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/>
+        <path d="M8 7v4" stroke="currentColor" stroke-linecap="round"/>
+        <circle cx="8" cy="4.8" r="0.6" fill="currentColor"/>"#,
+};
+
+pub static CALLOUT_WARNING: Icon = Icon {
+    name: "margen-callout-warning",
+    view: 16.0,
+    body: r#"<path d="M8 2.5 14 13H2Z" stroke="currentColor" stroke-linejoin="round"/>
+        <path d="M8 6.5v3.2" stroke="currentColor" stroke-linecap="round"/>
+        <circle cx="8" cy="11.6" r="0.55" fill="currentColor"/>"#,
+};
+
+pub static CALLOUT_TIP: Icon = Icon {
+    name: "margen-callout-tip",
+    view: 16.0,
+    body: r#"<path d="M6.3 11.5h3.4M6.7 13.5h2.6" stroke="currentColor" stroke-linecap="round"/>
+        <path d="M5.6 9.4a3.6 3.6 0 1 1 4.8 0c-.6.5-.9 1.1-.9 1.8H6.5c0-.7-.3-1.3-.9-1.8Z" stroke="currentColor" stroke-linejoin="round"/>"#,
+};
+
+pub static CALLOUT_SUCCESS: Icon = Icon {
+    name: "margen-callout-success",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/>
+        <path d="m5.2 8.2 2 2L11 5.8" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static CALLOUT_DANGER: Icon = Icon {
+    name: "margen-callout-danger",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/>
+        <path d="m5.8 5.8 4.4 4.4M10.2 5.8l-4.4 4.4" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static CALLOUT_QUOTE: Icon = Icon {
+    name: "margen-callout-quote",
+    view: 16.0,
+    body: r#"<path d="M3 6h3v3l-2 3H2l2-3H3Z" fill="currentColor"/>
+        <path d="M9 6h3v3l-2 3H8l2-3H9Z" fill="currentColor"/>"#,
+};

@@ -1,32 +1,42 @@
-//! The workspace: tab strip, view header, and the mocked reading view of `active-projects`.
-//!
-//! The note is hardcoded as Rune elements for now. The Markdown parser and the editor replace it
-//! once the vault is wired.
+//! The workspace: tab strip, view header, reading view and the status box.
 
-use rune::{Color, El, ScrollSpec, Span, col, el, icon, rich, row, spacer, text};
+use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
 
+use crate::State;
 use crate::icons;
+use crate::reading;
 use crate::statusbar;
-use crate::theme::{self, READABLE_WIDTH, Theme};
+use crate::theme::{self, Theme};
+use crate::vault::{self, LoadedNote};
 use crate::widgets::placeholder_button;
 
-const PARAGRAPH: &str = "Work with forward momentum. A file lands here if it has an active status: in frontmatter (drafting, outlining, writing, in-progress, pitched) or it lives in a work-in-progress folder and was modified inside the stalled window.";
-const LEGEND: &str = "Legend: △ = flagged in stalled.md too (declared active but untouched past the cutoff). None this pass.";
-
-pub fn view(theme: &Theme) -> El {
-    col()
+pub fn view(theme: &Theme, state: &State) -> El {
+    let mut workspace = col()
         .key("workspace")
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .fill(theme.bg_primary)
-        .child(tab_strip(theme))
-        .child(view_header(theme))
-        .child(note(theme))
-        .child(statusbar::view(theme))
+        .child(tab_strip(theme, state))
+        .child(view_header(theme, state))
+        .child(note(theme, state));
+    if let Some(note) = &state.open {
+        workspace = workspace.child(statusbar::view(theme, note));
+    }
+    workspace
 }
 
-fn tab_strip(theme: &Theme) -> El {
+fn tab_strip(theme: &Theme, state: &State) -> El {
+    let mut tabs = row()
+        .key("tab-list")
+        .role("tablist")
+        .label("Open notes")
+        .h_full()
+        .items_center()
+        .focus_group();
+    if let Some(note) = &state.open {
+        tabs = tabs.child(active_tab(theme, note));
+    }
     row()
         .key("tab-strip")
         .w_full()
@@ -34,16 +44,7 @@ fn tab_strip(theme: &Theme) -> El {
         .pr(10.0)
         .fill(theme.bg_secondary)
         .items_center()
-        .child(
-            row()
-                .key("tab-list")
-                .role("tablist")
-                .label("Open notes")
-                .h_full()
-                .items_center()
-                .focus_group()
-                .child(active_tab(theme)),
-        )
+        .child(tabs)
         .child(
             placeholder_button(theme, "new-tab", "New tab", &icons::PLUS)
                 .size(28.0, 28.0)
@@ -58,28 +59,31 @@ fn tab_strip(theme: &Theme) -> El {
         )
 }
 
-fn active_tab(theme: &Theme) -> El {
+fn active_tab(theme: &Theme, note: &LoadedNote) -> El {
+    let title = vault::note_title(&note.path);
     row()
-        .key("tab-active-projects-frame")
+        .key("tab-open-note-frame")
         .w(theme::TAB_WIDTH)
+        .min_w(0.0)
         .h_full()
         .corners([theme::TAB_RADIUS, theme::TAB_RADIUS, 0.0, 0.0])
         .fill(theme.tab_active)
         .items_center()
         .child(
             row()
-                .key("tab-active-projects")
+                .key("tab-open-note")
                 .role("tab")
-                .label("active-projects")
+                .label(title.clone())
                 .focusable(true)
                 .focus_selected(true)
                 .controls("note-viewport")
                 .grow(1.0)
+                .min_w(0.0)
                 .h_full()
                 .pl(14.0)
                 .items_center()
                 .child(
-                    text("active-projects")
+                    text(title)
                         .font(theme::ui(400.0))
                         .color(theme.text_normal)
                         .grow(1.0)
@@ -89,7 +93,7 @@ fn active_tab(theme: &Theme) -> El {
         .child(
             el().key("tab-close")
                 .role("button")
-                .label("Close active-projects")
+                .label("Close note")
                 .disabled(true)
                 .size(20.0, 20.0)
                 .radius(3.0)
@@ -100,8 +104,36 @@ fn active_tab(theme: &Theme) -> El {
         )
 }
 
-fn view_header(theme: &Theme) -> El {
-    let crumb = |label: &str, color| text(label).font(theme::ui(400.0)).color(color).nowrap();
+fn view_header(theme: &Theme, state: &State) -> El {
+    let mut crumbs = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .justify_center();
+    if let Some(note) = &state.open {
+        let parts = breadcrumbs(&note.path);
+        let last = parts.len().saturating_sub(1);
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                crumbs = crumbs.child(
+                    text("/")
+                        .font(theme::ui(400.0))
+                        .color(theme.text_faint)
+                        .nowrap(),
+                );
+            }
+            let crumb = text(part.clone())
+                .font(theme::ui(400.0))
+                .color(theme.text_muted)
+                .nowrap();
+            crumbs = crumbs.child(if index == last {
+                crumb.truncate()
+            } else {
+                crumb
+            });
+        }
+    }
     row()
         .key("view-header")
         .w_full()
@@ -123,16 +155,7 @@ fn view_header(theme: &Theme) -> El {
                         .size(24.0, 24.0),
                 ),
         )
-        .child(
-            row()
-                .grow(1.0)
-                .gap(6.0)
-                .items_center()
-                .justify_center()
-                .child(crumb("index", theme.text_muted))
-                .child(crumb("/", theme.text_faint))
-                .child(crumb("active-projects", theme.text_muted)),
-        )
+        .child(crumbs)
         .child(
             row()
                 .w(110.0)
@@ -150,12 +173,25 @@ fn view_header(theme: &Theme) -> El {
         )
 }
 
-fn note(theme: &Theme) -> El {
-    col()
+fn breadcrumbs(path: &str) -> Vec<String> {
+    let mut parts: Vec<String> = path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.split('/').map(str::to_owned).collect())
+        .unwrap_or_default();
+    parts.push(vault::note_title(path));
+    parts
+}
+
+fn note(theme: &Theme, state: &State) -> El {
+    let label = state
+        .open
+        .as_ref()
+        .map(|note| vault::note_title(&note.path))
+        .unwrap_or_else(|| "Note".to_owned());
+    let mut panel = col()
         .key("note-viewport")
         .role("tabpanel")
-        .label("active-projects")
-        .labelled_by("tab-active-projects")
+        .label(label)
         .focusable(true)
         .focus_ring(1.0, -1.0, theme.accent)
         .grow(1.0)
@@ -168,334 +204,9 @@ fn note(theme: &Theme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(note_content(theme))
-}
-
-fn note_content(theme: &Theme) -> El {
-    let mut content = col()
-        .key("note-content")
-        .w_full()
-        .max_w(READABLE_WIDTH)
-        .pb(64.0)
-        .child(
-            text("active-projects")
-                .key("note-title")
-                .font(theme::h1())
-                .color(theme.text_normal),
-        )
-        .child(
-            text("Active Projects")
-                .font(theme::h1())
-                .color(theme.text_normal)
-                .mt(18.0),
-        )
-        .child(
-            rich(
-                PARAGRAPH,
-                code_spans(
-                    PARAGRAPH,
-                    &[
-                        "status:",
-                        "drafting",
-                        "outlining",
-                        "writing",
-                        "in-progress",
-                        "pitched",
-                    ],
-                    14.5,
-                    theme,
-                ),
-            )
-            .font(theme::note(400.0))
-            .color(theme.text_normal)
-            .w_full()
-            .span_radius(4.0)
-            .mt(8.0),
-        );
-
-    content = content.child(
-        row()
-            .key("note-quote")
-            .w_full()
-            .mt(24.0)
-            .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent)
-            .pl(14.0)
-            .py(2.0)
-            .child(
-                col()
-                    .w_full()
-                    .gap(2.0)
-                    .child(
-                        text("Regenerated: 2026-08-12 · Threshold: 30 days · Cutoff: 2026-07-13")
-                            .font(theme::quote())
-                            .color(theme.text_muted)
-                            .w_full(),
-                    )
-                    .child(
-                        rich(LEGEND, code_spans(LEGEND, &["stalled.md"], 13.5, theme))
-                            .font(theme::quote())
-                            .color(theme.text_muted)
-                            .w_full()
-                            .span_radius(4.0),
-                    ),
-            ),
-    );
-
-    content = content
-        .child(
-            text("Writing / Pitches")
-                .font(theme::h2())
-                .color(theme.text_normal)
-                .mt(30.0)
-                .mb(12.0),
-        )
-        .child(pitches_table(theme))
-        .child(
-            text("Daily practice")
-                .font(theme::h2())
-                .color(theme.text_normal)
-                .mt(36.0)
-                .mb(12.0),
-        )
-        .child(daily_table(theme));
-
-    content
-}
-
-struct Pitch {
-    note: &'static str,
-    status: &'static str,
-    publication: &'static str,
-    date: &'static str,
-    notes: &'static str,
-    links: &'static [&'static str],
-    codes: &'static [&'static str],
-}
-
-const PITCHES: &[Pitch] = &[
-    Pitch {
-        note: "Local LLMs make note-taking private again",
-        status: "drafting",
-        publication: "",
-        date: "2026-07-19",
-        notes: "Draft in progress. Related to Self-hosting is a design problem and The productivity workflow after infinite context.",
-        links: &[
-            "Self-hosting is a design problem",
-            "The productivity workflow after infinite context",
-        ],
-        codes: &[],
-    },
-    Pitch {
-        note: "Self-hosting is a design problem",
-        status: "drafting",
-        publication: "Increment",
-        date: "2026-07-19",
-        notes: "Working title: \"The install screen is the product.\"",
-        links: &[],
-        codes: &[],
-    },
-    Pitch {
-        note: "Open source design tools grew up in 2026",
-        status: "outlining",
-        publication: "Fast Company",
-        date: "2026-07-19",
-        notes: "Working title: \"The open source design stack is real now.\"",
-        links: &[],
-        codes: &[],
-    },
-    Pitch {
-        note: "Why designers should ship their own tools",
-        status: "outlining",
-        publication: "A List Apart",
-        date: "2026-07-19",
-        notes: "Working title: \"The two evening tool.\"",
-        links: &[],
-        codes: &[],
-    },
-    Pitch {
-        note: "The productivity workflow after infinite context",
-        status: "pitched",
-        publication: "Ars Technica",
-        date: "2026-07-19",
-        notes: "Already pitched — waiting on response? Confirm and move to shipped / archived if resolved.",
-        links: &[],
-        codes: &["shipped", "archived"],
-    },
-];
-
-const DAILY: &[(&str, &str)] = &[
-    (
-        "2026-08-12",
-        "Regenerated the dashboards, read the review frame again.",
-    ),
-    ("2026-08-11", "Two paragraphs drafted, both cut by evening."),
-    ("2026-08-10", "Walk, install screen sketch, no feed."),
-    ("2026-07-19", "Started the practice. Five lines minimum."),
-];
-
-fn pitches_table(theme: &Theme) -> El {
-    let headers = ["Note", "Status", "Publication", "Last touched", "Notes"];
-    let widths = [0.24, 0.13, 0.15, 0.14, 0.34];
-    let rows = PITCHES
-        .iter()
-        .map(|pitch| {
-            vec![
-                link_text(theme, pitch.note, pitch.note).font(theme::table(400.0)),
-                muted_text(theme, pitch.status),
-                muted_text(theme, pitch.publication),
-                muted_text(theme, pitch.date),
-                marked_text(theme, pitch.notes, pitch.links, pitch.codes, 11.5)
-                    .font(theme::table(400.0)),
-            ]
-        })
-        .collect();
-    table(theme, "pitches-table", &headers, &widths, rows)
-}
-
-fn daily_table(theme: &Theme) -> El {
-    let headers = ["Note", "Last touched", "Notes"];
-    let widths = [0.35, 0.18, 0.47];
-    let rows = DAILY
-        .iter()
-        .map(|(note, body)| {
-            vec![
-                link_text(theme, note, note).font(theme::table(400.0)),
-                muted_text(theme, note),
-                text(*body)
-                    .font(theme::table(400.0))
-                    .color(theme.text_normal)
-                    .w_full()
-                    .wrap(),
-            ]
-        })
-        .collect();
-    table(theme, "daily-table", &headers, &widths, rows)
-}
-
-/// Renders a bordered table. The container draws the outer frame; cells draw only the interior
-/// column rules and the rules between rows.
-fn table(
-    theme: &Theme,
-    key: &'static str,
-    headers: &[&str],
-    widths: &[f32],
-    rows: Vec<Vec<El>>,
-) -> El {
-    let mut table = col()
-        .key(key)
-        .w_full()
-        .border(1.0, theme.border)
-        .fill(theme.bg_primary);
-
-    let mut head = row().w_full();
-    for (i, label) in headers.iter().enumerate() {
-        head = head.child(cell(
-            theme,
-            widths[i],
-            i + 1 != headers.len(),
-            true,
-            text(*label)
-                .font(theme::table(500.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        ));
+        .child(reading::content(theme, state));
+    if state.open.is_some() {
+        panel = panel.labelled_by("tab-open-note");
     }
-    table = table.child(head);
-
-    let row_count = rows.len();
-    for (r, cells) in rows.into_iter().enumerate() {
-        let last = r + 1 == row_count;
-        let mut line = row().w_full();
-        for (i, child) in cells.into_iter().enumerate() {
-            line = line.child(cell(theme, widths[i], i + 1 != widths.len(), !last, child));
-        }
-        table = table.child(line);
-    }
-    table
-}
-
-fn cell(theme: &Theme, width: f32, right: bool, bottom: bool, child: El) -> El {
-    el().w_frac(width)
-        .min_w(0.0)
-        .px(9.0)
-        .py(6.0)
-        .border_sides(
-            [
-                0.0,
-                if right { 1.0 } else { 0.0 },
-                if bottom { 1.0 } else { 0.0 },
-                0.0,
-            ],
-            theme.border,
-        )
-        .child(child)
-}
-
-fn muted_text(theme: &Theme, content: &str) -> El {
-    text(content)
-        .font(theme::table(400.0))
-        .color(theme.text_muted)
-        .w_full()
-        .wrap()
-}
-
-fn code_spans(content: &str, needles: &[&str], size: f32, theme: &Theme) -> Vec<Span> {
-    let mut spans = Vec::new();
-    for needle in needles {
-        if let Some(start) = content.find(needle) {
-            spans.push(
-                Span::new(start, start + needle.len())
-                    .mono()
-                    .size(size)
-                    .color(theme.text_normal)
-                    .bg(theme.code_bg, size * 0.1),
-            );
-        }
-    }
-    spans.sort_by_key(|span| span.start);
-    spans
-}
-
-fn link_text(theme: &Theme, content: &str, link: &str) -> El {
-    let spans = content
-        .find(link)
-        .map(|start| {
-            vec![
-                Span::new(start, start + link.len())
-                    .color(theme.link)
-                    .underline(theme.link),
-            ]
-        })
-        .unwrap_or_default();
-    rich(content, spans).w_full().color(theme.link)
-}
-
-fn marked_text(theme: &Theme, content: &str, links: &[&str], codes: &[&str], code_size: f32) -> El {
-    let mut spans = Vec::new();
-    for link in links {
-        if let Some(start) = content.find(link) {
-            spans.push(
-                Span::new(start, start + link.len())
-                    .color(theme.link)
-                    .underline(theme.link),
-            );
-        }
-    }
-    for code in codes {
-        if let Some(start) = content.find(code) {
-            spans.push(
-                Span::new(start, start + code.len())
-                    .mono()
-                    .size(code_size)
-                    .color(theme.text_normal)
-                    .bg(theme.code_bg, code_size * 0.1),
-            );
-        }
-    }
-    spans.sort_by_key(|span| span.start);
-    rich(content, spans)
-        .w_full()
-        .color(theme.text_normal)
-        .span_radius(4.0)
+    panel
 }

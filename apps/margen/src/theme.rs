@@ -4,8 +4,7 @@
 //! [`Theme`] rather than reading the constants, which keeps a light theme or a user theme later a
 //! matter of building another value.
 
-use rune::Color;
-use rune::TextStyle;
+use rune::{Color, Family, TextStyle};
 
 /// Everything the shell paints, named as Obsidian names it.
 pub struct Theme {
@@ -96,22 +95,45 @@ pub fn note(weight: f32) -> TextStyle {
     TextStyle::new(NOTE_SIZE, weight).lh(NOTE_LINE)
 }
 
+/// Headings use Inter SemiBold, the heaviest face Rune bundles.
 pub fn h1() -> TextStyle {
-    TextStyle::new(H1_SIZE, 700.0).lh(32.0)
+    TextStyle::new(H1_SIZE, 600.0).lh(32.0)
 }
 
 pub fn h2() -> TextStyle {
-    TextStyle::new(H2_SIZE, 700.0).lh(28.0)
+    TextStyle::new(H2_SIZE, 600.0).lh(28.0)
 }
 
-pub fn quote() -> TextStyle {
-    TextStyle::new(15.0, 400.0).lh(22.0)
+pub fn h3() -> TextStyle {
+    TextStyle::new(18.0, 600.0).lh(24.0)
+}
+
+pub fn h4() -> TextStyle {
+    TextStyle::new(16.0, 600.0).lh(22.0)
+}
+
+pub fn h5() -> TextStyle {
+    TextStyle::new(14.0, 600.0).lh(20.0)
+}
+
+pub fn h6() -> TextStyle {
+    TextStyle::new(13.0, 600.0).lh(18.0)
 }
 
 pub fn table(weight: f32) -> TextStyle {
     TextStyle::new(TABLE_SIZE, weight).lh(TABLE_LINE)
 }
 
+pub fn mono(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0)
+        .family(Family::Mono)
+        .lh(size * 1.45)
+}
+
 pub fn status() -> TextStyle {
     TextStyle::new(12.0, 400.0).lh(16.0)
+}
+
+pub fn property_heading() -> TextStyle {
+    TextStyle::new(15.0, 600.0).lh(22.0)
 }
