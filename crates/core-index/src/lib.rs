@@ -180,6 +180,11 @@ impl Index {
         self.insert_note(note);
     }
 
+    /// Add a note built with [`Note::build`], or replace the record of an existing path.
+    pub fn insert(&mut self, note: Note) {
+        self.insert_note(note);
+    }
+
     /// Index many notes at once. The result equals calling [`Index::upsert`] for each item in
     /// order, but parsing runs on several threads where the target has them.
     pub fn from_sources(items: Vec<(VaultPath, String)>) -> Self {

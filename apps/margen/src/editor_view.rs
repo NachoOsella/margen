@@ -35,6 +35,8 @@ pub const MAX_SAVE_AGE: f64 = 1.0;
 /// Backoff between retries after a failed save, capped at 30 s.
 const RETRY_BASE: f64 = 0.5;
 const RETRY_CAP: f64 = 30.0;
+/// How long a queued close or navigation waits for a save before the tab is left open.
+const PENDING_TIMEOUT: f64 = 5.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -66,6 +68,8 @@ pub struct EditorTab {
     pub(crate) queued: bool,
     /// What to do once the buffer is clean: a close or a note switch waiting for the save.
     pub(crate) pending: Option<PendingAction>,
+    /// When the queued action gives up on a save that never answers.
+    pub(crate) pending_deadline: Option<f64>,
     save_due: Option<f64>,
     /// When the current unsaved run began, for the one-second maximum age.
     dirty_since: Option<f64>,
@@ -94,6 +98,7 @@ impl EditorTab {
             in_flight: 0,
             queued: false,
             pending: None,
+            pending_deadline: None,
             save_due: None,
             dirty_since: None,
             retry_at: None,
@@ -129,6 +134,7 @@ impl EditorTab {
         self.in_flight = 0;
         self.queued = false;
         self.pending = None;
+        self.pending_deadline = None;
         self.save_due = None;
         self.dirty_since = None;
         self.retry_at = None;
@@ -169,10 +175,19 @@ impl EditorTab {
         let mut source = String::with_capacity(self.prefix.len() + self.body().len() + 1);
         source.push_str(&self.prefix);
         if self.needs_fence_newline() {
-            source.push('\n');
+            source.push_str(self.fence_newline());
         }
         source.push_str(self.body());
         source
+    }
+
+    /// The line ending the file already uses, so a CRLF note does not gain a bare LF.
+    fn fence_newline(&self) -> &'static str {
+        if self.prefix.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        }
     }
 
     fn needs_fence_newline(&self) -> bool {
@@ -337,7 +352,7 @@ fn active_lines(range: (usize, usize), buffer: &Buffer) -> BTreeSet<usize> {
 }
 
 impl State {
-    fn tab_position(&self, id: u64) -> Option<(usize, usize)> {
+    pub(crate) fn tab_position(&self, id: u64) -> Option<(usize, usize)> {
         for (pane, pane_state) in self.panes.iter().enumerate() {
             if let Some(tab) = pane_state.tabs.iter().position(|tab| tab.id == id) {
                 return Some((pane, tab));
@@ -487,6 +502,7 @@ impl State {
         }
         if let Some(tab) = self.tab_with_id_mut(id) {
             tab.editor.pending = Some(action);
+            tab.editor.pending_deadline = Some(now + PENDING_TIMEOUT);
         }
         let _ = self.save_tab(id, now);
         false
@@ -613,7 +629,7 @@ impl State {
             let path = note.path.clone();
             let content = tab.editor.source();
             if tab.editor.conflict {
-                match save::save_conflict_copy(self.vault_root(), &path, &content) {
+                match save::save_draft_copy(self.vault_root(), &path, &content) {
                     Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
                     Err(error) => eprintln!("margen: could not keep {path}: {error}"),
                 }
@@ -631,21 +647,65 @@ impl State {
                 SaveResult::Saved { content } => {
                     if let Some(tab) = self.tab_with_id_mut(id) {
                         if tab.editor.needs_fence_newline() {
-                            tab.editor.prefix.push('\n');
+                            let newline = tab.editor.fence_newline();
+                            tab.editor.prefix.push_str(newline);
                         }
                         tab.editor.saved = content;
                         tab.editor.dirty = tab.editor.dirty_now();
                     }
                 }
                 SaveResult::Conflict => {
-                    match save::save_conflict_copy(self.vault_root(), &path, &job.content) {
+                    match save::save_draft_copy(self.vault_root(), &path, &job.content) {
                         Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
                         Err(error) => eprintln!("margen: could not keep {path}: {error}"),
                     }
                 }
-                SaveResult::Failed(error) => eprintln!("margen: could not save {path}: {error}"),
+                SaveResult::Failed(error) => {
+                    // An unwritable target: keep the draft as a copy instead of dropping it.
+                    match save::save_draft_copy(self.vault_root(), &path, &job.content) {
+                        Ok(copy) => {
+                            eprintln!("margen: could not save {path} ({error}); kept it as {copy}")
+                        }
+                        Err(copy_error) => eprintln!(
+                            "margen: could not save {path} ({error}) or keep a copy ({copy_error})"
+                        ),
+                    }
+                }
             }
         }
+    }
+
+    /// Gives up on queued actions whose save never answered: the action is dropped, the tab
+    /// stays open with its buffer, and the abandoned request is forgotten so the tab can save
+    /// again (a late reply no longer matches and cannot touch the editor). Returns whether
+    /// anything expired and the earliest deadline still waiting.
+    pub(crate) fn expire_pending(&mut self, now: f64) -> (bool, Option<f64>) {
+        let mut expired = Vec::new();
+        let mut next: Option<f64> = None;
+        for tab in self.panes.iter_mut().flat_map(|pane| pane.tabs.iter_mut()) {
+            let Some(deadline) = tab.editor.pending_deadline else {
+                continue;
+            };
+            if tab.editor.pending.is_none() {
+                tab.editor.pending_deadline = None;
+            } else if deadline <= now {
+                tab.editor.pending = None;
+                tab.editor.pending_deadline = None;
+                tab.editor.in_flight = 0;
+                tab.editor.save_due = Some(now);
+                expired.push(tab.editor.path.clone());
+            } else {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        }
+        for path in &expired {
+            self.show_notice(format!(
+                "{}: {}",
+                i18n::fill(Msg::CouldNotSave, path),
+                i18n::t(Msg::BufferKept)
+            ));
+        }
+        (!expired.is_empty(), next)
     }
 
     /// What the poll should save now, and when the next timer is due.
@@ -700,7 +760,7 @@ pub(crate) fn apply_save_message(
         // index and the user informed instead of discarding the result silently.
         return match result {
             SaveResult::Saved { content } => {
-                state.upsert_index(&path, &content);
+                state.index_after_save(&path, &content);
                 true
             }
             SaveResult::Conflict => {
@@ -720,7 +780,8 @@ pub(crate) fn apply_save_message(
     match result {
         SaveResult::Saved { content } => {
             if tab.editor.needs_fence_newline() {
-                tab.editor.prefix.push('\n');
+                let newline = tab.editor.fence_newline();
+                tab.editor.prefix.push_str(newline);
             }
             tab.editor.saved = content.clone();
             tab.editor.failures = 0;
@@ -728,17 +789,22 @@ pub(crate) fn apply_save_message(
             tab.editor.dirty = tab.editor.dirty_now();
             tab.editor.dirty_since = tab.editor.dirty.then_some(now);
             tab.editor.save_due = if tab.editor.dirty { Some(now) } else { None };
-            state.upsert_index(&path, &content);
+            state.index_after_save(&path, &content);
             state.finish_pending_action(tab_id, tx);
             true
         }
         SaveResult::Conflict => {
             tab.editor.conflict = true;
             tab.editor.save_due = None;
+            tab.editor.pending = None;
+            tab.editor.pending_deadline = None;
             state.show_notice(i18n::fill(Msg::SaveConflict, &path));
             true
         }
         SaveResult::Failed(error) => {
+            // The buffer stays in the open tab and keeps retrying; the queued action is dropped.
+            tab.editor.pending = None;
+            tab.editor.pending_deadline = None;
             tab.editor.failures = tab.editor.failures.saturating_add(1);
             let backoff = (RETRY_BASE * 2f64.powi(tab.editor.failures as i32 - 1)).min(RETRY_CAP);
             tab.editor.retry_at = Some(now + backoff);
@@ -1014,10 +1080,19 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= apply_save_message(state, message, now, Some(tx));
     }
     changed |= state.sync_editors();
+    for note in state.saver().take_notes() {
+        changed |= state.install_built_note(note);
+    }
     let (due, soon) = state.editor_due_saves(now);
     for id in due {
         changed |= state.save_tab(id, now);
     }
+    let (expired, next) = state.expire_pending(now);
+    changed |= expired;
+    let soon = match (soon, next) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     if let Some(soon) = soon {
         tx.wake_after(Duration::from_secs_f64((soon - now).max(0.001)));
     }

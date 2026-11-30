@@ -33,8 +33,10 @@ pub struct Note {
 }
 
 impl Note {
-    /// Parse `source` and build the record for `path`.
-    pub(crate) fn build(path: VaultPath, source: &str) -> Self {
+    /// Parse `source` and build the record for `path`. This is the expensive part of
+    /// [`Index::upsert`](crate::Index::upsert); callers can run it on another thread and hand the
+    /// result to [`Index::insert`](crate::Index::insert).
+    pub fn build(path: VaultPath, source: &str) -> Self {
         let document = parse(source);
         let title = title_of(&path);
         let aliases = aliases(&document);

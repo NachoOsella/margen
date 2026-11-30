@@ -89,6 +89,36 @@ pub fn save_conflict_copy(root: &Path, path: &str, content: &str) -> Result<Stri
     Err("no free conflict name".to_owned())
 }
 
+/// Keeps `content` when the note cannot be written in place: a conflict copy next to it, and
+/// when that directory refuses writes too, a copy in the system temp directory. Returns where
+/// the copy went.
+pub fn save_draft_copy(root: &Path, path: &str, content: &str) -> Result<String, String> {
+    save_conflict_copy(root, path, content).or_else(|first| {
+        let name = path.replace('/', "_");
+        let dir = std::env::temp_dir().join("margen-drafts");
+        std::fs::create_dir_all(&dir).map_err(|error| format!("{first}; {error}"))?;
+        for attempt in 1..=999 {
+            let file = dir.join(format!("{}-{name} ({attempt})", std::process::id()));
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file);
+            match created {
+                Ok(mut handle) => {
+                    use std::io::Write;
+                    handle
+                        .write_all(content.as_bytes())
+                        .map_err(|error| error.to_string())?;
+                    return Ok(file.display().to_string());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("{first}; {error}")),
+            }
+        }
+        Err(first)
+    })
+}
+
 #[derive(Clone, Default)]
 pub struct Saver {
     inner: Arc<Mutex<SaverInner>>,
@@ -98,6 +128,8 @@ pub struct Saver {
 struct SaverInner {
     waker: Option<Waker>,
     messages: Vec<SaveMessage>,
+    /// Index records parsed on the worker after a successful save, latest per path.
+    notes: Vec<core_index::Note>,
 }
 
 impl Saver {
@@ -119,6 +151,11 @@ impl Saver {
         let error_path = path.clone();
         let result = task::spawn("margen-save", move || {
             let result = save_blocking(&root, &job);
+            if let SaveResult::Saved { content } = &result
+                && let Ok(vault_path) = VaultPath::new(&path)
+            {
+                saver.deliver_note(core_index::Note::build(vault_path, content));
+            }
             saver.deliver(SaveMessage {
                 tab_id,
                 request,
@@ -136,6 +173,23 @@ impl Saver {
                 result: SaveResult::Failed(error.to_string()),
             });
         }
+    }
+
+    /// The notes built since the last call, one per path (the newest).
+    pub fn take_notes(&self) -> Vec<core_index::Note> {
+        let notes = std::mem::take(&mut self.inner.lock().unwrap().notes);
+        let mut latest: Vec<core_index::Note> = Vec::new();
+        for note in notes {
+            match latest.iter_mut().find(|other| other.path == note.path) {
+                Some(slot) => *slot = note,
+                None => latest.push(note),
+            }
+        }
+        latest
+    }
+
+    fn deliver_note(&self, note: core_index::Note) {
+        self.inner.lock().unwrap().notes.push(note);
     }
 
     pub fn take(&self) -> Vec<SaveMessage> {

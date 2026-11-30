@@ -213,6 +213,8 @@ catalog! {
     SaveConflict => "{} changed on disk. Margen kept your version and did not overwrite it.",
         "{} cambió en el disco. Margen conservó tu versión y no la sobrescribió.";
     CouldNotSave => "Could not save {}", "No se pudo guardar {}";
+    BufferKept => "your text is kept in the open tab",
+        "tu texto sigue en la pestaña abierta";
     UnsavedChangesKept => "{} has unsaved changes and stays open.",
         "{} tiene cambios sin guardar y sigue abierto.";
 

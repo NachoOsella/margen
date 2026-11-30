@@ -3626,3 +3626,147 @@ fn quitting_flushes_a_device_save_still_waiting_on_its_debounce() {
     assert!(text.contains("width = 333.0"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn multi_vault(names: &[&str]) -> (PathBuf, State) {
+    let (dir, _) = temp_vault("A\n");
+    for name in names {
+        std::fs::write(dir.join(name), format!("{name}\n")).expect("seed note");
+    }
+    let mut state = State::open(vec![dir.clone()], true);
+    let mut tx = Tx::default();
+    state.open_sync(names[0]).expect("the first note opens");
+    for name in &names[1..] {
+        state.open_path(name, true, &mut tx);
+    }
+    state.sync_editors();
+    (dir, state)
+}
+
+fn edit_tab(state: &mut State, id: u64, text: &str) {
+    state
+        .tab_with_id_mut(id)
+        .expect("tab")
+        .editor
+        .text
+        .replace_text(text);
+    state.editor_changed(id, &mut Tx::default());
+}
+
+#[test]
+fn a_deferred_close_follows_its_tab_when_others_close_first() {
+    let (_dir, mut state) = multi_vault(&["A.md", "B.md", "C.md"]);
+    let ids: Vec<u64> = state.panes[0].tabs.iter().map(|tab| tab.id).collect();
+    assert_eq!(ids.len(), 3);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    edit_tab(&mut state, b, "B edited\n");
+    state.tab_with_id_mut(b).unwrap().editor.in_flight = 50;
+    let mut tx = Tx::default();
+    state.close_tab(0, 1, &mut tx);
+    state.close_tab(0, 0, &mut tx);
+    assert!(state.tab_with_id(a).is_none(), "A closed");
+    let epoch = state.tab_with_id(b).unwrap().editor.epoch;
+    let message = SaveMessage {
+        tab_id: b,
+        request: 50,
+        epoch,
+        path: "B.md".to_owned(),
+        result: SaveResult::Saved {
+            content: "B edited\n".to_owned(),
+        },
+    };
+    editor_view::apply_save_message(&mut state, message, 0.5, Some(&mut tx));
+    assert!(state.tab_with_id(b).is_none(), "B closed after its save");
+    assert!(state.tab_with_id(c).is_some(), "C survives");
+}
+
+#[test]
+fn a_save_that_never_answers_expires_and_keeps_the_buffer() {
+    let (_dir, mut state) = multi_vault(&["A.md", "B.md"]);
+    let b = state.panes[0].tabs[1].id;
+    edit_tab(&mut state, b, "B edited\n");
+    state.tab_with_id_mut(b).unwrap().editor.in_flight = 60;
+    let mut tx = Tx::default();
+    tx.clock();
+    state.close_tab(0, 1, &mut tx);
+    assert!(state.tab_with_id(b).unwrap().editor.pending.is_some());
+    let (expired, next) = state.expire_pending(1.0);
+    assert!(
+        !expired && next.is_some(),
+        "still waiting before the deadline"
+    );
+    let (expired, _) = state.expire_pending(60.0);
+    assert!(expired);
+    let tab = state.tab_with_id(b).expect("the tab stays open");
+    assert!(tab.editor.pending.is_none());
+    assert_eq!(tab.editor.in_flight, 0, "the tab can save again");
+    assert_eq!(tab.editor.body(), "B edited\n");
+    assert!(state.notice.is_some(), "the outcome is visible");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_directory_keeps_the_buffer_open_and_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    let a = state.panes[0].tabs[0].id;
+    edit_tab(&mut state, a, "A edited\n");
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = std::fs::write(dir.join("probe"), "").is_ok();
+    let mut tx = Tx::default();
+    state.close_tab(0, 0, &mut tx);
+    let copy = save::save_draft_copy(&dir, "A.md", "A edited\n");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    if writable {
+        return; // running as a user the mode does not restrict
+    }
+    let tab = state.tab_with_id(a).expect("the tab stays open");
+    assert!(tab.editor.dirty);
+    assert_eq!(tab.editor.body(), "A edited\n");
+    assert!(state.notice.is_some(), "the failure is reported");
+    assert_eq!(std::fs::read_to_string(dir.join("A.md")).unwrap(), "A.md\n");
+    let copy = copy.expect("a draft copy is written outside the directory");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), "A edited\n");
+}
+
+#[test]
+fn a_threaded_save_delivers_the_parsed_note_for_the_index() {
+    let (dir, file) = temp_vault("One\n");
+    let saver = save::Saver::default();
+    let job = SaveJob {
+        tab_id: 1,
+        request: 1,
+        epoch: 1,
+        path: "Note.md".to_owned(),
+        content: "Two [[Other]]\n".to_owned(),
+        expected: "One\n".to_owned(),
+    };
+    saver.start(dir, job);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut messages = Vec::new();
+    while messages.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        messages = saver.take();
+    }
+    assert_eq!(messages.len(), 1);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "Two [[Other]]\n");
+    let notes = saver.take_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].source(), "Two [[Other]]\n");
+    assert_eq!(notes[0].links.len(), 1);
+}
+
+#[test]
+fn a_crlf_frontmatter_without_a_final_newline_keeps_crlf() {
+    let (dir, _) = temp_vault("A\n");
+    std::fs::write(dir.join("Fm.md"), "---\r\ntitle: x\r\n---").unwrap();
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Fm.md").expect("opens");
+    state.sync_editors();
+    let id = state.panes[0].tabs[0].id;
+    edit_tab(&mut state, id, "hi");
+    assert_eq!(
+        state.tab_with_id(id).unwrap().editor.source(),
+        "---\r\ntitle: x\r\n---\r\nhi"
+    );
+}

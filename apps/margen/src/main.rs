@@ -75,12 +75,8 @@ pub struct HistoryEntry {
 /// What a tab should do once its buffer is safely on disk. A close or a note switch waits for the
 /// save in flight instead of dropping the draft.
 pub(crate) enum PendingAction {
-    Close {
-        pane: usize,
-        index: usize,
-    },
+    Close,
     Navigate {
-        pane: usize,
         path: String,
         heading: Option<String>,
         kind: OpenKind,
@@ -377,6 +373,25 @@ impl State {
     /// pane, so no caller can leave the window reading a stale index.
     pub(crate) fn index_upsert(&mut self, path: VaultPath, source: &str) {
         Arc::make_mut(&mut self.index).upsert(path, source);
+        self.index_changed();
+    }
+
+    /// Updates the index after a save. A threaded save has already parsed the note on its worker
+    /// and delivers the record separately; a synchronous state parses here.
+    pub(crate) fn index_after_save(&mut self, path: &str, source: &str) {
+        if self.is_sync() {
+            self.upsert_index(path, source);
+        }
+    }
+
+    /// Installs a record the save worker already parsed, so the UI thread does no parsing.
+    pub(crate) fn install_built_note(&mut self, note: core_index::Note) -> bool {
+        Arc::make_mut(&mut self.index).insert(note);
+        self.index_changed();
+        true
+    }
+
+    fn index_changed(&mut self) {
         self.revision += 1;
         self.index_revision += 1;
         search::index_changed(self);
@@ -743,17 +758,26 @@ impl State {
         let Some(action) = tab.editor.pending.take() else {
             return;
         };
+        tab.editor.pending_deadline = None;
         let mut local = Tx::default();
         let tx = tx.unwrap_or(&mut local);
+        // Positions move while a save runs; the action follows the tab's id, not an index.
+        let Some((pane, index)) = self.tab_position(id) else {
+            return;
+        };
         match action {
-            PendingAction::Close { pane, index } => self.close_tab_now(pane, index, tx),
+            PendingAction::Close => self.close_tab_now(pane, index, tx),
             PendingAction::Navigate {
-                pane,
                 path,
                 heading,
                 kind,
                 restore_scroll,
-            } => self.navigate_now(pane, &path, heading.as_deref(), kind, tx, restore_scroll),
+            } => {
+                // The tab must still be the one the navigation replaces.
+                if self.panes[pane].active == index {
+                    self.navigate_now(pane, &path, heading.as_deref(), kind, tx, restore_scroll);
+                }
+            }
         }
     }
 
@@ -985,7 +1009,7 @@ impl State {
             return;
         }
         let id = self.panes[pane].tabs[index].id;
-        if !self.prepare_tab_change(id, PendingAction::Close { pane, index }, tx) {
+        if !self.prepare_tab_change(id, PendingAction::Close, tx) {
             return;
         }
         self.close_tab_now(pane, index, tx);
@@ -1123,7 +1147,6 @@ impl State {
         if kind != OpenKind::NewTab {
             let id = self.panes[pane].tabs[self.panes[pane].active].id;
             let action = PendingAction::Navigate {
-                pane,
                 path: path.to_owned(),
                 heading: heading.map(str::to_owned),
                 kind,
