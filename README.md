@@ -30,6 +30,31 @@ cargo test --workspace
 cargo check -p core-vault -p core-markdown -p core-index -p core-config --target wasm32-unknown-unknown
 cargo run -p margen                             # the window
 cargo run -p margen -- --snap target/snap.png   # headless render, no window
+cargo run -p gen-vault -- /tmp/vault --check    # synthetic vault, indexed after writing
 ```
 
 Debug builds always accept Rune's headless flags (`--snap`, `--tree`, `--script`); release builds need Rune's `tooling` feature. The core crates under `crates/` must not depend on Rune and must keep building for `wasm32-unknown-unknown`.
+
+### Synthetic vaults
+
+`tools/gen-vault` writes a Markdown vault for benchmarks, index work and manual exploration: 10,000 notes totalling about 50 MB by default, spread over folders, with frontmatter, tags, tables, code blocks and wikilinks that name other notes of the same vault. Output depends only on the seed and the note count, so a run is reproducible. The tool writes files and is therefore native only.
+
+```sh
+cargo run -p gen-vault -- /tmp/vault                    # 10,000 notes, seed 1
+cargo run -p gen-vault -- /tmp/vault --notes 500 --seed 7 --check
+cargo run -p gen-vault -- /tmp/vault --force            # overwrite notes a previous run wrote
+```
+
+`--check` reads the written files back, indexes them with `core-index`, and fails when a wikilink does not resolve.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`. Jobs install the toolchain named by `rust-toolchain.toml` and cache Cargo; the Linux libraries Rune links (`libfontconfig1-dev`, `libwayland-dev`, `libxkbcommon-dev`) are installed wherever the workspace is built.
+
+- `fmt`: `cargo fmt --all --check`.
+- `clippy`: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- `test`: `cargo test --workspace --locked`.
+- `wasm`: checks every package under `crates/core-*` for `wasm32-unknown-unknown`. The list comes from `cargo metadata`, so a new core crate joins the check without editing the workflow.
+- `app`: `cargo build -p margen --locked`.
+
+Margen Web and the Pages deploy are not part of this workflow.
