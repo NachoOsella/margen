@@ -1,3 +1,5 @@
+use std::fmt;
+
 use core_vault::VaultPath;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -10,10 +12,12 @@ pub const SYNCIGNORE_PATH: &str = ".syncignore";
 ///
 /// Patterns use `.gitignore` syntax: comments, negation with `!`, directory-only names ending
 /// in `/`, anchored names starting with `/`, and `**`. Braces are literal, as in Git, so
-/// `draft{old,new}.md` matches only that filename and not an alternation. As in Git, once a
-/// directory is excluded its children stay excluded; a later `!` cannot re-include a file below
-/// it. The reserved `.app/local/` and `.app/cache/` trees are checked before the patterns and
-/// matched ignoring ASCII case; they are never synced in either direction.
+/// `draft{old,new}.md` matches only that filename and not an alternation. Malformed patterns are
+/// skipped and reported in [`warnings`](Self::warnings), as Git ignores malformed rules; they
+/// cannot re-include a file. As in Git, once a directory is excluded its children stay excluded;
+/// a later `!` cannot re-include a file below it. The reserved `.app/local/` and `.app/cache/`
+/// trees are checked before the patterns and matched ignoring ASCII case; they are never synced
+/// in either direction.
 ///
 /// ```
 /// use core_sync::SyncIgnore;
@@ -27,6 +31,26 @@ pub const SYNCIGNORE_PATH: &str = ".syncignore";
 #[derive(Clone, Debug)]
 pub struct SyncIgnore {
     matcher: Gitignore,
+    warnings: Vec<IgnoreWarning>,
+}
+
+/// A `.syncignore` line that Git would treat as malformed and never match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoreWarning {
+    /// The line as written.
+    pub line: String,
+    /// The parser's explanation.
+    pub detail: String,
+}
+
+impl fmt::Display for IgnoreWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "skipped .syncignore line {:?}: {}",
+            self.line, self.detail
+        )
+    }
 }
 
 impl SyncIgnore {
@@ -37,14 +61,21 @@ impl SyncIgnore {
 
     /// Reads `.syncignore` text.
     ///
+    /// A malformed pattern is skipped, exactly as Git ignores a malformed rule, and reported by
+    /// [`warnings`](Self::warnings). The rest of the file still applies, so a malformed negation
+    /// cannot re-include a file another pattern excludes. A missing `.syncignore` is not an
+    /// error and means [`SyncIgnore::empty`].
+    ///
     /// # Errors
     ///
-    /// Returns [`SyncError::Ignore`] naming the offending line when a pattern is not a valid
-    /// glob. The caller must surface the error and fail closed: stop syncing until the file is
-    /// fixed or removed. Falling back to [`SyncIgnore::empty`] would upload files the user
-    /// excluded. A missing `.syncignore` is not an error and means [`SyncIgnore::empty`].
+    /// Returns [`SyncError::Ignore`] only when the combined matcher cannot be built.
     pub fn parse(text: &str) -> Result<Self> {
         Self::build(text)
+    }
+
+    /// Pattern lines that were malformed and skipped.
+    pub fn warnings(&self) -> &[IgnoreWarning] {
+        &self.warnings
     }
 
     /// Whether a local path syncs. `is_dir` selects the directory-only rules.
@@ -74,18 +105,18 @@ impl SyncIgnore {
         // `.` makes the matcher treat the paths it receives as already relative to the vault
         // root instead of stripping a prefix.
         let mut builder = GitignoreBuilder::new(".");
+        builder.allow_unclosed_class(false);
+        let mut warnings = Vec::new();
         for line in text.lines() {
-            builder
-                .add_line(None, &escape_globset_only(line))
-                .map_err(|source| SyncError::Ignore {
-                    line: Some(line.to_owned()),
-                    source,
-                })?;
+            if let Err(source) = builder.add_line(None, &escape_globset_only(line)) {
+                warnings.push(IgnoreWarning {
+                    line: line.to_owned(),
+                    detail: source.to_string(),
+                });
+            }
         }
-        let matcher = builder
-            .build()
-            .map_err(|source| SyncError::Ignore { line: None, source })?;
-        Ok(Self { matcher })
+        let matcher = builder.build().map_err(SyncError::Ignore)?;
+        Ok(Self { matcher, warnings })
     }
 }
 

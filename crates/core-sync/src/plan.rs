@@ -242,6 +242,12 @@ pub enum Warning {
         /// The conflicted path whose copy could not be named.
         path: VaultPath,
     },
+    /// A conflict was deferred because a listing was incomplete. A truncated remote tree can
+    /// hide an existing path that a conflict copy would replace.
+    IncompleteSnapshot {
+        /// The conflicted path left untouched.
+        path: VaultPath,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -262,6 +268,10 @@ impl fmt::Display for Warning {
             Self::ConflictCopyIgnored { path } => write!(
                 f,
                 "every conflict copy name for {path} is excluded by .syncignore; left untouched"
+            ),
+            Self::IncompleteSnapshot { path } => write!(
+                f,
+                "the snapshot is incomplete; the conflict at {path} is left untouched"
             ),
         }
     }
@@ -393,8 +403,11 @@ impl SyncPlan {
 /// [`PlanInput::target`]. A state recorded for another target is not a baseline. Ignored paths
 /// and paths that collide by case, normalization, or file-versus-directory shape are skipped in
 /// every direction. When either snapshot is incomplete, a path absent from that side is left
-/// untouched and no deletion is planned in either direction. Local files over
-/// [`MAX_SYNC_BYTES`] produce a [`Warning::FileTooLarge`] and no upload.
+/// untouched and no deletion is planned in either direction. Every conflict is then deferred
+/// with [`Warning::IncompleteSnapshot`], because a truncated remote tree can hide a file that a
+/// conflict copy would replace; non-conflicting additions and edits whose paths are present in
+/// the snapshot still proceed. Local files over [`MAX_SYNC_BYTES`] produce a
+/// [`Warning::FileTooLarge`] and no upload.
 ///
 /// A conflicted file is merged when its extension is in [`PlanInput::merge_extensions`], it has
 /// no NUL bytes, a base is available, and all three versions are UTF-8. Otherwise the remote
@@ -575,6 +588,10 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
                 updates.insert(path, None);
             }
             ChangeKind::BothModified => {
+                if !(input.local_complete && input.remote_complete) {
+                    plan.warnings.push(Warning::IncompleteSnapshot { path });
+                    continue;
+                }
                 let group = next_group;
                 next_group += 1;
                 plan_conflict(

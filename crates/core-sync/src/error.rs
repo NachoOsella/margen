@@ -16,12 +16,8 @@ pub enum SyncError {
     StateTarget,
     /// A path recorded in the sync state is not a valid vault path.
     StatePath { path: String, source: VaultError },
-    /// A `.syncignore` pattern, or the combined matcher, is invalid.
-    Ignore {
-        /// The line that failed, or `None` when the combined matcher failed.
-        line: Option<String>,
-        source: ignore::Error,
-    },
+    /// The combined `.syncignore` matcher could not be built.
+    Ignore(ignore::Error),
     /// A derived path, such as a conflict copy, is not a valid vault path.
     InvalidPath(VaultError),
     /// No conflict copy name is possible because a parent directory is a file or is a case
@@ -43,13 +39,7 @@ impl fmt::Display for SyncError {
             Self::StatePath { path, source } => {
                 write!(f, "sync state path {path:?} is not a vault path: {source}")
             }
-            Self::Ignore {
-                line: Some(line),
-                source,
-            } => write!(f, "invalid .syncignore pattern {line:?}: {source}"),
-            Self::Ignore { line: None, source } => {
-                write!(f, "invalid .syncignore matcher: {source}")
-            }
+            Self::Ignore(source) => write!(f, "invalid .syncignore matcher: {source}"),
             Self::InvalidPath(source) => source.fmt(f),
             Self::ConflictCopyUnavailable { path } => write!(
                 f,
@@ -65,7 +55,7 @@ impl std::error::Error for SyncError {
             Self::State(error) => Some(error),
             Self::StateVersion { .. } | Self::StateTarget => None,
             Self::StatePath { source, .. } | Self::InvalidPath(source) => Some(source),
-            Self::Ignore { source, .. } => Some(source),
+            Self::Ignore(source) => Some(source),
             Self::ConflictCopyUnavailable { .. } => None,
         }
     }

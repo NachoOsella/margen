@@ -1,4 +1,4 @@
-use core_sync::{SYNCIGNORE_PATH, SyncError, SyncIgnore};
+use core_sync::{SYNCIGNORE_PATH, SyncIgnore};
 use core_vault::VaultPath;
 
 fn path(name: &str) -> VaultPath {
@@ -97,12 +97,21 @@ fn braces_are_literal_like_git() {
 }
 
 #[test]
-fn rejects_an_invalid_pattern() {
-    let error = SyncIgnore::parse("a\\").expect_err("the trailing backslash is dangling");
-    match error {
-        SyncError::Ignore {
-            line: Some(line), ..
-        } => assert_eq!(line, "a\\"),
-        other => panic!("expected an ignore error, got {other}"),
-    }
+fn a_malformed_re_include_is_skipped_with_a_warning() {
+    // Git ignores a malformed rule. It must not re-include a file that `*` excludes.
+    let ignore = SyncIgnore::parse("*\n!private[.md\n").unwrap();
+
+    assert!(ignore.is_file_ignored(&path("private[.md")));
+    assert_eq!(ignore.warnings().len(), 1);
+    assert_eq!(ignore.warnings()[0].line, "!private[.md");
+    assert!(!ignore.warnings()[0].detail.is_empty());
+}
+
+#[test]
+fn a_malformed_pattern_does_not_disable_the_other_rules() {
+    let ignore = SyncIgnore::parse("a\\\n*.tmp\n").unwrap();
+
+    assert!(ignore.is_file_ignored(&path("draft.tmp")));
+    assert_eq!(ignore.warnings().len(), 1);
+    assert_eq!(ignore.warnings()[0].line, "a\\");
 }

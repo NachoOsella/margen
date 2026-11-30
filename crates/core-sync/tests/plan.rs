@@ -719,6 +719,116 @@ fn merge_extensions_are_configurable() {
 }
 
 #[test]
+fn an_incomplete_remote_snapshot_defers_conflicts_but_allows_other_work() {
+    let local = files(&[
+        ("local.md", "edited locally\n"),
+        ("new.md", "new local\n"),
+        ("note.md", "ours\n"),
+    ]);
+    let state = state(&[("local.md", "old\n"), ("note.md", "base\n")]);
+    let remote = remote(&[
+        ("local.md", "old\n"),
+        ("note.md", "theirs\n"),
+        ("remote.md", "incoming\n"),
+    ]);
+
+    let plan = Fixture {
+        local: &local,
+        local_complete: true,
+        state: &state,
+        remote: &remote,
+        remote_complete: false,
+        bases: &cache(&["base\n"]),
+        remote_contents: &cache(&["theirs\n"]),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(
+        plan.conflict_copies.is_empty(),
+        "a truncated tree may hide the copy destination"
+    );
+    assert_eq!(
+        plan.warnings,
+        [Warning::IncompleteSnapshot {
+            path: path("note.md"),
+        }]
+    );
+    assert_eq!(
+        plan.uploads,
+        [Upload {
+            group: 0,
+            path: path("local.md"),
+            content: b"edited locally\n".to_vec(),
+            blob: blob_sha(b"edited locally\n"),
+            expected_local_blob: blob_sha(b"edited locally\n"),
+        }]
+    );
+    assert_eq!(
+        plan.downloads,
+        [Download {
+            group: 1,
+            path: path("remote.md"),
+            blob: blob_sha(b"incoming\n"),
+            expected_local_blob: None,
+        }]
+    );
+    assert_eq!(
+        plan.state_updates,
+        [
+            StateUpdate::Set {
+                path: path("local.md"),
+                blob: blob_sha(b"edited locally\n"),
+            },
+            StateUpdate::Set {
+                path: path("remote.md"),
+                blob: blob_sha(b"incoming\n"),
+            },
+        ],
+        "new.md is absent from the incomplete remote side and gets no action"
+    );
+    assert!(plan.needs_commit);
+}
+
+#[test]
+fn an_incomplete_local_snapshot_also_defers_conflicts() {
+    let base = "base\n";
+    let local = files(&[("note.md", "ours\n")]);
+    let state = state(&[("note.md", base)]);
+    let remote = remote(&[("note.md", "theirs\n")]);
+
+    let plan = Fixture {
+        local: &local,
+        local_complete: false,
+        state: &state,
+        remote: &remote,
+        remote_complete: true,
+        bases: &cache(&[base]),
+        remote_contents: &cache(&["theirs\n"]),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(plan.is_empty());
+    assert!(!plan.needs_commit);
+    assert!(plan.state_updates.is_empty());
+    assert_eq!(
+        plan.warnings,
+        [Warning::IncompleteSnapshot {
+            path: path("note.md"),
+        }]
+    );
+}
+
+#[test]
 fn a_conflict_without_the_remote_content_leaves_the_path_alone() {
     let base = "line\n";
     let ours = "ours\n";

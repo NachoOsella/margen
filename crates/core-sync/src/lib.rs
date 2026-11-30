@@ -68,7 +68,7 @@ pub use change::{Change, ChangeKind, classify, detect_changes};
 pub use commit::commit_message;
 pub use conflict::conflict_copy_path;
 pub use error::{Result, SyncError};
-pub use ignore::{SYNCIGNORE_PATH, SyncIgnore};
+pub use ignore::{IgnoreWarning, SYNCIGNORE_PATH, SyncIgnore};
 pub use merge::{MergeResult, merge3};
 pub use plan::{
     AbortScope, ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS,
