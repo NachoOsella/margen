@@ -6,6 +6,7 @@
 //! comments, flow collections and block scalars are told apart by the parser, not by text
 //! heuristics. A block that does not parse yields neither properties nor links.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -80,9 +81,11 @@ fn parse_yaml(
         anchors: HashMap::new(),
         root: None,
         links: Vec::new(),
+        nodes: 0,
+        overflow: false,
     };
     let mut parser = Parser::new_from_str(yaml);
-    if parser.load(&mut receiver, false).is_err() {
+    if parser.load(&mut receiver, false).is_err() || receiver.overflow {
         return (Vec::new(), Vec::new());
     }
     (properties(receiver.root.as_ref()), receiver.links)
@@ -107,6 +110,11 @@ enum Yaml {
     Mapping(Vec<(Yaml, Yaml)>),
 }
 
+/// Aliases expand into copies of their anchored value, so a small YAML document can describe an
+/// enormous tree. The budget counts every node the receiver builds, expanded copies included; a
+/// document that exceeds it is treated as invalid YAML, as `serde_yaml_ng` rejected such input.
+const NODE_BUDGET: usize = 10_000;
+
 struct Receiver<'a> {
     source: &'a str,
     /// Offset of the YAML text in the note, so spans stay absolute.
@@ -117,6 +125,10 @@ struct Receiver<'a> {
     anchors: HashMap<usize, Yaml>,
     root: Option<Yaml>,
     links: Vec<LinkOccurrence>,
+    /// Nodes built so far, alias copies included.
+    nodes: usize,
+    /// Set when the document asked for more nodes than the budget allows.
+    overflow: bool,
 }
 
 enum Frame {
@@ -137,6 +149,9 @@ enum Frame {
 
 impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
     fn on_event(&mut self, event: Event<'input>, span: Span) {
+        if self.overflow {
+            return;
+        }
         match event {
             Event::Scalar(value, style, anchor, tag) => {
                 let span = self.absolute(span);
@@ -147,7 +162,9 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                 if anchor != 0 {
                     self.anchors.insert(anchor, resolved.clone());
                 }
-                self.attach(resolved);
+                if self.charge(1) {
+                    self.attach(resolved);
+                }
             }
             Event::SequenceStart(anchor, _) => {
                 let in_key = self.next_node_is_key();
@@ -163,7 +180,9 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                     if anchor != 0 {
                         self.anchors.insert(anchor, value.clone());
                     }
-                    self.attach(value);
+                    if self.charge(1) {
+                        self.attach(value);
+                    }
                 }
             }
             Event::MappingStart(anchor, _) => {
@@ -185,11 +204,18 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                     if anchor != 0 {
                         self.anchors.insert(anchor, value.clone());
                     }
-                    self.attach(value);
+                    if self.charge(1) {
+                        self.attach(value);
+                    }
                 }
             }
-            // YAML only allows backward references, so the anchored node is already known.
+            // YAML only allows backward references, so the anchored node is already known. Charge
+            // the copy before making it: this is what stops `*a` chains from multiplying nodes.
             Event::Alias(anchor) => {
+                let weight = self.anchors.get(&anchor).map_or(1, node_count);
+                if !self.charge(weight) {
+                    return;
+                }
                 let value = self.anchors.get(&anchor).cloned().unwrap_or(Yaml::Null);
                 self.attach(value);
             }
@@ -203,6 +229,16 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
 }
 
 impl Receiver<'_> {
+    /// Account for `nodes` more nodes. Returns `false` once the document is over budget, which
+    /// makes the whole block invalid.
+    fn charge(&mut self, nodes: usize) -> bool {
+        self.nodes = self.nodes.saturating_add(nodes);
+        if self.nodes > NODE_BUDGET {
+            self.overflow = true;
+        }
+        !self.overflow
+    }
+
     fn absolute(&self, span: Span) -> Range<usize> {
         self.yaml_start + self.byte(span.start.index())
             ..self.yaml_start + self.byte(span.end.index())
@@ -250,6 +286,26 @@ impl Receiver<'_> {
             None => self.root = Some(value),
         }
     }
+}
+
+/// Nodes in a subtree, counted without recursion so a deep tree cannot overflow the stack.
+fn node_count(value: &Yaml) -> usize {
+    let mut count = 0;
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        count += 1;
+        match value {
+            Yaml::Sequence(items) => pending.extend(items.iter()),
+            Yaml::Mapping(entries) => {
+                for (key, value) in entries {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            Yaml::Null | Yaml::Bool(_) | Yaml::Number(_) | Yaml::String(_) => {}
+        }
+    }
+    count
 }
 
 /// Resolve a scalar the way `serde_yaml_ng` did, so notes keep the property types they had: an
@@ -381,7 +437,7 @@ fn scan_scalar(
         return;
     };
     match style {
-        ScalarStyle::Plain => scan_text(raw, span.start, links),
+        ScalarStyle::Plain => scan_text(raw, span.start, style, links),
         ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
             let quote = if style == ScalarStyle::SingleQuoted {
                 '\''
@@ -389,13 +445,18 @@ fn scan_scalar(
                 '"'
             };
             if let Some(content) = quoted_content(raw, quote) {
-                scan_text(&raw[content.clone()], span.start + content.start, links);
+                scan_text(
+                    &raw[content.clone()],
+                    span.start + content.start,
+                    style,
+                    links,
+                );
             }
         }
         ScalarStyle::Literal | ScalarStyle::Folded => {
             if let Some(newline) = raw.find('\n') {
                 let content = newline + 1;
-                scan_text(&raw[content..], span.start + content, links);
+                scan_text(&raw[content..], span.start + content, style, links);
             }
         }
     }
@@ -430,7 +491,7 @@ fn quoted_content(text: &str, quote: char) -> Option<Range<usize>> {
     None
 }
 
-fn scan_text(text: &str, base: usize, links: &mut Vec<LinkOccurrence>) {
+fn scan_text(text: &str, base: usize, style: ScalarStyle, links: &mut Vec<LinkOccurrence>) {
     let mut index = 0;
     while let Some(found) = text[index..].find("[[") {
         let open = index + found;
@@ -445,14 +506,77 @@ fn scan_text(text: &str, base: usize, links: &mut Vec<LinkOccurrence>) {
         }
         let embed = text[..open].ends_with('!');
         let start = if embed { open - 1 } else { open };
-        push_link(
-            &text[open + 2..inner_end],
-            embed,
-            base + start..base + end,
-            links,
-        );
+        // The span is the raw construct; the link text is the decoded one, so `''` and `\u0027`
+        // in a quoted scalar reach the index as the characters they stand for.
+        let inner = decoded(&text[open + 2..inner_end], style);
+        push_link(&inner, embed, base + start..base + end, links);
         index = end;
     }
+}
+
+/// Decode a quoted scalar's escape sequences inside a link. A wikilink's span stays raw, but its
+/// target, heading and alias are what the author saw.
+fn decoded(text: &str, style: ScalarStyle) -> Cow<'_, str> {
+    match style {
+        ScalarStyle::SingleQuoted if text.contains("''") => Cow::Owned(text.replace("''", "'")),
+        ScalarStyle::DoubleQuoted if text.contains('\\') => Cow::Owned(decode_double_quoted(text)),
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// YAML's double-quoted escapes. The parser has already validated them, so an unknown sequence is
+/// kept as written rather than failing here.
+fn decode_double_quoted(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        let Some(escape) = characters.next() else {
+            decoded.push('\\');
+            break;
+        };
+        match escape {
+            '0' => decoded.push('\0'),
+            'a' => decoded.push('\u{7}'),
+            'b' => decoded.push('\u{8}'),
+            't' => decoded.push('\t'),
+            'n' => decoded.push('\n'),
+            'v' => decoded.push('\u{b}'),
+            'f' => decoded.push('\u{c}'),
+            'r' => decoded.push('\r'),
+            'e' => decoded.push('\u{1b}'),
+            ' ' => decoded.push(' '),
+            '"' => decoded.push('"'),
+            '/' => decoded.push('/'),
+            '\\' => decoded.push('\\'),
+            'N' => decoded.push('\u{85}'),
+            '_' => decoded.push('\u{a0}'),
+            'L' => decoded.push('\u{2028}'),
+            'P' => decoded.push('\u{2029}'),
+            'x' => decoded.push(hex_escape(&mut characters, 2)),
+            'u' => decoded.push(hex_escape(&mut characters, 4)),
+            'U' => decoded.push(hex_escape(&mut characters, 8)),
+            other => {
+                decoded.push('\\');
+                decoded.push(other);
+            }
+        }
+    }
+    decoded
+}
+
+fn hex_escape(characters: &mut impl Iterator<Item = char>, digits: usize) -> char {
+    let mut value = 0;
+    for _ in 0..digits {
+        let Some(digit) = characters.next().and_then(|digit| digit.to_digit(16)) else {
+            return char::REPLACEMENT_CHARACTER;
+        };
+        value = value * 16 + digit;
+    }
+    char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER)
 }
 
 fn push_link(inner: &str, embed: bool, span: Range<usize>, links: &mut Vec<LinkOccurrence>) {

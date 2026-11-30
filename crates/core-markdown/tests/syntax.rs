@@ -328,6 +328,68 @@ fn frontmatter_complex_keys_do_not_leak_links() {
 }
 
 #[test]
+fn frontmatter_quoted_links_decode_their_escapes() {
+    let source = "---\nlist: ['[[Jane''s note]]']\nescaped: \"[[Jane\\u0027s note]]\"\nquoted: \"[[a \\\"quoted\\\" note]]\"\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document
+            .frontmatter_links
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        ["Jane's note", "Jane's note", "a \"quoted\" note"]
+    );
+    let spans: Vec<&str> = document
+        .frontmatter_links
+        .iter()
+        .map(|occurrence| &source[occurrence.span.clone()])
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            "[[Jane''s note]]",
+            "[[Jane\\u0027s note]]",
+            "[[a \\\"quoted\\\" note]]"
+        ]
+    );
+}
+
+#[test]
+fn frontmatter_alias_bombs_are_rejected() {
+    let mut source = String::from("---\na0: &a0 [x]\n");
+    for level in 1..=16 {
+        source.push_str(&format!(
+            "a{level}: &a{level} [*a{}, *a{}]\n",
+            level - 1,
+            level - 1
+        ));
+    }
+    source.push_str("---\nBody with [[Body link]].\n");
+    let document = parse(&source);
+
+    assert!(
+        document.properties.is_empty(),
+        "an alias bomb is not valid frontmatter"
+    );
+    assert!(document.frontmatter_links.is_empty());
+    assert!(document.frontmatter.is_some());
+    assert_eq!(outgoing_links(&document), ["Body link"]);
+
+    // A short chain stays under the budget, so aliases still resolve.
+    let mut short = String::from("---\na0: &a0 [x]\n");
+    for level in 1..=5 {
+        short.push_str(&format!(
+            "a{level}: &a{level} [*a{}, *a{}]\n",
+            level - 1,
+            level - 1
+        ));
+    }
+    short.push_str("---\nBody\n");
+    assert_eq!(parse(&short).properties.len(), 6);
+}
+
+#[test]
 fn frontmatter_aliases_resolve_to_the_anchored_value() {
     let source = "---\nitems: &items [\"[[One]]\", \"[[Two]]\"]\ntags: *items\n---\nBody\n";
     let document = parse(source);
