@@ -456,3 +456,54 @@ fn frontmatter_tags_turn_on_cards() {
     let unrelated = "---\ntags: [biology]\n---\n\nMutex :: A lock\n";
     assert!(cards(unrelated).is_empty());
 }
+
+#[test]
+fn a_multiline_answer_stops_at_an_explicit_card_in_the_same_paragraph() {
+    let source = "#flashcards\n\nQ1\n?\nA1 ^c-1111\nQ2::A2 ^c-2222\n";
+    let cards = cards(source);
+
+    assert_eq!(cards.len(), 2);
+    let multiline = cards
+        .iter()
+        .find(|card| card.kind == CardKind::Multiline)
+        .expect("the multiline card");
+    assert_eq!(multiline.front, "Q1");
+    assert_eq!(multiline.back, "A1");
+    assert_eq!(multiline.id.as_deref(), Some("c-1111"));
+
+    let line = cards
+        .iter()
+        .find(|card| card.kind == CardKind::Line)
+        .expect("the line card");
+    assert_eq!(line.front, "Q2");
+    assert_eq!(line.back, "A2");
+    assert_eq!(line.id.as_deref(), Some("c-2222"));
+}
+
+#[test]
+fn an_explicit_card_above_the_question_is_kept() {
+    let source = "#flashcards\n\nQ2::A2\nQ1\n?\nA1\n";
+    let cards = cards(source);
+
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().any(|card| card.front == "Q2"));
+    assert!(
+        cards
+            .iter()
+            .any(|card| card.front == "Q1" && card.back == "A1")
+    );
+}
+
+#[test]
+fn a_closed_atx_heading_keeps_its_prompt() {
+    let closed = cards("#flashcards/headings\n\n## Question ##\nAnswer\n");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].front, "Question");
+
+    let sharp = cards("#flashcards/headings\n\n## C#\nA language.\n");
+    assert_eq!(sharp[0].front, "C#");
+
+    // A setext heading has no closing run, so a trailing `#` is text.
+    let setext = cards("#flashcards/headings\n\nQuestion #\n==========\nAnswer\n");
+    assert_eq!(setext[0].front, "Question #");
+}

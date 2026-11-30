@@ -22,6 +22,7 @@ The table above lists formats without saying when a note holds cards. The PRD wo
 - A note holds cards only when it is tagged `#flashcards` or a nested tag such as `#flashcards/biology`, in the body or in a frontmatter `tags` property. A note without the tag never produces a card, so an ordinary `==highlight==` elsewhere stays a highlight.
 - `#flashcards/headings` additionally makes every heading a question and its section the answer. Heading cards are a Margen extension, and they add to the explicit cards instead of replacing them.
 - A reversed multiline card (`??`) is not supported.
+- A multiline answer ends at the next blank line, a top-level heading, or a line that starts an explicit card, so packed notes keep both cards. Code blocks, formulas and tables in the answer stay whole, and a `::` inside them is text.
 
 Each card block carries one id such as `^c-3f9a`:
 

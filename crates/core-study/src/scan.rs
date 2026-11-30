@@ -144,6 +144,20 @@ fn property_tags(value: &PropertyValue) -> Vec<String> {
     }
 }
 
+/// The text of a heading line without its `#` runs. A closing run counts only when a space
+/// separates it from the text, as CommonMark requires, so `## Question ##` reads `Question` and
+/// `## C#` keeps its `#`.
+fn heading_text(raw: &str) -> &str {
+    let text = raw.trim().trim_start_matches('#').trim_start();
+    let closed = text.trim_end_matches('#');
+    let separated = closed.chars().next_back().is_some_and(char::is_whitespace);
+    if closed.len() < text.len() && separated {
+        closed.trim_end()
+    } else {
+        text
+    }
+}
+
 /// The card blocks of `source`, in document order.
 pub(crate) fn scan(source: &str, note: &VaultPath) -> Scan {
     let document = core_markdown::parse(source);
@@ -444,45 +458,55 @@ impl<'a> Context<'a> {
         self.block(id, place, lines, cards)
     }
 
-    /// A multiline card takes the lines above the `?` as its question and the blocks below as its
-    /// answer, up to the next blank line, heading or card. Blocks stay whole, so a fenced answer
-    /// keeps its internal blank lines.
+    /// A multiline card takes the lines above the `?` as its question and the lines below as its
+    /// answer, up to the next blank line, top-level heading or explicit card. Code, formulas and
+    /// tables stay whole, so a fenced answer keeps its internal blank lines and a `::` inside it is
+    /// not a card.
     fn multiline(&self, index: usize, consumed: &[bool]) -> Option<Found> {
         let mut start = index;
         while start > 0 {
             let previous = start - 1;
-            if consumed[previous]
-                || self.is_blank(previous)
-                || self.is_id_line(previous)
-                || self.is_marker(previous)
-            {
+            if consumed[previous] {
                 break;
             }
             let Some(entry) = self.outline.entry(previous) else {
                 break;
             };
+            if entry.kind == LineKind::Opaque {
+                // A fence or an indented block belongs to the question whole, blank lines included.
+                start = entry.start.min(previous);
+                continue;
+            }
+            if self.is_blank(previous)
+                || self.is_id_line(previous)
+                || self.is_marker(previous)
+                || self.line_starts_card(previous)
+            {
+                break;
+            }
             if entry.top && (entry.kind == LineKind::Heading || entry.kind == LineKind::Underline) {
                 break;
             }
-            start = entry.start.min(previous);
+            start = previous;
         }
         let mut end = index + 1;
-        let mut first = true;
         while end < self.lines.len() {
-            if self.is_blank(end) || self.is_id_line(end) {
-                break;
-            }
             let Some(entry) = self.outline.entry(end) else {
                 break;
             };
+            if entry.kind == LineKind::Opaque {
+                // Answer content whole: a card line inside a fence or a table is not a card.
+                end = entry.end + 1;
+                continue;
+            }
             if entry.top && (entry.kind == LineKind::Heading || entry.kind == LineKind::Underline) {
                 break;
             }
-            if !first && (entry.start..=entry.end).any(|line| self.line_starts_card(line)) {
+            // An explicit card ends the answer, even in the paragraph the `?` started.
+            if self.is_id_line(end) || self.line_starts_card(end) {
                 break;
             }
-            first = false;
-            end = entry.end + 1;
+            end += 1;
         }
         if start == index || end == index + 1 {
             return None;
@@ -556,17 +580,18 @@ impl<'a> Context<'a> {
                 .copied()
                 .unwrap_or(self.lines.len());
             let view = self.view(line);
-            let front = view
-                .text(self.source)
-                .trim_start_matches('#')
-                .trim()
-                .to_string();
-            if front.is_empty() {
-                continue;
-            }
             // A setext heading ends on its underline, and an id before the underline would break
             // the heading. ATX headings end on the line itself.
             let heading_end = self.outline.entry(line).map_or(line, |entry| entry.end);
+            // Only ATX headings have a closing `#` run; in a setext heading the `#` is text.
+            let front = if heading_end > line {
+                view.text(self.source).trim().to_string()
+            } else {
+                heading_text(view.text(self.source)).to_string()
+            };
+            if front.is_empty() {
+                continue;
+            }
             let section: Vec<usize> = (heading_end + 1..next)
                 .filter(|index| !self.is_declaration(*index))
                 .collect();
@@ -639,7 +664,12 @@ impl<'a> Context<'a> {
                 .clone()
                 .or_else(|| self.own_line_id(line + 1)),
             Place::OwnLine(line) => self.own_line_id(line + 1),
-            Place::OwnBlock(line) => self.own_line_id(line + 2),
+            Place::OwnBlock(line) => {
+                // The writer puts a blank line before the id, so a missing one means the next
+                // block owns that line instead.
+                let blank = line + 1 < self.lines.len() && self.is_blank(line + 1);
+                blank.then(|| self.own_line_id(line + 2)).flatten()
+            }
         }
     }
 

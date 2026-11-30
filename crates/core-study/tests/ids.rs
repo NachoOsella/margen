@@ -459,6 +459,14 @@ fn inserting_ids_preserves_the_note_structure() {
         "---\ntags: [flashcards]\n---\n\nQ\n?\n- one\n\nNext :: card\n",
         // A multiline answer right before a heading card that holds the next id line.
         "#flashcards/headings\n\nQ\n?\nA\n# Heading\n^c-1234\nHeading answer\n",
+        // A list answer right before a heading card that holds the next id line.
+        "#flashcards/headings\n\nQ\n?\n- one\n- two\n# Heading\n^c-1234\nHeading answer\n",
+        // Two cards packed into the paragraph the `?` started.
+        "#flashcards\n\nQ1\n?\nA1\nQ2::A2\n",
+        // A closed ATX heading card.
+        "#flashcards/headings\n\n## Question ##\nAnswer\n",
+        // An explicit card right above the question of a multiline card.
+        "#flashcards\n\nQ2::A2\nQ1\n?\nA1\n",
     ];
 
     for source in notes {
@@ -553,4 +561,59 @@ fn an_id_written_into_the_answer_keeps_display_math_intact() {
     let cards = extract(&update.source, &locks());
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].back, "$$\nx = 1\n$$");
+}
+
+#[test]
+fn a_list_answer_does_not_take_the_id_line_after_the_next_heading() {
+    let source = concat!(
+        "#flashcards/headings\n",
+        "\n",
+        "Q\n",
+        "?\n",
+        "- one\n",
+        "- two\n",
+        "# Heading\n",
+        "^c-1234\n",
+        "Heading answer\n",
+    );
+    let cards = extract(source, &locks());
+
+    let heading = cards
+        .iter()
+        .find(|card| card.kind == core_study::CardKind::Heading)
+        .expect("the heading card");
+    assert_eq!(heading.id.as_deref(), Some("c-1234"));
+
+    let multiline = cards
+        .iter()
+        .find(|card| card.kind == core_study::CardKind::Multiline)
+        .expect("the multiline card");
+    assert_eq!(multiline.back, "- one\n- two");
+    assert_eq!(
+        multiline.id, None,
+        "the id line belongs to the heading card"
+    );
+
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+    assert!(update.duplicates.is_empty());
+    let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+    assert_eq!(again.source, update.source);
+}
+
+#[test]
+fn two_cards_in_one_paragraph_both_get_an_id() {
+    let source = "#flashcards\n\nQ1\n?\nA1\nQ2::A2\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert!(lines[4].starts_with("A1 "));
+    trailing(lines[4]);
+    assert!(lines[5].starts_with("Q2::A2 "));
+    trailing(lines[5]);
+
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| card.id.is_some()));
+    let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+    assert_eq!(again.source, update.source);
 }
