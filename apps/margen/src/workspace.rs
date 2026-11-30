@@ -1,6 +1,6 @@
 //! The workspace: panes of tabs over the reading view, plus the status box and notices.
 
-use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::reading;
@@ -74,6 +74,9 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
     if state.more_menu == Some(index) {
         view = view.child(more_menu(theme, index));
     }
+    if state.tab_menu == Some(index) {
+        view = view.child(tab_menu(theme, state, index, pane));
+    }
     view
 }
 
@@ -82,8 +85,11 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
         .key(pane_key(pane_index, "tab-list"))
         .role("tablist")
         .label("Open notes")
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .items_center()
+        .scroll_x()
         .focus_group();
     for (index, tab) in pane.tabs.iter().enumerate() {
         tabs = tabs.child(tab_view(theme, state, pane_index, pane, index, tab));
@@ -109,11 +115,20 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
                 state.new_empty_tab(pane_index, tx);
             }),
         )
-        .child(spacer())
         .child(
             el().key(pane_key(pane_index, "tab-list-menu"))
+                .role("button")
+                .label("All tabs")
+                .focusable(true)
                 .size(24.0, 24.0)
+                .radius(4.0)
                 .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(theme.item_hover)
+                .mr(2.0)
+                .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                    state.toggle_tab_menu(pane_index);
+                })
                 .child(icon(&icons::CHEVRON_DOWN, 16.0).color(theme.text_faint)),
         )
 }
@@ -133,7 +148,9 @@ fn tab_view(
     row()
         .key(format!("pane:{pane_index}:tab-frame:{}", tab.id))
         .w(width)
-        .min_w(0.0)
+        .min_w(theme::TAB_MIN_WIDTH)
+        .max_w(theme::TAB_WIDTH)
+        .shrink()
         .h_full()
         .corners(if active {
             [theme::TAB_RADIUS, theme::TAB_RADIUS, 0.0, 0.0]
@@ -178,7 +195,6 @@ fn tab_view(
             el().key(format!("pane:{pane_index}:tab-close:{}", tab.id))
                 .role("button")
                 .label(format!("Close {title}"))
-                .focusable(true)
                 .size(20.0, 20.0)
                 .radius(3.0)
                 .center()
@@ -327,6 +343,7 @@ fn breadcrumbs(path: &str) -> Vec<String> {
 fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
     let tab = pane.active_tab();
     let label = tab.title();
+    let live = pane.scroll_live.clone();
     let mut viewport = col()
         .key(pane_viewport(pane_index))
         .role("tabpanel")
@@ -343,6 +360,11 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
         .items_center()
         .scroll(ScrollSpec {
             stick_bottom: false,
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            if let Ok(mut scroll) = live.lock() {
+                *scroll = pos.offset[1];
+            }
         });
     if let Some(note) = &tab.note {
         viewport = viewport.child(reading::content(theme, state, pane_index, note));
@@ -430,6 +452,55 @@ fn empty_action(
         action = action.disabled(true);
     }
     action
+}
+
+fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
+    let mut menu = el()
+        .key(pane_key(pane_index, "tab-menu"))
+        .role("menu")
+        .label("Open tabs")
+        .pin(None, Some(44.0), Some(8.0), None)
+        .w(240.0)
+        .py(4.0)
+        .fill(theme.bg_secondary)
+        .border(1.0, theme.border)
+        .radius(6.0);
+    for (index, tab) in pane.tabs.iter().enumerate() {
+        let active = index == pane.active;
+        let title = tab.title();
+        menu = menu.child(
+            el().key(format!("pane:{pane_index}:tab-menu:{}", tab.id))
+                .role("menuitem")
+                .label(title.clone())
+                .focusable(true)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .fill(if active {
+                    theme.item_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(theme.item_hover)
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.activate_tab(pane_index, index, tx);
+                    state.close_tab_menu();
+                })
+                .child(
+                    text(title)
+                        .font(theme::ui(400.0))
+                        .color(if active {
+                            theme.text_normal
+                        } else {
+                            theme.text_muted
+                        })
+                        .w_full()
+                        .truncate(),
+                ),
+        );
+    }
+    let _ = state;
+    menu
 }
 
 fn more_menu(theme: &Theme, pane: usize) -> El {

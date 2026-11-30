@@ -61,11 +61,48 @@ fn alt_arrow(rt: &mut Runtime<State>, key: Key) {
     rt.key(KeyEvent {
         key,
         mods: Mods {
+            cmd: true,
+            ctrl: true,
             alt: true,
             ..Mods::default()
         },
     });
     rt.frame(0.0);
+}
+
+fn plain_alt_arrow(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.0);
+}
+
+fn vault_link(pane: usize, occurrence: usize, target: &str) -> String {
+    format!("vault:{pane}:{occurrence}:{target}")
+}
+
+fn vault_heading(pane: usize, occurrence: usize, target: &str, heading: &str) -> String {
+    format!("vault:{pane}:{occurrence}:{target}\u{1f}{heading}")
+}
+
+fn exact_link(pane: usize, occurrence: usize, path: &str) -> String {
+    format!("exact:{pane}:{occurrence}:{path}")
+}
+
+fn exact_heading(pane: usize, occurrence: usize, path: &str, heading: &str) -> String {
+    format!("exact:{pane}:{occurrence}:{path}\u{1f}{heading}")
+}
+
+fn external_link(pane: usize, occurrence: usize, url: &str) -> String {
+    format!("url:{pane}:{occurrence}:{url}")
+}
+
+fn missing_link(pane: usize, occurrence: usize, target: &str) -> String {
+    format!("missing:{pane}:{occurrence}:{target}")
 }
 
 fn click(rt: &mut Runtime<State>, key: &str) {
@@ -123,7 +160,11 @@ fn synthetic_at(path: &str, source: &str) -> State {
         source: source.to_owned(),
         document: parse(source),
     });
-    state.panes[0].tabs[0].history = vec![path.to_owned()];
+    state.panes[0].tabs[0].history = vec![HistoryEntry {
+        path: path.to_owned(),
+        heading: None,
+        scroll: 0.0,
+    }];
     state.expanded.clear();
     state
 }
@@ -204,17 +245,21 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
             .unwrap_or_else(|| panic!("{key} is in the shell"));
         assert!(!control.focusable, "{key} is inert or has no history");
     }
-    for key in [
-        pane_key(0, "new-tab"),
-        active_close_key(&rt.state, 0),
-        pane_key(0, "view-more"),
-    ] {
+    for key in [pane_key(0, "new-tab"), pane_key(0, "view-more")] {
         let control = elements
             .iter()
             .find(|element| element.key.as_deref() == Some(&key[..]))
             .unwrap_or_else(|| panic!("{key} is in the shell"));
         assert!(control.focusable, "{key} is actionable");
     }
+    let close = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(&active_close_key(&rt.state, 0)[..]))
+        .expect("tab close");
+    assert!(
+        !close.focusable,
+        "tab close is a pointer target, not a tab arrow stop"
+    );
     let panel = elements
         .iter()
         .find(|element| element.key.as_deref() == Some(&pane_viewport(0)[..]))
@@ -322,7 +367,10 @@ fn tabs_open_close_cycle_and_open_in_a_new_tab() {
 #[test]
 fn history_back_and_forward_work_from_buttons_and_keys() {
     let mut rt = shell(None, (1500.0, 844.0));
-    click(&mut rt, "vault:Self-hosting is a design problem");
+    click(
+        &mut rt,
+        &vault_link(0, 1, "Self-hosting is a design problem"),
+    );
     assert_eq!(
         active_path(&rt),
         "Pitches/Self-hosting is a design problem.md"
@@ -350,6 +398,12 @@ fn history_back_and_forward_work_from_buttons_and_keys() {
         "Pitches/Self-hosting is a design problem.md"
     );
 
+    plain_alt_arrow(&mut rt, Key::Left);
+    assert_eq!(
+        active_path(&rt),
+        "Pitches/Self-hosting is a design problem.md",
+        "plain Alt is not the configured Mod+Alt binding"
+    );
     alt_arrow(&mut rt, Key::Left);
     assert_eq!(active_path(&rt), ACTIVE_PROJECTS_NOTE);
     alt_arrow(&mut rt, Key::Right);
@@ -370,6 +424,11 @@ fn the_more_menu_splits_a_pane_and_closing_its_last_tab_removes_it() {
     assert_eq!(rt.state.active_pane, 1);
     assert_eq!(active_path(&rt), ACTIVE_PROJECTS_NOTE);
     assert!(rt.find(&pane_key(1, "note-content")).is_some());
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(&pane_viewport(1)[..]),
+        "splitting focuses the new pane"
+    );
 
     let left_tab = active_tab_key(&rt.state, 0);
     click(&mut rt, &left_tab);
@@ -381,6 +440,11 @@ fn the_more_menu_splits_a_pane_and_closing_its_last_tab_removes_it() {
     command(&mut rt, 'w');
     assert_eq!(rt.state.panes.len(), 1);
     assert_eq!(rt.state.active_pane, 0);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(&pane_viewport(0)[..]),
+        "closing the pane focuses the survivor"
+    );
 }
 
 #[test]
@@ -408,6 +472,16 @@ fn the_split_scene_puts_active_projects_left_and_the_pitch_right() {
     );
     assert_eq!(state.active_pane, 1);
     assert_eq!(state.active_path(), Some(PITCH_NOTE));
+    let rt = runtime(state, (1500.0, 844.0));
+    assert!(
+        rt.find(&external_link(1, 0, "https://ollama.com"))
+            .is_some(),
+        "link keys include the pane id"
+    );
+    assert!(
+        rt.find(&external_link(0, 0, "https://ollama.com"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -444,7 +518,7 @@ fn pitches_note_renders_properties_links_and_the_body() {
             .any(|text| text.contains("For three years the smartest features"))
     );
     let (x, y) = rt
-        .find("url:https://ollama.com")
+        .find(&external_link(0, 0, "https://ollama.com"))
         .expect("external links are activatable");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -498,8 +572,8 @@ fn kitchen_sink_renders_every_reading_construct() {
 fn callout_titles_keep_their_inline_links() {
     let source = "> [!note] See [[Welcome]] and [[#Lists]]\n> Body.\n\n## Lists\n\nText.\n";
     let rt = timed(source);
-    assert!(rt.find("vault:Welcome").is_some());
-    assert!(rt.find("vault:\u{0001f}Lists").is_some());
+    assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
+    assert!(rt.find(&vault_heading(0, 1, "", "Lists")).is_some());
     assert!(
         texts(&rt)
             .iter()
@@ -516,8 +590,8 @@ fn mixed_property_links_render_as_inline_links() {
             .iter()
             .any(|text| text.contains("Welcome and only B"))
     );
-    assert!(rt.find("vault:Welcome").is_some());
-    assert!(rt.find("vault:index/by-area").is_some());
+    assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
+    assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
 
 #[test]
@@ -529,25 +603,30 @@ fn list_property_items_keep_mixed_inline_links() {
             .iter()
             .any(|text| text.contains("Welcome and only B"))
     );
-    assert!(rt.find("vault:Welcome").is_some());
-    assert!(rt.find("vault:index/by-area").is_some());
+    assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
+    assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
 
 #[test]
 fn heading_links_scroll_to_the_heading() {
     let mut kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
     assert!(
-        kitchen.find("vault:Welcome\u{1f}Folders").is_some(),
+        kitchen
+            .find(&vault_heading(0, 1, "Welcome", "Folders"))
+            .is_some(),
         "cross-note heading link"
     );
-    click(&mut kitchen, "vault:Welcome\u{1f}Folders");
+    let heading_link = vault_heading(0, 1, "Welcome", "Folders");
+    click(&mut kitchen, &heading_link);
     assert_eq!(active_path(&kitchen), "Welcome.md");
     assert!(kitchen.find(&pane_key(0, "heading-folders")).is_some());
 
     let filler = "Filler paragraph.\n\n".repeat(60);
     let source = format!("# Start\n\n[[#Deep]]\n\n{filler}## Deep\n\nThe end.\n");
     let mut rt = timed(&source);
-    let (x, y) = rt.find("vault:\u{1f}Deep").expect("same-note heading link");
+    let (x, y) = rt
+        .find(&vault_heading(0, 0, "", "Deep"))
+        .expect("same-note heading link");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(&mut rt);
@@ -612,27 +691,56 @@ fn relative_markdown_links_open_vault_notes() {
         [Mail](mailto:notes@example.com)\n\n\\
         [Odd](obsidian://open?vault=Margen)";
     let inspect = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
-    assert!(inspect.find("vault:Welcome.md").is_some());
+    assert!(inspect.find(&exact_link(0, 0, "Welcome.md")).is_some());
     assert!(
         inspect
-            .find("vault:Pitches/Local LLMs make note-taking private again.md")
+            .find(&exact_link(
+                0,
+                1,
+                "Pitches/Local LLMs make note-taking private again.md"
+            ))
             .is_some()
     );
-    assert!(inspect.find("vault:Welcome.md\u{1f}Folders").is_some());
-    assert!(inspect.find("url:https://ollama.com").is_some());
-    assert!(inspect.find("url:mailto:notes@example.com").is_some());
-    assert!(inspect.find("url:obsidian://open?vault=Margen").is_none());
+    assert!(
+        inspect
+            .find(&exact_heading(0, 2, "Welcome.md", "Folders"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 3, "https://ollama.com"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 4, "mailto:notes@example.com"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&missing_link(0, 5, "obsidian://open?vault=Margen"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 5, "obsidian://open?vault=Margen"))
+            .is_none()
+    );
 
     let open = |key: &str| {
         let mut rt = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
         click(&mut rt, key);
         rt
     };
-    let relative = open("vault:Welcome.md");
+    let relative = open(&exact_link(0, 0, "Welcome.md"));
     assert_eq!(active_path(&relative), "Welcome.md");
-    let encoded = open("vault:Pitches/Local LLMs make note-taking private again.md");
+    let encoded = open(&exact_link(
+        0,
+        1,
+        "Pitches/Local LLMs make note-taking private again.md",
+    ));
     assert_eq!(active_path(&encoded), PITCH_NOTE);
-    let heading = open("vault:Welcome.md\u{1f}Folders");
+    let heading = open(&exact_heading(0, 2, "Welcome.md", "Folders"));
     assert_eq!(active_path(&heading), "Welcome.md");
     assert!(heading.find(&pane_key(0, "heading-folders")).is_some());
 }
@@ -647,12 +755,15 @@ fn standard_markdown_links_use_exact_vault_paths_and_raw_delimiters() {
     state.index.upsert(VaultPath::new("A?B.md").unwrap(), "");
     let mut rt = runtime(state, (900.0, 700.0));
 
-    assert!(rt.find("vault:Archive/Folder/Local.md").is_none());
-    assert!(rt.find("vault:Folder/Local.md").is_none());
-    assert!(rt.find("vault:A?B.md").is_some());
-    let missing = "missing:./Folder/Local.md";
-    assert!(rt.find(missing).is_some());
-    click(&mut rt, missing);
+    assert!(
+        rt.find(&exact_link(0, 0, "Archive/Folder/Local.md"))
+            .is_none()
+    );
+    assert!(rt.find(&exact_link(0, 0, "Folder/Local.md")).is_none());
+    assert!(rt.find(&exact_link(0, 1, "A?B.md")).is_some());
+    let missing = missing_link(0, 0, "./Folder/Local.md");
+    assert!(rt.find(&missing).is_some());
+    click(&mut rt, &missing);
     assert_eq!(active_path(&rt), "Source.md");
     assert!(rt.state.notice.is_some());
     assert!(rt.find("note-notice").is_some());
@@ -684,7 +795,10 @@ fn a_failed_note_open_keeps_the_note_and_shows_a_notice_outside_the_scroller() {
 #[test]
 fn clicking_a_wikilink_opens_the_target_note() {
     let mut rt = shell(None, (1500.0, 844.0));
-    click(&mut rt, "vault:Self-hosting is a design problem");
+    click(
+        &mut rt,
+        &vault_link(0, 1, "Self-hosting is a design problem"),
+    );
     assert_eq!(
         active_path(&rt),
         "Pitches/Self-hosting is a design problem.md"
@@ -827,4 +941,213 @@ fn scenes_are_headless_only() {
         state.active_note().is_none(),
         "an async state is not opened on the UI thread by a scene"
     );
+}
+
+#[test]
+fn a_same_note_navigation_invalidates_an_in_flight_request() {
+    let mut state = State::open(vec![sample_root()], true);
+    state.panes[0].tabs[0].request = 999;
+    state.panes[0].tabs[0].pending = Some(PendingOpen {
+        heading: Some("Old".to_owned()),
+        push_history: true,
+        history_step: None,
+        restore_scroll: None,
+    });
+    let mut tx = Tx::default();
+    state.open_path(ACTIVE_PROJECTS_NOTE, false, &mut tx);
+    assert_ne!(state.panes[0].tabs[0].request, 999);
+    assert!(state.panes[0].tabs[0].pending.is_none());
+
+    let by_area = vault::load_note(&sample_root(), "index/by-area.md").expect("fixture");
+    let applied = state.apply_message(
+        LoadMessage::Note {
+            request: 999,
+            result: Ok(by_area),
+        },
+        &mut tx,
+    );
+    assert!(!applied, "the superseded answer is ignored");
+    assert_eq!(
+        state.active_note().expect("note").path,
+        ACTIVE_PROJECTS_NOTE
+    );
+}
+
+#[test]
+fn a_failed_history_load_keeps_the_cursor() {
+    let mut state = State::open(vec![sample_root()], true);
+    state.open_sync(PITCH_NOTE).expect("pitch");
+    {
+        let tab = &mut state.panes[0].tabs[0];
+        assert_eq!(tab.history.len(), 2);
+        tab.history[0].path = "Missing.md".to_owned();
+        assert_eq!(tab.history_index, 1);
+    }
+    let mut rt = runtime(state, (900.0, 700.0));
+    rt.update(|state, tx| state.go_back(0, tx));
+    rt.frame(0.0);
+    assert_eq!(active_path(&rt), PITCH_NOTE);
+    assert_eq!(rt.state.panes[0].active_tab().history_index, 1);
+    assert!(rt.state.notice.is_some());
+}
+
+#[test]
+fn history_restores_the_scroll_offset() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    *rt.state.panes[0].scroll_live.lock().unwrap() = 300.0;
+    rt.update(|state, tx| {
+        state.open_wikilink(0, "Self-hosting is a design problem", None, tx, false);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        active_path(&rt),
+        "Pitches/Self-hosting is a design problem.md"
+    );
+    assert!((rt.state.panes[0].tabs[0].history[0].scroll - 300.0).abs() < 0.1);
+
+    rt.update(|state, tx| state.go_back(0, tx));
+    rt.frame(0.0);
+    assert_eq!(active_path(&rt), ACTIVE_PROJECTS_NOTE);
+    let top = rt
+        .presented(&pane_key(0, "note-content"))
+        .expect("note content")
+        .0[1];
+    assert!(top < 0.0, "the saved scroll offset returns: {top}");
+}
+
+#[test]
+fn switching_tabs_restores_each_tabs_scroll() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|_, tx| tx.focus(pane_viewport(0), true));
+    rt.frame(0.0);
+    press(&mut rt, Key::PageDown);
+    let scrolled = *rt.state.panes[0].scroll_live.lock().unwrap();
+    assert!(scrolled > 100.0, "the dashboard scrolled: {scrolled}");
+    command(&mut rt, 't');
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+    ctrl_tab(&mut rt, false);
+    assert_eq!(rt.state.panes[0].active, 0);
+    let top = rt
+        .presented(&pane_key(0, "note-content"))
+        .expect("note content")
+        .0[1];
+    assert!(top < 0.0, "the first tab's scroll returns: {top}");
+}
+
+#[test]
+fn a_pending_heading_applies_when_its_tab_activates() {
+    let filler = "Filler paragraph.\n\n".repeat(60);
+    let source = format!("# Start\n\n[[#Deep]]\n\n{filler}## Deep\n\nThe end.\n");
+    let mut state = synthetic(&source);
+    state.new_empty_tab(0, &mut Tx::default());
+    assert_eq!(state.panes[0].active, 1);
+    state.panes[0].tabs[0].pending = Some(PendingOpen {
+        heading: Some("Deep".to_owned()),
+        push_history: false,
+        history_step: None,
+        restore_scroll: None,
+    });
+    let note = LoadedNote {
+        path: "Synthetic.md".to_owned(),
+        source: source.clone(),
+        document: parse(&source),
+    };
+    let _ = state.apply_note_result(0, 0, Ok(note), None);
+    assert!(state.panes[0].tabs[0].pending_view.is_some());
+
+    let mut rt = runtime(state, (900.0, 700.0));
+    rt.update(|state, tx| state.activate_tab(0, 0, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.panes[0].active, 0);
+    assert!(rt.state.panes[0].tabs[0].pending_view.is_none());
+    let title = rt.presented(&pane_key(0, "note-title")).expect("title").0;
+    let heading = rt
+        .presented(&pane_key(0, "heading-deep"))
+        .expect("heading")
+        .0;
+    assert!(title[1] < 80.0, "the destination tab scrolled: {title:?}");
+    assert!(heading[1] >= 80.0 && heading[1] < 700.0);
+}
+
+#[test]
+fn many_tabs_shrink_scroll_and_list_open_tabs() {
+    let mut rt = shell(None, (900.0, 600.0));
+    for _ in 0..6 {
+        command(&mut rt, 't');
+    }
+    assert_eq!(rt.state.panes[0].tabs.len(), 7);
+    settle(&mut rt);
+    let tablist = rt.presented(&pane_key(0, "tab-list")).expect("tab list").0;
+    let mut total = 0.0;
+    for tab in &rt.state.panes[0].tabs {
+        let key = format!("pane:0:tab-frame:{}", tab.id);
+        let rect = rt.presented(&key).expect("tab frame").0;
+        assert!(rect[2] >= 89.0, "tab shrinks to its minimum: {}", rect[2]);
+        assert!(rect[2] <= 200.0, "tab keeps its maximum: {}", rect[2]);
+        total += rect[2];
+    }
+    assert!(total > tablist[2], "the tab strip overflows and scrolls");
+    let active = active_tab_key(&rt.state, 0);
+    let active_rect = rt.presented(&active).expect("active tab").0;
+    assert!(
+        active_rect[0] >= tablist[0] - 0.5
+            && active_rect[0] + active_rect[2] <= tablist[0] + tablist[2] + 0.5,
+        "the active tab stays in view: {active_rect:?} in {tablist:?}"
+    );
+    let plus = rt.presented(&pane_key(0, "new-tab")).expect("plus").0;
+    let chevron = rt
+        .presented(&pane_key(0, "tab-list-menu"))
+        .expect("chevron")
+        .0;
+    assert!(plus[0] >= tablist[0] + tablist[2] - 1.0);
+    assert!(chevron[0] >= plus[0] + plus[2]);
+
+    click(&mut rt, &pane_key(0, "tab-list-menu"));
+    assert!(rt.find(&pane_key(0, "tab-menu")).is_some());
+    let first = &rt.state.panes[0].tabs[0];
+    let item = format!("pane:0:tab-menu:{}", first.id);
+    click(&mut rt, &item);
+    assert_eq!(rt.state.panes[0].active, 0);
+    assert!(rt.find(&pane_key(0, "tab-menu")).is_none());
+
+    let active = active_tab_key(&rt.state, 0);
+    rt.update(|_, tx| tx.focus(&active, true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Right);
+    let focused = rt.presented_focus_key().expect("tab focus").to_owned();
+    assert!(focused.starts_with("pane:0:tab:"));
+    assert!(!focused.starts_with("pane:0:tab-close:"));
+}
+
+#[test]
+fn identical_wikilinks_get_distinct_occurrence_keys() {
+    let mut rt = timed("[[Welcome]]\n\n[[Welcome]]\n");
+    let first = vault_link(0, 0, "Welcome");
+    let second = vault_link(0, 1, "Welcome");
+    assert!(rt.find(&first).is_some());
+    assert!(rt.find(&second).is_some());
+    click(&mut rt, &second);
+    assert_eq!(active_path(&rt), "Welcome.md");
+}
+
+#[test]
+fn exact_markdown_paths_with_a_leading_space_open_the_exact_note() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("margen-exact-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp vault");
+    std::fs::write(dir.join("Source.md"), "# Source\n\n[Exact](%20Report.md)\n").expect("source");
+    std::fs::write(dir.join(" Report.md"), "# Spaced\n\nSpaced target.\n").expect("spaced note");
+    std::fs::write(dir.join("Report.md"), "# Plain\n\nPlain target.\n").expect("plain note");
+
+    let mut state = State::open(vec![dir.clone()], true);
+    state.open_sync("Source.md").expect("source opens");
+    let mut rt = runtime(state, (900.0, 700.0));
+    let link = exact_link(0, 0, " Report.md");
+    click(&mut rt, &link);
+    assert_eq!(active_path(&rt), " Report.md");
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
 }

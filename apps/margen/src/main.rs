@@ -20,7 +20,11 @@ mod workspace;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use core_config::{
+    Chord, Key as ConfigKey, Keybindings, Modifiers as ConfigModifiers, Platform, commands,
+};
 use core_index::Index;
 use core_vault::{VaultPath, VaultTree};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, el, row};
@@ -35,21 +39,38 @@ pub const ACTIVE_PROJECTS_NOTE: &str = "index/active-projects.md";
 enum OpenKind {
     Replace,
     NewTab,
-    History,
+    History(usize),
+}
+
+#[derive(Clone)]
+pub struct HistoryEntry {
+    pub path: String,
+    pub heading: Option<String>,
+    pub scroll: f32,
 }
 
 struct PendingOpen {
     heading: Option<String>,
     push_history: bool,
+    history_step: Option<usize>,
+    restore_scroll: Option<f32>,
+}
+
+struct PendingView {
+    heading: Option<String>,
+    scroll: Option<f32>,
+    reset: bool,
 }
 
 pub struct Tab {
     pub id: u64,
     pub note: Option<LoadedNote>,
-    pub history: Vec<String>,
+    pub history: Vec<HistoryEntry>,
     pub history_index: usize,
+    pub scroll: f32,
     request: u64,
     pending: Option<PendingOpen>,
+    pending_view: Option<PendingView>,
 }
 
 impl Tab {
@@ -59,8 +80,10 @@ impl Tab {
             note: None,
             history: Vec::new(),
             history_index: 0,
+            scroll: 0.0,
             request: 0,
             pending: None,
+            pending_view: None,
         }
     }
 
@@ -83,6 +106,7 @@ impl Tab {
 pub struct Pane {
     pub tabs: Vec<Tab>,
     pub active: usize,
+    pub scroll_live: Arc<Mutex<f32>>,
 }
 
 impl Pane {
@@ -95,6 +119,7 @@ pub struct State {
     pub panes: Vec<Pane>,
     pub active_pane: usize,
     pub more_menu: Option<usize>,
+    pub tab_menu: Option<usize>,
     pub tree: VaultTree,
     pub expanded: HashSet<String>,
     pub toggled_callouts: HashSet<String>,
@@ -102,6 +127,7 @@ pub struct State {
     pub notice: Option<String>,
     pub loading: bool,
     pub sidebar_open: bool,
+    bindings: Keybindings,
     index: Index,
     tree_index: TreeIndex,
     root: PathBuf,
@@ -118,9 +144,11 @@ impl State {
             panes: vec![Pane {
                 tabs: vec![Tab::empty(0)],
                 active: 0,
+                scroll_live: Arc::new(Mutex::new(0.0)),
             }],
             active_pane: 0,
             more_menu: None,
+            tab_menu: None,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -128,6 +156,7 @@ impl State {
             notice: None,
             loading: true,
             sidebar_open: true,
+            bindings: Keybindings::defaults(),
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
@@ -150,9 +179,11 @@ impl State {
             panes: vec![Pane {
                 tabs: vec![Tab::empty(0)],
                 active: 0,
+                scroll_live: Arc::new(Mutex::new(0.0)),
             }],
             active_pane: 0,
             more_menu: None,
+            tab_menu: None,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -160,6 +191,7 @@ impl State {
             notice: None,
             loading: false,
             sidebar_open: true,
+            bindings: Keybindings::defaults(),
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
@@ -205,6 +237,7 @@ impl State {
             return;
         }
         self.active_pane = pane;
+        self.tab_menu = None;
         self.more_menu = if self.more_menu == Some(pane) {
             None
         } else {
@@ -216,12 +249,36 @@ impl State {
         self.more_menu = None;
     }
 
+    pub fn toggle_tab_menu(&mut self, pane: usize) {
+        if pane >= self.panes.len() {
+            return;
+        }
+        self.active_pane = pane;
+        self.more_menu = None;
+        self.tab_menu = if self.tab_menu == Some(pane) {
+            None
+        } else {
+            Some(pane)
+        };
+    }
+
+    pub fn close_tab_menu(&mut self) {
+        self.tab_menu = None;
+    }
+
     pub fn open_sync(&mut self, path: &str) -> Result<(), String> {
         let pane = self.active_pane;
         let tab_index = self.panes[pane].active;
-        self.panes[pane].tabs[tab_index].pending = Some(PendingOpen {
+        self.capture_scroll(pane);
+        self.next_request += 1;
+        let request = self.next_request;
+        let tab = &mut self.panes[pane].tabs[tab_index];
+        tab.request = request;
+        tab.pending = Some(PendingOpen {
             heading: None,
             push_history: true,
+            history_step: None,
+            restore_scroll: None,
         });
         let result = vault::load_note(&self.root, path);
         self.apply_note_result(pane, tab_index, result, None)
@@ -234,7 +291,36 @@ impl State {
         } else {
             OpenKind::Replace
         };
-        self.navigate(pane, path, None, kind, tx);
+        self.navigate(pane, path, None, kind, tx, None);
+    }
+
+    /// Navigate a standard Markdown destination by its exact normalized vault path, without the
+    /// wiki-link stem and suffix resolver.
+    pub fn open_exact_path(
+        &mut self,
+        pane: usize,
+        path: &str,
+        heading: Option<&str>,
+        tx: &mut Tx,
+        new_tab: bool,
+    ) {
+        if pane >= self.panes.len() {
+            return;
+        }
+        self.active_pane = pane;
+        let kind = if new_tab {
+            OpenKind::NewTab
+        } else {
+            OpenKind::Replace
+        };
+        if path.is_empty() {
+            let Some(source) = self.pane_note(pane).map(|note| note.path.clone()) else {
+                return;
+            };
+            self.navigate(pane, &source, heading, kind, tx, None);
+        } else {
+            self.navigate(pane, path, heading, kind, tx, None);
+        }
     }
 
     pub fn open_wikilink(
@@ -252,33 +338,19 @@ impl State {
         let Some(source) = self.pane_note(pane).map(|note| note.path.clone()) else {
             return;
         };
-        if target.is_empty() {
-            if let Some(heading) = heading {
-                self.reveal_heading(pane, heading, tx);
-            }
-            if new_tab {
-                self.navigate(pane, &source, heading, OpenKind::NewTab, tx);
-            }
-            return;
-        }
-        let Some(path) = self.resolve_link(&source, target) else {
-            return;
-        };
-        if path == source {
-            if let Some(heading) = heading {
-                self.reveal_heading(pane, heading, tx);
-            }
-            if new_tab {
-                self.navigate(pane, &path, heading, OpenKind::NewTab, tx);
-            }
-            return;
-        }
         let kind = if new_tab {
             OpenKind::NewTab
         } else {
             OpenKind::Replace
         };
-        self.navigate(pane, &path, heading, kind, tx);
+        if target.is_empty() {
+            self.navigate(pane, &source, heading, kind, tx, None);
+            return;
+        }
+        let Some(path) = self.resolve_link(&source, target) else {
+            return;
+        };
+        self.navigate(pane, &path, heading, kind, tx, None);
     }
 
     pub fn resolve_link(&self, source: &str, target: &str) -> Option<String> {
@@ -342,13 +414,18 @@ impl State {
         let Some(next) = tab.history_index.checked_add_signed(delta) else {
             return;
         };
-        if next >= tab.history.len() {
+        let Some(entry) = tab.history.get(next).cloned() else {
             return;
-        }
-        let path = tab.history[next].clone();
-        self.panes[pane].tabs[tab_index].history_index = next;
+        };
         self.active_pane = pane;
-        self.navigate(pane, &path, None, OpenKind::History, tx);
+        self.navigate(
+            pane,
+            &entry.path,
+            entry.heading.as_deref(),
+            OpenKind::History(next),
+            tx,
+            Some(entry.scroll),
+        );
         tx.focus(pane_viewport(pane), true);
     }
 
@@ -356,23 +433,25 @@ impl State {
         if pane >= self.panes.len() {
             return;
         }
+        self.capture_scroll(pane);
         let id = self.allocate_tab_id();
         self.active_pane = pane;
         self.more_menu = None;
+        self.tab_menu = None;
         self.panes[pane].tabs.push(Tab::empty(id));
         self.panes[pane].active = self.panes[pane].tabs.len() - 1;
+        self.set_pane_scroll(pane, 0.0);
+        let active = self.panes[pane].active;
+        self.panes[pane].tabs[active].scroll = 0.0;
         tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
         tx.focus(pane_viewport(pane), true);
+        self.reveal_active_tab(pane, tx);
     }
 
     pub fn activate_tab(&mut self, pane: usize, index: usize, tx: &mut Tx) {
-        if pane >= self.panes.len() || index >= self.panes[pane].tabs.len() {
-            return;
-        }
+        self.select_tab(pane, index, tx);
         self.active_pane = pane;
-        self.panes[pane].active = index;
-        self.more_menu = None;
-        tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
+        self.reveal_active_tab(pane, tx);
     }
 
     pub fn cycle_tab(&mut self, pane: usize, delta: isize, tx: &mut Tx) {
@@ -384,11 +463,10 @@ impl State {
         }
         let len = pane_state.tabs.len() as isize;
         let index = (pane_state.active as isize + delta).rem_euclid(len) as usize;
+        self.select_tab(pane, index, tx);
         self.active_pane = pane;
-        self.panes[pane].active = index;
-        self.more_menu = None;
-        tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
         tx.focus(pane_viewport(pane), true);
+        self.reveal_active_tab(pane, tx);
     }
 
     pub fn close_active_tab(&mut self, tx: &mut Tx) {
@@ -402,8 +480,9 @@ impl State {
             return;
         }
         self.more_menu = None;
+        self.tab_menu = None;
+        let was_active = self.panes[pane].active == index;
         if self.panes[pane].tabs.len() > 1 {
-            let was_active = self.panes[pane].active == index;
             self.panes[pane].tabs.remove(index);
             if self.panes[pane].active > index {
                 self.panes[pane].active -= 1;
@@ -411,8 +490,11 @@ impl State {
                 self.panes[pane].active = index.min(self.panes[pane].tabs.len() - 1);
             }
             if pane == self.active_pane {
-                tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
+                if was_active {
+                    self.show_active_tab_view(pane, tx);
+                }
                 tx.focus(pane_viewport(pane), true);
+                self.reveal_active_tab(pane, tx);
             }
             return;
         }
@@ -424,14 +506,15 @@ impl State {
                 self.active_pane = pane.min(self.panes.len() - 1);
             }
             let active = self.active_pane;
-            tx.scroll_to_instant(pane_viewport(active), 0.0, 0.0);
             tx.focus(pane_viewport(active), true);
+            self.reveal_active_tab(active, tx);
             return;
         }
         let id = self.allocate_tab_id();
         self.panes[pane].tabs.clear();
         self.panes[pane].tabs.push(Tab::empty(id));
         self.panes[pane].active = 0;
+        self.set_pane_scroll(pane, 0.0);
         tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
         tx.focus(pane_viewport(pane), true);
     }
@@ -456,16 +539,19 @@ impl State {
             Pane {
                 tabs: vec![Tab::empty(id)],
                 active: 0,
+                scroll_live: Arc::new(Mutex::new(0.0)),
             },
         );
         self.active_pane = at;
         self.more_menu = None;
+        self.tab_menu = None;
         if let Some(path) = path {
-            self.navigate(at, path, None, OpenKind::Replace, tx);
+            self.navigate(at, path, None, OpenKind::Replace, tx, None);
         } else {
             tx.scroll_to_instant(pane_viewport(at), 0.0, 0.0);
-            tx.focus(pane_viewport(at), true);
         }
+        tx.focus(pane_viewport(at), true);
+        self.reveal_active_tab(at, tx);
     }
 
     pub fn split_with_note(&mut self, path: &str) -> Result<(), String> {
@@ -486,45 +572,74 @@ impl State {
         heading: Option<&str>,
         kind: OpenKind,
         tx: &mut Tx,
+        restore_scroll: Option<f32>,
     ) {
         if pane >= self.panes.len() {
             return;
         }
+        self.capture_scroll(pane);
         self.active_pane = pane;
         self.more_menu = None;
+        self.tab_menu = None;
         let tab_index = match kind {
             OpenKind::NewTab => {
                 let id = self.allocate_tab_id();
                 self.panes[pane].tabs.push(Tab::empty(id));
                 self.panes[pane].active = self.panes[pane].tabs.len() - 1;
+                self.set_pane_scroll(pane, 0.0);
                 self.panes[pane].active
             }
             _ => self.panes[pane].active,
         };
-        if kind == OpenKind::Replace
+        self.next_request += 1;
+        let request = self.next_request;
+        {
+            let tab = &mut self.panes[pane].tabs[tab_index];
+            tab.request = request;
+            tab.pending = None;
+        }
+        let same_note = !matches!(kind, OpenKind::NewTab)
             && self.panes[pane].tabs[tab_index]
                 .note
                 .as_ref()
-                .is_some_and(|note| note.path == path)
-        {
+                .is_some_and(|note| note.path == path);
+        if same_note {
+            if let OpenKind::History(step) = kind {
+                let len = self.panes[pane].tabs[tab_index].history.len();
+                if len > 0 {
+                    self.panes[pane].tabs[tab_index].history_index = step.min(len - 1);
+                }
+            }
             if let Some(heading) = heading {
                 self.reveal_heading(pane, heading, tx);
+            } else if let Some(scroll) = restore_scroll {
+                tx.scroll_to_instant(pane_viewport(pane), 0.0, scroll);
+            }
+            if matches!(kind, OpenKind::NewTab) {
+                tx.focus(pane_viewport(pane), true);
             }
             return;
         }
+        let history_step = match kind {
+            OpenKind::History(step) => Some(step),
+            _ => None,
+        };
         self.panes[pane].tabs[tab_index].pending = Some(PendingOpen {
             heading: heading.map(str::to_owned),
-            push_history: kind != OpenKind::History,
+            push_history: !matches!(kind, OpenKind::History(_)),
+            history_step,
+            restore_scroll,
         });
         if self.sync {
             let result = vault::load_note(&self.root, path);
             let _ = self.apply_note_result(pane, tab_index, result, Some(tx));
         } else {
-            self.next_request += 1;
-            let request = self.next_request;
-            self.panes[pane].tabs[tab_index].request = request;
             self.loader
                 .start_note(self.root.clone(), request, path.to_owned());
+        }
+        if matches!(kind, OpenKind::NewTab) {
+            tx.focus(pane_viewport(pane), true);
+            self.reveal_active_tab(pane, tx);
         }
     }
 
@@ -549,59 +664,149 @@ impl State {
             }
         };
         let path = note.path.clone();
-        let pane_active = self.active_pane == pane && self.panes[pane].active == tab_index;
+        let tab_active = self.panes[pane].active == tab_index;
         let old_path = self.panes[pane].tabs[tab_index]
             .note
             .as_ref()
             .map(|note| note.path.clone());
         let pending = self.panes[pane].tabs[tab_index].pending.take();
+        let (push_history, history_step, heading, restore_scroll) =
+            pending.map_or((true, None, None, None), |pending| {
+                (
+                    pending.push_history,
+                    pending.history_step,
+                    pending.heading,
+                    pending.restore_scroll,
+                )
+            });
         let tab = &mut self.panes[pane].tabs[tab_index];
         tab.note = Some(note);
         tab.request = 0;
-        let push_history = pending.as_ref().is_some_and(|pending| pending.push_history);
-        if push_history {
+        tab.scroll = restore_scroll.unwrap_or(0.0);
+        if let Some(step) = history_step {
+            if !tab.history.is_empty() {
+                tab.history_index = step.min(tab.history.len() - 1);
+            }
+        } else if push_history {
+            let entry = HistoryEntry {
+                path: path.clone(),
+                heading: heading.clone(),
+                scroll: 0.0,
+            };
             if tab.history.is_empty() {
-                tab.history.push(path.clone());
+                tab.history.push(entry);
                 tab.history_index = 0;
-            } else if tab.history.get(tab.history_index).map(String::as_str) != Some(path.as_str())
+            } else if tab
+                .history
+                .get(tab.history_index)
+                .map(|entry| entry.path.as_str())
+                != Some(path.as_str())
             {
                 tab.history.truncate(tab.history_index + 1);
-                tab.history.push(path.clone());
+                tab.history.push(entry);
                 tab.history_index = tab.history.len() - 1;
             }
         } else if tab.history.is_empty() {
-            tab.history.push(path.clone());
+            tab.history.push(HistoryEntry {
+                path: path.clone(),
+                heading: heading.clone(),
+                scroll: 0.0,
+            });
             tab.history_index = 0;
         }
+        let view = PendingView {
+            heading,
+            scroll: restore_scroll,
+            reset: old_path.as_deref() != Some(path.as_str()) && restore_scroll.is_none(),
+        };
         self.error = None;
         self.notice = None;
         self.loading = false;
-        if pane_active {
+        if tab_active {
             self.expand_ancestors(&path);
             if let Some(tx) = tx {
-                let different = old_path.as_deref() != Some(path.as_str());
-                let heading = pending.and_then(|pending| pending.heading);
-                self.apply_open_requests(pane, heading.as_deref(), different, tx);
+                self.apply_view(pane, view, tx);
             }
+        } else {
+            self.panes[pane].tabs[tab_index].pending_view = Some(view);
         }
         Ok(())
     }
 
-    fn apply_open_requests(
-        &mut self,
-        pane: usize,
-        heading: Option<&str>,
-        different: bool,
-        tx: &mut Tx,
-    ) {
-        if let Some(heading) = heading
-            && self.reveal_heading(pane, heading, tx)
+    fn capture_scroll(&mut self, pane: usize) {
+        if pane >= self.panes.len() {
+            return;
+        }
+        let scroll = *self.panes[pane].scroll_live.lock().unwrap();
+        let active = self.panes[pane].active;
+        if let Some(tab) = self.panes[pane].tabs.get_mut(active) {
+            tab.scroll = scroll;
+            if let Some(entry) = tab.history.get_mut(tab.history_index) {
+                entry.scroll = scroll;
+            }
+        }
+    }
+
+    fn set_pane_scroll(&mut self, pane: usize, scroll: f32) {
+        if let Some(pane) = self.panes.get_mut(pane) {
+            *pane.scroll_live.lock().unwrap() = scroll;
+        }
+    }
+
+    fn apply_view(&mut self, pane: usize, view: PendingView, tx: &mut Tx) {
+        if let Some(heading) = view.heading
+            && self.reveal_heading(pane, &heading, tx)
         {
             return;
         }
-        if different {
+        if let Some(scroll) = view.scroll {
+            tx.scroll_to_instant(pane_viewport(pane), 0.0, scroll);
+        } else if view.reset {
             tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
         }
+    }
+
+    fn select_tab(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if pane >= self.panes.len() || index >= self.panes[pane].tabs.len() {
+            return;
+        }
+        self.capture_scroll(pane);
+        self.panes[pane].active = index;
+        self.more_menu = None;
+        self.tab_menu = None;
+        self.show_active_tab_view(pane, tx);
+    }
+
+    fn show_active_tab_view(&mut self, pane: usize, tx: &mut Tx) {
+        if pane >= self.panes.len() {
+            return;
+        }
+        let active = self.panes[pane].active;
+        let (scroll, pending) = {
+            let tab = &mut self.panes[pane].tabs[active];
+            (tab.scroll, tab.pending_view.take())
+        };
+        self.set_pane_scroll(pane, scroll);
+        if let Some(view) = pending {
+            self.apply_view(pane, view, tx);
+        } else {
+            tx.scroll_to_instant(pane_viewport(pane), 0.0, scroll);
+        }
+    }
+
+    fn reveal_active_tab(&mut self, pane: usize, tx: &mut Tx) {
+        // The tab strip key is stable per pane; the active tab may be off-screen after many tabs.
+        if pane >= self.panes.len() {
+            return;
+        }
+        let active = self.panes[pane].active;
+        let Some(tab) = self.panes[pane].tabs.get(active) else {
+            return;
+        };
+        tx.scroll_into_view_in(
+            format!("pane:{pane}:tab-list"),
+            format!("pane:{pane}:tab:{}", tab.id),
+        );
     }
 
     fn reveal_heading(&mut self, pane: usize, fragment: &str, tx: &mut Tx) -> bool {
@@ -650,11 +855,16 @@ impl State {
                 if let Some(note) = vault.note {
                     let path = note.path.clone();
                     tab.note = Some(note);
-                    tab.history.push(path);
+                    tab.history.push(HistoryEntry {
+                        path,
+                        heading: None,
+                        scroll: 0.0,
+                    });
                 }
                 self.panes = vec![Pane {
                     tabs: vec![tab],
                     active: 0,
+                    scroll_live: Arc::new(Mutex::new(0.0)),
                 }];
                 self.active_pane = 0;
                 self.more_menu = None;
@@ -745,8 +955,59 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     shell.child(workspace::view(&theme, state))
 }
 
-fn primary(mask: Mods) -> bool {
-    mask.cmd || mask.ctrl
+fn config_key(key: &Key) -> Option<ConfigKey> {
+    Some(match key {
+        Key::Left => ConfigKey::ArrowLeft,
+        Key::Right => ConfigKey::ArrowRight,
+        Key::Up => ConfigKey::ArrowUp,
+        Key::Down => ConfigKey::ArrowDown,
+        Key::Tab => ConfigKey::Tab,
+        Key::Enter => ConfigKey::Enter,
+        Key::Escape => ConfigKey::Escape,
+        Key::Home => ConfigKey::Home,
+        Key::End => ConfigKey::End,
+        Key::PageUp => ConfigKey::PageUp,
+        Key::PageDown => ConfigKey::PageDown,
+        Key::Backspace => ConfigKey::Backspace,
+        Key::Delete => ConfigKey::Delete,
+        Key::Command(character) => ConfigKey::character(*character),
+        Key::Text(text) => {
+            let mut characters = text.chars();
+            match (characters.next(), characters.next()) {
+                (Some(character), None) => ConfigKey::character(character),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn event_chord(event: &KeyEvent, shift: bool) -> Option<Chord> {
+    let platform = Platform::current();
+    let modifiers = match platform {
+        Platform::MacOs => ConfigModifiers {
+            primary: false,
+            command: event.mods.cmd,
+            control: event.mods.ctrl,
+            alt: event.mods.alt,
+            shift,
+        },
+        Platform::Other => ConfigModifiers {
+            primary: false,
+            command: false,
+            control: event.mods.ctrl || event.mods.cmd,
+            alt: event.mods.alt,
+            shift,
+        },
+    };
+    Some(Chord::new(config_key(&event.key)?, modifiers))
+}
+
+fn has_binding(bindings: &Keybindings, command: &str, chord: &Chord) -> bool {
+    let platform = Platform::current();
+    bindings.bindings_for(command).iter().any(|sequence| {
+        sequence.chords().len() == 1 && sequence.chords()[0].matches(chord, platform)
+    })
 }
 
 fn shortcut(event: &KeyEvent, character: char) -> bool {
@@ -759,12 +1020,9 @@ fn shortcut(event: &KeyEvent, character: char) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.key == Key::Escape && state.more_menu.is_some() {
+    if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
         state.close_more();
-        return true;
-    }
-    if shortcut(event, 'w') {
-        state.close_active_tab(tx);
+        state.close_tab_menu();
         return true;
     }
     if shortcut(event, 't') {
@@ -772,20 +1030,28 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state.new_empty_tab(pane, tx);
         return true;
     }
-    if primary(event.mods) && !event.mods.alt && event.key == Key::Tab {
+    if let Some(chord) = event_chord(event, event.mods.shift) {
+        if has_binding(&state.bindings, commands::CLOSE_TAB, &chord) {
+            state.close_active_tab(tx);
+            return true;
+        }
+        if has_binding(&state.bindings, commands::BACK, &chord) {
+            let pane = state.active_pane;
+            state.go_back(pane, tx);
+            return true;
+        }
+        if has_binding(&state.bindings, commands::FORWARD, &chord) {
+            let pane = state.active_pane;
+            state.go_forward(pane, tx);
+            return true;
+        }
+    }
+    if let Some(chord) = event_chord(event, false)
+        && has_binding(&state.bindings, commands::NEXT_TAB, &chord)
+    {
         let delta = if event.mods.shift { -1 } else { 1 };
         let pane = state.active_pane;
         state.cycle_tab(pane, delta, tx);
-        return true;
-    }
-    if event.mods.alt && event.key == Key::Left {
-        let pane = state.active_pane;
-        state.go_back(pane, tx);
-        return true;
-    }
-    if event.mods.alt && event.key == Key::Right {
-        let pane = state.active_pane;
-        state.go_forward(pane, tx);
         return true;
     }
     if event.mods != Mods::default() {
