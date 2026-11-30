@@ -202,3 +202,48 @@ fn editing_one_list_item_keeps_the_others_byte_for_byte() {
     let edited = set_property(note, "refs", &PropertyValue::List(items)).unwrap();
     assert_eq!(edited, note.replace("- old", "- new"));
 }
+
+fn list(items: &[&str]) -> PropertyValue {
+    PropertyValue::List(items.iter().map(|item| (*item).to_owned()).collect())
+}
+
+#[test]
+fn flow_list_edits_keep_untyped_items_as_written() {
+    let note = "---\nrefs: [true, 42, old]\n---\nBody\n";
+    let added = set_property(note, "refs", &list(&["true", "42", "old", "new"])).unwrap();
+    assert_eq!(added, "---\nrefs: [true, 42, old, new]\n---\nBody\n");
+    let removed = set_property(note, "refs", &list(&["true", "42"])).unwrap();
+    assert_eq!(removed, "---\nrefs: [true, 42]\n---\nBody\n");
+}
+
+#[test]
+fn removing_the_first_block_item_leaves_the_next_one_alone() {
+    let note = "---\nrefs:\n  - old\n  - true # keep\n---\nBody\n";
+    let edited = set_property(note, "refs", &list(&["true"])).unwrap();
+    assert_eq!(edited, "---\nrefs:\n  - true # keep\n---\nBody\n");
+}
+
+#[test]
+fn appending_follows_the_existing_indentation() {
+    let note = "---\nrefs:\n    - a\n    - b\n---\nBody\n";
+    let edited = set_property(note, "refs", &list(&["a", "b", "c"])).unwrap();
+    assert_eq!(edited, "---\nrefs:\n    - a\n    - b\n    - c\n---\nBody\n");
+    let indentless = "---\nrefs:\n- a\n- b\n---\nBody\n";
+    let edited = set_property(indentless, "refs", &list(&["a", "b", "c"])).unwrap();
+    assert_eq!(edited, "---\nrefs:\n- a\n- b\n- c\n---\nBody\n");
+}
+
+#[test]
+fn an_escaped_quote_does_not_hide_the_trailing_comment() {
+    let note = "---\na: \"old \\\" \" # keep\n---\nBody\n";
+    let edited = set_property(note, "a", &PropertyValue::Text("new".into())).unwrap();
+    assert_eq!(edited, "---\na: new # keep\n---\nBody\n");
+}
+
+#[test]
+fn large_integer_anchors_cannot_be_rebound() {
+    let note = "---\na: &x 9007199254740992\nb: &x 9007199254740993\nkeep: *x\n---\nBody\n";
+    let value = PropertyValue::Text("text".into());
+    assert_eq!(set_property(note, "b", &value), Err(EditError::Refused));
+    assert_eq!(remove_property(note, "b"), Err(EditError::Refused));
+}

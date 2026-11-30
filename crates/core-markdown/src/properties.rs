@@ -161,7 +161,7 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
         edited.push_str(newline);
         edited.push_str(&source[bom..]);
         let expected = vec![(key.to_owned(), value.clone())];
-        return verify(edited, source, &expected, (key, key));
+        return verify(edited, source, &expected);
     };
     if !block.valid {
         return Err(EditError::Unparseable);
@@ -169,23 +169,25 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
     let (_, _, yaml) = frontmatter::locate(source).ok_or(EditError::Unparseable)?;
     let newline = line_ending(source);
     let rendered = render(key, value, newline);
+    let found = entries(source, &yaml);
+    refuse_anchor(&block, source, found.iter().find(|entry| entry.key == key))?;
     let mut expected = block.properties.clone();
     let mut edited = String::with_capacity(source.len() + rendered.len());
-    match entries(source, &yaml)
-        .into_iter()
-        .find(|entry| entry.key == key)
-    {
+    match found.into_iter().find(|entry| entry.key == key) {
         Some(entry) => {
             edited.push_str(&source[..entry.lines.start]);
             let old = block.properties.iter().find(|(name, _)| name == key);
             let old_lines = &source[entry.lines.clone()];
-            let rendered = match (old, value) {
+            let spliced = match (old, value) {
                 (Some((_, PropertyValue::List(old))), PropertyValue::List(new)) => {
-                    keep_list_items(&rendered, old_lines, old, new, key, newline)
+                    splice_list(old_lines, old, new, newline)
                 }
-                _ => rendered,
+                _ => None,
             };
-            edited.push_str(&with_comments(&rendered, old_lines));
+            match spliced {
+                Some(spliced) => edited.push_str(&spliced),
+                None => edited.push_str(&with_comments(&rendered, old_lines)),
+            }
             edited.push_str(&source[entry.lines.end..]);
             if let Some(slot) = expected.iter_mut().find(|(name, _)| name == key) {
                 slot.1 = value.clone();
@@ -203,50 +205,231 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
             expected.push((key.to_owned(), value.clone()));
         }
     }
-    verify(edited, source, &expected, (key, key))
+    verify(edited, source, &expected)
 }
 
-/// A block list rewritten with the original text of every item whose value did not change, so a
-/// single-quoted or commented element keeps its bytes. Any other layout (flow lists, multi-line
-/// items) falls back to `rendered`.
-fn keep_list_items(
-    rendered: &str,
-    old_lines: &str,
-    old: &[String],
-    new: &[String],
-    key: &str,
-    newline: &str,
-) -> String {
-    let lines: Vec<&str> = old_lines.split_inclusive('\n').skip(1).collect();
-    let items: Vec<&str> = lines
+/// A list edit as a splice: only the elements that changed are touched, and every other byte of
+/// the entry (quoting, types, comments, indentation) is copied from the source. Elements are
+/// matched by value from both ends, so the changed run is what lies between. `None` when the
+/// layout is not one this understands; the caller then renders the entry afresh.
+fn splice_list(entry: &str, old: &[String], new: &[String], newline: &str) -> Option<String> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
         .iter()
-        .copied()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect();
-    let is_item = |line: &&str| line.trim_start().starts_with("- ");
-    let first = old_lines.lines().next().unwrap_or_default();
-    let head_is_bare = first.split_once(':').is_some_and(|(_, rest)| {
-        let rest = rest.trim();
-        rest.is_empty() || rest.starts_with('#')
-    });
-    if !head_is_bare || items.len() != old.len() || !items.iter().all(is_item) || new.is_empty() {
-        return rendered.to_owned();
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let removed = prefix..old.len() - suffix;
+    let added = &new[prefix..new.len() - suffix];
+    let head_end = entry.find('\n').map_or(entry.len(), |at| at + 1);
+    let head = &entry[..head_end];
+    let colon = head
+        .find(':')
+        .and_then(|_| key_of(head.trim_end_matches(['\r', '\n'])))?;
+    let value_at = colon.1.end + head[colon.1.end..].find(':')? + 1;
+    let value = head[value_at..].trim_start();
+    if value.starts_with('[') {
+        splice_flow(
+            entry,
+            value_at + (head[value_at..].len() - value.len()),
+            old.len(),
+            removed,
+            added,
+        )
+    } else if value.is_empty() || value.starts_with('#') {
+        splice_block(entry, head_end, old.len(), removed, added, newline)
+    } else {
+        None
     }
-    let mut out = format!("{}:{newline}", render_key(key));
-    for (index, item) in new.iter().enumerate() {
-        match items.get(index) {
-            Some(line) if old.get(index) == Some(item) => {
-                out.push_str(line.trim_end_matches(['\r', '\n']));
-                out.push_str(newline);
+}
+
+fn splice_block(
+    entry: &str,
+    head_end: usize,
+    count: usize,
+    removed: Range<usize>,
+    added: &[String],
+    newline: &str,
+) -> Option<String> {
+    // Item spans: the `- ` line and the deeper-indented lines that continue it.
+    let mut items: Vec<Range<usize>> = Vec::new();
+    let mut indent = None;
+    let mut offset = head_end;
+    for line in entry[head_end..].split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim_end_matches(['\r', '\n']);
+        if text.trim().is_empty() || text.trim_start().starts_with('#') {
+            continue;
+        }
+        let depth = text.len() - text.trim_start_matches(' ').len();
+        let is_item = text[depth..].starts_with("- ") || &text[depth..] == "-";
+        match (is_item, indent) {
+            (true, None) => indent = Some(depth),
+            (true, Some(at)) if depth != at => return None,
+            (true, Some(_)) => {}
+            (false, Some(at)) if depth > at => {
+                items.last_mut()?.end = offset;
+                continue;
             }
-            _ => {
-                out.push_str("  - ");
-                out.push_str(&scalar(item, false));
-                out.push_str(newline);
+            _ => return None,
+        }
+        items.push(start..offset);
+    }
+    if items.len() != count {
+        return None;
+    }
+    let indent = " ".repeat(indent.unwrap_or(2));
+    let at = match items.get(removed.start) {
+        Some(item) if removed.start < count => item.start,
+        _ => items.last().map_or(head_end, |item| item.end),
+    };
+    let mut out = String::with_capacity(entry.len());
+    let mut cursor = 0;
+    let mut inserted = false;
+    let insert = |out: &mut String| {
+        for text in added {
+            out.push_str(&indent);
+            out.push_str("- ");
+            out.push_str(&scalar(text, false));
+            out.push_str(newline);
+        }
+    };
+    for item in &items[removed.clone()] {
+        if !inserted && at <= item.start {
+            out.push_str(&entry[cursor..at]);
+            insert(&mut out);
+            cursor = at;
+            inserted = true;
+        }
+        out.push_str(&entry[cursor..item.start]);
+        cursor = item.end;
+    }
+    if !inserted {
+        out.push_str(&entry[cursor..at]);
+        insert(&mut out);
+        cursor = at;
+    }
+    out.push_str(&entry[cursor..]);
+    Some(out)
+}
+
+fn splice_flow(
+    entry: &str,
+    open: usize,
+    count: usize,
+    removed: Range<usize>,
+    added: &[String],
+) -> Option<String> {
+    let line_end = entry.find('\n').unwrap_or(entry.len());
+    // Item spans inside the brackets, and where the closing bracket is, on the key line.
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut depth = 0usize;
+    let mut start = open + 1;
+    let mut close = None;
+    let mut at = open;
+    let mut previous = ' ';
+    while at < line_end {
+        let character = entry[at..].chars().next()?;
+        let mut width = character.len_utf8();
+        match character {
+            '"' | '\'' if previous.is_whitespace() || "[{,:".contains(previous) => {
+                width = quoted_len(&entry[at..]);
             }
+            '[' | '{' => depth += 1,
+            ',' | ']' | '}' if depth == 1 => {
+                let text = &entry[start..at];
+                let lead = text.len() - text.trim_start().len();
+                let item = start + lead..start + text.trim_end().len().max(lead);
+                if character == ',' || !item.is_empty() {
+                    if item.is_empty() {
+                        return None;
+                    }
+                    spans.push(item);
+                }
+                start = at + 1;
+                if character == ']' {
+                    close = Some(at);
+                    break;
+                }
+            }
+            ']' | '}' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        previous = character;
+        at += width;
+    }
+    let close = close?;
+    let rest = entry[close + 1..line_end].trim();
+    if !(rest.is_empty() || rest.starts_with('#')) || spans.len() != count {
+        return None;
+    }
+    let rendered: Vec<String> = added.iter().map(|text| flow_scalar(text)).collect();
+    let rendered = rendered.join(", ");
+    let (from, to, text) = if !removed.is_empty() && !added.is_empty() {
+        (
+            spans[removed.start].start,
+            spans[removed.end - 1].end,
+            rendered,
+        )
+    } else if !removed.is_empty() {
+        if removed.end < count {
+            (
+                spans[removed.start].start,
+                spans[removed.end].start,
+                String::new(),
+            )
+        } else if removed.start > 0 {
+            (
+                spans[removed.start - 1].end,
+                spans[removed.end - 1].end,
+                String::new(),
+            )
+        } else {
+            (spans[0].start, spans[count - 1].end, String::new())
+        }
+    } else if added.is_empty() {
+        return Some(entry.to_owned());
+    } else if removed.start < count {
+        let at = spans[removed.start].start;
+        (at, at, format!("{rendered}, "))
+    } else if count > 0 {
+        let at = spans[count - 1].end;
+        (at, at, format!(", {rendered}"))
+    } else {
+        (open + 1, close, rendered)
+    };
+    Some(format!("{}{}{}", &entry[..from], text, &entry[to..]))
+}
+
+/// A scalar for use inside `[...]`, where commas and brackets would end a plain one.
+fn flow_scalar(text: &str) -> String {
+    let plain = scalar(text, false);
+    if !plain.starts_with('"') && plain.contains([',', '[', ']', '{', '}']) {
+        quote(text)
+    } else {
+        plain
+    }
+}
+
+/// Length in bytes of the quoted scalar at the start of `text`, or all of it when unterminated.
+fn quoted_len(text: &str) -> usize {
+    let quote = text.chars().next().unwrap_or('"');
+    let mut characters = text.char_indices().skip(1).peekable();
+    while let Some((at, character)) = characters.next() {
+        match character {
+            '\\' if quote == '"' => {
+                characters.next();
+            }
+            '\'' if quote == '\'' && matches!(characters.peek(), Some((_, '\''))) => {
+                characters.next();
+            }
+            character if character == quote => return at + 1,
+            _ => {}
         }
     }
-    out
+    text.len()
 }
 
 /// `rendered` with the comments of the entry it replaces: the trailing comment of the key line
@@ -295,23 +478,19 @@ fn with_comments(rendered: &str, old: &str) -> String {
 
 /// The `# comment` ending a `key: value` line, when there is one outside quotes.
 fn trailing_comment(line: &str) -> Option<&str> {
-    let mut quote = None;
+    let mut at = 0;
     let mut previous = ' ';
-    for (at, character) in line.char_indices() {
-        match quote {
-            Some(open) if character == open => quote = None,
-            Some(_) => {}
-            None if matches!(character, '"' | '\'')
-                && (previous.is_whitespace() || matches!(previous, ':' | '[' | '{' | ',')) =>
-            {
-                quote = Some(character)
+    while let Some(character) = line[at..].chars().next() {
+        let mut width = character.len_utf8();
+        match character {
+            '"' | '\'' if previous.is_whitespace() || "[{,:".contains(previous) => {
+                width = quoted_len(&line[at..]);
             }
-            None if character == '#' && previous.is_whitespace() && at > 0 => {
-                return Some(line[at..].trim_end());
-            }
-            None => {}
+            '#' if previous.is_whitespace() && at > 0 => return Some(line[at..].trim_end()),
+            _ => {}
         }
-        previous = character;
+        previous = line[at..at + width].chars().last().unwrap_or(character);
+        at += width;
     }
     None
 }
@@ -323,6 +502,7 @@ pub fn remove_property(source: &str, key: &str) -> Result<String, EditError> {
         .into_iter()
         .find(|entry| entry.key == key)
         .ok_or(EditError::Missing)?;
+    refuse_anchor(&block, source, Some(&entry))?;
     let mut edited = String::with_capacity(source.len());
     edited.push_str(&source[..entry.lines.start]);
     edited.push_str(&source[entry.lines.end..]);
@@ -330,7 +510,7 @@ pub fn remove_property(source: &str, key: &str) -> Result<String, EditError> {
     if let Some(position) = expected.iter().position(|(name, _)| name == key) {
         expected.remove(position);
     }
-    verify(edited, source, &expected, (key, key))
+    verify(edited, source, &expected)
 }
 
 /// Rename `old` to `new`, keeping its value text untouched.
@@ -356,7 +536,22 @@ pub fn rename_property(source: &str, old: &str, new: &str) -> Result<String, Edi
     if let Some(slot) = expected.iter_mut().find(|(name, _)| name == old) {
         slot.0 = new.to_owned();
     }
-    verify(edited, source, &expected, (old, new))
+    verify(edited, source, &expected)
+}
+
+/// Edits to an entry that defines an anchor are refused: replacing or removing it could rebind
+/// an alias elsewhere to an earlier anchor of the same name, and the model cannot see that.
+fn refuse_anchor(
+    block: &frontmatter::Frontmatter,
+    source: &str,
+    entry: Option<&Entry>,
+) -> Result<(), EditError> {
+    match entry {
+        Some(entry) if block.anchored && source[entry.lines.clone()].contains('&') => {
+            Err(EditError::Refused)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn editable(source: &str) -> Result<(frontmatter::Frontmatter, Range<usize>), EditError> {
@@ -374,7 +569,6 @@ fn verify(
     edited: String,
     original: &str,
     expected: &[(String, PropertyValue)],
-    keys: (&str, &str),
 ) -> Result<String, EditError> {
     let before = frontmatter::split(original);
     let after = frontmatter::split(&edited).ok_or(EditError::Refused)?;
@@ -389,23 +583,6 @@ fn verify(
         body(&edited, Some(&after)) == body(original, before.as_ref())
     };
     if !after.valid || !same_body || after.properties.as_slice() != expected {
-        return Err(EditError::Refused);
-    }
-    // The model flattens types and aliases, so an anchor redefined by the edit can change what
-    // another property means without changing the model. Everything outside the edited key must
-    // keep its typed value.
-    let others = |block: &frontmatter::Frontmatter, key: &str| {
-        block
-            .raw
-            .iter()
-            .filter(|(name, _)| name != key)
-            .map(|entry| format!("{entry:?}"))
-            .collect::<Vec<_>>()
-    };
-    let unchanged = before
-        .as_ref()
-        .is_none_or(|before| others(before, keys.0) == others(&after, keys.1));
-    if !unchanged {
         return Err(EditError::Refused);
     }
     Ok(edited)
@@ -578,6 +755,10 @@ fn scalar(text: &str, is_date: bool) -> String {
     if plain_safe {
         return text.to_owned();
     }
+    quote(text)
+}
+
+fn quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
     quoted.push('"');
     for character in text.chars() {

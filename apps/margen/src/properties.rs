@@ -1068,4 +1068,24 @@ mod tests {
         assert_eq!(rt.state.pane_note(0).unwrap().source, disk);
         std::fs::remove_dir_all(&root).ok();
     }
+
+    #[test]
+    fn editing_bom_frontmatter_keeps_a_bom_at_the_start_of_the_body() {
+        let note = "\u{feff}---\na: old\n---\n\u{feff}Body\n";
+        let root = temp_vault(note);
+        let mut rt = open(&root);
+        rt.state.begin_editing(0);
+        rt.frame(0.0);
+        rt.state.enqueue(
+            0,
+            Change::Set("a".into(), PropertyValue::Text("new".into())),
+            &mut Tx::default(),
+        );
+        rt.frame(0.5);
+        assert_eq!(
+            read(&root, "Note.md"),
+            "\u{feff}---\na: new\n---\n\u{feff}Body\n"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

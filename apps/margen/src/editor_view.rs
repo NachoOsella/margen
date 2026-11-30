@@ -151,9 +151,12 @@ impl EditorTab {
             .frontmatter
             .as_ref()
             .map_or(0, |span| span.end.min(note.source.len()));
+        let had_bom = self.prefix.starts_with('\u{feff}');
         self.prefix = note.source[..start].to_owned();
-        // A BOM moves into the new prefix; the old body still starts with it.
-        if self.prefix.starts_with('\u{feff}') && self.text.text.starts_with('\u{feff}') {
+        // A BOM that the edit moved into the new prefix is still at the start of the old body.
+        // One the prefix already had is left alone: a body may start with a BOM of its own.
+        if !had_bom && self.prefix.starts_with('\u{feff}') && self.text.text.starts_with('\u{feff}')
+        {
             let body = self.text.text['\u{feff}'.len_utf8()..].to_owned();
             self.text.replace_text(body);
             self.text.set_caret(0);
