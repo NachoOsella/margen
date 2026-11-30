@@ -187,8 +187,9 @@ impl<S: Storage> Workspace<S> {
         if from == to {
             return Ok(RenameReport::default());
         }
-        // The watcher may still have pending path events; plan against the storage, not a cache.
+        // The watcher may still have pending events; plan against the storage, not a cache.
         self.reconcile_paths().await?;
+        self.refresh_notes().await?;
         let kind = self.entries.get(from).copied();
         if kind.is_none() && !self.index.contains(from) {
             return Err(VaultError::NotFound { path: from.clone() }.into());

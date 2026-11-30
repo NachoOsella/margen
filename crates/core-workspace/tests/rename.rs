@@ -202,12 +202,14 @@ fn rename_creates_the_destination_folder() {
 }
 
 #[test]
-fn rename_skips_a_backlink_file_that_changed_on_disk() {
+fn rename_does_not_overwrite_a_backlink_file_changed_after_the_snapshot() {
     let storage = MemoryStorage::new()
         .with_file("Notes/Old.md", "Body.\n")
         .with_file("Daily/One.md", "See [[Notes/Old]].\n");
     let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
     storage.write("Daily/One.md", "See [[Notes/Old]]. Edited elsewhere.\n");
+    // The edit lands after the rename's snapshot but before its write.
+    storage.force_next_replace("Daily/One.md");
 
     let report =
         block_on(workspace.rename(&path("Notes/Old.md"), &path("Archive/New.md"))).unwrap();
@@ -223,12 +225,14 @@ fn rename_skips_a_backlink_file_that_changed_on_disk() {
 }
 
 #[test]
-fn rename_reports_a_conflict_at_the_moved_path() {
+fn rename_reports_a_conflict_at_the_moved_path_after_a_late_edit() {
     let storage = MemoryStorage::new()
         .with_file("Notes/Old.md", "See [[Notes/Other]].\n")
         .with_file("Notes/Other.md", "Body.\n");
     let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
     storage.write("Notes/Old.md", "See [[Notes/Other]]. Edited elsewhere.\n");
+    // The edit lands after the rename's snapshot but before its write.
+    storage.force_next_replace("Archive/Old.md");
 
     let report = block_on(workspace.rename(&path("Notes"), &path("Archive"))).unwrap();
 
@@ -675,4 +679,28 @@ fn retry_drops_a_destination_that_vanished() {
     assert!(applied.rewritten.is_empty());
     assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
     assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 0);
+}
+
+#[test]
+fn rename_sees_external_edits_before_the_watcher_does() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Old body.\n")
+        .with_file("A/New.md", "Nested new.\n")
+        .with_file("Source.md", "No links yet.\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    // An editor adds a link that resolves to A/New.md and one to the moved note. The watcher
+    // has not applied the Modified event yet.
+    storage.write("Source.md", "See [[New]] and [[Old]].\n");
+
+    let report = block_on(workspace.rename(&path("Old.md"), &path("New.md"))).unwrap();
+
+    assert_eq!(
+        storage.file("Source.md").unwrap(),
+        "See [[A/New]] and [[New]].\n"
+    );
+    assert!(report.rewritten.contains(&path("Source.md")));
+    assert_eq!(workspace.index().backlink_count(&path("A/New.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("New.md")), 1);
+    assert!(workspace.index().unresolved_links().is_empty());
 }

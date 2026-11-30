@@ -182,6 +182,44 @@ impl<S: Storage> Workspace<S> {
         Ok(())
     }
 
+    /// Re-reads every Markdown note and updates the index for the sources that changed.
+    ///
+    /// A pending watcher event can leave the index behind an external edit. A rename must see the
+    /// real links before it selects candidates, so it calls this after reconciling the path set.
+    /// Only changed sources are parsed; the caller runs the rename off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot read a listed note. A note that disappeared during the pass
+    /// is forgotten instead.
+    pub(crate) async fn refresh_notes(&mut self) -> Result<()> {
+        let notes: Vec<VaultPath> = self
+            .entries
+            .iter()
+            .filter(|(path, is_dir)| !**is_dir && path.is_markdown())
+            .map(|(path, _)| path.clone())
+            .collect();
+
+        for path in notes {
+            match self.storage.read(&path).await {
+                Ok(bytes) => {
+                    let current = self.index.note(&path).map(|note| note.source().as_bytes());
+                    if current == Some(bytes.as_slice()) {
+                        continue;
+                    }
+                    if let Ok(source) = String::from_utf8(bytes) {
+                        self.index.upsert(path, &source);
+                    } else {
+                        self.index.remove(&path);
+                    }
+                }
+                Err(VaultError::NotFound { .. }) => self.forget(&path),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Lists the vault again and reconciles the cache, the index and the note contents.
     ///
     /// Notes that disappeared leave the index and notes that appeared are read. Every listed note
