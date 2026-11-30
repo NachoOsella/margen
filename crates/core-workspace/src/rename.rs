@@ -22,7 +22,7 @@ impl<S: Storage> Workspace<S> {
     /// Moves a note or folder and rewrites the links that point at the notes it moves.
     ///
     /// Link targets are rewritten through the source spans in
-    /// [`Index::inbound_occurrences`]: only the target text changes, so headings, aliases and
+    /// [`core_index::Index::inbound_occurrences`]: only the target text changes, so headings, aliases and
     /// the rest of the line stay as written. A name stays a name while it is unambiguous from
     /// the linking note; otherwise the shortest path that resolves is used. A target written with
     /// a slash keeps a slash-qualified form unless the note moves to the vault root, where only

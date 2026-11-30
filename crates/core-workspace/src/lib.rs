@@ -19,7 +19,7 @@
 //! # What the workspace owns
 //!
 //! - The note index, rebuilt from the storage when the workspace loads.
-//! - The settings read from `.app/settings.toml`, with [`Settings::default`] when the file is
+//! - The settings read from `.app/settings.toml`, with [`core_config::Settings::default`] when the file is
 //!   missing.
 //! - A path cache of every file and folder, so unique names and existence checks do not hit the
 //!   storage on each call.
