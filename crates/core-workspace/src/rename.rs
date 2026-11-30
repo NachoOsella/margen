@@ -140,6 +140,15 @@ impl<S: Storage> Workspace<S> {
             }
             .into());
         }
+        if to.is_markdown()
+            && let Some(reason) = unsafe_wikilink_reason(to.file_name())
+        {
+            return Err(WorkspaceError::UnsafeLinkTarget {
+                path: to.clone(),
+                target: to.file_name().to_owned(),
+                reason,
+            });
+        }
 
         if let Some(parent) = to.parent() {
             let parent = VaultPath::new(parent).expect("a parent of a vault path is valid");

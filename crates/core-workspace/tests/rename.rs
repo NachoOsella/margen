@@ -400,3 +400,18 @@ fn rename_refuses_a_wikilink_target_with_forbidden_characters() {
         "See [[Notes/Old]].\n"
     );
 }
+
+#[test]
+fn rename_refuses_an_unlinkable_note_name_without_links() {
+    let storage = MemoryStorage::new().with_file("Notes/Old.md", "Body.\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("Notes/Bad|Name.md")));
+
+    assert!(matches!(
+        result,
+        Err(WorkspaceError::UnsafeLinkTarget { .. })
+    ));
+    assert!(storage.contains("Notes/Old.md"));
+    assert!(!storage.contains("Notes/Bad|Name.md"));
+}
