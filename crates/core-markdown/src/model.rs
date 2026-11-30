@@ -15,6 +15,9 @@ pub struct Document {
     pub blocks: Vec<Block>,
     /// Byte range of the raw frontmatter in the source, delimiters included.
     pub frontmatter: Option<Range<usize>>,
+    /// Wikilinks and embeds inside frontmatter values, in property order, with spans inside the
+    /// value. Keys and YAML comments are not scanned. [`crate::link_occurrences`] adds the body.
+    pub frontmatter_links: Vec<LinkOccurrence>,
 }
 
 impl Document {
@@ -205,6 +208,24 @@ pub struct FootnoteDefinition {
     pub blocks: Vec<Block>,
 }
 
+/// One `[[wikilink]]` or `![[embed]]` occurrence and where it sits in the source.
+///
+/// Unlike [`crate::outgoing_links`], occurrences keep duplicates, the alias and the source span,
+/// which is what the index needs to list every mention of a note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkOccurrence {
+    /// The note or file the link points at. Empty for a same-note link like `[[#heading]]`.
+    pub target: String,
+    /// The text after `#`, verbatim.
+    pub heading: Option<String>,
+    /// The display text after `|`.
+    pub alias: Option<String>,
+    /// `true` for `![[...]]`.
+    pub embed: bool,
+    /// Byte range of the full `[[...]]` or `![[...]]` in the source, delimiters included.
+    pub span: Range<usize>,
+}
+
 /// Inline content. Wikilinks and tags are first-class so views and the index do not re-parse text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Inline {
@@ -230,6 +251,8 @@ pub enum Inline {
         alias: Option<String>,
         /// `true` for `![[...]]`; `embed` links resolve against attachments too.
         embed: bool,
+        /// Byte range of the full `[[...]]` or `![[...]]` in the source, delimiters included.
+        span: Range<usize>,
     },
     /// `#tag` or `#tag/sub` in the body. The name excludes the leading `#`.
     Tag {

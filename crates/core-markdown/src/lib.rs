@@ -19,7 +19,8 @@
 //!
 //! - GFM tables, task items, strikethrough and footnotes.
 //! - Frontmatter in a leading `---` block, exposed as ordered properties.
-//! - Wikilinks `[[note]]`, `[[note#heading]]`, `[[note|alias]]` and embeds `![[note]]`.
+//! - Wikilinks `[[note]]`, `[[note#heading]]`, `[[note|alias]]` and embeds `![[note]]`, each with
+//!   the byte span of the construct in the source.
 //! - Tags `#tag` and `#tag/sub` in text, but not in code, math or URLs.
 //! - Callouts `> [!note] title`, with the `+` and `-` fold markers.
 //! - Formulas `$...$` and `$$...$$`, kept verbatim as math inlines.
@@ -32,6 +33,7 @@ mod parse;
 mod tags;
 mod text;
 mod walk;
+mod wikilink;
 
 pub use model::*;
 pub use text::{char_count, inlines_text, slugify, word_count};
@@ -75,6 +77,35 @@ pub fn tags(document: &crate::Document) -> Vec<&str> {
         }
     }
     tags
+}
+
+/// Every `[[wikilink]]` and `![[embed]]` in the note, with its exact source span.
+///
+/// Frontmatter values come first, in property order and only from values (never keys or comments),
+/// then the body in document order. Unlike [`outgoing_links`], occurrences keep duplicates, the
+/// alias and where the construct sits in the source, which is what a backlink panel needs to
+/// highlight each mention.
+pub fn link_occurrences(document: &crate::Document) -> Vec<crate::LinkOccurrence> {
+    let mut occurrences = document.frontmatter_links.clone();
+    for inline in walk::inlines(document) {
+        if let crate::Inline::WikiLink {
+            target,
+            heading,
+            alias,
+            embed,
+            span,
+        } = inline
+        {
+            occurrences.push(crate::LinkOccurrence {
+                target: target.clone(),
+                heading: heading.clone(),
+                alias: alias.clone(),
+                embed: *embed,
+                span: span.clone(),
+            });
+        }
+    }
+    occurrences
 }
 
 /// Headings in document order, including headings inside quotes, callouts and list items.

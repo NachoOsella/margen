@@ -3,7 +3,7 @@
 
 use core_markdown::{
     Alignment, BlockKind, Callout, Inline, List, PropertyValue, Table, TaskState, headings,
-    inlines_text, outgoing_links, parse, tags, word_count,
+    inlines_text, link_occurrences, outgoing_links, parse, tags, word_count,
 };
 
 const ACTIVE_PROJECTS: &str =
@@ -53,12 +53,22 @@ fn cell_texts(cells: &[Vec<Inline>]) -> Vec<String> {
     cells.iter().map(|cell| inlines_text(cell)).collect()
 }
 
-fn wikilink(target: &str) -> Inline {
-    Inline::WikiLink {
-        target: target.to_string(),
-        heading: None,
-        alias: None,
-        embed: false,
+/// A wikilink without its span, for assertions that do not pin the source position.
+fn link(inline: &Inline) -> (&str, Option<&str>, Option<&str>, bool) {
+    match inline {
+        Inline::WikiLink {
+            target,
+            heading,
+            alias,
+            embed,
+            ..
+        } => (
+            target.as_str(),
+            heading.as_deref(),
+            alias.as_deref(),
+            *embed,
+        ),
+        other => panic!("expected a wikilink, got {other:?}"),
     }
 }
 
@@ -112,8 +122,13 @@ fn active_projects_tables_keep_their_shape_and_wikilinks() {
         assert!(matches!(row[0].as_slice(), [Inline::WikiLink { .. }]));
     }
     assert_eq!(
-        pitches.rows[0][0],
-        [wikilink("Local LLMs make note-taking private again")]
+        link(&pitches.rows[0][0][0]),
+        (
+            "Local LLMs make note-taking private again",
+            None,
+            None,
+            false,
+        )
     );
     assert_eq!(
         cell_texts(&pitches.rows[0][1..4]),
@@ -139,7 +154,10 @@ fn active_projects_tables_keep_their_shape_and_wikilinks() {
     let daily = tables[1];
     assert_eq!(cell_texts(&daily.header), ["Note", "Last touched", "Notes"]);
     assert_eq!(daily.rows.len(), 4);
-    assert_eq!(daily.rows[3][0], [wikilink("2026-07-19")]);
+    assert_eq!(
+        link(&daily.rows[3][0][0]),
+        ("2026-07-19", None, None, false)
+    );
 }
 
 #[test]
@@ -284,7 +302,10 @@ fn this_week_has_a_callout_and_task_items() {
         inlines.last(),
         Some(Inline::Text(text)) if text.ends_with(" instead.")
     ));
-    assert_eq!(inlines[inlines.len() - 2], wikilink("active-projects"));
+    assert_eq!(
+        link(&inlines[inlines.len() - 2]),
+        ("active-projects", None, None, false)
+    );
 
     // The task list and the "Parked" list are separate blocks.
     let lists = lists(&document);
@@ -345,16 +366,24 @@ fn kitchen_sink_covers_every_construct() {
     assert!(!third_level.ordered);
     assert_eq!(third_level.items.len(), 2);
 
-    // A heading link keeps its target, heading and alias.
-    assert!(document.blocks.iter().any(|block| inlines_contain(
-        &block.kind,
-        &Inline::WikiLink {
-            target: "Welcome".to_string(),
-            heading: Some("Folders".to_string()),
-            alias: Some("the vault folders".to_string()),
-            embed: false,
-        }
-    )));
+    // A heading link keeps its target, heading, alias and span.
+    let occurrences = link_occurrences(&document);
+    let welcome = occurrences
+        .iter()
+        .find(|occurrence| occurrence.target == "Welcome")
+        .expect("the heading link");
+    assert_eq!(
+        (
+            welcome.heading.as_deref(),
+            welcome.alias.as_deref(),
+            welcome.embed
+        ),
+        (Some("Folders"), Some("the vault folders"), false)
+    );
+    assert_eq!(
+        &KITCHEN_SINK[welcome.span.clone()],
+        "[[Welcome#Folders|the vault folders]]"
+    );
 
     // The diagram is an embed, and embeds count as outgoing links.
     assert!(outgoing_links(&document).contains(&"margen-diagram.png"));
@@ -426,6 +455,14 @@ fn every_note_in_the_sample_vault_parses_with_valid_spans() {
                 let _ = outgoing_links(&document);
                 let _ = tags(&document);
                 let _ = headings(&document);
+                for occurrence in link_occurrences(&document) {
+                    assert!(
+                        source.get(occurrence.span.clone()).is_some(),
+                        "link span {:?} is not a slice of {}",
+                        occurrence.span,
+                        path.display()
+                    );
+                }
                 notes += 1;
             }
         }
@@ -455,19 +492,35 @@ fn check_spans(blocks: &[core_markdown::Block], source: &str) {
     }
 }
 
-fn inlines_contain(kind: &BlockKind, wanted: &Inline) -> bool {
-    match kind {
-        BlockKind::Paragraph(inlines) => inlines.contains(wanted),
-        BlockKind::List(list) => list.items.iter().any(|item| {
-            item.blocks
-                .iter()
-                .any(|block| inlines_contain(&block.kind, wanted))
-        }),
-        BlockKind::Quote(blocks) | BlockKind::Callout(Callout { blocks, .. }) => blocks
+#[test]
+fn pitch_frontmatter_links_keep_their_spans() {
+    let document = parse(PITCH);
+    let occurrences = link_occurrences(&document);
+    let frontmatter = document.frontmatter.clone().expect("frontmatter span");
+
+    let categories = &occurrences[0];
+    assert_eq!(categories.target, "Pitches");
+    assert_eq!(categories.heading, None);
+    assert_eq!(categories.alias, None);
+    assert!(!categories.embed);
+    assert_eq!(&PITCH[categories.span.clone()], "[[Pitches]]");
+    assert!(frontmatter.start <= categories.span.start && categories.span.end <= frontmatter.end);
+    assert_eq!(
+        document.frontmatter_links,
+        occurrences[..document.frontmatter_links.len()]
+    );
+
+    // The body links follow the frontmatter ones.
+    assert_eq!(
+        occurrences[1..]
             .iter()
-            .any(|block| inlines_contain(&block.kind, wanted)),
-        _ => false,
-    }
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Local LLMs make note-taking private again",
+            "Sources on local-first software"
+        ]
+    );
 }
 
 #[test]

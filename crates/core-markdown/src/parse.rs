@@ -20,8 +20,16 @@ use crate::model::{
 
 /// Parse a note. Frontmatter is split first; block spans are byte ranges into `source`.
 pub(crate) fn document(source: &str) -> Document {
-    let (properties, frontmatter) = crate::frontmatter::split(source);
-    let body_start = frontmatter.as_ref().map_or(0, |span| span.end);
+    let frontmatter = crate::frontmatter::split(source);
+    let (properties, frontmatter_span, frontmatter_links) = match frontmatter {
+        Some(frontmatter) => (
+            frontmatter.properties,
+            Some(frontmatter.span),
+            frontmatter.links,
+        ),
+        None => (Vec::new(), None, Vec::new()),
+    };
+    let body_start = frontmatter_span.as_ref().map_or(0, |span| span.end);
     let body = source.get(body_start..).unwrap_or_default();
     let events = collect_events(body, body_start);
 
@@ -36,7 +44,8 @@ pub(crate) fn document(source: &str) -> Document {
     Document {
         properties,
         blocks,
-        frontmatter,
+        frontmatter: frontmatter_span,
+        frontmatter_links,
     }
 }
 
@@ -446,10 +455,11 @@ impl<'a> Builder<'a> {
             }) => {
                 let wiki = wikilink_alias(link_type);
                 let destination = dest_url.to_string();
+                let span = range.clone();
                 self.position += 1;
                 let children = self.inlines(TagEnd::Link);
                 out.push(match wiki {
-                    Some(has_alias) => wikilink(destination, has_alias, false, children),
+                    Some(has_alias) => wikilink(destination, has_alias, false, span, children),
                     None => Inline::Link {
                         url: destination,
                         children,
@@ -463,10 +473,11 @@ impl<'a> Builder<'a> {
             }) => {
                 let wiki = wikilink_alias(link_type);
                 let destination = dest_url.to_string();
+                let span = range.clone();
                 self.position += 1;
                 let children = self.inlines(TagEnd::Image);
                 out.push(match wiki {
-                    Some(has_alias) => wikilink(destination, has_alias, true, children),
+                    Some(has_alias) => wikilink(destination, has_alias, true, span, children),
                     None => Inline::Image {
                         src: destination,
                         alt: crate::text::inlines_text(&children),
@@ -507,20 +518,14 @@ fn task_state(checked: bool) -> TaskState {
 
 /// Build an [`Inline::WikiLink`] from a parsed wikilink. The parser gives the destination and the
 /// display text; the target, heading and alias split happens here.
-fn wikilink(destination: String, has_alias: bool, embed: bool, children: Vec<Inline>) -> Inline {
-    let destination = destination.trim();
-    // A pipe escaped for a table cell (`[[note\|alias]]`) leaves its backslash on the target.
-    let destination = destination.trim_end_matches('\\');
-    let (target, heading) = match destination.split_once('#') {
-        Some((target, heading)) => {
-            let heading = heading.trim();
-            (
-                target.trim(),
-                (!heading.is_empty()).then(|| heading.to_string()),
-            )
-        }
-        None => (destination, None),
-    };
+fn wikilink(
+    destination: String,
+    has_alias: bool,
+    embed: bool,
+    span: Range<usize>,
+    children: Vec<Inline>,
+) -> Inline {
+    let (target, heading) = crate::wikilink::split_destination(&destination);
     let alias = if has_alias {
         let text = crate::text::inlines_text(&children);
         (!text.is_empty()).then_some(text)
@@ -528,10 +533,11 @@ fn wikilink(destination: String, has_alias: bool, embed: bool, children: Vec<Inl
         None
     };
     Inline::WikiLink {
-        target: target.to_string(),
+        target,
         heading,
         alias,
         embed,
+        span,
     }
 }
 

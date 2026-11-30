@@ -1,8 +1,8 @@
 //! Syntax the sample vault does not exercise, kept close to the rules the PRD states.
 
 use core_markdown::{
-    Alignment, BlockKind, Callout, Inline, PropertyValue, TaskState, char_count, headings,
-    outgoing_links, parse, slugify, tags, word_count,
+    Alignment, BlockKind, Callout, Inline, LinkOccurrence, PropertyValue, TaskState, char_count,
+    headings, link_occurrences, outgoing_links, parse, slugify, tags, word_count,
 };
 
 fn callouts(document: &core_markdown::Document) -> Vec<&Callout> {
@@ -16,6 +16,47 @@ fn callouts(document: &core_markdown::Document) -> Vec<&Callout> {
         .collect()
 }
 
+/// Where a construct sits in the test source.
+fn source_span(source: &str, raw: &str) -> std::ops::Range<usize> {
+    let start = source.find(raw).expect("the construct is in the source");
+    start..start + raw.len()
+}
+
+fn occurrence(
+    target: &str,
+    heading: Option<&str>,
+    alias: Option<&str>,
+    embed: bool,
+    span: std::ops::Range<usize>,
+) -> LinkOccurrence {
+    LinkOccurrence {
+        target: target.to_string(),
+        heading: heading.map(str::to_string),
+        alias: alias.map(str::to_string),
+        embed,
+        span,
+    }
+}
+
+/// A wikilink without its span, for assertions that do not pin the source position.
+fn link(inline: &Inline) -> (&str, Option<&str>, Option<&str>, bool) {
+    match inline {
+        Inline::WikiLink {
+            target,
+            heading,
+            alias,
+            embed,
+            ..
+        } => (
+            target.as_str(),
+            heading.as_deref(),
+            alias.as_deref(),
+            *embed,
+        ),
+        other => panic!("expected a wikilink, got {other:?}"),
+    }
+}
+
 fn paragraph(document: &core_markdown::Document, index: usize) -> &[Inline] {
     match &document.blocks[index].kind {
         BlockKind::Paragraph(inlines) => inlines,
@@ -24,53 +65,139 @@ fn paragraph(document: &core_markdown::Document, index: usize) -> &[Inline] {
 }
 
 #[test]
-fn wikilinks_carry_target_heading_alias_and_embed() {
-    let document =
-        parse("[[Target]] [[Note#Heading]] [[Note|Alias]] ![[picture.png]] [[#Local]]\n");
-    let links: Vec<(&str, Option<&str>, Option<&str>, bool)> = paragraph(&document, 0)
-        .iter()
-        .filter_map(|inline| match inline {
-            Inline::WikiLink {
-                target,
-                heading,
-                alias,
-                embed,
-            } => Some((
-                target.as_str(),
-                heading.as_deref(),
-                alias.as_deref(),
-                *embed,
-            )),
-            _ => None,
-        })
-        .collect();
+fn wikilinks_carry_target_heading_alias_embed_and_span() {
+    let source = "[[Target]] [[Note#Heading]] [[Note|Alias]] ![[picture.png]] [[#Local]]\n";
+    let document = parse(source);
     assert_eq!(
-        links,
+        link_occurrences(&document),
         [
-            ("Target", None, None, false),
-            ("Note", Some("Heading"), None, false),
-            ("Note", None, Some("Alias"), false),
-            ("picture.png", None, None, true),
-            ("", Some("Local"), None, false),
+            occurrence(
+                "Target",
+                None,
+                None,
+                false,
+                source_span(source, "[[Target]]")
+            ),
+            occurrence(
+                "Note",
+                Some("Heading"),
+                None,
+                false,
+                source_span(source, "[[Note#Heading]]")
+            ),
+            occurrence(
+                "Note",
+                None,
+                Some("Alias"),
+                false,
+                source_span(source, "[[Note|Alias]]")
+            ),
+            occurrence(
+                "picture.png",
+                None,
+                None,
+                true,
+                source_span(source, "![[picture.png]]")
+            ),
+            occurrence(
+                "",
+                Some("Local"),
+                None,
+                false,
+                source_span(source, "[[#Local]]")
+            ),
         ]
     );
 }
 
 #[test]
 fn wikilinks_survive_an_escaped_pipe_in_a_table_cell() {
-    let document = parse("| Note |\n| --- |\n| [[Target\\|Alias]] |\n");
+    let source = "| Note |\n| --- |\n| [[Target\\|Alias]] |\n";
+    let document = parse(source);
     let BlockKind::Table(table) = &document.blocks[0].kind else {
         panic!("expected a table");
     };
     assert_eq!(
-        table.rows[0][0],
-        [Inline::WikiLink {
-            target: "Target".to_string(),
-            heading: None,
-            alias: Some("Alias".to_string()),
-            embed: false,
-        }]
+        link(&table.rows[0][0][0]),
+        ("Target", None, Some("Alias"), false)
     );
+
+    let occurrences = link_occurrences(&document);
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(occurrences[0].alias.as_deref(), Some("Alias"));
+    assert_eq!(&source[occurrences[0].span.clone()], "[[Target\\|Alias]]");
+}
+
+#[test]
+fn links_nested_in_formatting_keep_their_spans() {
+    let source = "**[[Nested]]** and *[[Emphasised]]* and ~~[[Struck]]~~\n";
+    let document = parse(source);
+    let occurrences = link_occurrences(&document);
+
+    assert_eq!(
+        occurrences
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        ["Nested", "Emphasised", "Struck"]
+    );
+    for (occurrence, raw) in occurrences
+        .iter()
+        .zip(["[[Nested]]", "[[Emphasised]]", "[[Struck]]"])
+    {
+        assert_eq!(occurrence.span, source_span(source, raw));
+    }
+}
+
+#[test]
+fn code_spans_do_not_produce_link_occurrences() {
+    let source = "`[[Fake]]` and *`[[AlsoFake]]`*\n\nA real [[Link]] here, then [[Link]] again.\n";
+    let document = parse(source);
+    let occurrences = link_occurrences(&document);
+
+    assert_eq!(
+        occurrences.len(),
+        2,
+        "only the two body links are occurrences"
+    );
+    assert_eq!(occurrences[0].target, "Link");
+    let first = source_span(source, "[[Link]]");
+    let second_start = first.end + source[first.end..].find("[[Link]]").expect("second link");
+    assert_eq!(occurrences[0].span, first);
+    assert_eq!(occurrences[1].span, second_start..second_start + 8);
+    assert_eq!(&source[occurrences[1].span.clone()], "[[Link]]");
+}
+
+#[test]
+fn frontmatter_values_expose_link_occurrences() {
+    let source = "---\ncategories:\n  - \"[[Pitches]]\"\nstatus: drafting # see [[Comment only]]\n\"[[Key only]]\": value\nrelated: [[Self-hosting]]\ntitle: \"#1 [[Quoted]]\"\ncover: \"![[image.png]]\"\n---\nBody with [[Body link]].\n";
+    let document = parse(source);
+    let occurrences = link_occurrences(&document);
+
+    assert_eq!(
+        occurrences
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Pitches",
+            "Self-hosting",
+            "Quoted",
+            "image.png",
+            "Body link"
+        ]
+    );
+    assert_eq!(&source[occurrences[0].span.clone()], "[[Pitches]]");
+    assert_eq!(&source[occurrences[1].span.clone()], "[[Self-hosting]]");
+    assert_eq!(&source[occurrences[2].span.clone()], "[[Quoted]]");
+    assert!(occurrences[3].embed);
+    assert_eq!(&source[occurrences[3].span.clone()], "![[image.png]]");
+    assert_eq!(&source[occurrences[4].span.clone()], "[[Body link]]");
+    assert_eq!(document.frontmatter_links.len(), 4);
+
+    let frontmatter = document.frontmatter.clone().expect("frontmatter span");
+    assert!(occurrences[0].span.start > frontmatter.start);
+    assert!(occurrences[2].span.end < frontmatter.end);
 }
 
 #[test]
@@ -99,7 +226,8 @@ fn code_and_math_stay_out_of_the_tag_and_link_index() {
 
 #[test]
 fn tight_list_items_keep_inline_openers() {
-    let document = parse("- [[Note]]\n- ![[image.png]]\n- **bold**\n- *emphasis* text\n");
+    let source = "- [[Note]]\n- ![[image.png]]\n- **bold**\n- *emphasis* text\n";
+    let document = parse(source);
 
     let BlockKind::List(list) = &document.blocks[0].kind else {
         panic!("expected a list");
@@ -110,24 +238,11 @@ fn tight_list_items_keep_inline_openers() {
         other => panic!("expected a paragraph, got {other:?}"),
     };
 
-    assert_eq!(
-        item(0),
-        [Inline::WikiLink {
-            target: "Note".to_string(),
-            heading: None,
-            alias: None,
-            embed: false,
-        }]
-    );
-    assert_eq!(
-        item(1),
-        [Inline::WikiLink {
-            target: "image.png".to_string(),
-            heading: None,
-            alias: None,
-            embed: true,
-        }]
-    );
+    assert_eq!(link(&item(0)[0]), ("Note", None, None, false));
+    assert_eq!(link(&item(1)[0]), ("image.png", None, None, true));
+    let occurrences = link_occurrences(&document);
+    assert_eq!(occurrences[0].span, source_span(source, "[[Note]]"));
+    assert_eq!(occurrences[1].span, source_span(source, "![[image.png]]"));
     assert_eq!(
         item(2),
         [Inline::Strong(vec![Inline::Text("bold".to_string())])]
@@ -320,7 +435,8 @@ fn callouts_read_type_fold_marker_and_title() {
 
 #[test]
 fn a_callout_title_keeps_its_links_and_spacing() {
-    let document = parse("> [!note] See [[Other note]] now\n> Body\n");
+    let source = "> [!note] See [[Other note]] now\n> Body\n";
+    let document = parse(source);
     let callout = callouts(&document)[0];
 
     assert_eq!(
@@ -332,6 +448,7 @@ fn a_callout_title_keeps_its_links_and_spacing() {
                 heading: None,
                 alias: None,
                 embed: false,
+                span: source_span(source, "[[Other note]]"),
             },
             Inline::Text(" now".to_string()),
         ]
