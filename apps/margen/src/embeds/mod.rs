@@ -242,6 +242,9 @@ mod tests {
         .unwrap();
         let mut state = State::open(vec![root.clone()], true);
         state.open_sync("Notes/My Folder/Demo.md").unwrap();
+        for tab in &mut state.panes[0].tabs {
+            tab.editor.mode = crate::editor_view::Mode::Reading;
+        }
         let mut rt = Runtime::new(state, view, (1500.0, 1400.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let rect = |rt: &Runtime<State>, key: &str| {
