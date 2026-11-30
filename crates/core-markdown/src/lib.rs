@@ -30,12 +30,17 @@
 mod frontmatter;
 mod model;
 mod parse;
+mod properties;
 mod tags;
 mod text;
 mod walk;
 mod wikilink;
 
 pub use model::*;
+pub use properties::{
+    EditError, PropertyKind, can_edit_properties, convert_property, remove_property,
+    rename_property, set_property, value_from_text,
+};
 pub use text::{char_count, inlines_text, slugify, word_count};
 
 /// Parse a note into frontmatter properties and blocks.

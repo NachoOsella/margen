@@ -15,6 +15,7 @@ mod i18n;
 mod icons;
 mod motion;
 mod palette;
+mod properties;
 mod reading;
 mod ribbon;
 mod save;
@@ -172,6 +173,7 @@ pub struct State {
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
     pub study: study::Study,
+    pub props: properties::PropsUi,
     hotkeys: Hotkeys,
     /// Notes opened, most recent first, for the switcher's empty query.
     recent: Vec<String>,
@@ -231,6 +233,7 @@ impl State {
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
             study: study::Study::new(sync),
+            props: properties::PropsUi::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -284,6 +287,7 @@ impl State {
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
             study: study::Study::new(true),
+            props: properties::PropsUi::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -1390,6 +1394,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(search::commands());
     commands.extend(statusbar::commands());
     commands.extend(study::commands());
+    commands.extend(properties::commands());
     commands.extend(commands::shell_commands());
     commands
 }
@@ -1525,6 +1530,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
+    changed |= properties::drain(state);
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -1681,6 +1687,7 @@ fn main() {
         setup: Some(|state: &mut State, waker: Waker| {
             state.embeds.set_waker(waker.clone());
             state.study.set_waker(waker.clone());
+            state.props.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker);
         }),
@@ -1696,6 +1703,7 @@ fn main() {
                 state.wikilinks.create = Some("Ghost note".to_owned());
             }),
             ("tabs-many", tab_menu::scene_many_tabs),
+            ("properties-edit", properties::scene),
             ("settings", scene_settings),
             ("settings-light", scene_settings_light),
             ("settings-es", scene_settings_spanish),

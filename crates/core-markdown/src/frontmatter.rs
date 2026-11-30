@@ -21,6 +21,8 @@ pub(crate) struct Frontmatter {
     pub span: Range<usize>,
     /// Wikilinks and embeds inside the values, in source order.
     pub links: Vec<LinkOccurrence>,
+    /// Whether the YAML parsed and is a mapping (or empty). Only then may properties be rewritten.
+    pub valid: bool,
 }
 
 /// Split a note's frontmatter, when it has one.
@@ -30,16 +32,17 @@ pub(crate) struct Frontmatter {
 /// stays in the body, as Obsidian treats it.
 pub(crate) fn split(source: &str) -> Option<Frontmatter> {
     let (yaml, span, yaml_span) = locate(source)?;
-    let (properties, links) = parse_yaml(source, yaml, yaml_span);
+    let (properties, links, valid) = parse_yaml(source, yaml, yaml_span);
     Some(Frontmatter {
         properties,
         span,
         links,
+        valid,
     })
 }
 
 /// The YAML text, the span of the whole block, and the YAML text's own range in the source.
-fn locate(source: &str) -> Option<(&str, Range<usize>, Range<usize>)> {
+pub(crate) fn locate(source: &str) -> Option<(&str, Range<usize>, Range<usize>)> {
     // Editors on Windows may save a BOM. It belongs to the frontmatter span, so offsets stay
     // relative to the source the caller parsed.
     let (bom, source) = match source.strip_prefix('\u{feff}') {
@@ -72,7 +75,7 @@ fn parse_yaml(
     source: &str,
     yaml: &str,
     yaml_span: Range<usize>,
-) -> (Vec<(String, PropertyValue)>, Vec<LinkOccurrence>) {
+) -> (Vec<(String, PropertyValue)>, Vec<LinkOccurrence>, bool) {
     let mut receiver = Receiver {
         source,
         yaml_start: yaml_span.start,
@@ -88,9 +91,10 @@ fn parse_yaml(
     };
     let mut parser = Parser::new_from_str(yaml);
     if parser.load(&mut receiver, false).is_err() || receiver.overflow {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     }
-    (properties(receiver.root.as_ref()), receiver.links)
+    let valid = matches!(receiver.root, None | Some(Yaml::Null | Yaml::Mapping(_)));
+    (properties(receiver.root.as_ref()), receiver.links, valid)
 }
 
 /// Byte offset of every character index, plus the end, so parser markers map to source offsets.
@@ -103,7 +107,7 @@ fn char_offsets(text: &str) -> Vec<usize> {
 /// The YAML value tree, built from parser events. It exists to fill the property model and to
 /// resolve aliases; links come from the raw source spans.
 #[derive(Clone)]
-enum Yaml {
+pub(crate) enum Yaml {
     Null,
     Bool(bool),
     Number(f64),
@@ -346,7 +350,7 @@ fn measure(value: &Yaml) -> (usize, usize) {
 /// explicit core-schema tag wins, then plain scalars resolve null, booleans, integers and floats,
 /// and everything else is text. Integers accept the `0x`/`0o`/`0b` prefixes and a decimal with
 /// leading zeros stays text (`0012`), as before.
-fn resolve(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> Yaml {
+pub(crate) fn resolve(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> Yaml {
     if let Some(suffix) = tag
         .filter(|tag| tag.is_yaml_core_schema())
         .map(|tag| tag.suffix.as_str())
@@ -577,7 +581,7 @@ fn decoded(text: &str, style: ScalarStyle) -> Cow<'_, str> {
 
 /// YAML's double-quoted escapes. The parser has already validated them, so an unknown sequence is
 /// kept as written rather than failing here.
-fn decode_double_quoted(text: &str) -> String {
+pub(crate) fn decode_double_quoted(text: &str) -> String {
     let mut decoded = String::with_capacity(text.len());
     let mut characters = text.chars();
     while let Some(character) = characters.next() {
@@ -706,7 +710,7 @@ fn flow(value: &Yaml) -> String {
 }
 
 /// `YYYY-MM-DD`. A timestamp with a time part stays text, since the panel edits dates.
-fn is_iso_date(text: &str) -> bool {
+pub(crate) fn is_iso_date(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 10
         && bytes[4] == b'-'

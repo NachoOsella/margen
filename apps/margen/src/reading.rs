@@ -12,6 +12,7 @@ use core_markdown::{
 use rune::{Align, Color, El, Link, Span, SpanBox, Tx, col, el, icon, rich, row, text};
 
 use crate::icons;
+use crate::properties;
 use crate::table;
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
@@ -35,7 +36,11 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
         content = content.max_w(theme.readable_width);
     }
     content = content.child(title(theme, pane, note));
-    if !note.document.properties.is_empty() {
+    if state.props.editing(pane) {
+        content = content.child(properties::editor(theme, state, pane, note));
+    } else if properties::shows_block(note) {
+        content = content.child(properties::unparseable(theme, pane, note));
+    } else if !note.document.properties.is_empty() {
         content = content.child(properties(theme, state, pane, note, &links));
     }
     for (index, block) in note.document.blocks.iter().enumerate() {
@@ -82,12 +87,7 @@ pub(crate) fn properties(
         .key(pane_key(pane, "properties"))
         .w_full()
         .mb(20.0)
-        .child(
-            text(crate::i18n::t(crate::i18n::Msg::Properties))
-                .font(theme::property_heading())
-                .color(theme.text_normal)
-                .mb(4.0),
-        );
+        .child(properties::heading(theme, state, pane, note));
 
     for (index, (name, value)) in note.document.properties.iter().enumerate() {
         block = block.child(
