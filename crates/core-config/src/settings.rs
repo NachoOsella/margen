@@ -62,6 +62,44 @@ pub enum LinkFormat {
     Markdown,
 }
 
+/// The language of the interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    /// Follow the operating system's locale.
+    #[default]
+    Auto,
+    /// English.
+    En,
+    /// Spanish.
+    Es,
+}
+
+/// Settings that are not tied to one part of the app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct General {
+    /// The interface language.
+    pub language: Language,
+}
+
+impl General {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "general");
+        let general = Self {
+            language: reader::take(
+                warnings,
+                "general",
+                &mut table,
+                "language",
+                defaults.language,
+            ),
+        };
+        reader::unknown(warnings, "general", &table);
+        general
+    }
+}
+
 /// Editor metrics and the default view.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Editor {
@@ -377,6 +415,7 @@ impl Appearance {
 /// are collected in [`Loaded::warnings`] and the default stays in effect.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Settings {
+    pub general: General,
     pub editor: Editor,
     pub daily_notes: DailyNotes,
     pub files: Files,
@@ -388,6 +427,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            general: General::default(),
             editor: Editor::default(),
             daily_notes: DailyNotes::default(),
             files: Files::default(),
@@ -413,6 +453,7 @@ impl Settings {
             toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
         let mut warnings = Warnings::default();
 
+        let general = General::read(&mut warnings, &mut root);
         let editor = Editor::read(&mut warnings, &mut root);
         let daily_notes = DailyNotes::read(&mut warnings, &mut root);
         let files = Files::read(&mut warnings, &mut root);
@@ -426,6 +467,7 @@ impl Settings {
 
         Ok(Loaded {
             value: Self {
+                general,
                 editor,
                 daily_notes,
                 files,

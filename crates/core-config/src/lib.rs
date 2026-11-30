@@ -33,6 +33,9 @@
 //! # Vault settings file
 //!
 //! ```toml
+//! [general]
+//! language = "auto"             # auto | en | es
+//!
 //! [editor]
 //! font_size = 16.0              # note text, logical pixels
 //! line_height = 1.5             # multiple of the font size
@@ -108,8 +111,8 @@ pub use error::{ConfigError, Result};
 pub use keys::commands;
 pub use keys::{Chord, ChordError, Conflict, Key, KeySequence, Keybindings, Modifiers, Platform};
 pub use settings::{
-    Appearance, DailyNotes, Editor, Files, LinkFormat, NewNoteLocation, Settings, ThemeMode,
-    ViewMode,
+    Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, NewNoteLocation,
+    Settings, ThemeMode, ViewMode,
 };
 pub use theme::{ColorError, DEFAULT_THEME, Rgba, Theme, load_theme};
 pub use warn::{Loaded, Warning, WarningKind};

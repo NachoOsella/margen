@@ -408,3 +408,17 @@ ui_font_size = 14
     assert_eq!(loaded.value.editor.line_width, 800.0);
     assert_eq!(loaded.value.appearance.ui_font_size, 14.0);
 }
+
+#[test]
+fn the_language_defaults_to_auto_and_reads_an_override() {
+    use core_config::Language;
+
+    let defaults = Settings::default();
+    assert_eq!(defaults.general.language, Language::Auto);
+    let loaded = Settings::parse("[general]\nlanguage = \"es\"\n", Platform::Other).unwrap();
+    assert_eq!(loaded.value.general.language, Language::Es);
+    assert!(!loaded.has_warnings());
+    let invalid = Settings::parse("[general]\nlanguage = \"xx\"\n", Platform::Other).unwrap();
+    assert_eq!(invalid.value.general.language, Language::Auto);
+    assert!(invalid.has_warnings());
+}
