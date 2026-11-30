@@ -24,9 +24,54 @@ pub(crate) fn new_links() -> LinkSeq {
     Rc::new(Cell::new(0))
 }
 
+/// Deepest nesting the reveal path walks. Notes nest quotes without a limit, and a search match
+/// below the cap lands on the nearest element above it instead of recursing further.
+const MAX_TARGET_DEPTH: u32 = 64;
+
+thread_local! {
+    /// The key namespace of the source being drawn (0 is the host note, embeds count up from 1)
+    /// and how deep inside quotes, callouts and list items the draw is.
+    static SCOPE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static EMBEDS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Restores the previous key scope when an embed or a nested block finishes drawing.
+pub(crate) struct ScopeGuard((u32, u32));
+
+impl ScopeGuard {
+    /// Draw an embedded note: its source lines get a namespace of their own, so they never share
+    /// a key with the host's lines.
+    pub(crate) fn embed() -> Self {
+        let previous = SCOPE.with(Cell::get);
+        let namespace = EMBEDS.with(|count| {
+            count.set(count.get() + 1);
+            count.get()
+        });
+        SCOPE.with(|scope| scope.set((namespace, 0)));
+        Self(previous)
+    }
+
+    fn nested() -> Self {
+        let previous = SCOPE.with(Cell::get);
+        SCOPE.with(|scope| scope.set((previous.0, previous.1 + 1)));
+        Self(previous)
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        SCOPE.with(|scope| scope.set(self.0));
+    }
+}
+
+fn scope() -> (u32, u32) {
+    SCOPE.with(Cell::get)
+}
+
 pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let links: LinkSeq = Rc::new(Cell::new(0));
     let lines = Lines::new(&note.source);
+    EMBEDS.with(|count| count.set(0));
     let mut content = col()
         .key(pane_key(pane, "note-content"))
         .w_full()
@@ -41,7 +86,7 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
     }
     for (index, block) in note.document.blocks.iter().enumerate() {
         content = content.child(
-            el().key(source_key(pane, &lines, &block.span))
+            el().key(source_key(pane, &lines, &block.span, 0))
                 .w_full()
                 .child(block_view(
                     theme,
@@ -582,6 +627,7 @@ fn list_view(
         .w_full()
         .gap(4.0);
     for (index, item) in list.items.iter().enumerate() {
+        let _nest = ScopeGuard::nested();
         let marker = match item.task {
             Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
             None if list.ordered => text(format!("{}.", list.start + index as u64))
@@ -609,7 +655,7 @@ fn list_view(
         );
         let mut row = row().w_full().items_start().gap(2.0);
         if let Some(span) = item_span(item) {
-            row = row.key(source_key(pane, lines, &span));
+            row = row.key(source_key(pane, lines, &span, scope().1));
         }
         block = block.child(
             row.child(el().w(20.0).h(24.0).center().child(marker))
@@ -727,7 +773,15 @@ fn table_block(
     // A GFM table puts its header and delimiter on the first two lines of the block.
     let first_row = lines.line(start) + 2;
     let row_keys: Vec<String> = (0..table.rows.len())
-        .map(|index| line_key(pane, first_row + index, first_row + index))
+        .map(|index| {
+            line_key(
+                pane,
+                scope().0,
+                first_row + index,
+                first_row + index,
+                scope().1 + 1,
+            )
+        })
         .collect();
     table::view(
         theme,
@@ -792,12 +846,18 @@ fn blocks_view(
     key: &str,
     links: &LinkSeq,
 ) -> El {
+    let _nest = ScopeGuard::nested();
+    let depth = scope().1;
+    if depth > MAX_TARGET_DEPTH {
+        // Nothing deeper is drawn, so the draw cannot exhaust the stack on a hostile note.
+        return col().key(key).w_full();
+    }
     col()
         .key(key)
         .w_full()
         .gap(8.0)
         .children(blocks.iter().enumerate().map(|(index, block)| {
-            el().key(source_key(pane, lines, &block.span))
+            el().key(source_key(pane, lines, &block.span, depth))
                 .w_full()
                 .child(block_view(
                     theme,
@@ -824,6 +884,16 @@ impl Lines {
         Self { starts }
     }
 
+    /// How many lines the source has.
+    pub fn count(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The byte offset where 1-based `line` starts.
+    pub fn start(&self, line: usize) -> Option<usize> {
+        self.starts.get(line.checked_sub(1)?).copied()
+    }
+
     /// The 1-based line that holds byte `offset`.
     pub fn line(&self, offset: usize) -> usize {
         self.starts.partition_point(|start| *start <= offset)
@@ -834,14 +904,20 @@ impl Lines {
 ///
 /// Keys carry the 1-based source line range they show, so a search match can name the
 /// deepest element around its line.
-pub fn source_key(pane: usize, lines: &Lines, span: &Range<usize>) -> String {
+pub fn source_key(pane: usize, lines: &Lines, span: &Range<usize>, depth: u32) -> String {
     let first = lines.line(span.start);
     let last = lines.line(span.end.saturating_sub(1).max(span.start));
-    line_key(pane, first, last)
+    line_key(pane, scope().0, first, last, depth)
 }
 
-fn line_key(pane: usize, first: usize, last: usize) -> String {
-    format!("pane:{pane}:lines-{first}-{last}")
+/// The nesting depth is part of the key: a quote and the paragraph inside it show the same
+/// lines, and the reveal must reach the inner one. An embedded note has its own namespace.
+fn line_key(pane: usize, namespace: u32, first: usize, last: usize, depth: u32) -> String {
+    if namespace == 0 {
+        format!("pane:{pane}:lines-{first}-{last}-{depth}")
+    } else {
+        format!("pane:{pane}:e{namespace}:lines-{first}-{last}-{depth}")
+    }
 }
 
 /// The span a list item covers: its first block to its last. Empty items have none.
@@ -865,7 +941,7 @@ pub struct SourceTarget {
     /// The element's key.
     pub key: String,
     /// Nesting depth, higher for an element drawn inside another.
-    pub depth: u8,
+    pub depth: u32,
 }
 
 /// Every element the reading view keys with a source line range, in document order.
@@ -900,10 +976,13 @@ fn collect_targets(
     state: &State,
     path: &str,
     lines: &Lines,
-    depth: u8,
+    depth: u32,
     wrapped: bool,
     targets: &mut Vec<SourceTarget>,
 ) {
+    if depth > MAX_TARGET_DEPTH {
+        return;
+    }
     for block in blocks {
         if wrapped {
             targets.push(target(pane, lines, &block.span, depth));
@@ -963,7 +1042,7 @@ fn collect_targets(
                     let line = first_row + index;
                     targets.push(SourceTarget {
                         lines: line..line,
-                        key: line_key(pane, line, line),
+                        key: line_key(pane, 0, line, line, depth + 1),
                         depth: depth + 1,
                     });
                 }
@@ -973,12 +1052,12 @@ fn collect_targets(
     }
 }
 
-fn target(pane: usize, lines: &Lines, span: &Range<usize>, depth: u8) -> SourceTarget {
+fn target(pane: usize, lines: &Lines, span: &Range<usize>, depth: u32) -> SourceTarget {
     let first = lines.line(span.start);
     let last = lines.line(span.end.saturating_sub(1).max(span.start));
     SourceTarget {
         lines: first..last,
-        key: line_key(pane, first, last),
+        key: line_key(pane, 0, first, last, depth),
         depth,
     }
 }

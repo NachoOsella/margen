@@ -259,6 +259,7 @@ fn transclusion(
     let lines = reading::Lines::new(&source);
     let links = reading::new_links();
     DEPTH.with(|d| d.set(depth + 1));
+    let _scope = reading::ScopeGuard::embed();
     let mut body = col().w_full().gap(10.0);
     for (index, block) in blocks.into_iter().enumerate() {
         body = body.child(reading::block_view(

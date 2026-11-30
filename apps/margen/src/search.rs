@@ -21,7 +21,7 @@ use rune::{
 
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::{State, pane_viewport};
+use crate::{LineTarget, State, pane_viewport};
 
 /// How long typing rests before the query runs.
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -47,8 +47,9 @@ pub struct Search {
     shown: u64,
     /// When the resting query runs, on the window clock.
     due: Option<f64>,
-    /// The first match opens as soon as this generation's results arrive.
-    open_when_ready: bool,
+    /// Enter pressed before the answer arrived. It belongs to one generation and one query text,
+    /// and any edit or new generation drops it.
+    submitted: Option<(u64, String)>,
     results: Vec<SearchHit>,
     more: bool,
     error: Option<String>,
@@ -92,6 +93,7 @@ impl Search {
         self.results.clear();
         self.more = false;
         self.error = None;
+        self.submitted = None;
     }
 
     /// Empty the field and the answer with it.
@@ -99,7 +101,6 @@ impl Search {
         self.edit.clear();
         self.watching.clear();
         self.query.clear();
-        self.open_when_ready = false;
         self.invalidate();
         self.shown = self.generation;
     }
@@ -166,7 +167,8 @@ pub fn apply_results(
         }
     }
     panel.shown = generation;
-    if std::mem::take(&mut panel.open_when_ready) {
+    let submitted = panel.submitted.take();
+    if submitted.is_some_and(|(asked, query)| asked == generation && query == panel.edit.text) {
         open_first(state, tx);
     }
     true
@@ -247,27 +249,57 @@ pub fn escape(state: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
+#[cfg(test)]
+pub(crate) fn type_text(state: &mut State, text: &str) {
+    state.search.edit.replace_text(text);
+}
+
+#[cfg(test)]
+pub(crate) fn type_and_submit(state: &mut State, text: &str, tx: &mut Tx) {
+    type_text(state, text);
+    submit(state, tx);
+}
+
+/// Where a listed line is, anchored by the text the query matched on it.
+fn line_target(snippet: &Snippet) -> LineTarget {
+    let needle = snippet
+        .ranges
+        .first()
+        .and_then(|range| snippet.text.get(range.clone()))
+        .unwrap_or_default();
+    LineTarget {
+        line: snippet.line,
+        needle: needle.to_owned(),
+    }
+}
+
 /// Open the first listed match, landing on its first matching line.
 fn open_first(state: &mut State, tx: &mut Tx) {
     let Some(hit) = state.search.hits().first() else {
         return;
     };
     let path = hit.path.as_str().to_owned();
-    let line = hit.snippets.first().map(|snippet| snippet.line);
-    state.open_search_match(&path, line, tx);
+    let target = hit.snippets.first().map(line_target);
+    state.open_search_match(&path, target, tx);
 }
 
 /// Return on the field: open the match once this generation's answer is in.
 fn submit(state: &mut State, tx: &mut Tx) {
-    if state.search.is_current() {
+    let panel = &mut state.search;
+    if panel.edit.text.is_empty() {
+        return;
+    }
+    if panel.edit.text != panel.watching {
+        // Typed since the last poll: this is the query the answer must belong to.
+        panel.watching.clone_from(&panel.edit.text);
+        panel.invalidate();
+    }
+    if panel.is_current() {
         open_first(state, tx);
         return;
     }
-    if state.search.edit.text.is_empty() {
-        return;
-    }
-    state.search.open_when_ready = true;
-    state.search.rerun();
+    panel.submitted = Some((panel.generation, panel.edit.text.clone()));
+    panel.rerun();
 }
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -524,6 +556,7 @@ fn line_row(theme: &Theme, path: &str, snippet: &Snippet) -> El {
     let target = path.to_owned();
     let keyed = path.to_owned();
     let line = snippet.line;
+    let line_target = line_target(snippet);
     let (shown, ranges) = window(snippet);
     let marks = marks(theme, &shown, &ranges);
     row()
@@ -539,7 +572,7 @@ fn line_row(theme: &Theme, path: &str, snippet: &Snippet) -> El {
         .radius(theme::TREE_ROW_RADIUS)
         .hover_fill(theme.item_hover)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-            state.open_search_match(&target, Some(line), tx);
+            state.open_search_match(&target, Some(line_target.clone()), tx);
         })
         .on_key(move |_: &mut State, event: &KeyEvent, tx: &mut Tx| {
             if event.mods != Mods::default() || event.key != Key::Left {

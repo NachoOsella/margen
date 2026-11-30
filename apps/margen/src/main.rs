@@ -82,11 +82,67 @@ pub(crate) enum PendingAction {
         heading: Option<String>,
         kind: OpenKind,
         restore_scroll: Option<f32>,
+        line: Option<LineTarget>,
     },
+}
+
+/// Where a search match sits: its 1-based source line when the search ran and the text that
+/// matched there. The line can be stale by the time the note opens, so the text anchors it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineTarget {
+    pub line: usize,
+    pub needle: String,
+}
+
+/// A [`LineTarget`] found in the source that is actually open.
+struct Landing {
+    line: usize,
+    /// Bytes of the match in the whole source.
+    range: std::ops::Range<usize>,
+}
+
+/// The line of `source` that holds `target.needle`, nearest to the line the search reported. A
+/// shorter or edited file moves the line, so it is clamped first and then searched outward. `None`
+/// when the text is gone.
+fn locate(source: &str, target: &LineTarget) -> Option<Landing> {
+    let lines = reading::Lines::new(source);
+    let count = lines.count();
+    let bounds = |line: usize| {
+        let start = lines.start(line)?;
+        let end = lines.start(line + 1).unwrap_or(source.len());
+        Some(start..end)
+    };
+    let in_line = |line: usize| {
+        let bounds = bounds(line)?;
+        let text = &source[bounds.clone()];
+        let at = if target.needle.is_empty() {
+            0
+        } else {
+            text.find(&target.needle).or_else(|| {
+                text.to_ascii_lowercase()
+                    .find(&target.needle.to_ascii_lowercase())
+            })?
+        };
+        let start = bounds.start + at;
+        Some(Landing {
+            line,
+            range: start..start + target.needle.len(),
+        })
+    };
+    if target.needle.is_empty() {
+        return (target.line >= 1 && target.line <= count)
+            .then(|| in_line(target.line))
+            .flatten();
+    }
+    let origin = target.line.clamp(1, count);
+    (0..count).find_map(|distance| {
+        in_line(origin + distance).or_else(|| origin.checked_sub(distance).and_then(in_line))
+    })
 }
 
 struct PendingOpen {
     heading: Option<String>,
+    line: Option<LineTarget>,
     push_history: bool,
     history_step: Option<usize>,
     restore_scroll: Option<f32>,
@@ -94,6 +150,7 @@ struct PendingOpen {
 
 struct PendingView {
     heading: Option<String>,
+    line: Option<usize>,
     scroll: Option<f32>,
     reset: bool,
 }
@@ -225,7 +282,6 @@ pub struct State {
     /// Counts installed index revisions, so a search answer names the one it read.
     index_revision: u64,
     /// A search match waiting for its note to arrive in `pane`.
-    pending_line: Option<(usize, String, usize)>,
     tree_index: TreeIndex,
     root: PathBuf,
     sync: bool,
@@ -285,7 +341,6 @@ impl State {
             revision: 0,
             index: Arc::new(Index::new()),
             index_revision: 0,
-            pending_line: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync,
@@ -344,7 +399,6 @@ impl State {
             revision: 0,
             index: Arc::new(Index::new()),
             index_revision: 0,
-            pending_line: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync: true,
@@ -650,6 +704,7 @@ impl State {
         tab.request = request;
         tab.pending = Some(PendingOpen {
             heading: None,
+            line: None,
             push_history: true,
             history_step: None,
             restore_scroll: None,
@@ -783,10 +838,19 @@ impl State {
                 heading,
                 kind,
                 restore_scroll,
+                line,
             } => {
                 // The tab must still be the one the navigation replaces.
                 if self.panes[pane].active == index {
-                    self.navigate_now(pane, &path, heading.as_deref(), kind, tx, restore_scroll);
+                    self.navigate_now(
+                        pane,
+                        &path,
+                        heading.as_deref(),
+                        kind,
+                        tx,
+                        restore_scroll,
+                        line,
+                    );
                 }
             }
         }
@@ -1121,10 +1185,9 @@ impl State {
     }
 
     /// Open a search match: the note takes the active tab and lands on `line`, if it has one.
-    pub fn open_search_match(&mut self, path: &str, line: Option<usize>, tx: &mut Tx) {
-        self.open_path(path, false, tx);
+    pub fn open_search_match(&mut self, path: &str, target: Option<LineTarget>, tx: &mut Tx) {
         let pane = self.active_pane;
-        self.pending_line = line.map(|line| (pane, path.to_owned(), line));
+        self.navigate_line(pane, path, None, OpenKind::Replace, tx, None, target);
     }
 
     /// Scroll `pane` to the deepest reading-view element that shows source `line`.
@@ -1142,6 +1205,56 @@ impl State {
         true
     }
 
+    /// Bring a located line into view in the way the pane's mode shows it: the reading view
+    /// scrolls to the block, live preview puts the caret there (set at load) and focuses the
+    /// editor so the field scrolls to it.
+    fn show_line(&mut self, pane: usize, line: usize, tx: &mut Tx) {
+        let live = self
+            .panes
+            .get(pane)
+            .and_then(|pane| pane.tabs.get(pane.active))
+            .is_some_and(|tab| tab.editor.mode == editor_view::Mode::Live);
+        if live {
+            tx.focus(pane_key(pane, "editor"), true);
+        } else {
+            self.reveal_line(pane, line, tx);
+        }
+    }
+
+    /// Land the active tab of `pane`, whose note is open, on `target`.
+    fn land_on(&mut self, pane: usize, target: &LineTarget, tx: &mut Tx) {
+        // Unsaved edits live in the editor, so the live buffer is what the line numbers refer to.
+        let source = self
+            .panes
+            .get(pane)
+            .and_then(|pane| pane.tabs.get(pane.active))
+            .and_then(|tab| match &tab.note {
+                Some(note) if tab.editor.path == note.path => Some(tab.editor.source()),
+                Some(note) => Some(note.source.clone()),
+                None => None,
+            });
+        let found = source.and_then(|source| locate(&source, target));
+        match found {
+            Some(landing) => {
+                let active = self.panes[pane].active;
+                if let Some(tab) = self.panes[pane].tabs.get_mut(active) {
+                    tab.editor.select_source_range(landing.range);
+                }
+                self.show_line(pane, landing.line, tx);
+            }
+            None => self.match_gone(pane, tx),
+        }
+    }
+
+    fn match_gone(&mut self, pane: usize, tx: &mut Tx) {
+        let title = self
+            .pane_note(pane)
+            .map(|note| vault::note_title(&note.path))
+            .unwrap_or_default();
+        self.notice = Some(crate::i18n::fill(crate::i18n::Msg::SearchMatchGone, &title));
+        tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
+    }
+
     fn navigate(
         &mut self,
         pane: usize,
@@ -1151,10 +1264,23 @@ impl State {
         tx: &mut Tx,
         restore_scroll: Option<f32>,
     ) {
+        self.navigate_line(pane, path, heading, kind, tx, restore_scroll, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn navigate_line(
+        &mut self,
+        pane: usize,
+        path: &str,
+        heading: Option<&str>,
+        kind: OpenKind,
+        tx: &mut Tx,
+        restore_scroll: Option<f32>,
+        line: Option<LineTarget>,
+    ) {
         if pane >= self.panes.len() {
             return;
         }
-        self.pending_line = None;
         if kind != OpenKind::NewTab {
             let id = self.panes[pane].tabs[self.panes[pane].active].id;
             let action = PendingAction::Navigate {
@@ -1162,14 +1288,16 @@ impl State {
                 heading: heading.map(str::to_owned),
                 kind,
                 restore_scroll,
+                line: line.clone(),
             };
             if !self.prepare_tab_change(id, action, tx) {
                 return;
             }
         }
-        self.navigate_now(pane, path, heading, kind, tx, restore_scroll);
+        self.navigate_now(pane, path, heading, kind, tx, restore_scroll, line);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn navigate_now(
         &mut self,
         pane: usize,
@@ -1178,6 +1306,7 @@ impl State {
         kind: OpenKind,
         tx: &mut Tx,
         restore_scroll: Option<f32>,
+        line: Option<LineTarget>,
     ) {
         if pane >= self.panes.len() {
             return;
@@ -1216,7 +1345,9 @@ impl State {
                     self.panes[pane].tabs[tab_index].history_index = step.min(len - 1);
                 }
             }
-            if let Some(heading) = heading {
+            if let Some(target) = &line {
+                self.land_on(pane, target, tx);
+            } else if let Some(heading) = heading {
                 if !self.reveal_heading(pane, heading, tx) {
                     self.heading_not_found(pane, heading, tx);
                 }
@@ -1234,6 +1365,7 @@ impl State {
         };
         self.panes[pane].tabs[tab_index].pending = Some(PendingOpen {
             heading: heading.map(str::to_owned),
+            line,
             push_history: !matches!(kind, OpenKind::History(_)),
             history_step,
             restore_scroll,
@@ -1292,15 +1424,27 @@ impl State {
             }
         }
         let pending = self.panes[pane].tabs[tab_index].pending.take();
-        let (push_history, history_step, heading, restore_scroll) =
-            pending.map_or((true, None, None, None), |pending| {
+        let (push_history, history_step, heading, restore_scroll, target) =
+            pending.map_or((true, None, None, None, None), |pending| {
                 (
                     pending.push_history,
                     pending.history_step,
                     pending.heading,
                     pending.restore_scroll,
+                    pending.line,
                 )
             });
+        // The search that listed this note may predate the file on disk: take the loaded text
+        // into the index so the listed matches are asked again.
+        if let Ok(vault_path) = VaultPath::new(&path)
+            && self
+                .index
+                .note(&vault_path)
+                .is_some_and(|indexed| indexed.source() != note.source)
+        {
+            self.index_upsert(vault_path, &note.source);
+        }
+        let landing = target.as_ref().map(|target| locate(&note.source, target));
         let tab = &mut self.panes[pane].tabs[tab_index];
         tab.note = Some(note);
         tab.request = 0;
@@ -1339,6 +1483,9 @@ impl State {
         self.note_opened(&path);
         let view = PendingView {
             heading,
+            line: landing
+                .as_ref()
+                .and_then(|landing| landing.as_ref().map(|l| l.line)),
             scroll: restore_scroll,
             reset: old_path.as_deref() != Some(path.as_str()) && restore_scroll.is_none(),
         };
@@ -1346,6 +1493,18 @@ impl State {
         self.notice = None;
         self.loading = false;
         self.sync_editors();
+        match landing {
+            Some(Some(landing)) => {
+                self.panes[pane].tabs[tab_index]
+                    .editor
+                    .select_source_range(landing.range);
+            }
+            Some(None) => {
+                let title = vault::note_title(&path);
+                self.notice = Some(crate::i18n::fill(crate::i18n::Msg::SearchMatchGone, &title));
+            }
+            None => {}
+        }
         if tab_active {
             self.expand_ancestors(&path);
             if let Some(tx) = tx {
@@ -1378,6 +1537,10 @@ impl State {
     }
 
     fn apply_view(&mut self, pane: usize, view: PendingView, tx: &mut Tx) {
+        if let Some(line) = view.line {
+            self.show_line(pane, line, tx);
+            return;
+        }
         if let Some(heading) = view.heading {
             if self.reveal_heading(pane, &heading, tx) {
                 return;
@@ -1837,12 +2000,6 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.drop_stale_props();
     changed |= editor_view::poll(state, now, tx);
     changed |= search::poll(state, now, tx);
-    if let Some((pane, path, line)) = state.pending_line.clone()
-        && state.pane_note(pane).is_some_and(|note| note.path == path)
-    {
-        state.pending_line = None;
-        state.reveal_line(pane, line, tx);
-    }
     changed |= graph::poll(state, now, tx);
     changed
 }

@@ -1069,6 +1069,7 @@ fn a_same_note_navigation_invalidates_an_in_flight_request() {
         push_history: true,
         history_step: None,
         restore_scroll: None,
+        line: None,
     });
     let mut tx = Tx::default();
     state.open_path(ACTIVE_PROJECTS_NOTE, false, &mut tx);
@@ -1163,6 +1164,7 @@ fn a_pending_heading_applies_when_its_tab_activates() {
         push_history: false,
         history_step: None,
         restore_scroll: None,
+        line: None,
     });
     let note = LoadedNote {
         path: "Synthetic.md".to_owned(),
@@ -2940,7 +2942,7 @@ fn clicking_a_match_on_a_long_list_lands_on_its_item() {
     settle(&mut rt);
 
     assert_eq!(active_path(&rt), "Synthetic.md");
-    let item_key = pane_key(0, &format!("lines-{line}-{line}"));
+    let item_key = pane_key(0, &format!("lines-{line}-{line}-1"));
     let item = rt
         .presented(&item_key)
         .unwrap_or_else(|| panic!("{item_key} is drawn"))
@@ -2982,10 +2984,10 @@ fn a_same_note_match_scrolls_to_its_own_line() {
     click(&mut rt, &format!("search-line:Synthetic.md#{line}"));
     settle(&mut rt);
     assert_eq!(active_path(&rt), "Synthetic.md");
-    let key = pane_key(0, &format!("lines-{line}-{line}"));
+    let key = pane_key(0, &format!("lines-{line}-{line}-0"));
     let target = rt
         .presented(&key)
-        .or_else(|| rt.presented(&pane_key(0, &format!("lines-{total}-{total}"))))
+        .or_else(|| rt.presented(&pane_key(0, &format!("lines-{total}-{total}-0"))))
         .map(|presented| presented.0)
         .expect("the paragraph around the match is drawn");
     let viewport = rt.presented(&pane_viewport(0)).expect("viewport").0;
@@ -3175,7 +3177,16 @@ fn a_match_loaded_into_a_background_tab_does_not_scroll_it() {
     rt.state.sidebar_panel = sidebar::Panel::Search;
     search::show(&mut rt.state, "\"alone does not sell\"");
     // Start the open, then leave the tab before the loader answers.
-    rt.update(|state, tx| state.open_search_match(PITCH_NOTE, Some(25), tx));
+    rt.update(|state, tx| {
+        state.open_search_match(
+            PITCH_NOTE,
+            Some(LineTarget {
+                line: 25,
+                needle: "alone does not sell".to_owned(),
+            }),
+            tx,
+        )
+    });
     rt.update(|state, tx| {
         let pane = state.active_pane;
         state.new_empty_tab(pane, tx);
@@ -3508,6 +3519,224 @@ fn starting_a_study_session_never_writes_a_note_that_is_being_edited() {
     let again = keys(&rt);
     assert_eq!(again.len(), 3);
     assert!(again.contains(&first[0]), "the first card keeps its id");
+
+fn vault_with(files: &[(&str, &str)]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "margen-search-{}-{}",
+        std::process::id(),
+        VAULT_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp vault");
+    for (name, source) in files {
+        std::fs::write(dir.join(name), source).expect("seed note");
+    }
+    dir
+}
+
+/// A note whose paragraphs fill several screens; `needle` sits in the last one.
+fn tall_note(prefix: &str, needle: &str) -> (String, usize) {
+    let mut source = prefix.to_owned();
+    for index in 0..60 {
+        source.push_str(&format!("Filler paragraph {index}.\n\n"));
+    }
+    let line = source.lines().count() + 1;
+    source.push_str(&format!("The {needle} paragraph.\n"));
+    (source, line)
+}
+
+fn target(line: usize, needle: &str) -> Option<LineTarget> {
+    Some(LineTarget {
+        line,
+        needle: needle.to_owned(),
+    })
+}
+
+fn open_match(
+    state: State,
+    size: (f32, f32),
+    live: bool,
+    target: Option<LineTarget>,
+) -> Runtime<State> {
+    let mut rt = if live {
+        runtime_live(state, size)
+    } else {
+        runtime(state, size)
+    };
+    rt.update(|state, tx| state.open_search_match("Deep.md", target, tx));
+    settle(&mut rt);
+    rt
+}
+
+fn deep_state(source: &str, live: bool) -> State {
+    let dir = vault_with(&[("Other.md", "Other\n"), ("Deep.md", source)]);
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Other.md").expect("the first note opens");
+    state.sync_editors();
+    if !live {
+        for tab in &mut state.panes[0].tabs {
+            tab.editor.mode = editor_view::Mode::Reading;
+        }
+    }
+    state
+}
+
+#[test]
+fn a_search_match_scrolls_the_reading_view_to_its_block() {
+    let (source, line) = tall_note("", "unique-needle");
+    let rt = open_match(
+        deep_state(&source, false),
+        (900.0, 700.0),
+        false,
+        target(line, "unique-needle"),
+    );
+    assert_eq!(active_path(&rt), "Deep.md");
+    let block = rt
+        .presented(&format!("pane:0:lines-{line}-{line}-0"))
+        .expect("the matched block is drawn")
+        .0;
+    assert!(block[1] >= 0.0 && block[1] < 700.0, "in view: {block:?}");
+}
+
+#[test]
+fn a_search_match_puts_the_caret_on_its_line_in_live_preview() {
+    let (source, line) = tall_note("", "unique-needle");
+    let rt = open_match(
+        deep_state(&source, true),
+        (900.0, 700.0),
+        true,
+        target(line, "unique-needle"),
+    );
+    let editor = &rt.state.panes[0].tabs[0].editor;
+    let at = editor.body().find("unique-needle").expect("in the body");
+    assert_eq!(editor.text.anchor, at);
+    assert_eq!(editor.text.focus, at + "unique-needle".len());
+    let top = rt
+        .presented(&pane_key(0, "note-content"))
+        .expect("content")
+        .0[1];
+    assert!(top < -200.0, "the editor scrolled to the caret: {top}");
+}
+
+#[test]
+fn a_moved_match_is_found_by_its_text_and_a_gone_one_lands_at_the_top() {
+    // The search saw the match on line 3; the file now holds it ten lines further down.
+    let shifted = format!("{}Needle-text is here.\n", "Paragraph.\n\n".repeat(6));
+    let landing = locate(
+        &shifted,
+        &LineTarget {
+            line: 3,
+            needle: "Needle-text".to_owned(),
+        },
+    )
+    .expect("the text is still there");
+    assert_eq!(landing.line, 13);
+    assert_eq!(&shifted[landing.range], "Needle-text");
+
+    // The file shrank below the old line and no longer holds the text.
+    let rt = open_match(
+        deep_state("Short note.\n", true),
+        (900.0, 700.0),
+        true,
+        target(80, "unique-needle"),
+    );
+    assert_eq!(active_path(&rt), "Deep.md");
+    let editor = &rt.state.panes[0].tabs[0].editor;
+    assert_eq!((editor.text.anchor, editor.text.focus), (0, 0));
+    assert!(rt.state.notice.is_some(), "the reader is told");
+}
+
+#[test]
+fn a_match_inside_a_quote_lands_on_the_quote_paragraph() {
+    let (source, line) = tall_note("", "unique-needle");
+    let quoted = source.replace(
+        "The unique-needle paragraph.\n",
+        "> The unique-needle paragraph.\n",
+    );
+    let lines = reading::Lines::new(&quoted);
+    let note = vault::LoadedNote {
+        path: "Deep.md".to_owned(),
+        source: quoted.clone(),
+        document: parse(&quoted),
+    };
+    let state = deep_state(&quoted, false);
+    let key =
+        reading::source_key_at(0, &state, "Deep.md", &lines, &note.document, line).expect("a key");
+    assert_eq!(
+        key,
+        format!("pane:0:lines-{line}-{line}-1"),
+        "the paragraph, not the quote"
+    );
+    let rt = open_match(state, (900.0, 700.0), false, target(line, "unique-needle"));
+    let block = rt.presented(&key).expect("the paragraph is drawn").0;
+    assert!(block[1] >= 0.0 && block[1] < 700.0, "in view: {block:?}");
+}
+
+#[test]
+fn an_embedded_note_does_not_take_the_hosts_line_key() {
+    let list: String = (1..=200).map(|n| format!("- item {n}\n")).collect();
+    let (host, line) = tall_note("![[Embedded]]\n\n", "unique-needle");
+    let dir = vault_with(&[
+        ("Other.md", "Other\n"),
+        ("Embedded.md", &list),
+        ("Deep.md", &host),
+    ]);
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Other.md").expect("opens");
+    state.sync_editors();
+    let rt = open_match(state, (900.0, 700.0), false, target(line, "unique-needle"));
+    let host_key = format!("pane:0:lines-{line}-{line}-0");
+    let block = rt.presented(&host_key).expect("the host block is drawn").0;
+    assert!(
+        block[1] >= 0.0 && block[1] < 700.0,
+        "the host paragraph is in view: {block:?}"
+    );
+    let embedded = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .filter(|key| key.contains(":e1:lines-"))
+        .count();
+    assert!(embedded > 0, "the embed draws under its own namespace");
+}
+
+#[test]
+fn a_deeply_nested_quote_does_not_overflow_the_reveal() {
+    let source = format!("{}unique-target\n", "> ".repeat(256));
+    for live in [false, true] {
+        let rt = open_match(
+            deep_state(&source, live),
+            (900.0, 700.0),
+            live,
+            target(1, "unique-target"),
+        );
+        assert_eq!(active_path(&rt), "Deep.md");
+    }
+}
+
+#[test]
+fn a_submit_dies_with_the_query_it_was_made_for() {
+    let dir = vault_with(&[
+        ("Start.md", "Start\n"),
+        ("One.md", "apple\n"),
+        ("Two.md", "apple banana\n"),
+    ]);
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Start.md").expect("opens");
+    state.sidebar_panel = sidebar::Panel::Search;
+    let mut rt = runtime(state, (900.0, 700.0));
+    rt.update(|state, tx| search::type_and_submit(state, "apple", tx));
+    // The reply for "apple" is still out when the text grows.
+    rt.update(|state, _| search::type_text(state, "apple banana"));
+    settle(&mut rt);
+    assert_eq!(active_path(&rt), "Start.md", "neither reply opens a note");
+    assert!(
+        rt.state
+            .search
+            .hits()
+            .iter()
+            .all(|hit| hit.path.as_str() == "Two.md"),
+        "the listed answer is the new query's"
+    );
 }
 
 fn backups(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

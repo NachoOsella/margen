@@ -310,6 +310,17 @@ impl EditorTab {
         true
     }
 
+    /// Select `range`, bytes of the whole file, so the caret sits on a search match. Frontmatter
+    /// is not part of the editable body, so a range inside it lands at the top.
+    pub(crate) fn select_source_range(&mut self, range: std::ops::Range<usize>) {
+        let shift = |at: usize| {
+            at.saturating_sub(self.prefix.len())
+                .min(self.text.text.len())
+        };
+        self.text
+            .set_selection(shift(range.start), shift(range.end));
+    }
+
     fn caret_on_heading(&mut self, needle: &str) {
         let body = self.text.text.clone();
         if let Some(at) = body.find(needle) {
@@ -946,6 +957,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .w_full()
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.25))
+        .reveal_caret_on_focus(true)
         .spans(spans)
         .strikes(strikes)
         .line_fills(fills)

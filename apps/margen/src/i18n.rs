@@ -220,6 +220,9 @@ catalog! {
     UnsavedChangesKept => "{} has unsaved changes and stays open.",
         "{} tiene cambios sin guardar y sigue abierto.";
 
+    SearchMatchGone => "The match is no longer in {}.",
+        "La coincidencia ya no está en {}.";
+
     // Reading view
     Properties => "Properties", "Propiedades";
     AddProperty => "+ Add property", "+ Añadir propiedad";
