@@ -53,6 +53,8 @@ pub const PITCH_NOTE: &str = "Pitches/Local LLMs make note-taking private again.
 pub const KITCHEN_SINK_NOTE: &str = "System & Maintenance/Markdown kitchen sink.md";
 pub const ACTIVE_PROJECTS_NOTE: &str = "index/active-projects.md";
 
+/// The persisted split ratio stays inside this margin of either edge, so no pane starts empty.
+const SPLIT_RATIO_MIN: f32 = 0.1;
 /// How many recently opened notes the switcher's empty query lists first.
 const RECENT_NOTES: usize = 20;
 
@@ -496,8 +498,10 @@ impl State {
             .sidebar_width
             .clamp(theme::SIDEBAR_MIN_WIDTH, self.sidebar_max_width());
         self.sidebar_open = !settings.left_sidebar.collapsed;
-        if settings.split_ratio.is_finite() && (0.0..=1.0).contains(&settings.split_ratio) {
-            self.split_ratio = settings.split_ratio;
+        if settings.split_ratio.is_finite() {
+            self.split_ratio = settings
+                .split_ratio
+                .clamp(SPLIT_RATIO_MIN, 1.0 - SPLIT_RATIO_MIN);
         }
     }
 
@@ -537,6 +541,13 @@ impl State {
             self.collapse_sidebar();
         } else {
             self.set_sidebar_width(width.max(theme::SIDEBAR_MIN_WIDTH));
+        }
+    }
+
+    /// Writes the pending device sizes now; quit calls it so a late change is kept.
+    pub fn flush_device(&self) {
+        if let Some(saver) = &self.device_saver {
+            saver.flush(self.panels());
         }
     }
 
@@ -1005,6 +1016,10 @@ impl State {
         }
         if self.panes.len() > 1 {
             self.panes.remove(pane);
+            if self.panes.len() == 1 {
+                // A lone pane fills the row; its share from the split no longer applies.
+                self.panes[0].weight = 1.0;
+            }
             if self.active_pane > pane {
                 self.active_pane -= 1;
             } else if self.active_pane == pane {
@@ -2006,8 +2021,14 @@ fn main() {
         ],
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })
-    .on_close(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())
-    .on_quit(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())
+    .on_close(|state: &mut State, _: &mut Tx| {
+        state.flush_tabs_blocking();
+        state.flush_device();
+    })
+    .on_quit(|state: &mut State, _: &mut Tx| {
+        state.flush_tabs_blocking();
+        state.flush_device();
+    })
     .run();
 }
 

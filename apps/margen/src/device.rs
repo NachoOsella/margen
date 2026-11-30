@@ -6,10 +6,12 @@
 //! write 500 ms after the drag ends. Only the keys the shell owns change: comments, other
 //! settings and unknown keys stay as the user wrote them.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_config::{DeviceSettings, edit};
 
@@ -63,23 +65,79 @@ pub fn read(path: &Path) -> DeviceSettings {
         .unwrap_or_default()
 }
 
-/// The window size from the last run, bounded below by the window's minimum size.
+/// The smallest and largest window edge restored from the file, in logical pixels. The upper
+/// bound keeps a hand-edited value from reaching the windowing backend, which cannot take it.
+const WINDOW_MIN: f32 = 900.0;
+const WINDOW_MAX: f32 = 16384.0;
+const WINDOW_MIN_HEIGHT: f32 = 600.0;
+
+/// The window size from the last run, bounded to a range the window can open at.
 pub fn window_size(path: &Path) -> Option<(f32, f32)> {
     let settings = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| DeviceSettings::parse(&text).ok())?
         .value;
     let (width, height) = (settings.window.width, settings.window.height);
-    (width.is_finite() && height.is_finite()).then(|| (width.max(900.0), height.max(600.0)))
+    (width.is_finite() && height.is_finite()).then(|| {
+        (
+            width.clamp(WINDOW_MIN, WINDOW_MAX),
+            height.clamp(WINDOW_MIN_HEIGHT, WINDOW_MAX),
+        )
+    })
+}
+
+/// A name no other instance or earlier call uses: process id, nanoseconds and a counter.
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{}.{nanos}.{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Writes `bytes` to a new file beside `path` that nothing else can have opened, and flushes it.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("{}: {error}", path.display()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// Writes the panel sizes, keeping every other key, comment and line ending in the file.
+///
+/// The file is read here, right before the edit, so keys another instance added since the last
+/// write survive. A file that does not parse (or is not UTF-8) is copied to a unique
+/// `device.toml.bad.*` first, and nothing is written when that copy fails.
 pub fn write(path: &Path, panels: Panels) -> Result<(), String> {
-    let mut text = std::fs::read_to_string(path).unwrap_or_default();
-    if DeviceSettings::parse(&text).is_err() {
-        // A file that does not parse is kept beside the new one instead of being overwritten.
-        let _ = std::fs::rename(path, path.with_extension("toml.bad"));
-        text.clear();
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let mut text = String::new();
+    if let Some(bytes) = existing {
+        match String::from_utf8(bytes) {
+            Ok(read) if DeviceSettings::parse(&read).is_ok() => text = read,
+            Ok(read) => backup(path, read.as_bytes())?,
+            Err(error) => backup(path, error.as_bytes())?,
+        }
     }
     if text.trim().is_empty() {
         text = DeviceSettings::default()
@@ -108,40 +166,62 @@ pub fn write(path: &Path, panels: Panels) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
-    // A temporary file and a rename keep a partial write from replacing a readable one.
-    let temporary = path.with_extension("toml.tmp");
-    std::fs::write(&temporary, text)
-        .map_err(|error| format!("{}: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, path).map_err(|error| format!("{}: {error}", path.display()))
+    // A private temporary file in the same directory, flushed and renamed, so no reader or other
+    // instance ever sees a partial file.
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}", unique_suffix()));
+    let temporary = path.with_file_name(name);
+    write_new(&temporary, text.as_bytes())?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("{}: {error}", path.display())
+    })
+}
+
+/// Keeps an unreadable device file under a name that cannot replace an earlier backup.
+fn backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bad.{}", unique_suffix()));
+    write_new(&path.with_file_name(name), bytes)
+}
+
+enum Message {
+    Save(Panels),
+    /// Write now and report back, for quit.
+    Flush(Panels, Sender<()>),
 }
 
 /// The worker that writes panel sizes once the drags stop.
 pub struct Saver {
-    sender: Sender<Panels>,
+    sender: Sender<Message>,
 }
 
 impl Saver {
     pub fn new(path: PathBuf) -> Self {
-        let (sender, receiver) = mpsc::channel::<Panels>();
+        let (sender, receiver) = mpsc::channel::<Message>();
         thread::Builder::new()
             .name("margen-device".to_owned())
             .spawn(move || {
-                while let Ok(mut panels) = receiver.recv() {
-                    loop {
-                        match receiver.recv_timeout(DEBOUNCE) {
-                            Ok(next) => panels = next,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                let _ = write(&path, panels);
-                                return;
-                            }
+                while let Ok(first) = receiver.recv() {
+                    let mut next = Some(first);
+                    let (panels, done) = loop {
+                        match next.take() {
+                            Some(Message::Save(panels)) => match receiver.recv_timeout(DEBOUNCE) {
+                                Ok(message) => next = Some(message),
+                                Err(RecvTimeoutError::Timeout) => break (panels, None),
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    let _ = write(&path, panels);
+                                    return;
+                                }
+                            },
+                            Some(Message::Flush(panels, done)) => break (panels, Some(done)),
+                            None => unreachable!("the loop always sets the next message"),
                         }
-                    }
+                    };
                     let _ = write(&path, panels);
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
                 }
             })
             .ok();
@@ -150,7 +230,15 @@ impl Saver {
 
     /// Queues a write; only the last sizes before the quiet period reach the disk.
     pub fn save(&self, panels: Panels) {
-        let _ = self.sender.send(panels);
+        let _ = self.sender.send(Message::Save(panels));
+    }
+
+    /// Writes the sizes now and waits for the disk, so quit does not lose the last 500 ms.
+    pub fn flush(&self, panels: Panels) {
+        let (done, wait) = mpsc::channel();
+        if self.sender.send(Message::Flush(panels, done)).is_ok() {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        }
     }
 }
 

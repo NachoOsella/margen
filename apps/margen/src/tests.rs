@@ -3444,7 +3444,10 @@ fn a_corrupt_device_file_leaves_the_defaults_and_is_kept_when_sizes_are_saved() 
     assert_eq!(state.sidebar_width, theme::SIDEBAR_WIDTH);
     assert!(state.sidebar_open);
     device::write(&path, state.panels()).expect("the sizes are written over a corrupt file");
-    assert!(dir.join("device.toml.bad").exists(), "the bad file is kept");
+    assert!(
+        backups(&dir).len() == 1,
+        "the bad file is kept under a unique name"
+    );
     assert!(core_config::DeviceSettings::parse(&std::fs::read_to_string(&path).unwrap()).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3492,7 +3495,10 @@ fn starting_a_study_session_never_writes_a_note_that_is_being_edited() {
     settle_save(&mut rt);
     rt.state.flush_tabs_blocking();
     let saved = std::fs::read_to_string(&file).expect("the note");
-    assert_eq!(saved, format!("{note}Semaphore :: A counter\nLatch :: A gate\n"));
+    assert_eq!(
+        saved,
+        format!("{note}Semaphore :: A counter\nLatch :: A gate\n")
+    );
     assert!(!rt.state.panes[0].tabs[0].editor.conflict);
     assert!(!rt.state.panes[0].tabs[0].editor.dirty);
 
@@ -3502,4 +3508,121 @@ fn starting_a_study_session_never_writes_a_note_that_is_being_edited() {
     let again = keys(&rt);
     assert_eq!(again.len(), 3);
     assert!(again.contains(&first[0]), "the first card keeps its id");
+}
+
+fn backups(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .expect("device dir")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("device.toml.bad."))
+        })
+        .collect()
+}
+
+#[test]
+fn concurrent_device_writes_always_leave_a_whole_file_and_keep_foreign_keys() {
+    let dir = scratch_dir("device-concurrent");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(&path, "# mine\n").expect("device file");
+    let threads: Vec<_> = (0..4)
+        .map(|n| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                for step in 0..25 {
+                    let panels = device::Panels {
+                        sidebar_width: 200.0 + (n * 25 + step) as f32,
+                        ..device::Panels::default()
+                    };
+                    device::write(&path, panels).expect("write");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("writer");
+    }
+    // Another instance adds a key; the next write re-reads and keeps it.
+    let text = std::fs::read_to_string(&path).expect("read");
+    let text = core_config::edit::set(&text, &["recent_vaults"], vec!["/other".to_owned()])
+        .expect("foreign key");
+    std::fs::write(&path, text).expect("foreign key");
+    device::write(&path, device::Panels::default()).expect("write");
+    let text = std::fs::read_to_string(&path).expect("read");
+    let loaded = core_config::DeviceSettings::parse(&text).expect("a whole file");
+    assert_eq!(loaded.value.recent_vaults, ["/other"]);
+    assert!(text.contains("# mine"));
+    let leftovers = std::fs::read_dir(&dir).expect("dir").count();
+    assert_eq!(leftovers, 1, "no temporary file stays behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_corrupt_or_non_utf8_device_file_is_backed_up_under_a_new_name_each_time() {
+    let dir = scratch_dir("device-backup");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(&path, "left_sidebar = [[[").expect("device file");
+    device::write(&path, device::Panels::default()).expect("first write");
+    std::fs::write(&path, [0xff, 0xfe, 0x00, 0x41]).expect("non-utf8 file");
+    device::write(&path, device::Panels::default()).expect("second write");
+    let found = backups(&dir);
+    assert_eq!(found.len(), 2, "the first backup was not replaced");
+    let mut contents: Vec<Vec<u8>> = found
+        .iter()
+        .map(|path| std::fs::read(path).expect("backup"))
+        .collect();
+    contents.sort();
+    assert_eq!(contents[0], b"left_sidebar = [[[");
+    assert_eq!(contents[1], [0xff, 0xfe, 0x00, 0x41]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_huge_stored_window_size_is_clamped_before_it_reaches_the_window() {
+    let dir = scratch_dir("device-huge-window");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(&path, "[window]\nwidth = 100000.0\nheight = 50.0\n").expect("device file");
+    assert_eq!(device::window_size(&path), Some((16384.0, 600.0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stored_ratio_of_one_keeps_both_panes_and_closing_one_restores_the_survivor() {
+    let dir = scratch_dir("device-ratio");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(&path, "split_ratio = 1.0\n").expect("device file");
+    let mut state = State::open(vec![sample_root()], true);
+    state.attach_device(Some(path));
+    assert!(state.split_ratio < 1.0 && state.split_ratio > 0.0);
+    state
+        .open_sync(ACTIVE_PROJECTS_NOTE)
+        .expect("the fixture note opens");
+    state.split_with_note(PITCH_NOTE).expect("split");
+    assert!(state.panes.iter().all(|pane| pane.weight > 0.05));
+    let mut rt = runtime(state, (1500.0, 844.0));
+    rt.frame(0.0);
+    command(&mut rt, 'w');
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes.len(), 1);
+    assert_eq!(rt.state.panes[0].weight, 1.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quitting_flushes_a_device_save_still_waiting_on_its_debounce() {
+    let dir = scratch_dir("device-flush");
+    let path = dir.join("device.toml");
+    let mut state = State::open(vec![sample_root()], true);
+    state.attach_device(Some(path.clone()));
+    state.set_sidebar_width(333.0);
+    state.flush_device();
+    let text = std::fs::read_to_string(&path).expect("written before the debounce ends");
+    assert!(text.contains("width = 333.0"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
