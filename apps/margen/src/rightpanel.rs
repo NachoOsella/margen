@@ -664,6 +664,11 @@ fn mention_summary(count: usize) -> String {
 fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -> El {
     let source = backlink.source.as_str().to_owned();
     let line = backlink.line;
+    let needle = backlink
+        .context
+        .get(backlink.highlight.clone())
+        .unwrap_or_default()
+        .to_owned();
     let display = context_display(&backlink.context, backlink.highlight.clone());
     let mut context = rich(display.text, Vec::new())
         .font(theme.ui(400.0))
@@ -693,7 +698,14 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
         .child(context)
         .press_on_return()
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-            state.open_search_match(&source, Some(line), tx);
+            state.open_search_match(
+                &source,
+                Some(crate::LineTarget {
+                    line,
+                    needle: needle.clone(),
+                }),
+                tx,
+            );
         })
 }
 
