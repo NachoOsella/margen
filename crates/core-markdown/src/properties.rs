@@ -161,7 +161,7 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
         edited.push_str(newline);
         edited.push_str(&source[bom..]);
         let expected = vec![(key.to_owned(), value.clone())];
-        return verify(edited, source, &expected);
+        return verify(edited, source, &expected, (key, key));
     };
     if !block.valid {
         return Err(EditError::Unparseable);
@@ -177,7 +177,15 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
     {
         Some(entry) => {
             edited.push_str(&source[..entry.lines.start]);
-            edited.push_str(&rendered);
+            let old = block.properties.iter().find(|(name, _)| name == key);
+            let old_lines = &source[entry.lines.clone()];
+            let rendered = match (old, value) {
+                (Some((_, PropertyValue::List(old))), PropertyValue::List(new)) => {
+                    keep_list_items(&rendered, old_lines, old, new, key, newline)
+                }
+                _ => rendered,
+            };
+            edited.push_str(&with_comments(&rendered, old_lines));
             edited.push_str(&source[entry.lines.end..]);
             if let Some(slot) = expected.iter_mut().find(|(name, _)| name == key) {
                 slot.1 = value.clone();
@@ -195,7 +203,117 @@ pub fn set_property(source: &str, key: &str, value: &PropertyValue) -> Result<St
             expected.push((key.to_owned(), value.clone()));
         }
     }
-    verify(edited, source, &expected)
+    verify(edited, source, &expected, (key, key))
+}
+
+/// A block list rewritten with the original text of every item whose value did not change, so a
+/// single-quoted or commented element keeps its bytes. Any other layout (flow lists, multi-line
+/// items) falls back to `rendered`.
+fn keep_list_items(
+    rendered: &str,
+    old_lines: &str,
+    old: &[String],
+    new: &[String],
+    key: &str,
+    newline: &str,
+) -> String {
+    let lines: Vec<&str> = old_lines.split_inclusive('\n').skip(1).collect();
+    let items: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect();
+    let is_item = |line: &&str| line.trim_start().starts_with("- ");
+    let first = old_lines.lines().next().unwrap_or_default();
+    let head_is_bare = first.split_once(':').is_some_and(|(_, rest)| {
+        let rest = rest.trim();
+        rest.is_empty() || rest.starts_with('#')
+    });
+    if !head_is_bare || items.len() != old.len() || !items.iter().all(is_item) || new.is_empty() {
+        return rendered.to_owned();
+    }
+    let mut out = format!("{}:{newline}", render_key(key));
+    for (index, item) in new.iter().enumerate() {
+        match items.get(index) {
+            Some(line) if old.get(index) == Some(item) => {
+                out.push_str(line.trim_end_matches(['\r', '\n']));
+                out.push_str(newline);
+            }
+            _ => {
+                out.push_str("  - ");
+                out.push_str(&scalar(item, false));
+                out.push_str(newline);
+            }
+        }
+    }
+    out
+}
+
+/// `rendered` with the comments of the entry it replaces: the trailing comment of the key line
+/// goes on the first new line, and comment-only lines inside the old entry follow the new one.
+/// Block scalar content is not scanned, since a `#` there is text and not a comment.
+fn with_comments(rendered: &str, old: &str) -> String {
+    let mut lines = old.split_inclusive('\n');
+    let first = lines
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n']);
+    let comment = trailing_comment(first);
+    let block_scalar = first
+        .split_once(':')
+        .is_some_and(|(_, value)| value.trim_start().starts_with(['|', '>']));
+    let mut out = String::with_capacity(rendered.len() + old.len());
+    let newline = if rendered.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    match (comment, rendered.find('\n')) {
+        (Some(comment), Some(end)) => {
+            let line_end = if rendered[..end].ends_with('\r') {
+                end - 1
+            } else {
+                end
+            };
+            out.push_str(&rendered[..line_end]);
+            out.push(' ');
+            out.push_str(comment);
+            out.push_str(&rendered[line_end..]);
+        }
+        _ => out.push_str(rendered),
+    }
+    if !block_scalar {
+        for line in lines {
+            if line.trim_start().starts_with('#') {
+                out.push_str(line.trim_end_matches(['\r', '\n']));
+                out.push_str(newline);
+            }
+        }
+    }
+    out
+}
+
+/// The `# comment` ending a `key: value` line, when there is one outside quotes.
+fn trailing_comment(line: &str) -> Option<&str> {
+    let mut quote = None;
+    let mut previous = ' ';
+    for (at, character) in line.char_indices() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            Some(_) => {}
+            None if matches!(character, '"' | '\'')
+                && (previous.is_whitespace() || matches!(previous, ':' | '[' | '{' | ',')) =>
+            {
+                quote = Some(character)
+            }
+            None if character == '#' && previous.is_whitespace() && at > 0 => {
+                return Some(line[at..].trim_end());
+            }
+            None => {}
+        }
+        previous = character;
+    }
+    None
 }
 
 /// Remove `key`, leaving every other line as it was.
@@ -212,7 +330,7 @@ pub fn remove_property(source: &str, key: &str) -> Result<String, EditError> {
     if let Some(position) = expected.iter().position(|(name, _)| name == key) {
         expected.remove(position);
     }
-    verify(edited, source, &expected)
+    verify(edited, source, &expected, (key, key))
 }
 
 /// Rename `old` to `new`, keeping its value text untouched.
@@ -238,7 +356,7 @@ pub fn rename_property(source: &str, old: &str, new: &str) -> Result<String, Edi
     if let Some(slot) = expected.iter_mut().find(|(name, _)| name == old) {
         slot.0 = new.to_owned();
     }
-    verify(edited, source, &expected)
+    verify(edited, source, &expected, (old, new))
 }
 
 fn editable(source: &str) -> Result<(frontmatter::Frontmatter, Range<usize>), EditError> {
@@ -256,6 +374,7 @@ fn verify(
     edited: String,
     original: &str,
     expected: &[(String, PropertyValue)],
+    keys: (&str, &str),
 ) -> Result<String, EditError> {
     let before = frontmatter::split(original);
     let after = frontmatter::split(&edited).ok_or(EditError::Refused)?;
@@ -270,6 +389,23 @@ fn verify(
         body(&edited, Some(&after)) == body(original, before.as_ref())
     };
     if !after.valid || !same_body || after.properties.as_slice() != expected {
+        return Err(EditError::Refused);
+    }
+    // The model flattens types and aliases, so an anchor redefined by the edit can change what
+    // another property means without changing the model. Everything outside the edited key must
+    // keep its typed value.
+    let others = |block: &frontmatter::Frontmatter, key: &str| {
+        block
+            .raw
+            .iter()
+            .filter(|(name, _)| name != key)
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>()
+    };
+    let unchanged = before
+        .as_ref()
+        .is_none_or(|before| others(before, keys.0) == others(&after, keys.1));
+    if !unchanged {
         return Err(EditError::Refused);
     }
     Ok(edited)

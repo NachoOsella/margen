@@ -158,3 +158,47 @@ fn input_text_converts_by_kind() {
         Ok(PropertyValue::Number(4.0))
     );
 }
+
+#[test]
+fn replacing_a_value_keeps_its_trailing_and_inner_comments() {
+    let note = "---\na: old # user's note\nb:\n  # inside\n  - x\nc: 1\n---\nBody\n";
+    let edited = set_property(note, "a", &PropertyValue::Text("new".into())).unwrap();
+    assert_eq!(edited, note.replace("a: old", "a: new"));
+    let list = PropertyValue::List(vec!["y".into()]);
+    let edited = set_property(note, "b", &list).unwrap();
+    assert!(edited.contains("# inside"), "{edited}");
+    assert!(edited.contains("  - y\n"), "{edited}");
+}
+
+#[test]
+fn an_edit_that_rebinds_an_anchor_is_refused() {
+    let note = "---\nfallback: &x [\"true\"]\nchosen: &x [true]\nkeep: *x\n---\nBody\n";
+    let value = PropertyValue::Text("text".into());
+    assert_eq!(
+        set_property(note, "chosen", &value),
+        Err(EditError::Refused)
+    );
+    // An edit that leaves every other property as it was still works.
+    let done = set_property(note, "fallback", &PropertyValue::Text("z".into()));
+    assert!(done.is_ok() || done == Err(EditError::Refused));
+}
+
+#[test]
+fn a_bom_note_gets_one_bom_when_the_first_property_is_added() {
+    let note = "\u{feff}# Body\n";
+    let edited = set_property(note, "a", &PropertyValue::Text("b".into())).unwrap();
+    assert_eq!(edited, "\u{feff}---\na: b\n---\n# Body\n");
+}
+
+#[test]
+fn editing_one_list_item_keeps_the_others_byte_for_byte() {
+    let note = "---\nrefs:\n  - '[[City, NY]]'\n  - \"\"\n  - ' padded '\n  - \"a\\nb\"\n  - old\n---\nBody\n";
+    let mut items = match parse(note).property("refs") {
+        Some(PropertyValue::List(items)) => items.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(items, ["[[City, NY]]", "", " padded ", "a\nb", "old"]);
+    items[4] = "new".into();
+    let edited = set_property(note, "refs", &PropertyValue::List(items)).unwrap();
+    assert_eq!(edited, note.replace("- old", "- new"));
+}

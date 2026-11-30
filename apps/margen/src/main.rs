@@ -1788,6 +1788,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         commands::run(state, id, tx);
         changed = true;
     }
+    changed |= state.drop_stale_props();
     changed |= editor_view::poll(state, now, tx);
     changed |= search::poll(state, now, tx);
     if let Some((pane, path, line)) = state.pending_line.clone()

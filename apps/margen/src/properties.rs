@@ -24,6 +24,9 @@ use crate::{State, pane_key};
 
 #[derive(Clone)]
 enum Change {
+    /// A new property, created empty. Refused when the name is taken.
+    Add(String),
+    /// A new value for a property that exists. Refused when it is gone.
     Set(String, PropertyValue),
     Remove(String),
     Rename(String, String),
@@ -34,6 +37,8 @@ struct Draft {
     key: String,
     name: TextEdit,
     value: TextEdit,
+    /// One field per element of a list value, so no element is rejoined through a comma string.
+    items: Vec<Item>,
     kind: PropertyKind,
     current: PropertyValue,
     /// What the name and value fields held when last committed or loaded.
@@ -43,8 +48,21 @@ struct Draft {
     locked: bool,
 }
 
+struct Item {
+    edit: TextEdit,
+    /// What the field held when loaded, or `None` for an element that was just added. Taken from
+    /// the field, not the file, because a single-line field drops newlines from what it is given:
+    /// an element is only rewritten when the user changed it.
+    committed: Option<String>,
+}
+
+/// The tab and note a set of drafts was built from.
+type Identity = (u64, String, u64);
+
 #[derive(Default)]
 pub struct PropsUi {
+    /// The tab, note and load the drafts belong to; drafts of anything else are dropped.
+    identity: Option<Identity>,
     /// The pane whose properties are being edited.
     editing: Option<usize>,
     drafts: Vec<Draft>,
@@ -89,8 +107,40 @@ impl State {
         self.rebuild_drafts();
     }
 
+    fn identity(&self, pane: usize) -> Option<Identity> {
+        let tab = self.panes.get(pane)?.tabs.get(self.panes[pane].active)?;
+        let note = tab.note.as_ref()?;
+        Some((tab.id, note.path.clone(), tab.editor.epoch))
+    }
+
+    /// Whether `pane` is editing drafts that still belong to its current note. Drafts of a note
+    /// the pane no longer shows are dropped, never applied.
+    fn props_live(&mut self, pane: usize) -> bool {
+        if self.props.editing != Some(pane) {
+            return false;
+        }
+        if self.props.identity != self.identity(pane) {
+            self.end_editing();
+            return false;
+        }
+        true
+    }
+
+    fn editing_now(&self, pane: usize) -> bool {
+        self.props.editing == Some(pane) && self.props.identity == self.identity(pane)
+    }
+
+    /// Per-frame check, so a switched pane stops showing the old drafts without a click.
+    pub fn drop_stale_props(&mut self) -> bool {
+        let Some(pane) = self.props.editing else {
+            return false;
+        };
+        !self.props_live(pane)
+    }
+
     fn end_editing(&mut self) {
         self.props.editing = None;
+        self.props.identity = None;
         self.props.menu = None;
         self.props.drafts.clear();
     }
@@ -110,11 +160,12 @@ impl State {
             })
             .unwrap_or_default();
         self.props.drafts = drafts;
+        self.props.identity = self.identity(pane);
         self.props.menu = None;
     }
 
     fn add_row(&mut self, pane: usize, tx: &mut Tx) {
-        if self.props.editing != Some(pane) || self.props.drafts.iter().any(|d| d.key.is_empty()) {
+        if !self.props_live(pane) || self.props.drafts.iter().any(|d| d.key.is_empty()) {
             return;
         }
         self.props.drafts.push(draft("", &PropertyValue::Empty));
@@ -123,6 +174,9 @@ impl State {
 
     /// Applies `change` to the pane's note, in memory, and hands the file to the editor's save.
     fn enqueue(&mut self, pane: usize, change: Change, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
         let Some(tab) = self
             .panes
             .get_mut(pane)
@@ -133,12 +187,24 @@ impl State {
         let (id, Some(note)) = (tab.id, tab.note.as_mut()) else {
             return;
         };
+        let exists = |key: &str| note.document.property(key).is_some();
+        let refused = match &change {
+            Change::Add(key) if exists(key) => Some(EditError::Duplicate),
+            Change::Set(key, _) if !exists(key) => Some(EditError::Missing),
+            _ => None,
+        };
+        if let Some(error) = refused {
+            self.notice = Some(error.to_string());
+            self.rebuild_drafts();
+            return;
+        }
         let original = if tab.editor.path == note.path {
             tab.editor.source()
         } else {
             note.source.clone()
         };
         let edited = match &change {
+            Change::Add(key) => set_property(&original, key, &PropertyValue::Empty),
             Change::Set(key, value) => set_property(&original, key, value),
             Change::Remove(key) => remove_property(&original, key),
             Change::Rename(old, new) => rename_property(&original, old, new),
@@ -160,6 +226,7 @@ impl State {
         for other in self.panes.iter_mut().flat_map(|pane| pane.tabs.iter_mut()) {
             if other.id != id
                 && !other.editor.dirty
+                && !other.editor.conflict
                 && let Some(note) = other.note.as_mut().filter(|note| note.path == path)
             {
                 note.source = source.clone();
@@ -176,6 +243,9 @@ impl State {
     }
 
     fn commit_name(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
         };
@@ -188,7 +258,16 @@ impl State {
             if name.is_empty() {
                 return;
             }
-            Change::Set(name, PropertyValue::Empty)
+            let existing = self.props.drafts.iter().position(|other| other.key == name);
+            if let Some(existing) = existing {
+                // Never overwrite: drop the new row and move to the value that is there.
+                self.props.drafts.remove(index);
+                let existing = existing - usize::from(existing > index);
+                self.notice = Some(format!("A property named \"{name}\" already exists"));
+                tx.focus(row_key(pane, existing, "value"), true);
+                return;
+            }
+            Change::Add(name)
         } else if name.is_empty() {
             draft.name.replace_text(draft.key.clone());
             draft.committed_name = draft.key.clone();
@@ -201,6 +280,9 @@ impl State {
     }
 
     fn commit_value(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
         };
@@ -218,6 +300,9 @@ impl State {
     }
 
     fn set_kind(&mut self, pane: usize, index: usize, kind: PropertyKind, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
         self.props.menu = None;
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
@@ -231,7 +316,67 @@ impl State {
         self.enqueue(pane, Change::Set(key, value), tx);
     }
 
+    /// Writes the list with element `item` replaced, appended (`None` when it is new) or removed.
+    fn commit_item(&mut self, pane: usize, index: usize, item: usize, remove: bool, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
+        let Some(draft) = self.props.drafts.get_mut(index) else {
+            return;
+        };
+        let PropertyValue::List(mut list) = draft.current.clone() else {
+            return;
+        };
+        let Some(field) = draft.items.get(item) else {
+            return;
+        };
+        match (&field.committed, remove) {
+            (None, true) => {
+                draft.items.remove(item);
+                return;
+            }
+            (None, false) if field.edit.text.is_empty() => return,
+            (None, false) => list.push(field.edit.text.clone()),
+            (Some(_), true) if item < list.len() => {
+                list.remove(item);
+            }
+            (Some(committed), false) if *committed != field.edit.text && item < list.len() => {
+                list[item] = field.edit.text.clone();
+            }
+            _ => return,
+        }
+        let key = draft.key.clone();
+        self.enqueue(pane, Change::Set(key, PropertyValue::List(list)), tx);
+    }
+
+    fn add_item(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
+        let Some(draft) = self.props.drafts.get_mut(index) else {
+            return;
+        };
+        if draft
+            .items
+            .last()
+            .is_some_and(|item| item.committed.is_none())
+        {
+            return;
+        }
+        draft.items.push(Item {
+            edit: TextEdit::default(),
+            committed: None,
+        });
+        tx.focus(
+            row_key(pane, index, &format!("item-{}", draft.items.len() - 1)),
+            true,
+        );
+    }
+
     fn remove_row(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if !self.props_live(pane) {
+            return;
+        }
         let Some(draft) = self.props.drafts.get(index) else {
             return;
         };
@@ -250,10 +395,23 @@ fn draft(key: &str, value: &PropertyValue) -> Draft {
     let mut field = TextEdit::default();
     let value_text = value.text();
     field.replace_text(value_text.clone());
+    let items = match value {
+        PropertyValue::List(list) => list
+            .iter()
+            .map(|text| {
+                let mut edit = TextEdit::default();
+                edit.replace_text(text.clone());
+                let committed = Some(edit.text.clone());
+                Item { edit, committed }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     Draft {
         key: key.to_owned(),
         name,
         value: field,
+        items,
         kind: PropertyKind::of(value),
         current: value.clone(),
         committed_name: key.to_owned(),
@@ -280,7 +438,7 @@ fn row_key(pane: usize, index: usize, part: &str) -> String {
 
 /// The heading row: the title and the Edit or Done button, or a read-only mark.
 pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
-    let editing = state.props.editing(pane);
+    let editing = state.editing_now(pane);
     let title = text(crate::i18n::t(crate::i18n::Msg::Properties))
         .font(theme::property_heading())
         .color(theme.text_normal);
@@ -302,7 +460,7 @@ pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
             .radius(4.0)
             .hover_fill(theme.item_hover)
             .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                if state.props.editing(pane) {
+                if state.editing_now(pane) {
                     state.end_editing();
                 } else {
                     state.begin_editing(pane);
@@ -377,7 +535,7 @@ pub fn block(
     note: &LoadedNote,
     links: &LinkSeq,
 ) -> Option<El> {
-    if state.props.editing(pane) {
+    if state.editing_now(pane) {
         Some(editor(theme, state, pane, note))
     } else if shows_block(note) {
         Some(unparseable(theme, pane, note))
@@ -399,7 +557,7 @@ pub fn editor(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> E
         .w_full()
         .mb(20.0)
         .on_key(move |state: &mut State, event: &KeyEvent, _: &mut Tx| {
-            if event.key == Key::Escape && state.props.editing(pane) {
+            if event.key == Key::Escape && state.editing_now(pane) {
                 state.end_editing();
                 return true;
             }
@@ -468,6 +626,9 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
 
     let value = match draft.kind {
         PropertyKind::Checkbox => checkbox(theme, pane, index, draft),
+        PropertyKind::List if !draft.locked && !draft.key.is_empty() => {
+            list_items(theme, pane, index, draft)
+        }
         _ if draft.locked => text(draft.value.text.clone())
             .font(theme.ui(400.0))
             .color(theme.text_faint)
@@ -517,6 +678,55 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         .child(name)
         .child(el().grow(1.0).min_w(0.0).child(value))
         .child(remove)
+}
+
+fn list_items(theme: &Theme, pane: usize, index: usize, draft: &Draft) -> El {
+    let mut list = col().w_full().gap(4.0);
+    for (item, entry) in draft.items.iter().enumerate() {
+        let input = field(
+            theme,
+            &entry.edit,
+            row_key(pane, index, &format!("item-{item}")),
+            "List item",
+            move |state: &mut State| &mut state.props.drafts[index].items[item].edit,
+            move |state: &mut State, tx: &mut Tx| state.commit_item(pane, index, item, false, tx),
+        )
+        .placeholder("Item", theme.text_faint)
+        .grow(1.0)
+        .min_w(0.0);
+        let remove = el()
+            .key(row_key(pane, index, &format!("item-{item}-remove")))
+            .role("button")
+            .label("Remove item")
+            .focusable(true)
+            .press_on_return()
+            .size(22.0, 22.0)
+            .center()
+            .radius(4.0)
+            .hover_fill(theme.item_hover)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                state.commit_item(pane, index, item, true, tx)
+            })
+            .child(icon(&icons::CLOSE, 12.0).color(theme.text_faint));
+        list = list.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(input)
+                .child(remove),
+        );
+    }
+    list.child(
+        text("+ Add item")
+            .key(row_key(pane, index, "item-add"))
+            .role("button")
+            .focusable(true)
+            .press_on_return()
+            .font(theme.ui(400.0))
+            .color(theme.text_faint)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| state.add_item(pane, index, tx)),
+    )
 }
 
 fn field(
@@ -634,10 +844,11 @@ mod tests {
     use super::*;
 
     fn temp_vault(note: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "margen-props-{}-{}",
             std::process::id(),
-            note.len()
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         std::fs::remove_dir_all(&root).ok();
         std::fs::create_dir_all(&root).unwrap();
@@ -726,6 +937,135 @@ mod tests {
         rt.state.begin_editing(0);
         assert!(!rt.state.props.editing(0));
         assert_eq!(std::fs::read_to_string(root.join("Note.md")).unwrap(), note);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn read(root: &std::path::Path, name: &str) -> String {
+        std::fs::read_to_string(root.join(name)).unwrap()
+    }
+
+    fn add_note(root: &std::path::Path, name: &str, note: &str) {
+        std::fs::write(root.join(name), note).unwrap();
+    }
+
+    #[test]
+    fn adding_an_existing_name_keeps_its_value() {
+        let note = "---\nmood: calm\n---\n# Body\n";
+        let root = temp_vault(note);
+        let mut rt = open(&root);
+        click(&mut rt, "pane:0:properties-edit");
+        click(&mut rt, "pane:0:properties-add");
+        type_text(&mut rt, "mood");
+        assert_eq!(read(&root, "Note.md"), note);
+        assert_eq!(rt.state.props.drafts.len(), 1);
+        assert!(rt.state.notice.is_some());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn switching_the_pane_to_another_note_drops_the_drafts() {
+        let root = temp_vault("---\nmood: calm\n---\n# A\n");
+        add_note(&root, "Other.md", "# B\n");
+        let mut rt = open(&root);
+        click(&mut rt, "pane:0:properties-edit");
+        click(&mut rt, "pane:0:properties-add");
+        rt.state.open_sync("Other.md").unwrap();
+        rt.frame(0.0);
+        assert!(!rt.state.props.editing(0));
+        assert!(rt.state.props.drafts.is_empty());
+        // A late commit from the old draft row cannot reach the new note.
+        rt.state.commit_name(0, 0, &mut Tx::default());
+        assert_eq!(read(&root, "Other.md"), "# B\n");
+        assert_eq!(read(&root, "Note.md"), "---\nmood: calm\n---\n# A\n");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_external_change_mid_edit_is_a_conflict_and_keeps_the_buffer() {
+        let root = temp_vault("---\ndone: false\n---\n# Body\n");
+        let mut rt = open(&root);
+        click(&mut rt, "pane:0:properties-edit");
+        add_note(&root, "Note.md", "---\ndone: false\n---\nChanged outside\n");
+        click(&mut rt, "pane:0:prop-0:value");
+        assert_eq!(
+            read(&root, "Note.md"),
+            "---\ndone: false\n---\nChanged outside\n"
+        );
+        assert!(rt.state.panes[0].tabs[0].editor.conflict);
+        assert!(
+            rt.state.panes[0].tabs[0]
+                .editor
+                .source()
+                .contains("done: true")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn two_panes_on_one_note_follow_each_other() {
+        let root = temp_vault("---\ndone: false\n---\n# Body\n");
+        let mut rt = open(&root);
+        rt.state.split_with_note("Note.md").unwrap();
+        rt.frame(0.0);
+        rt.state.begin_editing(1);
+        rt.frame(0.0);
+        click(&mut rt, "pane:1:prop-0:value");
+        assert_eq!(read(&root, "Note.md"), "---\ndone: true\n---\n# Body\n");
+        assert_eq!(
+            rt.state.pane_note(0).unwrap().document.property("done"),
+            Some(&PropertyValue::Bool(true))
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_removed_property_with_an_open_draft_is_not_recreated() {
+        let root = temp_vault("---\ndone: false\nold: x\n---\n# Body\n");
+        let mut rt = open(&root);
+        click(&mut rt, "pane:0:properties-edit");
+        // The row is removed through another route; its stale draft then commits.
+        rt.state
+            .enqueue(0, Change::Remove("old".into()), &mut Tx::default());
+        rt.state
+            .props
+            .drafts
+            .push(draft("old", &PropertyValue::Text("x".into())));
+        rt.state.enqueue(
+            0,
+            Change::Set("old".into(), PropertyValue::Text("y".into())),
+            &mut Tx::default(),
+        );
+        assert!(!read(&root, "Note.md").contains("old"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn editing_one_list_item_leaves_the_others_untouched() {
+        let note = "---\nrefs:\n  - '[[City, NY]]'\n  - \"\"\n  - ' pad '\n  - \"a\\nb\"\n  - old\n---\n# Body\n";
+        let root = temp_vault(note);
+        let mut rt = open(&root);
+        click(&mut rt, "pane:0:properties-edit");
+        let field = rt.state.props.drafts[0].items.len() - 1;
+        rt.state.props.drafts[0].items[field]
+            .edit
+            .replace_text("new");
+        rt.state.commit_item(0, 0, field, false, &mut Tx::default());
+        assert_eq!(read(&root, "Note.md"), note.replace("- old", "- new"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_first_property_on_a_bom_note_keeps_one_bom_through_save_and_reload() {
+        let root = temp_vault("\u{feff}# Body\n");
+        let mut rt = open(&root);
+        rt.state.begin_editing(0);
+        rt.frame(0.0);
+        click(&mut rt, "pane:0:properties-add");
+        type_text(&mut rt, "mood");
+        let disk = read(&root, "Note.md");
+        assert_eq!(disk, "\u{feff}---\nmood:\n---\n# Body\n");
+        rt.state.open_sync("Note.md").unwrap();
+        assert_eq!(rt.state.pane_note(0).unwrap().source, disk);
         std::fs::remove_dir_all(&root).ok();
     }
 }

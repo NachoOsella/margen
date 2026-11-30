@@ -17,6 +17,9 @@ use crate::model::{LinkOccurrence, PropertyValue};
 /// A parsed frontmatter block.
 pub(crate) struct Frontmatter {
     pub properties: Vec<(String, PropertyValue)>,
+    /// The typed values behind `properties`, aliases resolved. The model flattens `[true]` and
+    /// `["true"]` to the same list; this does not.
+    pub raw: Vec<(String, Yaml)>,
     /// Byte range of the whole block, delimiters included.
     pub span: Range<usize>,
     /// Wikilinks and embeds inside the values, in source order.
@@ -32,9 +35,10 @@ pub(crate) struct Frontmatter {
 /// stays in the body, as Obsidian treats it.
 pub(crate) fn split(source: &str) -> Option<Frontmatter> {
     let (yaml, span, yaml_span) = locate(source)?;
-    let (properties, links, valid) = parse_yaml(source, yaml, yaml_span);
+    let (properties, raw, links, valid) = parse_yaml(source, yaml, yaml_span);
     Some(Frontmatter {
         properties,
+        raw,
         span,
         links,
         valid,
@@ -71,11 +75,14 @@ pub(crate) fn locate(source: &str) -> Option<(&str, Range<usize>, Range<usize>)>
     None
 }
 
-fn parse_yaml(
-    source: &str,
-    yaml: &str,
-    yaml_span: Range<usize>,
-) -> (Vec<(String, PropertyValue)>, Vec<LinkOccurrence>, bool) {
+type Parsed = (
+    Vec<(String, PropertyValue)>,
+    Vec<(String, Yaml)>,
+    Vec<LinkOccurrence>,
+    bool,
+);
+
+fn parse_yaml(source: &str, yaml: &str, yaml_span: Range<usize>) -> Parsed {
     let mut receiver = Receiver {
         source,
         yaml_start: yaml_span.start,
@@ -91,10 +98,22 @@ fn parse_yaml(
     };
     let mut parser = Parser::new_from_str(yaml);
     if parser.load(&mut receiver, false).is_err() || receiver.overflow {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new(), Vec::new(), false);
     }
     let valid = matches!(receiver.root, None | Some(Yaml::Null | Yaml::Mapping(_)));
-    (properties(receiver.root.as_ref()), receiver.links, valid)
+    let raw = match &receiver.root {
+        Some(Yaml::Mapping(entries)) => entries
+            .iter()
+            .map(|(key, value)| (scalar_text(key), value.clone()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    (
+        properties(receiver.root.as_ref()),
+        raw,
+        receiver.links,
+        valid,
+    )
 }
 
 /// Byte offset of every character index, plus the end, so parser markers map to source offsets.
@@ -106,7 +125,7 @@ fn char_offsets(text: &str) -> Vec<usize> {
 
 /// The YAML value tree, built from parser events. It exists to fill the property model and to
 /// resolve aliases; links come from the raw source spans.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum Yaml {
     Null,
     Bool(bool),

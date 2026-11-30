@@ -146,6 +146,13 @@ impl EditorTab {
             .as_ref()
             .map_or(0, |span| span.end.min(note.source.len()));
         self.prefix = note.source[..start].to_owned();
+        // A BOM moves into the new prefix; the old body still starts with it.
+        if self.prefix.starts_with('\u{feff}') && self.text.text.starts_with('\u{feff}') {
+            let body = self.text.text['\u{feff}'.len_utf8()..].to_owned();
+            self.text.replace_text(body);
+            self.text.set_caret(0);
+            self.mirror();
+        }
         self.revision += 1;
         self.dirty = true;
         self.dirty_since.get_or_insert(now);
