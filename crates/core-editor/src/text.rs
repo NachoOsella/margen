@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::Buffer;
 
 /// Whether `c` belongs to a word for word-wise deletion, double-click and word commands.
@@ -7,58 +9,117 @@ pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// The word under or next to `pos`. Empty when the caret is between two non-word characters.
+fn starts_word(buffer: &Buffer, range: &Range<usize>) -> bool {
+    buffer.char_at(range.start).is_some_and(is_word_char)
+}
+
+fn is_space(buffer: &Buffer, range: &Range<usize>) -> bool {
+    buffer.char_at(range.start).is_some_and(char::is_whitespace)
+}
+
+/// The extended grapheme cluster that ends at `pos`, if any.
+///
+/// Clusters do not cross a line break except for `\r\n`, which is one cluster; deleting at the
+/// start of a line therefore removes the previous line's terminator as a unit.
+pub(crate) fn grapheme_before(buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
+    if pos == 0 || buffer.is_empty() {
+        return None;
+    }
+    let pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    if pos == 0 {
+        return None;
+    }
+    let line = buffer.byte_to_line(pos);
+    let line_start = buffer.line_start(line);
+    if pos > line_start {
+        let before = buffer.slice(line_start..pos);
+        let (offset, _) = before
+            .grapheme_indices(true)
+            .next_back()
+            .expect("a non-empty prefix has a grapheme");
+        Some(line_start + offset..pos)
+    } else {
+        Some(buffer.line_end(line - 1)..pos)
+    }
+}
+
+/// The extended grapheme cluster that starts at `pos`, if any.
+pub(crate) fn grapheme_after(buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
+    let pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    if pos >= buffer.len_bytes() {
+        return None;
+    }
+    let line = buffer.byte_to_line(pos);
+    let line_end = buffer.line_end(line);
+    if pos < line_end {
+        let after = buffer.slice(pos..line_end);
+        let len = after
+            .graphemes(true)
+            .next()
+            .expect("a non-empty suffix has a grapheme")
+            .len();
+        Some(pos..pos + len)
+    } else {
+        Some(pos..buffer.line_start(line + 1))
+    }
+}
+
+/// The word under or next to `pos`, in bytes. Empty when the caret is between non-word characters.
 pub fn word_range(buffer: &Buffer, pos: usize) -> Range<usize> {
-    let pos = pos.min(buffer.len_chars());
-    let inside = buffer.char_at(pos).filter(|c| is_word_char(*c));
-    let before = pos
-        .checked_sub(1)
-        .and_then(|previous| buffer.char_at(previous))
-        .filter(|c| is_word_char(*c));
-    let anchor = match (inside, before) {
-        (Some(_), _) => pos,
-        (None, Some(_)) => pos - 1,
+    let pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    let at = grapheme_after(buffer, pos).filter(|g| starts_word(buffer, g));
+    let before = grapheme_before(buffer, pos).filter(|g| starts_word(buffer, g));
+    let anchor = match (at, before) {
+        (Some(g), _) => g.start,
+        (None, Some(g)) => g.end,
         (None, None) => return pos..pos,
     };
     let mut start = anchor;
-    while start > 0 && buffer.char_at(start - 1).is_some_and(is_word_char) {
-        start -= 1;
+    while let Some(g) = grapheme_before(buffer, start) {
+        if !starts_word(buffer, &g) {
+            break;
+        }
+        start = g.start;
     }
-    let mut end = anchor + 1;
-    while end < buffer.len_chars() && buffer.char_at(end).is_some_and(is_word_char) {
-        end += 1;
+    let mut end = anchor;
+    while let Some(g) = grapheme_after(buffer, end) {
+        if !starts_word(buffer, &g) {
+            break;
+        }
+        end = g.end;
     }
     start..end
 }
 
 /// Start of the word deleted by a backward word deletion at `pos`.
 ///
-/// Skips the whitespace before the caret, then one word or one run of punctuation. At the start
-/// of the document this is `0`, which can join the caret with the previous line.
+/// Skips the whitespace before the caret, then one word or one run of punctuation, all by
+/// grapheme clusters so emoji and combining marks stay whole.
 pub(crate) fn word_start_before(buffer: &Buffer, pos: usize) -> usize {
-    let mut pos = pos.min(buffer.len_chars());
-    while pos > 0 && buffer.char_at(pos - 1).is_some_and(char::is_whitespace) {
-        pos -= 1;
+    let mut pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    while let Some(g) = grapheme_before(buffer, pos) {
+        if !is_space(buffer, &g) {
+            break;
+        }
+        pos = g.start;
     }
-    let Some(before) = pos.checked_sub(1).and_then(|at| buffer.char_at(at)) else {
+    let Some(first) = grapheme_before(buffer, pos) else {
         return 0;
     };
-    if is_word_char(before) {
-        while pos > 0 && buffer.char_at(pos - 1).is_some_and(is_word_char) {
-            pos -= 1;
+    let word = starts_word(buffer, &first);
+    let mut boundary = pos;
+    while let Some(g) = grapheme_before(buffer, boundary) {
+        let matches = if word {
+            starts_word(buffer, &g)
+        } else {
+            !starts_word(buffer, &g) && !is_space(buffer, &g)
+        };
+        if !matches {
+            break;
         }
-    } else {
-        while pos > 0 {
-            let c = buffer
-                .char_at(pos - 1)
-                .expect("position is inside the buffer");
-            if c.is_whitespace() || is_word_char(c) {
-                break;
-            }
-            pos -= 1;
-        }
+        boundary = g.start;
     }
-    pos
+    boundary
 }
 
 /// End of the word deleted by a forward word deletion at `pos`.
@@ -66,42 +127,44 @@ pub(crate) fn word_start_before(buffer: &Buffer, pos: usize) -> usize {
 /// Consumes the word or punctuation run at the caret and the whitespace after it, so deleting
 /// from the start of a word leaves the next word at the caret.
 pub(crate) fn word_end_after(buffer: &Buffer, pos: usize) -> usize {
-    let mut pos = pos.min(buffer.len_chars());
-    let class = buffer.char_at(pos).map(|c| {
-        if c.is_whitespace() {
-            0
-        } else if is_word_char(c) {
-            1
-        } else {
-            2
-        }
-    });
-    let Some(class) = class else {
+    let pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    let Some(first) = grapheme_after(buffer, pos) else {
         return pos;
     };
-    while pos < buffer.len_chars() {
-        let c = buffer.char_at(pos).expect("position is inside the buffer");
-        let matches = match class {
-            0 => c.is_whitespace(),
-            1 => is_word_char(c),
-            _ => !c.is_whitespace() && !is_word_char(c),
+    let mut end = pos;
+    if is_space(buffer, &first) {
+        while let Some(g) = grapheme_after(buffer, end) {
+            if !is_space(buffer, &g) {
+                break;
+            }
+            end = g.end;
+        }
+        return end;
+    }
+    let word = starts_word(buffer, &first);
+    while let Some(g) = grapheme_after(buffer, end) {
+        let matches = if word {
+            starts_word(buffer, &g)
+        } else {
+            !starts_word(buffer, &g) && !is_space(buffer, &g)
         };
         if !matches {
             break;
         }
-        pos += 1;
+        end = g.end;
     }
-    if class != 0 {
-        while pos < buffer.len_chars() && buffer.char_at(pos).is_some_and(char::is_whitespace) {
-            pos += 1;
+    while let Some(g) = grapheme_after(buffer, end) {
+        if !is_space(buffer, &g) {
+            break;
         }
+        end = g.end;
     }
-    pos
+    end
 }
 
 /// Structural prefix of a line: indentation, quote markers and a list item marker.
 ///
-/// All offsets are characters relative to the start of the line. Commands use this to continue a
+/// All offsets are byte offsets relative to the start of the line. Commands use this to continue a
 /// list, end an empty item or add a checkbox without re-deriving Markdown rules at each call site.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LineStart {
@@ -111,6 +174,8 @@ pub(crate) struct LineStart {
     pub quote_start: usize,
     /// Just past the last quote marker and the space that follows it.
     pub quote_end: usize,
+    /// Start of the innermost `>` marker.
+    pub last_quote_start: usize,
     /// Number of `>` markers.
     pub quotes: usize,
     /// Start of the block content: after indentation and quote markers.
@@ -122,7 +187,7 @@ pub(crate) struct LineStart {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListMarker {
-    /// First character of the bullet or number.
+    /// First byte of the bullet or number.
     pub start: usize,
     /// Just past the bullet or number token, before its trailing spaces.
     pub token_end: usize,
@@ -140,32 +205,38 @@ pub(crate) struct ListMarker {
     pub task_span: Option<Range<usize>>,
 }
 
+fn is_space_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
 pub(crate) fn parse_line_start(text: &str) -> LineStart {
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
 
     let mut i = 0;
-    while i < len && matches!(chars[i], ' ' | '\t') {
+    while i < len && is_space_byte(bytes[i]) {
         i += 1;
     }
     let indent_end = i;
 
     let mut quote_start = indent_end;
     let mut quote_end = indent_end;
+    let mut last_quote_start = indent_end;
     let mut quotes = 0;
     // A quote marker may be followed by one space and repeats: `> > text`.
     loop {
         let mut j = quote_end;
-        while j < len && matches!(chars[j], ' ' | '\t') {
+        while j < len && is_space_byte(bytes[j]) {
             j += 1;
         }
-        if j < len && chars[j] == '>' {
+        if j < len && bytes[j] == b'>' {
             if quotes == 0 {
                 quote_start = j;
             }
+            last_quote_start = j;
             quotes += 1;
             j += 1;
-            if j < len && matches!(chars[j], ' ' | '\t') {
+            if j < len && is_space_byte(bytes[j]) {
                 j += 1;
             }
             quote_end = j;
@@ -177,15 +248,15 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
     let content_start = quote_end;
     let mut at = content_start;
     // Spaces between a quote marker and a list marker are item indentation.
-    while at < len && matches!(chars[at], ' ' | '\t') {
+    while at < len && is_space_byte(bytes[at]) {
         at += 1;
     }
 
     let mut list = None;
     if at < len {
         let token_start = at;
-        let bullet = match chars[at] {
-            c @ ('-' | '*' | '+') => Some(c),
+        let bullet = match bytes[at] {
+            b @ (b'-' | b'*' | b'+') => Some(char::from(b)),
             _ => None,
         };
         let mut number = None;
@@ -193,7 +264,7 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
         let mut token_end = at;
         let mut ordered = false;
         if let Some(bullet) = bullet {
-            if at + 1 < len && matches!(chars[at + 1], ' ' | '\t') {
+            if at + 1 < len && is_space_byte(bytes[at + 1]) {
                 delimiter = bullet;
                 token_end = at + 1;
             } else {
@@ -201,18 +272,14 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
             }
         } else {
             let mut digits = 0;
-            while at + digits < len && chars[at + digits].is_ascii_digit() {
+            while at + digits < len && bytes[at + digits].is_ascii_digit() {
                 digits += 1;
             }
-            if digits > 0 && at + digits < len && matches!(chars[at + digits], '.' | ')') {
+            if digits > 0 && at + digits < len && matches!(bytes[at + digits], b'.' | b')') {
                 let after = at + digits + 1;
-                if after < len && matches!(chars[after], ' ' | '\t') {
-                    number = chars[at..at + digits]
-                        .iter()
-                        .collect::<String>()
-                        .parse()
-                        .ok();
-                    delimiter = chars[at + digits];
+                if after < len && is_space_byte(bytes[after]) {
+                    number = text[at..at + digits].parse().ok();
+                    delimiter = char::from(bytes[at + digits]);
                     token_end = after;
                     ordered = true;
                 }
@@ -221,21 +288,21 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
 
         if (ordered || bullet.is_some()) && token_end > token_start {
             let mut end = token_end;
-            while end < len && matches!(chars[end], ' ' | '\t') {
+            while end < len && is_space_byte(bytes[end]) {
                 end += 1;
             }
             let mut task = None;
             let mut task_span = None;
             if end + 2 < len
-                && chars[end] == '['
-                && matches!(chars[end + 1], ' ' | 'x' | 'X')
-                && chars[end + 2] == ']'
-                && (end + 3 == len || matches!(chars[end + 3], ' ' | '\t'))
+                && bytes[end] == b'['
+                && matches!(bytes[end + 1], b' ' | b'x' | b'X')
+                && bytes[end + 2] == b']'
+                && (end + 3 == len || is_space_byte(bytes[end + 3]))
             {
-                task = Some(chars[end + 1]);
+                task = Some(char::from(bytes[end + 1]));
                 task_span = Some(end..end + 3);
                 end = (end + 3).min(len);
-                while end < len && matches!(chars[end], ' ' | '\t') {
+                while end < len && is_space_byte(bytes[end]) {
                     end += 1;
                 }
             }
@@ -257,6 +324,7 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
         indent_end,
         quote_start,
         quote_end,
+        last_quote_start,
         quotes,
         content_start,
         rest_start,
@@ -264,10 +332,11 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
     }
 }
 
-/// Whether `line` opens, closes or sits inside a fenced code block, tracking the fence marker.
+/// Whether a line opens, closes or sits inside a fenced code block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Fence {
     marker: Option<(char, usize)>,
+    quotes: usize,
 }
 
 impl Fence {
@@ -276,44 +345,112 @@ impl Fence {
     }
 }
 
+/// Where a line sits relative to a fence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FenceLine {
+    /// The line is an opening or closing fence marker.
+    pub is_fence: bool,
+    /// The line belongs to a fenced code block, markers included.
+    pub in_code: bool,
+}
+
+/// Parses the quote markers at the start of a line: depth and the byte after the markers.
+fn quote_prefix(bytes: &[u8]) -> (usize, usize) {
+    let mut i = 0;
+    let mut depth = 0;
+    loop {
+        let mut j = i;
+        while j < bytes.len() && j - i < 4 && bytes[j] == b' ' {
+            j += 1;
+        }
+        if j - i > 3 || j >= bytes.len() || bytes[j] != b'>' {
+            break;
+        }
+        depth += 1;
+        i = j + 1;
+        if i < bytes.len() && is_space_byte(bytes[i]) {
+            i += 1;
+        }
+    }
+    if depth == 0 { (0, 0) } else { (depth, i) }
+}
+
 /// Classifies one line against the fence state at its start and reports the state after it.
 ///
-/// A fence starts with three or more backticks or tildes indented at most three spaces. It closes
-/// with the same character and at least as many of them, and nothing but spaces after.
-pub(crate) fn classify_fence(text: &str, state: Fence) -> (bool, Fence) {
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() && i < 4 && chars[i] == ' ' {
+/// A fence starts with three or more backticks or tildes indented at most three spaces, inside
+/// any number of blockquote markers. It closes with the same character and at least as many of
+/// them, and nothing but spaces after. A line that leaves the quote also leaves the fence.
+pub(crate) fn classify_fence(text: &str, state: Fence) -> (FenceLine, Fence) {
+    let bytes = text.as_bytes();
+    let (quotes, quote_end) = quote_prefix(bytes);
+    if state.marker.is_some() && quotes < state.quotes {
+        return (FenceLine::default(), Fence::default());
+    }
+    let mut i = quote_end;
+    while i < bytes.len() && i - quote_end < 3 && bytes[i] == b' ' {
         i += 1;
     }
-    if i > 3 || i >= chars.len() {
-        return (false, state);
-    }
-    let marker = chars[i];
-    if !matches!(marker, '`' | '~') {
-        return (false, state);
-    }
+    let marker = bytes.get(i).copied();
+    let marker = match marker {
+        Some(b @ (b'`' | b'~')) => Some(b),
+        _ => None,
+    };
+    let Some(marker) = marker else {
+        let in_code = state.is_inside();
+        return (
+            FenceLine {
+                is_fence: false,
+                in_code,
+            },
+            state,
+        );
+    };
     let mut run = 0;
-    while i + run < chars.len() && chars[i + run] == marker {
+    while i + run < bytes.len() && bytes[i + run] == marker {
         run += 1;
     }
     if run < 3 {
-        return (false, state);
-    }
-    let rest = &chars[i + run..];
-    match state.marker {
-        None => (
-            true,
-            Fence {
-                marker: Some((marker, run)),
+        let in_code = state.is_inside();
+        return (
+            FenceLine {
+                is_fence: false,
+                in_code,
             },
-        ),
-        Some((open, width))
-            if open == marker && run >= width && rest.iter().all(|c| c.is_whitespace()) =>
-        {
-            (true, Fence::default())
-        }
-        Some(_) => (false, state),
+            state,
+        );
+    }
+    let rest = &bytes[i + run..];
+    let closes = state.marker.is_some_and(|(open, width)| {
+        open == char::from(marker) && run >= width && rest.iter().all(|b| b.is_ascii_whitespace())
+    });
+    if closes {
+        return (
+            FenceLine {
+                is_fence: true,
+                in_code: true,
+            },
+            Fence::default(),
+        );
+    }
+    if state.is_inside() {
+        (
+            FenceLine {
+                is_fence: false,
+                in_code: true,
+            },
+            state,
+        )
+    } else {
+        (
+            FenceLine {
+                is_fence: true,
+                in_code: true,
+            },
+            Fence {
+                marker: Some((char::from(marker), run)),
+                quotes,
+            },
+        )
     }
 }
 
@@ -335,8 +472,34 @@ mod tests {
         assert_eq!(word_start_before(&buffer, 12), 5);
 
         let accents = Buffer::new("café au lait");
-        assert_eq!(super::word_range(&accents, 1), 0..4);
-        assert_eq!(super::word_range(&accents, 6), 5..7);
+        assert_eq!(super::word_range(&accents, 1), 0..5);
+        assert_eq!(super::word_range(&accents, 7), 6..8);
+    }
+
+    #[test]
+    fn graphemes_stay_whole_and_cross_line_endings_as_one_unit() {
+        let buffer = Buffer::new("a\r\n👨‍👩‍👧🇪🇸e\u{301}");
+        let family = 4 + 3 + 4 + 3 + 4;
+        let flag = 8;
+        assert_eq!(
+            super::grapheme_before(&buffer, 3),
+            Some(1..3),
+            "CRLF is one cluster"
+        );
+        assert_eq!(super::grapheme_after(&buffer, 3), Some(3..3 + family));
+        assert_eq!(
+            super::grapheme_after(&buffer, 3 + family),
+            Some(3 + family..3 + family + flag)
+        );
+        let accent = 3 + family + flag;
+        assert_eq!(
+            super::grapheme_after(&buffer, accent),
+            Some(accent..buffer.len_bytes())
+        );
+        assert_eq!(
+            super::grapheme_before(&buffer, buffer.len_bytes()),
+            Some(accent..buffer.len_bytes())
+        );
     }
 
     #[test]
@@ -374,16 +537,26 @@ mod tests {
     }
 
     #[test]
-    fn fences_track_their_marker_and_width() {
-        let (is_fence, state) = classify_fence("```rust", Fence::default());
-        assert!(is_fence);
+    fn fences_track_their_marker_width_and_quote_depth() {
+        let (line, state) = classify_fence("```rust", Fence::default());
+        assert!(line.is_fence && line.in_code);
         assert!(state.is_inside());
-        let (is_fence, state) = classify_fence("~~~", state);
-        assert!(!is_fence);
+        let (line, state) = classify_fence("~~~", state);
+        assert!(!line.is_fence);
+        assert!(line.in_code);
         assert!(state.is_inside());
-        let (is_fence, state) = classify_fence("```", state);
-        assert!(is_fence);
+        let (line, state) = classify_fence("```", state);
+        assert!(line.is_fence);
         assert!(!state.is_inside());
-        assert!(!classify_fence("    ```", Fence::default()).0);
+        assert!(!classify_fence("    ```", Fence::default()).0.in_code);
+
+        let (line, state) = classify_fence("> ```rust", Fence::default());
+        assert!(line.is_fence && line.in_code);
+        let (line, state) = classify_fence("> code", state);
+        assert!(line.in_code);
+        assert!(state.is_inside());
+        let (line, state) = classify_fence("outside", state);
+        assert!(!line.in_code);
+        assert!(!state.is_inside());
     }
 }

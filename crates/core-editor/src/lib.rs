@@ -28,10 +28,11 @@
 //! - [`Editor`]: applies commands, groups consecutive typing into one undo step and maps the
 //!   selections through every change.
 //! - [`Decorator`]: per-line style spans and Markdown marker ranges to conceal, except on the
-//!   lines that hold a caret.
+//!   lines that hold a caret. [`Editor::take_edit`] tells it which lines an edit touched.
 //! - Find and replace: [`find_all`] and [`Editor::replace_all`].
 //!
-//! All positions are character offsets. Byte offsets only appear where the buffer converts.
+//! Every position and range this crate accepts or reports is a UTF-8 byte offset, the unit Rune
+//! uses for carets. Byte offsets are clamped to character boundaries.
 
 mod block;
 mod buffer;
@@ -46,6 +47,7 @@ mod selection;
 mod text;
 
 pub use buffer::Buffer;
+pub use change::EditSpan;
 pub use command::Command;
 pub use decorate::{Decorator, LineDecoration, StyledSpan, Syntax};
 pub use editor::Editor;

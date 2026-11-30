@@ -72,6 +72,11 @@ impl History {
         self.typing = groups.then_some((kind, now_ms));
     }
 
+    /// Ends the current typing run, for example when the view moves the caret.
+    pub fn break_group(&mut self) {
+        self.typing = None;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

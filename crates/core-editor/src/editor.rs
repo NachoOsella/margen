@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::Buffer;
-use crate::change::{Bias, ChangeSet, Plan, Transaction};
+use crate::change::{Bias, ChangeSet, EditSpan, Plan, Transaction};
 use crate::command::{self, Command};
 use crate::history::{EditKind, History};
 use crate::search::{self, SearchError, SearchMatch, SearchOptions};
@@ -25,6 +25,7 @@ pub struct Editor {
     buffer: Buffer,
     selections: Selections,
     history: History,
+    pending_edit: Option<EditSpan>,
 }
 
 impl Editor {
@@ -33,6 +34,7 @@ impl Editor {
             buffer: Buffer::new(source),
             selections: Selections::caret(0),
             history: History::default(),
+            pending_edit: None,
         }
     }
 
@@ -49,13 +51,22 @@ impl Editor {
     }
 
     /// Replaces the selections, clamping every position to the buffer and merging overlaps.
+    ///
+    /// A selection change starts a new undo group, so typing after a click or a caret move is its
+    /// own step.
     pub fn set_selections(&mut self, selections: Selections) {
-        let len = self.buffer.len_chars();
+        let len = self.buffer.len_bytes();
         let items = selections
             .iter()
-            .map(|selection| Selection::new(selection.anchor.min(len), selection.head.min(len)))
+            .map(|selection| {
+                Selection::new(
+                    self.buffer.clamp_boundary(selection.anchor.min(len)),
+                    self.buffer.clamp_boundary(selection.head.min(len)),
+                )
+            })
             .collect();
         self.selections = Selections::with_primary(items, selections.primary_index());
+        self.history.break_group();
     }
 
     pub fn set_caret(&mut self, pos: usize) {
@@ -66,7 +77,7 @@ impl Editor {
     pub fn active_lines(&self) -> BTreeSet<usize> {
         self.selections
             .iter()
-            .map(|selection| self.buffer.char_to_line(selection.head))
+            .map(|selection| self.buffer.byte_to_line(selection.head))
             .collect()
     }
 
@@ -77,10 +88,12 @@ impl Editor {
         let kind = match &command {
             Command::InsertText(_) => EditKind::TypingInsert,
             Command::DeleteBackward | Command::DeleteForward => EditKind::TypingDelete,
+            Command::Paste(_) => EditKind::Other,
             Command::Undo => return self.undo(),
             Command::Redo => return self.redo(),
             _ => EditKind::Other,
         };
+        let old_lines = self.buffer.line_count();
         let Some(outcome) = command::run(&mut self.buffer, &self.selections, command) else {
             return false;
         };
@@ -88,8 +101,11 @@ impl Editor {
             changes: outcome.changes,
             before: self.selections.clone(),
             after: outcome.after,
+            old_line_count: old_lines,
         };
         self.selections = transaction.after.clone();
+        let span = span_of(&self.buffer, &transaction, false);
+        self.record_edit(span);
         self.history.record(transaction, kind, now_ms);
         true
     }
@@ -98,6 +114,7 @@ impl Editor {
         let Some(group) = self.history.undo() else {
             return false;
         };
+        let old_lines = self.buffer.line_count();
         for transaction in group.iter().rev() {
             transaction.revert(&mut self.buffer);
         }
@@ -106,6 +123,9 @@ impl Editor {
             .expect("a history group holds at least one transaction")
             .before
             .clone();
+        let line_delta = self.buffer.line_count() as isize - old_lines as isize;
+        let span = span_of_lines(&self.buffer, &group, true, line_delta);
+        self.record_edit(span);
         true
     }
 
@@ -113,6 +133,7 @@ impl Editor {
         let Some(group) = self.history.redo() else {
             return false;
         };
+        let old_lines = self.buffer.line_count();
         for transaction in &group {
             transaction.reapply(&mut self.buffer);
         }
@@ -121,6 +142,9 @@ impl Editor {
             .expect("a history group holds at least one transaction")
             .after
             .clone();
+        let line_delta = self.buffer.line_count() as isize - old_lines as isize;
+        let span = span_of_lines(&self.buffer, &group, false, line_delta);
+        self.record_edit(span);
         true
     }
 
@@ -130,6 +154,25 @@ impl Editor {
 
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    /// Takes the span changed since the last call, for decorators that mirror the text.
+    ///
+    /// Combining several commands before taking the span widens it to the whole document, which
+    /// is correct but rescans more; taking it after each command keeps the invalidation small.
+    pub fn take_edit(&mut self) -> Option<EditSpan> {
+        self.pending_edit.take()
+    }
+
+    fn record_edit(&mut self, span: EditSpan) {
+        self.pending_edit = Some(match self.pending_edit.take() {
+            None => span,
+            Some(previous) => EditSpan {
+                first_line: 0,
+                last_line: self.buffer.line_count().saturating_sub(1),
+                line_delta: previous.line_delta + span.line_delta,
+            },
+        });
     }
 
     pub fn find_all(
@@ -166,6 +209,7 @@ impl Editor {
                 )
             })
             .collect();
+        let old_lines = self.buffer.line_count();
         let Some(outcome) = command::finish(
             &mut self.buffer,
             changes,
@@ -178,10 +222,72 @@ impl Editor {
             changes: outcome.changes,
             before: self.selections.clone(),
             after: outcome.after,
+            old_line_count: old_lines,
         };
         let count = replacements.len();
         self.selections = transaction.after.clone();
+        let span = span_of(&self.buffer, &transaction, false);
+        self.record_edit(span);
         self.history.record(transaction, EditKind::Other, now_ms);
         Ok(count)
+    }
+}
+
+/// Byte range of the text a transaction inserted, in the buffer after it ran.
+fn span_of(buffer: &Buffer, transaction: &Transaction, inverted: bool) -> EditSpan {
+    let line_delta = buffer.line_count() as isize - transaction.old_line_count as isize;
+    let mut shift: isize = 0;
+    let mut first: Option<usize> = None;
+    let mut last = 0;
+    for change in &transaction.changes {
+        let inserted = if inverted {
+            change.removed.len()
+        } else {
+            change.inserted.len()
+        };
+        let start = (change.range.start as isize + shift).max(0) as usize;
+        let end = start + inserted;
+        first = Some(first.map_or(start, |first| first.min(start)));
+        last = last.max(end);
+        shift += inserted as isize - (change.range.end - change.range.start) as isize;
+    }
+    let first = first.unwrap_or(0).min(buffer.len_bytes());
+    let last = last.min(buffer.len_bytes());
+    EditSpan {
+        first_line: buffer.byte_to_line(first),
+        last_line: buffer.byte_to_line(last),
+        line_delta,
+    }
+}
+
+/// Span for an undo or redo group.
+///
+/// For a single transaction the span is exact. For a group, the anchor transaction's changes are
+/// in the final buffer's coordinates (the first for undo, the last for redo), and widening to the
+/// end of the buffer covers every other transaction in the group.
+fn span_of_lines(
+    buffer: &Buffer,
+    group: &[Transaction],
+    inverted: bool,
+    line_delta: isize,
+) -> EditSpan {
+    let anchor = if inverted {
+        group.first()
+    } else {
+        group.last()
+    };
+    let Some(anchor) = anchor else {
+        return EditSpan::whole(buffer.line_count());
+    };
+    let first_line = span_of(buffer, anchor, inverted).first_line;
+    let last_line = if group.len() == 1 {
+        span_of(buffer, anchor, inverted).last_line
+    } else {
+        buffer.line_count().saturating_sub(1)
+    };
+    EditSpan {
+        first_line,
+        last_line,
+        line_delta,
     }
 }

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use core_editor::{Buffer, Editor, SearchMode, SearchOptions, Selection, Selections, find_all};
 
 fn plain() -> SearchOptions {
@@ -43,11 +45,11 @@ fn case_insensitive_search_folds_both_modes() {
 }
 
 #[test]
-fn regex_search_reports_character_ranges() {
+fn regex_search_reports_byte_ranges() {
     let buffer = Buffer::new("é1, 世界2");
     let found = find_all(&buffer, r"\d", regex()).unwrap();
-    assert_eq!(found[0].range, 1..2);
-    assert_eq!(found[1].range, 6..7);
+    assert_eq!(found[0].range, 2..3);
+    assert_eq!(found[1].range, 11..12);
 }
 
 #[test]
@@ -114,4 +116,27 @@ fn replace_all_with_no_match_reports_zero() {
     let mut editor = Editor::new("text");
     assert_eq!(editor.replace_all("missing", "x", plain(), 0).unwrap(), 0);
     assert!(!editor.can_undo());
+}
+
+#[test]
+#[ignore = "benchmark: replace-all with 30k matches"]
+fn replace_all_thirty_thousand_matches() {
+    let mut source = String::new();
+    for _ in 0..3000 {
+        source.push_str("foo foo foo foo foo foo foo foo foo foo\n");
+    }
+    let mut editor = Editor::new(&source);
+    let start = Instant::now();
+    let count = editor.replace_all("foo", "bar", plain(), 0).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(count, 30_000);
+    assert!(editor.text().starts_with("bar bar"));
+
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(20)
+    };
+    eprintln!("replace-all 30k matches: {elapsed:?}");
+    assert!(elapsed < limit, "replace-all took {elapsed:?}");
 }

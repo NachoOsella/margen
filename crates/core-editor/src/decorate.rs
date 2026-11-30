@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::Buffer;
+use crate::change::EditSpan;
 use crate::text::{Fence, classify_fence, parse_line_start};
 
 /// What a styled span is. The view maps each to a style; the crate does not know about colors.
@@ -13,7 +14,7 @@ pub enum Syntax {
     Strike,
     InlineCode,
     Highlight,
-    /// `[text](url)`.
+    /// `[text](url)` or `![alt](src)`.
     Link,
     /// `#tag` or `#tag/sub`, including the leading `#`.
     Tag,
@@ -29,7 +30,7 @@ pub enum Syntax {
     },
 }
 
-/// A range of a line to style. Offsets are characters relative to the start of the line.
+/// A range of a line to style. Offsets are UTF-8 bytes relative to the start of the line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledSpan {
     pub range: Range<usize>,
@@ -41,12 +42,14 @@ pub struct StyledSpan {
 pub struct LineDecoration {
     pub line: usize,
     pub spans: Vec<StyledSpan>,
-    /// Markdown markers to hide, as character ranges relative to the line. Empty on active lines.
+    /// Markdown markers to hide, as byte ranges relative to the line. Empty on active lines.
     pub conceal: Vec<Range<usize>>,
     /// The line is a fence marker or inside a fenced code block.
     pub in_code: bool,
     /// The line is a ``` or ~~~ fence marker.
     pub is_fence: bool,
+    /// The line belongs to the leading YAML frontmatter block, which is not scanned as prose.
+    pub in_frontmatter: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -55,15 +58,19 @@ struct Cached {
     active: bool,
     before: Fence,
     after: Fence,
+    frontmatter: bool,
 }
 
 /// Builds [`LineDecoration`]s and reuses the ones whose line did not change.
 ///
-/// A line is rescanned when its text, its active state or the fence state above it changes. The
-/// scan walks the buffer once per call, but only decodes and scans lines that are dirty, so
-/// typing near the end of a long note stays proportional to the tail, not the whole note.
+/// [`Decorator::decorate`] validates every line by hashing it; use it for the first render or a
+/// reload. [`Decorator::decorate_after_edit`] takes the [`EditSpan`] from [`crate::Editor`], shifts
+/// the cached tail and only rescans the lines the edit touched, so no per-keystroke pass hashes
+/// the whole note.
 ///
-/// Only fenced code blocks are treated as code; an indented code block is scanned as text.
+/// A line is rescanned when its text, its active state, the fence state above it or its
+/// frontmatter membership changes. Only fenced code blocks are treated as code; an indented code
+/// block is scanned as text.
 ///
 /// ```
 /// use std::collections::BTreeSet;
@@ -80,6 +87,7 @@ struct Cached {
 pub struct Decorator {
     states: Vec<Option<Cached>>,
     decorations: Vec<LineDecoration>,
+    frontmatter: Option<Range<usize>>,
 }
 
 impl Decorator {
@@ -87,67 +95,322 @@ impl Decorator {
         Self::default()
     }
 
-    /// Decorates every line of `buffer`. Lines whose content, active state and fence context did
-    /// not change are returned from the previous call untouched.
+    /// Decorates every line, reusing lines whose text and context did not change.
     pub fn decorate(
         &mut self,
         buffer: &Buffer,
         active_lines: &BTreeSet<usize>,
     ) -> &[LineDecoration] {
-        let count = buffer.line_count();
-        self.states.resize(count, None);
-        self.decorations.resize(count, LineDecoration::default());
+        self.update(buffer, active_lines, None)
+    }
 
-        let mut fence = Fence::default();
-        for line in 0..count {
-            let hash = buffer.line_hash(line);
+    /// Decorates after an edit described by `edit`, without hashing the untouched lines.
+    ///
+    /// The edit must come from the same buffer. If the cache does not match the edit's line delta,
+    /// the decorator falls back to a full pass, so a stale or inaccurate span is safe.
+    pub fn decorate_after_edit(
+        &mut self,
+        buffer: &Buffer,
+        active_lines: &BTreeSet<usize>,
+        edit: EditSpan,
+    ) -> &[LineDecoration] {
+        self.update(buffer, active_lines, Some(edit))
+    }
+
+    /// Re-decorates only the lines whose cursor moved, reusing every other line as is.
+    ///
+    /// Use after a caret or selection change that did not edit the text, so moving the caret does
+    /// not hash or scan the note. Falls back to a full pass if the buffer no longer matches the
+    /// cache.
+    pub fn decorate_active(
+        &mut self,
+        buffer: &Buffer,
+        active_lines: &BTreeSet<usize>,
+    ) -> &[LineDecoration] {
+        let frontmatter = frontmatter_range(buffer);
+        if self.states.len() != buffer.line_count()
+            || self.states.iter().any(Option::is_none)
+            || self.decorations.len() != buffer.line_count()
+            || self.frontmatter != frontmatter
+        {
+            self.full_pass(buffer, active_lines, frontmatter.clone());
+            self.frontmatter = frontmatter;
+            return &self.decorations;
+        }
+        for line in 0..buffer.line_count() {
             let active = active_lines.contains(&line);
-            if let Some(cached) = self.states[line]
-                && cached.hash == hash
+            let Some(mut cached) = self.states[line] else {
+                continue;
+            };
+            self.decorations[line].line = line;
+            if cached.active == active {
+                continue;
+            }
+            if cached.frontmatter {
+                self.decorations[line] = LineDecoration {
+                    line,
+                    in_frontmatter: true,
+                    ..LineDecoration::default()
+                };
+            } else {
+                let text = buffer.line(line);
+                let (fence_line, _) = classify_fence(&text, cached.before);
+                self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+            }
+            cached.active = active;
+            self.states[line] = Some(cached);
+        }
+        &self.decorations
+    }
+
+    fn update(
+        &mut self,
+        buffer: &Buffer,
+        active_lines: &BTreeSet<usize>,
+        edit: Option<EditSpan>,
+    ) -> &[LineDecoration] {
+        let count = buffer.line_count();
+        let frontmatter = frontmatter_range(buffer);
+        let edit = edit.filter(|edit| {
+            !self.states.is_empty()
+                && !self.decorations.is_empty()
+                && edit.first_line <= edit.last_line
+                && edit.last_line < count
+                && self.states.len() as isize == count as isize - edit.line_delta
+        });
+
+        let Some(edit) = edit else {
+            self.full_pass(buffer, active_lines, frontmatter.clone());
+            self.frontmatter = frontmatter;
+            return &self.decorations;
+        };
+
+        let mut first = edit.first_line;
+        let mut last = edit.last_line;
+        if self.frontmatter != frontmatter {
+            for range in [self.frontmatter.as_ref(), frontmatter.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                first = first.min(range.start);
+                last = last.max(range.end.saturating_sub(1).min(count - 1));
+            }
+        }
+        last = last.min(count - 1);
+        first = first.min(last);
+
+        self.shift_tail(count, last + 1, edit.line_delta);
+        self.frontmatter = frontmatter;
+
+        let mut fence = if first == 0 {
+            Fence::default()
+        } else {
+            match self.states.get(first - 1).and_then(|cached| *cached) {
+                Some(cached) => cached.after,
+                None => {
+                    self.full_pass(buffer, active_lines, self.frontmatter.clone());
+                    return &self.decorations;
+                }
+            }
+        };
+
+        for line in 0..first {
+            let active = active_lines.contains(&line);
+            let Some(mut cached) = self.states[line] else {
+                self.full_pass(buffer, active_lines, self.frontmatter.clone());
+                return &self.decorations;
+            };
+            self.decorations[line].line = line;
+            if cached.active == active {
+                continue;
+            }
+            if cached.frontmatter {
+                self.decorations[line] = LineDecoration {
+                    line,
+                    in_frontmatter: true,
+                    ..LineDecoration::default()
+                };
+            } else {
+                let text = buffer.line(line);
+                let (fence_line, _) = classify_fence(&text, cached.before);
+                self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+            }
+            cached.active = active;
+            self.states[line] = Some(cached);
+        }
+
+        for line in first..count {
+            let active = active_lines.contains(&line);
+            let in_frontmatter = self
+                .frontmatter
+                .as_ref()
+                .is_some_and(|range| range.contains(&line));
+            if in_frontmatter {
+                self.decorations[line] = LineDecoration {
+                    line,
+                    in_frontmatter: true,
+                    ..LineDecoration::default()
+                };
+                self.states[line] = Some(Cached {
+                    hash: buffer.line_hash(line),
+                    active,
+                    before: fence,
+                    after: fence,
+                    frontmatter: true,
+                });
+                continue;
+            }
+            if line > last
+                && let Some(cached) = self.states[line]
                 && cached.active == active
                 && cached.before == fence
+                && !cached.frontmatter
             {
                 fence = cached.after;
                 self.decorations[line].line = line;
                 continue;
             }
             let text = buffer.line(line);
-            let (is_fence, after) = classify_fence(&text, fence);
-            self.decorations[line] =
-                decorate_line(line, &text, fence.is_inside() || is_fence, is_fence, active);
+            let (fence_line, after) = classify_fence(&text, fence);
+            self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
             self.states[line] = Some(Cached {
-                hash,
+                hash: buffer.line_hash(line),
                 active,
                 before: fence,
                 after,
+                frontmatter: false,
             });
             fence = after;
         }
         &self.decorations
     }
+
+    /// Shifts cached lines that start at `new_tail` back to their old indices.
+    fn shift_tail(&mut self, count: usize, new_tail: usize, line_delta: isize) {
+        let old_count = self.states.len();
+        if line_delta < 0 {
+            // Copy downward before truncating, so the sources above the new length still exist.
+            for index in new_tail..count {
+                let from = (index as isize - line_delta) as usize;
+                if from < old_count {
+                    self.states[index] = self.states[from].take();
+                    self.decorations[index] = std::mem::take(&mut self.decorations[from]);
+                }
+            }
+            self.states.truncate(count);
+            self.decorations.truncate(count);
+            return;
+        }
+        self.states.resize(count, None);
+        self.decorations.resize(count, LineDecoration::default());
+        if line_delta > 0 {
+            for index in (new_tail..count).rev() {
+                let from = (index as isize - line_delta) as usize;
+                if from < old_count {
+                    self.states[index] = self.states[from].take();
+                    self.decorations[index] = std::mem::take(&mut self.decorations[from]);
+                }
+            }
+        }
+    }
+
+    fn full_pass(
+        &mut self,
+        buffer: &Buffer,
+        active_lines: &BTreeSet<usize>,
+        frontmatter: Option<Range<usize>>,
+    ) {
+        let count = buffer.line_count();
+        self.states.resize(count, None);
+        self.states.truncate(count);
+        self.decorations.resize(count, LineDecoration::default());
+        self.decorations.truncate(count);
+
+        let mut fence = Fence::default();
+        for line in 0..count {
+            let in_frontmatter = frontmatter
+                .as_ref()
+                .is_some_and(|range| range.contains(&line));
+            let hash = buffer.line_hash(line);
+            let active = active_lines.contains(&line);
+            if let Some(cached) = self.states[line]
+                && cached.hash == hash
+                && cached.active == active
+                && cached.before == fence
+                && cached.frontmatter == in_frontmatter
+            {
+                fence = cached.after;
+                self.decorations[line].line = line;
+                continue;
+            }
+            if in_frontmatter {
+                self.decorations[line] = LineDecoration {
+                    line,
+                    in_frontmatter: true,
+                    ..LineDecoration::default()
+                };
+                self.states[line] = Some(Cached {
+                    hash,
+                    active,
+                    before: fence,
+                    after: fence,
+                    frontmatter: true,
+                });
+                continue;
+            }
+            let text = buffer.line(line);
+            let (fence_line, after) = classify_fence(&text, fence);
+            self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+            self.states[line] = Some(Cached {
+                hash,
+                active,
+                before: fence,
+                after,
+                frontmatter: false,
+            });
+            fence = after;
+        }
+    }
+}
+
+/// The leading YAML block, `---` included. It is shown as source and never scanned as prose.
+fn frontmatter_range(buffer: &Buffer) -> Option<Range<usize>> {
+    let first = buffer.line(0);
+    let first = first.strip_prefix('\u{feff}').unwrap_or(&first);
+    if first.trim_end() != "---" {
+        return None;
+    }
+    for line in 1..buffer.line_count() {
+        let text = buffer.line(line);
+        let trimmed = text.trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(0..line + 1);
+        }
+    }
+    Some(0..buffer.line_count())
 }
 
 fn decorate_line(
     line: usize,
     text: &str,
-    in_code: bool,
-    is_fence: bool,
+    fence: Option<crate::text::FenceLine>,
     active: bool,
 ) -> LineDecoration {
-    let chars: Vec<char> = text.chars().collect();
+    let fence = fence.unwrap_or_default();
     let mut spans = Vec::new();
     let mut conceal = Vec::new();
 
-    if is_fence || in_code {
-        if is_fence && !active {
-            conceal.push(0..chars.len());
+    if fence.in_code {
+        if fence.is_fence && !active {
+            conceal.push(0..text.len());
         }
         return LineDecoration {
             line,
             spans,
             conceal,
-            in_code,
-            is_fence,
+            in_code: true,
+            is_fence: fence.is_fence,
+            in_frontmatter: false,
         };
     }
 
@@ -175,224 +438,436 @@ fn decorate_line(
 
     let mut scan_from = start.rest_start;
     if start.list.is_none()
-        && let Some((level, marker, content)) = heading(&chars, start.content_start)
+        && let Some((level, marker, content)) = heading(text, start.content_start)
     {
         conceal.push(marker);
         spans.push(StyledSpan {
-            range: content..chars.len(),
+            range: content..text.len(),
             syntax: Syntax::Heading(level),
         });
         scan_from = content;
     }
 
-    scan_inline(&chars, scan_from, chars.len(), 0, &mut spans, &mut conceal);
+    scan_inline(text, scan_from, text.len(), 0, &mut spans, &mut conceal);
 
+    spans.sort_by_key(|span| (span.range.start, span.range.end));
     if active {
         conceal.clear();
+    } else {
+        merge_ranges(&mut conceal);
     }
-    conceal.sort_by_key(|range| range.start);
     LineDecoration {
         line,
         spans,
         conceal,
         in_code: false,
         is_fence: false,
+        in_frontmatter: false,
     }
 }
 
 /// An ATX heading at `at`: level, marker range and where its text starts.
-fn heading(chars: &[char], at: usize) -> Option<(u8, Range<usize>, usize)> {
+fn heading(text: &str, at: usize) -> Option<(u8, Range<usize>, usize)> {
+    let bytes = text.as_bytes();
     let mut hashes = 0;
-    while hashes < 7 && at + hashes < chars.len() && chars[at + hashes] == '#' {
+    while hashes < 7 && at + hashes < bytes.len() && bytes[at + hashes] == b'#' {
         hashes += 1;
     }
     if hashes == 0 || hashes > 6 {
         return None;
     }
     let mut end = at + hashes;
-    while end < chars.len() && matches!(chars[end], ' ' | '\t') {
+    while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
         end += 1;
     }
-    if end == at + hashes && end != chars.len() {
+    if end == at + hashes && end != bytes.len() {
         return None;
     }
     Some((hashes as u8, at..end, end))
 }
 
+fn merge_ranges(ranges: &mut Vec<Range<usize>>) {
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    *ranges = merged;
+}
+
+fn char_before(text: &str, at: usize) -> Option<char> {
+    text.get(..at)?.chars().next_back()
+}
+
+fn char_at(text: &str, at: usize) -> Option<char> {
+    text.get(at..)?.chars().next()
+}
+
+fn is_punctuation(c: char) -> bool {
+    !c.is_alphanumeric() && !c.is_whitespace()
+}
+
+/// Skips a backslash and the character it escapes, which may be multibyte.
+fn skip_escape(text: &str, at: usize, end: usize) -> usize {
+    let mut next = at + 1;
+    if next < end {
+        next += char_at(text, next).map_or(1, char::len_utf8);
+    }
+    next.min(end)
+}
+
+fn is_escaped(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut backslashes = 0;
+    let mut index = at;
+    while index > 0 && bytes[index - 1] == b'\\' {
+        backslashes += 1;
+        index -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// A matched code span. Ranges are absolute byte offsets in the line.
+#[derive(Clone, Debug)]
+struct CodeSpan {
+    open: Range<usize>,
+    content: Range<usize>,
+    close: Range<usize>,
+    end: usize,
+}
+
+/// Finds code spans by pairing a backtick run with the next run of the same length.
+fn code_spans(text: &str, start: usize, end: usize, opaque: &mut [bool]) -> Vec<CodeSpan> {
+    let bytes = text.as_bytes();
+    let base = start;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut at = start;
+    while at < end {
+        if bytes[at] != b'`' {
+            at += 1;
+            continue;
+        }
+        let run_start = at;
+        while at < end && bytes[at] == b'`' {
+            at += 1;
+        }
+        runs.push((run_start, at - run_start));
+    }
+    let mut next_same: Vec<Option<usize>> = vec![None; runs.len()];
+    let mut last_by_len: HashMap<usize, usize> = HashMap::new();
+    for index in (0..runs.len()).rev() {
+        next_same[index] = last_by_len.get(&runs[index].1).copied();
+        last_by_len.insert(runs[index].1, index);
+    }
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < runs.len() {
+        if let Some(close_index) = next_same[index] {
+            let (open_start, open_len) = runs[index];
+            let (close_start, close_len) = runs[close_index];
+            let span = CodeSpan {
+                open: open_start..open_start + open_len,
+                content: open_start + open_len..close_start,
+                close: close_start..close_start + close_len,
+                end: close_start + close_len,
+            };
+            for byte in span.open.start..span.end {
+                opaque[byte - base] = true;
+            }
+            spans.push(span);
+            index = close_index + 1;
+        } else {
+            index += 1;
+        }
+    }
+    spans
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Delimiter {
+    ch: u8,
+    start: usize,
+    len: usize,
+    consumed: usize,
+    can_open: bool,
+    can_close: bool,
+}
+
+impl Delimiter {
+    fn remaining(&self) -> usize {
+        self.len - self.consumed
+    }
+}
+
 fn scan_inline(
-    chars: &[char],
+    text: &str,
     start: usize,
     end: usize,
     depth: usize,
     spans: &mut Vec<StyledSpan>,
     conceal: &mut Vec<Range<usize>>,
 ) {
-    if depth > 4 {
+    if depth > 4 || start >= end {
         return;
     }
-    let mut i = start;
-    while i < end {
-        i = match chars[i] {
-            '\\' => i + 2,
-            '`' => scan_code(chars, i, end, spans, conceal).unwrap_or(i + 1),
-            '[' => scan_wikilink(chars, i, end, spans, conceal)
-                .or_else(|| scan_link(chars, i, end, spans, conceal))
-                .unwrap_or(i + 1),
-            '!' if i + 1 < end && chars[i + 1] == '[' => {
-                scan_wikilink(chars, i, end, spans, conceal).unwrap_or(i + 1)
-            }
-            '*' | '_' | '~' | '=' => {
-                scan_emphasis(chars, i, end, depth, spans, conceal).unwrap_or(i + 1)
-            }
-            '#' => scan_tag(chars, i, end, spans).unwrap_or(i + 1),
-            _ => i + 1,
-        };
+    let bytes = text.as_bytes();
+    let mut opaque = vec![false; end - start];
+    let code = code_spans(text, start, end, &mut opaque);
+    for span in &code {
+        if span.content.start < span.content.end {
+            spans.push(StyledSpan {
+                range: span.content.clone(),
+                syntax: Syntax::InlineCode,
+            });
+        }
+        conceal.push(span.open.clone());
+        conceal.push(span.close.clone());
     }
-}
+    let mut code_end: HashMap<usize, usize> = HashMap::new();
+    for span in &code {
+        code_end.insert(span.open.start, span.end);
+    }
 
-fn scan_code(
-    chars: &[char],
-    i: usize,
-    end: usize,
-    spans: &mut Vec<StyledSpan>,
-    conceal: &mut Vec<Range<usize>>,
-) -> Option<usize> {
-    let mut run = 0;
-    while i + run < end && chars[i + run] == '`' {
-        run += 1;
-    }
-    let content_start = i + run;
-    let mut j = content_start;
-    while j < end {
-        if chars[j] != '`' {
-            j += 1;
+    let mut brackets = Vec::new();
+    let mut parens = Vec::new();
+    let mut bracket_match: Vec<Option<usize>> = vec![None; end + 1];
+    let mut paren_match: Vec<Option<usize>> = vec![None; end + 1];
+    let mut at = start;
+    while at < end {
+        if opaque[at - start] {
+            at += 1;
             continue;
         }
-        let mut close_run = 0;
-        while j + close_run < end && chars[j + close_run] == '`' {
-            close_run += 1;
-        }
-        if close_run == run {
-            if j > content_start {
-                spans.push(StyledSpan {
-                    range: content_start..j,
-                    syntax: Syntax::InlineCode,
-                });
+        match bytes[at] {
+            b'\\' => at = skip_escape(text, at, end),
+            b'[' => {
+                brackets.push(at);
+                at += 1;
             }
-            conceal.push(i..content_start);
-            conceal.push(j..j + close_run);
-            return Some(j + close_run);
+            b']' => {
+                if let Some(open) = brackets.pop() {
+                    bracket_match[open] = Some(at);
+                }
+                at += 1;
+            }
+            b'(' => {
+                parens.push(at);
+                at += 1;
+            }
+            b')' => {
+                if let Some(open) = parens.pop() {
+                    paren_match[open] = Some(at);
+                }
+                at += 1;
+            }
+            _ => at += 1,
         }
-        j += close_run;
     }
-    None
+
+    let mut next_double: Vec<Option<usize>> = vec![None; end + 1];
+    let mut next = None;
+    for at in (start..end).rev() {
+        if at + 1 < end && bytes[at] == b']' && bytes[at + 1] == b']' && !opaque[at - start] {
+            next = Some(at);
+        }
+        next_double[at] = next;
+    }
+
+    let mut delimiters: Vec<Delimiter> = Vec::new();
+    let mut at = start;
+    while at < end {
+        if let Some(&skip) = code_end.get(&at) {
+            at = skip;
+            continue;
+        }
+        match bytes[at] {
+            b'\\' => at = skip_escape(text, at, end),
+            b'!' if at + 1 < end && bytes[at + 1] == b'[' => {
+                if let Some(next) = scan_wikilink(text, at, end, &next_double, spans, conceal)
+                    .or_else(|| {
+                        scan_link(text, at, end, &bracket_match, &paren_match, spans, conceal)
+                    })
+                {
+                    at = next;
+                } else {
+                    at += 1;
+                }
+            }
+            b'[' => {
+                if let Some(next) = scan_wikilink(text, at, end, &next_double, spans, conceal)
+                    .or_else(|| {
+                        scan_link(text, at, end, &bracket_match, &paren_match, spans, conceal)
+                    })
+                {
+                    at = next;
+                } else {
+                    at += 1;
+                }
+            }
+            b'#' => {
+                if let Some(next) = scan_tag(text, at, end, spans) {
+                    at = next;
+                } else {
+                    at += 1;
+                }
+            }
+            b'*' | b'_' | b'~' | b'=' => {
+                at = scan_delimiter(text, at, end, &mut delimiters);
+            }
+            _ => at += 1,
+        }
+    }
+
+    process_delimiters(&delimiters, spans, conceal);
 }
 
-fn scan_emphasis(
-    chars: &[char],
-    i: usize,
-    end: usize,
-    depth: usize,
+/// Records a delimiter run and returns the offset after it.
+fn scan_delimiter(text: &str, at: usize, end: usize, delimiters: &mut Vec<Delimiter>) -> usize {
+    let bytes = text.as_bytes();
+    let ch = bytes[at];
+    let mut len = 0;
+    while at + len < end && bytes[at + len] == ch {
+        len += 1;
+    }
+    let mut start = at;
+    let mut len_used = len;
+    if is_escaped(text, start) {
+        start += 1;
+        len_used = len_used.saturating_sub(1);
+    }
+    if len_used > 0 {
+        let previous = char_before(text, start);
+        let next = char_at(text, start + len_used);
+        // The start and end of a line count as whitespace, as in CommonMark.
+        let previous_space = previous.is_none_or(char::is_whitespace);
+        let next_space = next.is_none_or(char::is_whitespace);
+        let previous_punct = previous.is_some_and(is_punctuation);
+        let next_punct = next.is_some_and(is_punctuation);
+        let left = !next_space && (!next_punct || previous_space || previous_punct);
+        let right = !previous_space && (!previous_punct || next_space || next_punct);
+        let (can_open, can_close) = if ch == b'_' {
+            (
+                left && (!right || previous_punct),
+                right && (!left || next_punct),
+            )
+        } else {
+            (left, right)
+        };
+        if can_open || can_close {
+            delimiters.push(Delimiter {
+                ch,
+                start,
+                len: len_used,
+                consumed: 0,
+                can_open,
+                can_close,
+            });
+        }
+    }
+    at + len
+}
+
+fn process_delimiters(
+    delimiters: &[Delimiter],
     spans: &mut Vec<StyledSpan>,
     conceal: &mut Vec<Range<usize>>,
-) -> Option<usize> {
-    let ch = chars[i];
-    let mut run = 0;
-    while i + run < end && chars[i + run] == ch {
-        run += 1;
-    }
-    let styles: &[Syntax] = match (ch, run) {
-        ('*' | '_', 1) => &[Syntax::Italic],
-        ('*' | '_', 2) => &[Syntax::Bold],
-        ('*' | '_', 3) => &[Syntax::Bold, Syntax::Italic],
-        ('~', 2) => &[Syntax::Strike],
-        ('=', 2) => &[Syntax::Highlight],
-        _ => return None,
-    };
-    let content_start = i + run;
-    if content_start >= end || chars[content_start].is_whitespace() {
-        return None;
-    }
-    if ch == '_' && i > 0 && chars[i - 1].is_alphanumeric() {
-        return None;
-    }
-
-    let mut j = content_start;
-    while j < end {
-        match chars[j] {
-            '\\' => {
-                j += 2;
-                continue;
-            }
-            c if c == ch => {}
-            _ => {
-                j += 1;
-                continue;
-            }
+) {
+    let mut delimiters: Vec<Delimiter> = delimiters.to_vec();
+    for closer_index in 0..delimiters.len() {
+        if !delimiters[closer_index].can_close {
+            continue;
         }
-        let mut close_run = 0;
-        while j + close_run < end && chars[j + close_run] == ch {
-            close_run += 1;
-        }
-        let closes = close_run == run
-            && j > content_start
-            && !chars[j - 1].is_whitespace()
-            && !(ch == '_' && j + run < end && chars[j + run].is_alphanumeric());
-        if closes {
-            for syntax in styles {
+        loop {
+            let ch = delimiters[closer_index].ch;
+            let minimum = if matches!(ch, b'~' | b'=') { 2 } else { 1 };
+            if delimiters[closer_index].remaining() < minimum {
+                break;
+            }
+            let mut opener = None;
+            for index in (0..closer_index).rev() {
+                let candidate = &delimiters[index];
+                if candidate.ch == ch && candidate.can_open && candidate.remaining() >= minimum {
+                    opener = Some(index);
+                    break;
+                }
+            }
+            let Some(opener_index) = opener else {
+                break;
+            };
+            let opener = delimiters[opener_index];
+            let closer = delimiters[closer_index];
+            let used = if matches!(ch, b'~' | b'=')
+                || (opener.remaining() >= 2 && closer.remaining() >= 2)
+            {
+                2
+            } else {
+                1
+            };
+            let content_start = opener.start + opener.len;
+            let content_end = closer.start;
+            if content_start < content_end {
+                let syntax = match (ch, used) {
+                    (b'~', _) => Syntax::Strike,
+                    (b'=', _) => Syntax::Highlight,
+                    (_, 1) => Syntax::Italic,
+                    _ => Syntax::Bold,
+                };
                 spans.push(StyledSpan {
-                    range: content_start..j,
-                    syntax: *syntax,
+                    range: content_start..content_end,
+                    syntax,
                 });
             }
-            conceal.push(i..content_start);
-            conceal.push(j..j + run);
-            scan_inline(chars, content_start, j, depth + 1, spans, conceal);
-            return Some(j + run);
+            let opener_consumed = opener.len - opener.remaining();
+            conceal.push(opener.start + opener_consumed..opener.start + opener_consumed + used);
+            conceal.push(closer.start + closer.consumed..closer.start + closer.consumed + used);
+            delimiters[opener_index].consumed += used;
+            delimiters[closer_index].consumed += used;
+            if delimiters[opener_index].remaining() == 0 {
+                delimiters[opener_index].can_open = false;
+            }
+            if delimiters[closer_index].remaining() < minimum {
+                break;
+            }
         }
-        j += close_run;
     }
-    None
 }
 
 fn scan_wikilink(
-    chars: &[char],
-    i: usize,
+    text: &str,
+    at: usize,
     end: usize,
+    next_double: &[Option<usize>],
     spans: &mut Vec<StyledSpan>,
     conceal: &mut Vec<Range<usize>>,
 ) -> Option<usize> {
-    let embed = chars[i] == '!';
+    let bytes = text.as_bytes();
+    let embed = bytes[at] == b'!';
     let open = if embed { 3 } else { 2 };
-    if i + open > end {
+    if at + open > end {
         return None;
     }
-    let opens = if embed {
-        chars.get(i + 1) == Some(&'[') && chars.get(i + 2) == Some(&'[')
-    } else {
-        chars.get(i) == Some(&'[') && chars.get(i + 1) == Some(&'[')
-    };
-    if !opens {
-        return None;
-    }
-    let mut j = i + open;
-    while j + 1 < end {
-        if chars[j] == '\n' {
+    if embed {
+        if bytes.get(at + 1) != Some(&b'[') || bytes.get(at + 2) != Some(&b'[') {
             return None;
         }
-        if chars[j] == ']' && chars[j + 1] == ']' {
-            break;
-        }
-        j += 1;
-    }
-    if j + 1 >= end || chars[j] != ']' || chars[j + 1] != ']' {
+    } else if bytes.get(at) != Some(&b'[') || bytes.get(at + 1) != Some(&b'[') {
         return None;
     }
-    let inner = &chars[i + open..j];
-    let alias = inner.iter().position(|c| *c == '|');
+    let close = next_double.get(at + open).copied().flatten()?;
+    if close < at + open {
+        return None;
+    }
+    let inner = &text[at + open..close];
+    let alias = inner.find('|');
     let (display_start, display_end) = match alias {
-        Some(pipe) => (i + open + pipe + 1, j),
-        None => (i + open, j),
+        Some(pipe) => (at + open + pipe + 1, close),
+        None => (at + open, close),
     };
     if display_end > display_start {
         spans.push(StyledSpan {
@@ -400,82 +875,68 @@ fn scan_wikilink(
             syntax: Syntax::WikiLink,
         });
     }
-    conceal.push(i..i + open);
+    conceal.push(at..at + open);
     if alias.is_some() {
-        conceal.push(i + open..display_start);
+        conceal.push(at + open..display_start);
     }
-    conceal.push(j..j + 2);
-    Some(j + 2)
+    conceal.push(close..close + 2);
+    Some(close + 2)
 }
 
 fn scan_link(
-    chars: &[char],
-    i: usize,
+    text: &str,
+    at: usize,
     end: usize,
+    bracket_match: &[Option<usize>],
+    paren_match: &[Option<usize>],
     spans: &mut Vec<StyledSpan>,
     conceal: &mut Vec<Range<usize>>,
 ) -> Option<usize> {
-    if chars[i] != '[' {
+    let bytes = text.as_bytes();
+    let image = bytes[at] == b'!';
+    let open = if image { at + 1 } else { at };
+    if open >= end || bytes[open] != b'[' {
         return None;
     }
-    let text_start = i + 1;
-    let mut close = text_start;
-    while close < end && chars[close] != ']' {
-        if chars[close] == '\\' {
-            close += 1;
-        }
-        close += 1;
-    }
-    if close + 1 >= end || chars[close] != ']' || chars[close + 1] != '(' {
+    let close = bracket_match.get(open).copied().flatten()?;
+    if close + 1 >= end || bytes[close + 1] != b'(' {
         return None;
     }
-    let mut url = close + 2;
-    let mut depth = 0;
-    while url < end {
-        match chars[url] {
-            '\\' => url += 1,
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-        url += 1;
-    }
-    if url >= end || chars[url] != ')' {
-        return None;
-    }
-    if close > text_start {
+    let close_paren = paren_match.get(close + 1).copied().flatten()?;
+    if close > open + 1 {
         spans.push(StyledSpan {
-            range: text_start..close,
+            range: open + 1..close,
             syntax: Syntax::Link,
         });
     }
-    conceal.push(close..url + 1);
-    Some(url + 1)
+    conceal.push(at..open + 1);
+    conceal.push(close..close_paren + 1);
+    Some(close_paren + 1)
 }
 
-fn scan_tag(chars: &[char], i: usize, end: usize, spans: &mut Vec<StyledSpan>) -> Option<usize> {
-    if i > 0 {
-        let previous = chars[i - 1];
+fn scan_tag(text: &str, at: usize, end: usize, spans: &mut Vec<StyledSpan>) -> Option<usize> {
+    if at > 0 {
+        let previous = char_before(text, at)?;
         let opens = previous.is_whitespace() || "([{>\"'*_~=|".contains(previous);
         if !opens {
             return None;
         }
     }
-    let mut j = i + 1;
-    while j < end && (chars[j].is_alphanumeric() || matches!(chars[j], '_' | '-' | '/')) {
-        j += 1;
+    let mut next = at + 1;
+    while next < end {
+        let c = char_at(text, next)?;
+        if c.is_alphanumeric() || matches!(c, '_' | '-' | '/') {
+            next += c.len_utf8();
+        } else {
+            break;
+        }
     }
-    if j == i + 1 || chars[i + 1..j].iter().all(char::is_ascii_digit) {
+    if next == at + 1 || text[at + 1..next].chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     spans.push(StyledSpan {
-        range: i..j,
+        range: at..next,
         syntax: Syntax::Tag,
     });
-    Some(j)
+    Some(next)
 }

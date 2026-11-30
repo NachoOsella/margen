@@ -4,15 +4,15 @@ use crate::Buffer;
 use crate::change::{Bias, ChangeSet, Plan};
 use crate::command::{Outcome, finish};
 use crate::selection::{Selection, Selections};
-use crate::text::{Fence, classify_fence, parse_line_start};
+use crate::text::{Fence, LineStart, classify_fence, parse_line_start};
 
 /// Indent added by [`crate::Command::Indent`] and removed by [`crate::Command::Outdent`].
 const INDENT: &str = "  ";
 
 /// Lines a selection touches. A selection that ends at the start of a line does not touch it.
 pub(crate) fn touched_lines(buffer: &Buffer, selection: &Selection) -> (usize, usize) {
-    let first = buffer.char_to_line(selection.start());
-    let mut last = buffer.char_to_line(selection.end());
+    let first = buffer.byte_to_line(selection.start());
+    let mut last = buffer.byte_to_line(selection.end());
     if last > first && selection.end() == buffer.line_start(last) {
         last -= 1;
     }
@@ -33,32 +33,61 @@ fn fence_mask(buffer: &Buffer) -> Vec<bool> {
     let mut state = Fence::default();
     for line in 0..buffer.line_count() {
         let text = buffer.line(line);
-        let (is_fence, next) = classify_fence(&text, state);
-        mask.push(state.is_inside() || is_fence);
+        let (fence, next) = classify_fence(&text, state);
+        mask.push(fence.in_code);
         state = next;
     }
     mask
 }
 
+/// The newline to use when adding a line at `line`: the file's own style.
+fn line_ending(buffer: &Buffer, line: usize) -> &'static str {
+    if buffer.line_is_terminated(line) {
+        if buffer.char_at(buffer.line_end(line)) == Some('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    } else {
+        preferred_newline(buffer)
+    }
+}
+
 pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outcome> {
+    let fences = fence_mask(buffer);
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
     for selection in selections.iter() {
-        let line = buffer.char_to_line(selection.start());
+        let line = buffer.byte_to_line(selection.start());
         let line_start = buffer.line_start(line);
         let line_end = buffer.line_end(line);
         let text = buffer.line(line);
+        let newline = line_ending(buffer, line);
         let start = parse_line_start(&text);
+
+        if fences[line] {
+            // Code lines never continue a list; keep the quote marker so the line stays inside it.
+            let prefix = if start.quotes > 0 {
+                &text[..start.quote_end]
+            } else {
+                ""
+            };
+            let inserted = format!("{newline}{prefix}");
+            changes.replace(selection.range(), &inserted);
+            let caret = Plan::Inside(selection.start(), inserted.len());
+            plans.push((caret, caret));
+            continue;
+        }
+
         let structural = start.list.is_some() || start.quotes > 0;
-        let empty_item = selection.is_empty()
-            && structural
-            && text.chars().skip(start.rest_start).all(char::is_whitespace);
+        let empty_item =
+            selection.is_empty() && structural && text[start.rest_start..].trim().is_empty();
 
         if empty_item {
-            // An empty item ends the list or quote: drop its innermost marker, keep the outer ones.
+            // An empty item ends the list: drop its innermost marker, keep the outer ones.
             let marker = match &start.list {
                 Some(list) => list.start,
-                None => start.quote_start,
+                None => start.last_quote_start,
             };
             changes.replace(line_start + marker..line_end, "");
             let caret = Plan::At(line_start + marker, Bias::Start);
@@ -68,11 +97,16 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
 
         let continuation = continuation_text(&text, &start);
         let inserted = match continuation.is_empty() {
-            true => "\n".to_string(),
-            false => format!("\n{continuation}"),
+            true => newline.to_string(),
+            false => format!("{newline}{continuation}"),
         };
-        let len = inserted.chars().count();
+        let len = inserted.len();
         changes.replace(selection.range(), &inserted);
+        if let Some(list) = &start.list
+            && let Some(number) = list.number
+        {
+            renumber_siblings(buffer, &mut changes, line, &start, number);
+        }
         let caret = Plan::Inside(selection.start(), len);
         plans.push((caret, caret));
     }
@@ -80,7 +114,7 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
 }
 
 /// Prefix for the new line: indentation, quote markers, the next list marker and an unchecked box.
-fn continuation_text(text: &str, start: &crate::text::LineStart) -> String {
+fn continuation_text(text: &str, start: &LineStart) -> String {
     let mut out = String::new();
     out.push_str(&text[..start.quote_end]);
     if let Some(list) = &start.list {
@@ -104,6 +138,43 @@ fn continuation_text(text: &str, start: &crate::text::LineStart) -> String {
     out
 }
 
+/// Renumbers the ordered siblings after `line`, so splitting an item does not leave two `2.`s.
+fn renumber_siblings(
+    buffer: &Buffer,
+    changes: &mut ChangeSet,
+    line: usize,
+    start: &LineStart,
+    number: u64,
+) {
+    let Some(list) = &start.list else {
+        return;
+    };
+    let mut next = number + 2;
+    let mut at = line + 1;
+    while at < buffer.line_count() {
+        let text = buffer.line(at);
+        let sibling = parse_line_start(&text);
+        let Some(sibling_list) = &sibling.list else {
+            break;
+        };
+        let sibling_item = sibling_list.number.is_some()
+            && sibling.quotes == start.quotes
+            && sibling_list.start == list.start
+            && sibling_list.delimiter == list.delimiter
+            && !text[sibling.rest_start..].trim().is_empty();
+        if !sibling_item {
+            break;
+        }
+        let line_start = buffer.line_start(at);
+        changes.replace(
+            line_start + sibling_list.start..line_start + sibling_list.token_end,
+            &format!("{next}{}", sibling_list.delimiter),
+        );
+        next += 1;
+        at += 1;
+    }
+}
+
 pub(crate) fn indent(
     buffer: &mut Buffer,
     selections: &Selections,
@@ -117,7 +188,7 @@ pub(crate) fn indent(
             if text.starts_with('\t') {
                 changes.replace(start..start + 1, "");
             } else if text.starts_with(INDENT) {
-                changes.replace(start..start + INDENT.chars().count(), "");
+                changes.replace(start..start + INDENT.len(), "");
             } else if text.starts_with(' ') {
                 changes.replace(start..start + 1, "");
             }
@@ -152,21 +223,21 @@ pub(crate) fn set_heading(
             continue;
         }
         let text = buffer.line(line);
-        let chars: Vec<char> = text.chars().collect();
+        let bytes = text.as_bytes();
         let start = parse_line_start(&text);
         let at = start.content_start;
         let mut hashes = 0;
-        while hashes < 7 && at + hashes < chars.len() && chars[at + hashes] == '#' {
+        while hashes < 7 && at + hashes < bytes.len() && bytes[at + hashes] == b'#' {
             hashes += 1;
         }
         let mut marker_len = None;
         if (1..=6).contains(&hashes) {
             let mut end = at + hashes;
-            while end < chars.len() && matches!(chars[end], ' ' | '\t') {
+            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
                 end += 1;
             }
             // A heading needs a space after the hashes unless it is the whole line.
-            if end > at + hashes || end == chars.len() {
+            if end > at + hashes || end == bytes.len() {
                 marker_len = Some(end - at);
             }
         }
@@ -259,7 +330,7 @@ fn region_end(buffer: &Buffer, line: usize) -> usize {
     if line + 1 < buffer.line_count() {
         buffer.line_start(line + 1)
     } else {
-        buffer.len_chars()
+        buffer.len_bytes()
     }
 }
 
@@ -291,9 +362,9 @@ fn join_lines(buffer: &Buffer, order: &[usize], newline: &str, tail: bool) -> St
     out
 }
 
-fn remap(buffer: &Buffer, pos: usize, permutation: &HashMap<usize, usize>) -> usize {
-    let (line, col) = buffer.char_to_line_col(pos);
-    let line = permutation.get(&line).copied().unwrap_or(line);
+/// Puts a byte column back on a line after the buffer changed.
+fn remap(buffer: &Buffer, line: usize, col: usize, line_index: &HashMap<usize, usize>) -> usize {
+    let line = line_index.get(&line).copied().unwrap_or(line);
     buffer.line_start(line) + col.min(buffer.line_len(line))
 }
 
@@ -342,17 +413,22 @@ pub(crate) fn move_lines(
     if changes.is_empty() {
         return None;
     }
-    let positions: Vec<(usize, usize)> = selections
+    // Decode the old positions before the buffer changes; line lengths in the block may differ.
+    let positions: Vec<(usize, usize, usize, usize)> = selections
         .iter()
-        .map(|selection| (selection.anchor, selection.head))
+        .map(|selection| {
+            let (anchor_line, anchor_col) = buffer.byte_to_line_col(selection.anchor);
+            let (head_line, head_col) = buffer.byte_to_line_col(selection.head);
+            (anchor_line, anchor_col, head_line, head_col)
+        })
         .collect();
     let mapping = changes.apply(buffer);
     let items = positions
         .into_iter()
-        .map(|(anchor, head)| {
+        .map(|(anchor_line, anchor_col, head_line, head_col)| {
             Selection::new(
-                remap(buffer, anchor, &permutation),
-                remap(buffer, head, &permutation),
+                remap(buffer, anchor_line, anchor_col, &permutation),
+                remap(buffer, head_line, head_col, &permutation),
             )
         })
         .collect();
@@ -396,20 +472,24 @@ pub(crate) fn duplicate_lines(buffer: &mut Buffer, selections: &Selections) -> O
     if changes.is_empty() {
         return None;
     }
-    let positions: Vec<(usize, usize)> = selections
+    // Decode the old positions before the buffer grows; the old offsets are not valid after it.
+    let positions: Vec<(usize, usize, usize, usize)> = selections
         .iter()
-        .map(|selection| (selection.anchor, selection.head))
+        .map(|selection| {
+            let (anchor_line, anchor_col) = buffer.byte_to_line_col(selection.anchor);
+            let (head_line, head_col) = buffer.byte_to_line_col(selection.head);
+            (anchor_line, anchor_col, head_line, head_col)
+        })
         .collect();
     let mapping = changes.apply(buffer);
     let items = positions
         .into_iter()
-        .map(|(anchor, head)| {
-            let map = |pos: usize| {
-                let (line, col) = buffer.char_to_line_col(pos);
+        .map(|(anchor_line, anchor_col, head_line, head_col)| {
+            let map = |line: usize, col: usize| {
                 let target = duplicate_target(line, &blocks);
                 buffer.line_start(target) + col.min(buffer.line_len(target))
             };
-            Selection::new(map(anchor), map(head))
+            Selection::new(map(anchor_line, anchor_col), map(head_line, head_col))
         })
         .collect();
     Some(Outcome {

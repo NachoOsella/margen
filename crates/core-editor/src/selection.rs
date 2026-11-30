@@ -3,7 +3,7 @@ use std::ops::Range;
 /// A cursor or a range between an anchor and a head.
 ///
 /// `head` is where the caret is; `anchor` is the end that stays put while the selection grows.
-/// Both are character offsets. An empty selection is a caret.
+/// Both are UTF-8 byte offsets. An empty selection is a caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub anchor: usize,
@@ -26,12 +26,12 @@ impl Selection {
         self.anchor == self.head
     }
 
-    /// Lower offset of the selection, whichever end the head is.
+    /// Lower byte offset of the selection, whichever end the head is.
     pub fn start(&self) -> usize {
         self.anchor.min(self.head)
     }
 
-    /// Higher offset of the selection.
+    /// Higher byte offset of the selection.
     pub fn end(&self) -> usize {
         self.anchor.max(self.head)
     }
@@ -49,8 +49,8 @@ impl Selection {
 /// The selections of one editor, in document order, one of them primary.
 ///
 /// Selections are sorted and merged so no two ranges overlap and no two carets sit on the same
-/// offset. The primary selection follows the cursor the view reports; it is the one commands that
-/// only need one position (find, scroll into view) should use.
+/// byte offset. The primary selection follows the cursor the view reports; it is the one commands
+/// that only need one position (find, scroll into view) should use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selections {
     items: Vec<Selection>,

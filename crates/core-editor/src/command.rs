@@ -1,26 +1,27 @@
-use std::ops::Range;
-
 use crate::block;
 use crate::buffer::Buffer;
 use crate::change::{Bias, Change, ChangeSet, Plan};
 use crate::inline;
 use crate::selection::{Selection, Selections};
-use crate::text::{word_end_after, word_start_before};
+use crate::text::{grapheme_after, grapheme_before, word_end_after, word_start_before};
 
 /// An editing command. The editor applies it to every selection at once where that makes sense.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Inserts text at each selection, replacing it when it is not empty.
+    /// Inserts text at each selection, replacing it when it is not empty. Consecutive typing is
+    /// grouped into one undo step.
     InsertText(String),
-    /// Deletes the character before each caret, or the selection.
+    /// Inserts clipboard text as its own undo step, replacing the selection.
+    Paste(String),
+    /// Deletes the grapheme before each caret, or the selection.
     DeleteBackward,
-    /// Deletes the character after each caret, or the selection.
+    /// Deletes the grapheme after each caret, or the selection.
     DeleteForward,
     /// Deletes the word before each caret, or the selection.
     DeleteWordBackward,
     /// Deletes the word after each caret, or the selection.
     DeleteWordForward,
-    /// Inserts a newline and continues a list, task, quote or callout prefix.
+    /// Inserts a newline and continues a list, task or quote prefix.
     Enter,
     /// Adds two spaces to the start of every non-empty touched line.
     Indent,
@@ -63,7 +64,7 @@ pub(crate) fn run(
     command: Command,
 ) -> Option<Outcome> {
     match command {
-        Command::InsertText(text) => insert_text(buffer, selections, &text),
+        Command::InsertText(text) | Command::Paste(text) => insert_text(buffer, selections, &text),
         Command::DeleteBackward => delete(buffer, selections, Delete::Backward),
         Command::DeleteForward => delete(buffer, selections, Delete::Forward),
         Command::DeleteWordBackward => delete(buffer, selections, Delete::WordBackward),
@@ -111,7 +112,7 @@ fn insert_text(buffer: &mut Buffer, selections: &Selections, text: &str) -> Opti
     if text.is_empty() {
         return None;
     }
-    let len = text.chars().count();
+    let len = text.len();
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
     for selection in selections.iter() {
@@ -138,8 +139,12 @@ fn delete(buffer: &mut Buffer, selections: &Selections, kind: Delete) -> Option<
             selection.range()
         } else {
             match kind {
-                Delete::Backward => char_before(buffer, selection.head),
-                Delete::Forward => char_after(buffer, selection.head),
+                Delete::Backward => grapheme_before(buffer, selection.head)
+                    .map(|g| g.start..selection.head)
+                    .unwrap_or(selection.head..selection.head),
+                Delete::Forward => grapheme_after(buffer, selection.head)
+                    .map(|g| selection.head..g.end)
+                    .unwrap_or(selection.head..selection.head),
                 Delete::WordBackward => word_start_before(buffer, selection.head)..selection.head,
                 Delete::WordForward => selection.head..word_end_after(buffer, selection.head),
             }
@@ -151,28 +156,4 @@ fn delete(buffer: &mut Buffer, selections: &Selections, kind: Delete) -> Option<
         plans.push((caret, caret));
     }
     finish(buffer, changes, &plans, selections.primary_index())
-}
-
-/// Byte-safe deletion of one character before `pos`. Joins `\r\n` as one unit.
-fn char_before(buffer: &Buffer, pos: usize) -> Range<usize> {
-    if pos == 0 || buffer.is_empty() {
-        return pos..pos;
-    }
-    let mut start = pos - 1;
-    if buffer.char_at(start) == Some('\n') && start > 0 && buffer.char_at(start - 1) == Some('\r') {
-        start -= 1;
-    }
-    start..pos
-}
-
-/// Byte-safe deletion of one character after `pos`. Treats `\r\n` as one unit.
-fn char_after(buffer: &Buffer, pos: usize) -> Range<usize> {
-    if pos >= buffer.len_chars() {
-        return pos..pos;
-    }
-    let mut end = pos + 1;
-    if buffer.char_at(pos) == Some('\r') && buffer.char_at(end) == Some('\n') {
-        end += 1;
-    }
-    pos..end
 }

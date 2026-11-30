@@ -41,7 +41,7 @@ impl fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 
-/// One match in the buffer, in characters. Empty matches are skipped.
+/// One match in the buffer, as UTF-8 byte offsets. Empty matches are skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
     pub range: Range<usize>,
@@ -75,7 +75,7 @@ pub fn find_all(
         .find_iter(&text)
         .filter(|found| found.start() < found.end())
         .map(|found| SearchMatch {
-            range: buffer.byte_to_char(found.start())..buffer.byte_to_char(found.end()),
+            range: found.start()..found.end(),
         })
         .collect())
 }
@@ -110,10 +110,7 @@ pub(crate) fn replacements(
                 expanded
             }
         };
-        out.push((
-            buffer.byte_to_char(found.start())..buffer.byte_to_char(found.end()),
-            replaced,
-        ));
+        out.push((found.start()..found.end(), replaced));
     }
     Ok(out)
 }

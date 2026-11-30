@@ -2,6 +2,28 @@ use std::ops::Range;
 
 use crate::Buffer;
 
+/// The lines an edit touched, in the text after the edit.
+///
+/// Decorators use it to reuse the cache above and below an edit instead of hashing the whole
+/// note. `line_delta` is the new line count minus the old one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditSpan {
+    pub first_line: usize,
+    pub last_line: usize,
+    pub line_delta: isize,
+}
+
+impl EditSpan {
+    /// A span that covers every line, for callers that cannot describe a smaller edit.
+    pub fn whole(line_count: usize) -> Self {
+        Self {
+            first_line: 0,
+            last_line: line_count.saturating_sub(1),
+            line_delta: 0,
+        }
+    }
+}
+
 /// One replacement in a transaction, in the coordinates of the text before the transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Change {
@@ -12,7 +34,7 @@ pub(crate) struct Change {
 
 impl Change {
     fn inserted_len(&self) -> usize {
-        self.inserted.chars().count()
+        self.inserted.len()
     }
 }
 
@@ -25,12 +47,12 @@ pub(crate) enum Bias {
     After,
 }
 
-/// How a caret follows a transaction. Positions are in pre-transaction coordinates.
+/// How a caret follows a transaction. Positions are in pre-transaction byte coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Plan {
     /// Map the position through the changes; a caret at an insertion picks a side.
     At(usize, Bias),
-    /// Put the caret `offset` characters into the text inserted at `pos`.
+    /// Put the caret `offset` bytes into the text inserted at `pos`.
     Inside(usize, usize),
 }
 
@@ -44,6 +66,10 @@ impl Plan {
 }
 
 /// Changes gathered by a command, before they touch the buffer.
+/// Changes above this count are applied by rebuilding the text once instead of one rope edit at a
+/// time.
+const BULK_THRESHOLD: usize = 64;
+
 #[derive(Default)]
 pub(crate) struct ChangeSet {
     changes: Vec<Change>,
@@ -56,13 +82,6 @@ impl ChangeSet {
 
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
         if range.is_empty() && text.is_empty() {
-            return;
-        }
-        let duplicate = self
-            .changes
-            .iter()
-            .any(|change| change.range == range && change.inserted == text);
-        if duplicate {
             return;
         }
         self.changes.push(Change {
@@ -80,15 +99,17 @@ impl ChangeSet {
     pub fn apply(mut self, buffer: &mut Buffer) -> Mapping {
         self.changes
             .sort_by_key(|change| (change.range.start, change.range.end));
-        self.changes
-            .dedup_by(|a, b| a.range == b.range && a.inserted == b.inserted);
+        self.changes = resolve(std::mem::take(&mut self.changes));
         debug_assert!(
             self.changes
                 .windows(2)
                 .all(|pair| pair[0].range.end <= pair[1].range.start),
-            "command changes overlap: {:?}",
+            "changes overlap after resolving them: {:?}",
             self.changes
         );
+        if self.changes.len() > BULK_THRESHOLD {
+            return self.apply_bulk(buffer);
+        }
         for change in self.changes.iter_mut().rev() {
             change.removed = buffer.replace(change.range.clone(), &change.inserted);
         }
@@ -96,6 +117,58 @@ impl ChangeSet {
             changes: self.changes,
         }
     }
+
+    /// Rebuilds the text once for commands that produce thousands of edits, such as replace-all.
+    ///
+    /// Per-change rope edits dominate the runtime at that size; one pass over the text is linear
+    /// and still fills every change's removed text so undo stays exact.
+    fn apply_bulk(mut self, buffer: &mut Buffer) -> Mapping {
+        let old = buffer.text();
+        let mut new_text = String::with_capacity(old.len());
+        let mut cursor = 0;
+        for change in &mut self.changes {
+            new_text.push_str(&old[cursor..change.range.start]);
+            change.removed = old[change.range.start..change.range.end].to_string();
+            new_text.push_str(&change.inserted);
+            cursor = change.range.end;
+        }
+        new_text.push_str(&old[cursor..]);
+        buffer.replace(0..old.len(), &new_text);
+        Mapping {
+            changes: self.changes,
+        }
+    }
+}
+
+/// Keeps at most one edit per range.
+///
+/// Multi-caret commands can produce overlapping edits, for example word-backspace with carets in
+/// the same word. Overlapping deletions are unioned into one range; any other overlap keeps the
+/// edit that starts first, because applying both would be ambiguous. This runs in release too, so
+/// a command can never panic or delete the wrong text because two edits collided.
+fn resolve(changes: Vec<Change>) -> Vec<Change> {
+    let mut resolved: Vec<Change> = Vec::with_capacity(changes.len());
+    for change in changes {
+        let Some(last) = resolved.last_mut() else {
+            resolved.push(change);
+            continue;
+        };
+        if last.range == change.range {
+            if last.inserted.is_empty() && change.inserted.is_empty() {
+                continue;
+            }
+            // Two edits replace the same text; keep the first and drop the conflicting one.
+            continue;
+        }
+        if change.range.start < last.range.end {
+            if last.inserted.is_empty() && change.inserted.is_empty() {
+                last.range.end = last.range.end.max(change.range.end);
+            }
+            continue;
+        }
+        resolved.push(change);
+    }
+    resolved
 }
 
 /// The changes of an applied transaction, with their removed text filled in.
@@ -144,6 +217,8 @@ pub(crate) struct Transaction {
     pub changes: Vec<Change>,
     pub before: crate::Selections,
     pub after: crate::Selections,
+    /// Lines in the buffer before the transaction ran, to describe the edit to caches.
+    pub old_line_count: usize,
 }
 
 impl Transaction {
@@ -196,5 +271,35 @@ mod tests {
         changes.replace(0..3, "");
         assert_eq!(changes.apply(&mut buffer).into_changes().len(), 1);
         assert_eq!(buffer.text(), "");
+    }
+
+    #[test]
+    fn overlapping_deletes_are_unioned_without_panicking() {
+        let mut buffer = Buffer::new("hello");
+        let mut changes = ChangeSet::default();
+        changes.replace(0..2, "");
+        changes.replace(0..4, "");
+        let mapping = changes.apply(&mut buffer);
+        assert_eq!(buffer.text(), "o");
+        assert_eq!(mapping.into_changes().len(), 1);
+    }
+
+    #[test]
+    fn conflicting_edits_keep_the_one_that_starts_first() {
+        let mut buffer = Buffer::new("hello");
+        let mut changes = ChangeSet::default();
+        changes.replace(0..2, "");
+        changes.replace(1..4, "X");
+        changes.apply(&mut buffer);
+        assert_eq!(buffer.text(), "llo");
+    }
+
+    #[test]
+    fn multibyte_replacement_uses_byte_ranges() {
+        let mut buffer = Buffer::new("añb");
+        let mut changes = ChangeSet::default();
+        changes.replace(1..3, "n");
+        changes.apply(&mut buffer);
+        assert_eq!(buffer.text(), "anb");
     }
 }

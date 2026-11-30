@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Both crates are pure Rust and build for `wasm32-unknown-unknown`. `ropey` holds the text and
-# makes large notes cheap to edit; `regex` backs plain, case-insensitive and regex find/replace.
+# All three are pure Rust and build for `wasm32-unknown-unknown`. `ropey` holds the text and makes
+# large notes cheap to edit; `regex` backs find/replace; `unicode-segmentation` keeps deletion and
+# word commands on grapheme boundaries.
 ropey = "1.6.1"
 regex = "1.13.2"
+unicode-segmentation = "1.13.3"

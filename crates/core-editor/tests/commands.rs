@@ -38,9 +38,9 @@ fn run_selected(text: &str, anchor: usize, head: usize, command: Command) -> (St
 
 #[test]
 fn insert_text_keeps_multibyte_offsets_valid() {
-    let (text, caret) = run("café 🙂", 4, typed("!"));
+    let (text, caret) = run("café 🙂", 5, typed("!"));
     assert_eq!(text, "café! 🙂");
-    assert_eq!(caret, 5);
+    assert_eq!(caret, 6);
 }
 
 #[test]
@@ -62,12 +62,12 @@ fn multi_cursor_insert_applies_to_every_selection() {
 fn insert_replaces_a_selection() {
     let (text, selection) = run_selected("hola mundo", 0, 4, typed("adiós"));
     assert_eq!(text, "adiós mundo");
-    assert_eq!(selection, Selection::caret(5));
+    assert_eq!(selection, Selection::caret(6));
 }
 
 #[test]
 fn delete_backward_handles_multibyte_and_crlf() {
-    let (text, caret) = run("añb", 2, Command::DeleteBackward);
+    let (text, caret) = run("añb", 3, Command::DeleteBackward);
     assert_eq!(text, "ab");
     assert_eq!(caret, 1);
 
@@ -75,9 +75,11 @@ fn delete_backward_handles_multibyte_and_crlf() {
     assert_eq!(text, "ab");
     assert_eq!(caret, 1);
 
-    let (text, caret) = run("🙂🙂", 2, Command::DeleteBackward);
+    no_change("🙂🙂", 0, Command::DeleteBackward);
+
+    let (text, caret) = run("🙂🙂", 4, Command::DeleteBackward);
     assert_eq!(text, "🙂");
-    assert_eq!(caret, 1);
+    assert_eq!(caret, 0);
 }
 
 #[test]
@@ -141,13 +143,13 @@ fn enter_ends_an_empty_item_and_keeps_outer_markers() {
 
 #[test]
 fn enter_reads_multibyte_item_text_safely() {
-    let (text, caret) = run("- café 🙂", 8, Command::Enter);
+    let (text, caret) = run("- café 🙂", 12, Command::Enter);
     assert_eq!(text, "- café 🙂\n- ");
-    assert_eq!(caret, 11);
+    assert_eq!(caret, 15);
 
-    let (text, caret) = run("- café", 6, Command::Enter);
+    let (text, caret) = run("- café", 7, Command::Enter);
     assert_eq!(text, "- café\n- ");
-    assert_eq!(caret, 9);
+    assert_eq!(caret, 10);
 }
 
 #[test]
@@ -231,7 +233,7 @@ fn heading_skips_code_fences() {
 #[test]
 fn heading_moves_a_multibyte_caret() {
     assert_eq!(run("🙂x", 0, Command::SetHeading(1)), ("# 🙂x".into(), 2));
-    assert_eq!(run("# 🙂", 4, Command::SetHeading(0)), ("🙂".into(), 1));
+    assert_eq!(run("# 🙂", 6, Command::SetHeading(0)), ("🙂".into(), 4));
 }
 
 #[test]
@@ -558,4 +560,247 @@ fn set_selections_clamps_to_the_buffer_and_keeps_the_primary() {
     ));
     assert_eq!(editor.selections().to_vec(), vec![Selection::new(1, 3)]);
     assert_eq!(editor.selections().primary().head, 3);
+}
+
+#[test]
+fn multi_caret_word_backspace_unions_overlapping_deletes() {
+    let mut editor = Editor::new("hello");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(2),
+        Selection::caret(4),
+    ]));
+    assert!(editor.apply(Command::DeleteWordBackward, 0));
+    assert_eq!(editor.text(), "o");
+    assert_eq!(editor.selections().to_vec(), [Selection::caret(0)]);
+}
+
+#[test]
+fn backspace_removes_whole_grapheme_clusters() {
+    let family = "👨‍👩‍👧";
+    let source = format!("a{family}b");
+    let (text, caret) = run(&source, 1 + family.len(), Command::DeleteBackward);
+    assert_eq!(text, "ab");
+    assert_eq!(caret, 1);
+
+    let (text, caret) = run("🇪🇸x", 8, Command::DeleteBackward);
+    assert_eq!(text, "x");
+    assert_eq!(caret, 0);
+
+    let (text, caret) = run("e\u{301}x", 3, Command::DeleteBackward);
+    assert_eq!(text, "x");
+    assert_eq!(caret, 0);
+
+    let (text, caret) = run("\u{301}x", 2, Command::DeleteBackward);
+    assert_eq!(text, "x");
+    assert_eq!(caret, 0);
+
+    let (text, caret) = run("x🇪🇸", 1, Command::DeleteForward);
+    assert_eq!(text, "x");
+    assert_eq!(caret, 1);
+}
+
+#[test]
+fn move_line_down_handles_unequal_line_lengths() {
+    let (text, caret) = run("a\nlonger line\nc", 0, Command::MoveLineDown);
+    assert_eq!(text, "longer line\na\nc");
+    assert_eq!(caret, 12);
+
+    let (text, caret) = run("longer line\na\nc", 12, Command::MoveLineUp);
+    assert_eq!(text, "a\nlonger line\nc");
+    assert_eq!(caret, 0);
+}
+
+#[test]
+fn move_lines_with_disjoint_selections() {
+    let mut editor = Editor::new("a\nbb\nccc\ndddd");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(0),
+        Selection::caret(7),
+    ]));
+    assert!(editor.apply(Command::MoveLineDown, 0));
+    assert_eq!(editor.text(), "bb\na\ndddd\nccc");
+    assert_eq!(
+        editor.selections().to_vec(),
+        [Selection::caret(3), Selection::caret(12)]
+    );
+}
+
+#[test]
+fn duplicate_lines_with_disjoint_selections() {
+    let mut editor = Editor::new("a\nbb\nccc");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(0),
+        Selection::caret(5),
+    ]));
+    assert!(editor.apply(Command::DuplicateLine, 0));
+    assert_eq!(editor.text(), "a\na\nbb\nccc\nccc");
+    assert_eq!(
+        editor.selections().to_vec(),
+        [Selection::caret(2), Selection::caret(11)]
+    );
+}
+
+#[test]
+fn duplicate_line_handles_unequal_line_lengths() {
+    let (text, caret) = run("a\nlonger", 0, Command::DuplicateLine);
+    assert_eq!(text, "a\na\nlonger");
+    assert_eq!(caret, 2);
+    let (text, caret) = run("a\nlonger", 2, Command::DuplicateLine);
+    assert_eq!(text, "a\nlonger\nlonger");
+    assert_eq!(caret, 9);
+}
+
+#[test]
+fn enter_renumbers_following_ordered_siblings() {
+    let (text, caret) = run("1. one\n2. three\n3. four", 6, Command::Enter);
+    assert_eq!(text, "1. one\n2. \n3. three\n4. four");
+    assert_eq!(caret, 10);
+
+    let (text, _) = run("1. one\n2. two\n3. three", 11, Command::Enter);
+    assert_eq!(text, "1. one\n2. t\n3. wo\n4. three");
+}
+
+#[test]
+fn enter_inside_a_fence_never_continues_a_list() {
+    let (text, caret) = run("```\n- item\n```", 10, Command::Enter);
+    assert_eq!(text, "```\n- item\n\n```");
+    assert_eq!(caret, 11);
+}
+
+#[test]
+fn enter_inside_a_quoted_fence_keeps_the_quote() {
+    let (text, caret) = run("> ```\n> - item\n> ```", 14, Command::Enter);
+    assert_eq!(text, "> ```\n> - item\n> \n> ```");
+    assert_eq!(caret, 17);
+}
+
+#[test]
+fn enter_uses_the_line_ending_style() {
+    let (text, caret) = run("a\r\nb", 1, Command::Enter);
+    assert_eq!(text, "a\r\n\r\nb");
+    assert_eq!(caret, 3);
+
+    let (text, caret) = run("- item\r\nx", 6, Command::Enter);
+    assert_eq!(text, "- item\r\n- \r\nx");
+    assert_eq!(caret, 10);
+}
+
+#[test]
+fn enter_removes_one_quote_level_at_a_time() {
+    let mut editor = Editor::new("> > ");
+    editor.set_caret(4);
+    assert!(editor.apply(Command::Enter, 0));
+    assert_eq!(editor.text(), "> ");
+    assert_eq!(editor.selections().primary().head, 2);
+
+    assert!(editor.apply(Command::Enter, 100));
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.selections().primary().head, 0);
+}
+
+#[test]
+fn toggles_do_not_treat_escaped_markers_as_a_wrap() {
+    let (text, _) = run("\\*word\\*", 3, Command::ToggleItalic);
+    assert_eq!(text, "\\**word*\\*");
+    let (text, _) = run("\\**word*\\*", 4, Command::ToggleItalic);
+    assert_eq!(text, "\\*word\\*");
+}
+
+#[test]
+fn inline_code_uses_a_longer_run_than_the_content() {
+    let (text, selection) = run_selected("a`b", 0, 3, Command::ToggleInlineCode);
+    assert_eq!(text, "``a`b``");
+    assert_eq!(selection, Selection::new(2, 5));
+
+    let (text, selection) = run_selected("``a`b``", 2, 5, Command::ToggleInlineCode);
+    assert_eq!(text, "a`b");
+    assert_eq!(selection, Selection::new(0, 3));
+}
+
+#[test]
+fn toggles_preserve_a_reversed_selection() {
+    let (text, selection) = run_selected("a word b", 6, 2, Command::ToggleBold);
+    assert_eq!(text, "a **word** b");
+    assert_eq!(selection, Selection::new(8, 4));
+
+    let (text, selection) = run_selected("a **word** b", 8, 4, Command::ToggleBold);
+    assert_eq!(text, "a word b");
+    assert_eq!(selection, Selection::new(6, 2));
+
+    let (text, selection) = run_selected("note", 4, 0, Command::InsertLink);
+    assert_eq!(text, "[[note]]");
+    assert_eq!(selection, Selection::new(6, 2));
+}
+
+#[test]
+fn a_selection_change_ends_the_typing_group() {
+    let mut editor = Editor::new("");
+    editor.set_caret(0);
+    editor.apply(typed("a"), 0);
+    editor.set_caret(1);
+    editor.apply(typed("b"), 100);
+    assert_eq!(editor.text(), "ab");
+
+    assert!(editor.undo());
+    assert_eq!(editor.text(), "a");
+    assert!(editor.undo());
+    assert_eq!(editor.text(), "");
+}
+
+#[test]
+fn paste_is_its_own_undo_step() {
+    let mut editor = Editor::new("");
+    editor.apply(typed("a"), 0);
+    editor.apply(Command::Paste("bc".into()), 100);
+    assert_eq!(editor.text(), "abc");
+    assert!(editor.undo());
+    assert_eq!(editor.text(), "a");
+    assert!(editor.redo());
+    assert_eq!(editor.text(), "abc");
+
+    editor.apply(typed("d"), 200);
+    assert!(editor.undo());
+    assert_eq!(editor.text(), "abc");
+}
+
+#[test]
+fn no_op_edits_are_not_recorded() {
+    let mut editor = Editor::new("a");
+    editor.set_caret(0);
+    assert!(!editor.apply(Command::MoveLineUp, 0));
+    assert!(!editor.can_undo());
+
+    editor.apply(typed("x"), 10);
+    assert!(!editor.apply(Command::MoveLineUp, 20));
+    assert!(editor.undo());
+    assert_eq!(editor.text(), "a");
+}
+
+#[test]
+fn edit_spans_describe_typing_newlines_and_undo() {
+    let mut editor = Editor::new("abc\ndef");
+    editor.set_caret(3);
+    assert!(editor.apply(Command::Enter, 0));
+    let edit = editor.take_edit().unwrap();
+    assert_eq!(
+        (edit.first_line, edit.last_line, edit.line_delta),
+        (0, 1, 1)
+    );
+    assert!(editor.take_edit().is_none());
+
+    editor.set_caret(0);
+    editor.apply(typed("x"), 10);
+    let edit = editor.take_edit().unwrap();
+    assert_eq!(
+        (edit.first_line, edit.last_line, edit.line_delta),
+        (0, 0, 0)
+    );
+
+    editor.apply(Command::Undo, 20);
+    let edit = editor.take_edit().unwrap();
+    assert_eq!(
+        (edit.first_line, edit.last_line, edit.line_delta),
+        (0, 0, 0)
+    );
+    assert_eq!(editor.text(), "abc\n\ndef");
 }

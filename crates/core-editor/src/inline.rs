@@ -41,7 +41,7 @@ impl Style {
 }
 
 enum Wrap {
-    /// The markers sit inside the selection; remove the given number of characters per side.
+    /// The markers sit inside the selection; remove the given number of bytes per side.
     Inside { remove: usize },
     /// The markers sit just outside the selection.
     Outside { remove: usize },
@@ -56,58 +56,63 @@ pub(crate) fn toggle(
     let mut plans = Vec::with_capacity(selections.len());
     for selection in selections.iter() {
         let collapsed = selection.is_empty();
+        let reversed = selection.reversed();
         let range = if collapsed {
             word_range(buffer, selection.head)
         } else {
             selection.range()
         };
-        // A collapsed caret stays a caret; the word only decides what gets wrapped or unwrapped.
-        let caret = if collapsed {
-            let bias = if selection.head >= range.end {
-                Bias::Start
+        // A collapsed caret stays a caret; a non-empty selection keeps its direction.
+        let caret = |anchor: Plan, head: Plan| -> (Plan, Plan) {
+            if collapsed {
+                let bias = if selection.head >= range.end {
+                    Bias::Start
+                } else {
+                    Bias::After
+                };
+                let plan = Plan::At(selection.head, bias);
+                (plan, plan)
+            } else if reversed {
+                (head, anchor)
             } else {
-                Bias::After
-            };
-            (
-                Plan::At(selection.head, bias),
-                Plan::At(selection.head, bias),
-            )
-        } else {
-            (
-                Plan::At(range.start, Bias::After),
-                Plan::At(range.end, Bias::Start),
-            )
+                (anchor, head)
+            }
         };
 
         match find_wrap(buffer, &range, style) {
             Some(Wrap::Inside { remove }) => {
                 changes.replace(range.start..range.start + remove, "");
                 changes.replace(range.end - remove..range.end, "");
-                plans.push(caret);
+                plans.push(caret(
+                    Plan::At(range.start, Bias::After),
+                    Plan::At(range.end, Bias::Start),
+                ));
             }
             Some(Wrap::Outside { remove }) => {
                 changes.replace(range.start - remove..range.start, "");
                 changes.replace(range.end..range.end + remove, "");
-                plans.push(caret);
+                plans.push(caret(
+                    Plan::At(range.start, Bias::After),
+                    Plan::At(range.end, Bias::Start),
+                ));
             }
             None => {
-                let marker = Marker {
-                    ch: style.markers()[0].0,
-                    len: style.markers()[0].1,
-                };
-                let text = marker.text();
+                let (marker, len) = wrapping_marker(buffer, &range, style);
                 if range.is_empty() {
-                    changes.insert(range.start, &format!("{text}{text}"));
-                    let between = Plan::Inside(range.start, marker.len);
+                    changes.insert(range.start, &format!("{marker}{marker}"));
+                    let between = Plan::Inside(range.start, len);
                     plans.push((between, between));
                 } else {
-                    changes.insert(range.start, &text);
-                    changes.insert(range.end, &text);
+                    changes.insert(range.start, &marker);
+                    changes.insert(range.end, &marker);
                     if collapsed {
-                        plans.push(caret);
+                        plans.push(caret(
+                            Plan::At(range.start, Bias::After),
+                            Plan::At(range.end, Bias::Start),
+                        ));
                     } else {
-                        plans.push((
-                            Plan::Inside(range.start, marker.len),
+                        plans.push(caret(
+                            Plan::Inside(range.start, len),
                             Plan::At(range.end, Bias::Start),
                         ));
                     }
@@ -116,6 +121,29 @@ pub(crate) fn toggle(
         }
     }
     finish(buffer, changes, &plans, selections.primary_index())
+}
+
+/// The marker to wrap with and its length in bytes.
+///
+/// Inline code picks a backtick run longer than any run inside the content, so code that contains
+/// backticks stays one span.
+fn wrapping_marker(buffer: &Buffer, range: &Range<usize>, style: Style) -> (String, usize) {
+    if style == Style::Code {
+        let content = buffer.slice(range.clone());
+        let longest = content
+            .as_bytes()
+            .split(|byte| *byte != b'`')
+            .map(<[u8]>::len)
+            .max()
+            .unwrap_or(0);
+        let len = longest + 1;
+        return ("`".repeat(len), len);
+    }
+    let marker = Marker {
+        ch: style.markers()[0].0,
+        len: style.markers()[0].1,
+    };
+    (marker.text(), marker.len)
 }
 
 fn find_wrap(buffer: &Buffer, range: &Range<usize>, style: Style) -> Option<Wrap> {
@@ -129,6 +157,17 @@ fn find_wrap(buffer: &Buffer, range: &Range<usize>, style: Style) -> Option<Wrap
         }
     }
     None
+}
+
+/// Whether the character at `pos` is escaped by an odd number of backslashes.
+fn is_escaped(buffer: &Buffer, pos: usize) -> bool {
+    let mut backslashes = 0;
+    let mut at = pos;
+    while at > 0 && buffer.char_at(at - 1) == Some('\\') {
+        backslashes += 1;
+        at -= 1;
+    }
+    backslashes % 2 == 1
 }
 
 fn run_before(buffer: &Buffer, pos: usize, ch: char) -> usize {
@@ -147,6 +186,24 @@ fn run_after(buffer: &Buffer, pos: usize, ch: char) -> usize {
     run
 }
 
+/// The run without an escaped first marker, which Markdown treats as literal text.
+fn unescaped_run(buffer: &Buffer, pos: usize, ch: char, forward: bool) -> usize {
+    let run = if forward {
+        run_after(buffer, pos, ch)
+    } else {
+        run_before(buffer, pos, ch)
+    };
+    if run == 0 {
+        return 0;
+    }
+    let start = if forward { pos } else { pos - run };
+    if is_escaped(buffer, start) {
+        run - 1
+    } else {
+        run
+    }
+}
+
 /// Whether a marker run of `len` is one that wrapping would remove for this style.
 fn is_wrapping_run(style: Style, len: usize, run: usize) -> bool {
     if run < len {
@@ -160,7 +217,7 @@ fn is_wrapping_run(style: Style, len: usize, run: usize) -> bool {
     }
 }
 
-/// How many marker characters to remove from each side when toggling this style off.
+/// How many marker bytes to remove from each side when toggling this style off.
 fn removal_len(style: Style, run: usize) -> usize {
     if style == Style::Code {
         // A code span may use any number of backticks; remove the whole run.
@@ -178,8 +235,8 @@ fn wrapped_inside(
     if range.end - range.start < marker.len * 2 {
         return None;
     }
-    let before = run_after(buffer, range.start, marker.ch);
-    let after = run_before(buffer, range.end, marker.ch);
+    let before = unescaped_run(buffer, range.start, marker.ch, true);
+    let after = unescaped_run(buffer, range.end, marker.ch, false);
     if !is_wrapping_run(style, marker.len, before) || !is_wrapping_run(style, marker.len, after) {
         return None;
     }
@@ -202,8 +259,8 @@ fn wrapped_outside(
     marker: Marker,
     style: Style,
 ) -> Option<usize> {
-    let before = run_before(buffer, range.start, marker.ch);
-    let after = run_after(buffer, range.end, marker.ch);
+    let before = unescaped_run(buffer, range.start, marker.ch, false);
+    let after = unescaped_run(buffer, range.end, marker.ch, true);
     if !is_wrapping_run(style, marker.len, before) || !is_wrapping_run(style, marker.len, after) {
         return None;
     }
@@ -226,6 +283,7 @@ pub(crate) fn insert_link(buffer: &mut Buffer, selections: &Selections) -> Optio
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
     for selection in selections.iter() {
+        let reversed = selection.reversed();
         if selection.is_empty() {
             changes.insert(selection.head, "[[]]");
             let caret = Plan::Inside(selection.head, 2);
@@ -233,10 +291,13 @@ pub(crate) fn insert_link(buffer: &mut Buffer, selections: &Selections) -> Optio
         } else {
             changes.insert(selection.start(), "[[");
             changes.insert(selection.end(), "]]");
-            plans.push((
-                Plan::Inside(selection.start(), 2),
-                Plan::At(selection.end(), Bias::Start),
-            ));
+            let anchor = Plan::Inside(selection.start(), 2);
+            let head = Plan::At(selection.end(), Bias::Start);
+            if reversed {
+                plans.push((head, anchor));
+            } else {
+                plans.push((anchor, head));
+            }
         }
     }
     finish(buffer, changes, &plans, selections.primary_index())
