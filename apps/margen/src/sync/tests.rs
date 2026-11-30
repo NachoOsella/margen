@@ -174,9 +174,10 @@ fn the_device_flow_asks_for_a_code_then_stores_the_token() {
     }
     assert_eq!(ui.phase, Phase::Saving);
 
-    let effects = ui.apply(Event::TokenStored {
-        login: "octocat".to_owned(),
-    });
+    let effects = ui.apply(Event::TokenStored(GithubCredential {
+        login: Some("octocat".to_owned()),
+        ..credential()
+    }));
     assert_eq!(ui.phase, Phase::Idle);
     assert_eq!(ui.login(), Some("octocat"));
     assert_eq!(ui.user_code, None, "the code is gone once it is used");
@@ -513,4 +514,77 @@ fn the_panel_uses_the_theme_surface() {
     ui.preview_demo();
     assert_eq!(ui.phase, Phase::Idle);
     let _ = view::view;
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("the scripted transport never suspends"),
+    }
+}
+
+fn token_credential() -> GithubCredential {
+    GithubCredential {
+        token: "gho_new_token_value".to_owned(),
+        login: None,
+        ..credential()
+    }
+}
+
+#[test]
+fn an_authorized_token_unlocks_sync_without_a_restart() {
+    let root = std::env::temp_dir().join(format!("margen-signin-{}", std::process::id()));
+    std::fs::create_dir_all(root.join(".app")).unwrap();
+
+    let mut ui = SyncUi::new();
+    ui.apply(Event::LinkLoaded(Ok(GithubCredential {
+        repository: "o/vault".to_owned(),
+        ..GithubCredential::default()
+    })));
+    ui.apply(Event::CodeReceived(code()));
+    let effects = ui.apply(Event::Polled(authorized()));
+    let [Effect::Store(pending)] = effects.as_slice() else {
+        panic!("expected one store effect, got {effects:?}");
+    };
+
+    let event = block_on(store_token(
+        engine::tests::Fake::default(),
+        &root,
+        pending.clone(),
+    ));
+    assert!(matches!(event, Event::TokenStored(_)), "{event:?}");
+    ui.apply(event);
+
+    assert_eq!(ui.phase, Phase::Idle);
+    assert!(ui.is_linked());
+    assert_eq!(ui.login(), Some("octocat"));
+    assert!(
+        matches!(ui.request_sync().as_slice(), [Effect::Sync(c)] if c.token == "gho_test_secret_value")
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_failed_token_write_leaves_the_panel_signed_out_with_the_error() {
+    let missing = std::env::temp_dir().join("margen-signin-missing-vault");
+    std::fs::remove_dir_all(&missing).ok();
+
+    let mut ui = SyncUi::new();
+    ui.apply(Event::CodeReceived(code()));
+    ui.apply(Event::Polled(authorized()));
+    let event = block_on(store_token(
+        engine::tests::Fake::default(),
+        &missing,
+        token_credential(),
+    ));
+    assert!(matches!(event, Event::TokenStoreFailed(_)), "{event:?}");
+    ui.apply(event);
+
+    assert_eq!(ui.phase, Phase::SignedOut);
+    assert!(!ui.is_linked());
+    assert!(ui.error.is_some());
+    assert!(!ui.error.as_deref().unwrap().contains("gho_new_token_value"));
+    assert!(ui.request_sync().is_empty());
 }

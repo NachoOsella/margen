@@ -129,11 +129,9 @@ pub enum Event {
     Polled(TokenPoll),
     /// A poll request failed.
     PollFailed(String),
-    /// The token was verified and written.
-    TokenStored {
-        /// The account the token belongs to.
-        login: String,
-    },
+    /// The token was verified and written. The credential is the one now on disk, with the
+    /// account login, so the live state and the file are replaced together.
+    TokenStored(GithubCredential),
     /// The token could not be verified or written.
     TokenStoreFailed(String),
     /// The target was written.
@@ -363,8 +361,8 @@ impl SyncUi {
                 self.fail(message);
                 vec![]
             }
-            Event::TokenStored { login } => {
-                self.credential.login = Some(login);
+            Event::TokenStored(credential) => {
+                self.set_credential(credential);
                 self.phase = Phase::Idle;
                 self.notice = Some("Signed in".to_owned());
                 self.error = None;
@@ -899,13 +897,6 @@ fn poll_task(client_id: String, code: DeviceCode) -> Result<TokenPoll, String> {
     }
 }
 
-fn account_task(token: Token) -> Result<String, String> {
-    match blocking(engine::account(http()?, token))? {
-        Ok(login) => Ok(login),
-        Err(failure) => Err(failure.to_string()),
-    }
-}
-
 fn sync_task(run: &engine::Run, token: Token) -> Result<SyncSummary, String> {
     match blocking(engine::sync(http()?, token, run))? {
         Ok(summary) => Ok(summary),
@@ -972,21 +963,35 @@ fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
     }
 }
 
+/// Verifies the token, then writes the credential. The event carries the written credential, so
+/// the panel never holds a token the file does not, or the reverse.
+async fn store_token<H: core_github::HttpClient>(
+    http: H,
+    root: &Path,
+    credential: GithubCredential,
+) -> Event {
+    let token = Token::new(credential.token.clone());
+    match engine::account(http, token).await {
+        Ok(login) => {
+            let mut stored = credential.clone();
+            stored.login = Some(login);
+            match engine::write_credential(root, &stored) {
+                Ok(()) => Event::TokenStored(stored),
+                Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
+            }
+        }
+        Err(failure) => Event::TokenStoreFailed(redact_with(&credential, failure.to_string())),
+    }
+}
+
 fn spawn_store(worker: Worker, root: PathBuf, credential: GithubCredential) {
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-token", move || {
-        let token = Token::new(credential.token.clone());
-        let event = match account_task(token) {
-            Ok(login) => {
-                let mut stored = credential.clone();
-                stored.login = Some(login.clone());
-                match engine::write_credential(&root, &stored) {
-                    Ok(()) => Event::TokenStored { login },
-                    Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
-                }
-            }
-            Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
-        };
+        let event =
+            match http().and_then(|http| blocking(store_token(http, &root, credential.clone()))) {
+                Ok(event) => event,
+                Err(message) => Event::TokenStoreFailed(redact_with(&credential, message)),
+            };
         task.deliver(event);
     });
     if let Err(error) = result {
