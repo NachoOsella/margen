@@ -9,6 +9,14 @@ use std::collections::{BTreeMap, HashSet};
 use crate::Index;
 use crate::fold::fold;
 
+/// The identity the index folds a tag to.
+///
+/// `#Area/UX` and `#area/ux` are one tag; a view that nests or deduplicates tags keys them by
+/// this value and shows the first spelling the vault used.
+pub fn canonical_tag(tag: &str) -> String {
+    fold(tag)
+}
+
 /// A tag and how many notes carry it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {
@@ -94,6 +102,13 @@ mod tests {
                 count: 2
             }
         );
+    }
+
+    #[test]
+    fn canonical_tags_ignore_case_and_final_sigma() {
+        assert_eq!(canonical_tag("Area/UX"), "area/ux");
+        assert_eq!(canonical_tag("ΟΣ"), canonical_tag("ος"));
+        assert_ne!(canonical_tag("area"), canonical_tag("areas"));
     }
 
     #[test]

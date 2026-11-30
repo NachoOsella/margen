@@ -50,7 +50,7 @@ pub use note::{Heading, Note};
 pub use paths::name_keys;
 pub use quick::QuickMatch;
 pub use search::{QueryError, SearchHit, SearchOptions, Snippet};
-pub use tags::TagCount;
+pub use tags::{TagCount, canonical_tag};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
