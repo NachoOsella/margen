@@ -6,8 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# The parser and the YAML reader only need `std` and build for `wasm32-unknown-unknown`.
+# Both crates are pure Rust and build for `wasm32-unknown-unknown`.
 # `pulldown-cmark`'s default features pull in `html` (rendering) and `getopts` (the binary); the
 # core only needs the event stream.
 pulldown-cmark = { version = "0.13.6", default-features = false }
-serde_yaml_ng = { version = "0.10.0", default-features = false }
+# Frontmatter needs YAML with source spans; the event API reports them. One parser serves both the
+# property model and the link offsets.
+saphyr-parser = "0.4.1"

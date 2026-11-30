@@ -170,7 +170,7 @@ fn code_spans_do_not_produce_link_occurrences() {
 
 #[test]
 fn frontmatter_values_expose_link_occurrences() {
-    let source = "---\ncategories:\n  - \"[[Pitches]]\"\nstatus: drafting # see [[Comment only]]\n\"[[Key only]]\": value\nrelated: [[Self-hosting]]\ntitle: \"#1 [[Quoted]]\"\ncover: \"![[image.png]]\"\n---\nBody with [[Body link]].\n";
+    let source = "---\ncategories:\n  - \"[[Pitches]]\"\nstatus: drafting # see [[Comment only]]\n\"[[Key only]]\": value\nrelated: \"[[Self-hosting]]\"\ntitle: \"#1 [[Quoted]]\"\ncover: \"![[image.png]]\"\n---\nBody with [[Body link]].\n";
     let document = parse(source);
     let occurrences = link_occurrences(&document);
 
@@ -198,6 +198,130 @@ fn frontmatter_values_expose_link_occurrences() {
     let frontmatter = document.frontmatter.clone().expect("frontmatter span");
     assert!(occurrences[0].span.start > frontmatter.start);
     assert!(occurrences[2].span.end < frontmatter.end);
+}
+
+#[test]
+fn frontmatter_flow_mappings_skip_keys() {
+    let source =
+        "---\nflow: { \"[[Key]]\": \"[[Value]]\" }\nnested:\n  inner: \"[[Deep]]\"\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document
+            .frontmatter_links
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        ["Value", "Deep"]
+    );
+    assert_eq!(
+        &source[document.frontmatter_links[0].span.clone()],
+        "[[Value]]"
+    );
+    assert_eq!(
+        &source[document.frontmatter_links[1].span.clone()],
+        "[[Deep]]"
+    );
+    assert_eq!(
+        document.property("nested"),
+        Some(&PropertyValue::Text("{inner: \"[[Deep]]\"}".to_string()))
+    );
+}
+
+#[test]
+fn frontmatter_comments_are_not_values() {
+    let source = "---\ndesc: Don't panic # [[Comment]]\n---\nBody\n";
+    let document = parse(source);
+
+    assert!(document.frontmatter_links.is_empty());
+    assert_eq!(
+        document.property("desc"),
+        Some(&PropertyValue::Text("Don't panic".to_string()))
+    );
+}
+
+#[test]
+fn frontmatter_literal_blocks_keep_every_link() {
+    let source =
+        "---\nblock: |\n  [[Before]]: colon\n  value # [[Inline]]\n  # [[Hash]]\n---\nBody\n";
+    let document = parse(source);
+
+    let targets: Vec<&str> = document
+        .frontmatter_links
+        .iter()
+        .map(|occurrence| occurrence.target.as_str())
+        .collect();
+    assert_eq!(targets, ["Before", "Inline", "Hash"]);
+    for (occurrence, raw) in
+        document
+            .frontmatter_links
+            .iter()
+            .zip(["[[Before]]", "[[Inline]]", "[[Hash]]"])
+    {
+        assert_eq!(&source[occurrence.span.clone()], raw);
+    }
+}
+
+#[test]
+fn frontmatter_nested_sequences_are_not_links() {
+    // `[[Note]]` unquoted is a YAML sequence of sequences, not a string value.
+    let source = "---\nlinks: [[NotAString]]\nrelated: [[AlsoNotAString]]\n---\nBody\n";
+    let document = parse(source);
+
+    assert!(document.frontmatter_links.is_empty());
+    assert_eq!(
+        document.property("links"),
+        Some(&PropertyValue::List(vec!["[\"NotAString\"]".to_string()]))
+    );
+}
+
+#[test]
+fn frontmatter_invalid_yaml_has_no_links() {
+    let source = "---\nrelated: \"[[Self-hosting]]\n---\nBody with [[Body link]].\n";
+    let document = parse(source);
+
+    assert!(document.properties.is_empty());
+    assert!(document.frontmatter_links.is_empty());
+    assert_eq!(
+        link_occurrences(&document)
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        ["Body link"]
+    );
+}
+
+#[test]
+fn frontmatter_scalars_that_need_decoding_use_the_whole_span() {
+    let source =
+        "---\nfolded: >\n  see [[There]]\nescaped: \"say \\\"[[Quoted]]\\\"\"\n---\nBody\n";
+    let document = parse(source);
+
+    let targets: Vec<&str> = document
+        .frontmatter_links
+        .iter()
+        .map(|occurrence| occurrence.target.as_str())
+        .collect();
+    assert_eq!(targets, ["There", "Quoted"]);
+    for occurrence in &document.frontmatter_links {
+        let span = &source[occurrence.span.clone()];
+        assert!(
+            span.starts_with('>') || span.starts_with('"'),
+            "a decoded scalar falls back to its own span, got {span:?}"
+        );
+    }
+}
+
+#[test]
+fn frontmatter_link_spans_are_byte_offsets() {
+    let source = "---\ndesc: café [[Link]]\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(document.frontmatter_links.len(), 1);
+    assert_eq!(
+        &source[document.frontmatter_links[0].span.clone()],
+        "[[Link]]"
+    );
 }
 
 #[test]
