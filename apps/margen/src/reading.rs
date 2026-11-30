@@ -68,6 +68,18 @@ fn scope() -> (u32, u32) {
     SCOPE.with(Cell::get)
 }
 
+/// The anchor id the reading view gives a heading and the outline scrolls to.
+///
+/// Punctuation-only headings slug to nothing; they fall back to their source offset so two of
+/// them in one note still get keys of their own.
+pub fn heading_anchor(heading: &Heading, start: usize) -> String {
+    if heading.id.is_empty() {
+        format!("at-{start}")
+    } else {
+        heading.id.clone()
+    }
+}
+
 pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let links: LinkSeq = Rc::new(Cell::new(0));
     let lines = Lines::new(&note.source);
@@ -316,7 +328,9 @@ pub(crate) fn block_view(
     links: &LinkSeq,
 ) -> El {
     match &block.kind {
-        BlockKind::Heading(heading) => heading_view(theme, state, pane, path, heading, links),
+        BlockKind::Heading(heading) => {
+            heading_view(theme, state, pane, path, heading, block.span.start, links)
+        }
         BlockKind::Paragraph(inlines) => {
             paragraph(theme, state, pane, path, inlines, block.span.start, links)
         }
@@ -392,6 +406,7 @@ fn heading_view(
     pane: usize,
     path: &str,
     heading: &Heading,
+    start: usize,
     links: &LinkSeq,
 ) -> El {
     let (font, margin) = match heading.level {
@@ -413,7 +428,10 @@ fn heading_view(
         links,
     )
     .into_el(theme, font, theme.text_normal)
-    .key(pane_key(pane, &format!("heading-{}", heading.id)))
+    .key(pane_key(
+        pane,
+        &format!("heading-{}", heading_anchor(heading, start)),
+    ))
     .w_full()
     .mt(margin)
     .mb(2.0)
