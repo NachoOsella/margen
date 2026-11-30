@@ -35,6 +35,10 @@ cargo run -p gen-vault -- /tmp/vault --check    # synthetic vault, indexed after
 
 Debug builds always accept Rune's headless flags (`--snap`, `--tree`, `--script`); release builds need Rune's `tooling` feature. The core crates under `crates/` must not depend on Rune and must keep building for `wasm32-unknown-unknown`.
 
+### Performance
+
+`cargo run -p margen` leaves the workspace crates unoptimised but compiles Rune and its dependencies at `opt-level = 2` (`[profile.dev.package."*"]` in the root manifest). Springs, layout and the renderer at `opt-level = 0` take several times the CPU per frame and make motion feel sluggish, so a plain debug build is not what users feel. `cargo run --release -p margen` is the build to judge smoothness and latency by. For numbers, `cargo run -p margen -- --snap target/snap.png --frames 60` prints per-frame CPU times, and `RUNE_COMMIT_BUDGET_MS=8` prints any commit over budget with where its time went.
+
 ### Synthetic vaults
 
 `tools/gen-vault` writes a Markdown vault for benchmarks, index work and manual exploration: 10,000 notes totalling about 50 MB by default, spread over folders, with frontmatter, tags, tables, code blocks and wikilinks that name other notes of the same vault. The destination must be missing or empty, so a run never overwrites or mixes with an existing vault. Output depends only on the seed and the note count, so a run is reproducible. The tool writes files and is therefore native only.
