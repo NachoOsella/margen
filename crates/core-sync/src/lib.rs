@@ -17,6 +17,7 @@
 //!   [`conflict_copy_path`], which preserves the remote version next to the note.
 //! - [`plan_changes`] turns the comparison into uploads, downloads, deletions, and conflict
 //!   copies, warning instead of uploading a file over 50 MiB.
+//! - [`commit_message`] formats the batch commit.
 //!
 //! ```
 //! use std::collections::BTreeMap;
@@ -47,6 +48,7 @@
 
 mod blob;
 mod change;
+mod commit;
 mod conflict;
 mod error;
 mod ignore;
@@ -56,6 +58,7 @@ mod state;
 
 pub use blob::{BlobCache, blob_sha};
 pub use change::{Change, ChangeKind, classify, detect_changes};
+pub use commit::commit_message;
 pub use conflict::conflict_copy_path;
 pub use error::{Result, SyncError};
 pub use ignore::{SYNCIGNORE_PATH, SyncIgnore};
