@@ -6,6 +6,9 @@ use std::collections::HashSet;
 const MIN_LENGTH: usize = 4;
 const MAX_LENGTH: usize = 6;
 
+/// Hex digits of a cloze key, which hashes the text of one blank.
+const CLOZE_LENGTH: usize = 6;
+
 /// The card id at the end of `line`, as its byte offset and the id without `^`.
 ///
 /// Only Margen's `^c-xxxx` form counts. A narrower rule than Obsidian's free-form block ids keeps
@@ -14,10 +17,7 @@ pub(crate) fn trailing_id(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_end();
     let at = trimmed.rfind('^')?;
     let reference = &trimmed[at + 1..];
-    let hex = reference.strip_prefix("c-")?;
-    if !(MIN_LENGTH..=MAX_LENGTH).contains(&hex.len())
-        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if !is_card_id(reference) {
         return None;
     }
     // A block id is a separate word, so `x^c-1234` stays prose.
@@ -30,6 +30,23 @@ pub(crate) fn trailing_id(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((at, reference))
+}
+
+/// The id of a line that holds nothing else, which is where ids go when an inline one would be
+/// ambiguous or unsafe.
+pub(crate) fn own_line_id(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let reference = trimmed.strip_prefix('^')?;
+    is_card_id(reference).then_some(reference)
+}
+
+/// Whether `reference` is a card id: `c-` and four to six hex digits.
+fn is_card_id(reference: &str) -> bool {
+    let hex = match reference.strip_prefix("c-") {
+        Some(hex) => hex,
+        None => return false,
+    };
+    (MIN_LENGTH..=MAX_LENGTH).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A fresh id that `taken` does not hold.
@@ -50,6 +67,13 @@ pub(crate) fn generate(seed: &str, taken: &HashSet<String>) -> String {
         }
         salt = salt.wrapping_add(1);
     }
+}
+
+/// The key of a cloze card: a short hash of the text the blank hides, so inserting or reordering
+/// blanks on the line keeps the other blanks' history.
+pub(crate) fn cloze_key(text: &str) -> String {
+    let digest = format!("{:08x}", fnv1a(text.as_bytes(), 0));
+    digest[..CLOZE_LENGTH].to_string()
 }
 
 /// FNV-1a over the seed and the salt. Stable across platforms and Rust versions, unlike the
@@ -94,6 +118,15 @@ mod tests {
     }
 
     #[test]
+    fn reads_an_id_that_has_a_line_to_itself() {
+        assert_eq!(own_line_id("^c-3f9a"), Some("c-3f9a"));
+        assert_eq!(own_line_id("  ^c-3f9a\n"), Some("c-3f9a"));
+        assert_eq!(own_line_id("^c-3f9a and more"), None);
+        assert_eq!(own_line_id("? ^c-3f9a"), None);
+        assert_eq!(own_line_id("^c-3f9"), None);
+    }
+
+    #[test]
     fn generates_four_hex_digits_and_lengthens_on_a_collision() {
         let id = generate("Notes/A.md\nfront", &HashSet::new());
         assert_eq!(id.len(), 6);
@@ -119,5 +152,12 @@ mod tests {
             generate("Notes/A.md\nfront", &HashSet::new()),
             generate("Notes/B.md\nfront", &HashSet::new())
         );
+    }
+
+    #[test]
+    fn cloze_keys_follow_the_blank_text() {
+        assert_eq!(cloze_key("TCP"), cloze_key("TCP"));
+        assert_ne!(cloze_key("TCP"), cloze_key("three"));
+        assert_eq!(cloze_key("TCP").len(), 6);
     }
 }

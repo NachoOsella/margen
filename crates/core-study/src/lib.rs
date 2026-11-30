@@ -1,29 +1,32 @@
 //! Flashcards written in Markdown: find the cards a note holds and give each one a stable id.
 //!
-//! The syntax matches Obsidian's Spaced Repetition plugin:
+//! Card detection matches Obsidian's Spaced Repetition plugin: a note holds cards only when it is
+//! tagged `#flashcards` or a nested tag such as `#flashcards/biology`. The formats are:
 //!
 //! - `Question :: Answer` on one line.
 //! - `Answer ::: Question`, which produces two cards, one in each direction.
-//! - Question lines, a line holding only `?`, and the answer up to the next blank line.
+//! - Question lines, a line holding only `?`, and the answer up to the next blank line. A reversed
+//!   multiline card (`??`) is not supported.
 //! - `The TCP handshake has ==3== steps`, one card per blank on the line.
-//! - A note tagged `#flashcards`, where each heading is a question and its section the answer.
-//!   Only heading cards are read from such a note, and a heading without content is not a card.
+//! - Heading cards, a Margen extension behind `#flashcards/headings`: each heading is a question
+//!   and its section the answer. They add to the explicit cards instead of replacing them.
 //!
 //! ```
 //! use core_study::{CardKind, extract};
 //! use core_vault::VaultPath;
 //!
 //! let note = VaultPath::new("Notes/Locks.md").expect("a valid note path");
-//! let cards = extract("What is a mutex? :: A mutual exclusion lock\n", &note);
+//! let source = "#flashcards\n\nWhat is a mutex? :: A mutual exclusion lock\n";
+//! let cards = extract(source, &note);
 //!
 //! assert_eq!(cards.len(), 1);
 //! assert_eq!(cards[0].kind, CardKind::Line);
 //! assert_eq!(cards[0].front, "What is a mutex?");
 //! ```
 //!
-//! Cards live in the note, so a card line gets a block id such as `^c-3f9a` and the review history
-//! can key on it. [`insert_missing_ids`] writes the ids a note lacks without touching anything
-//! else, which keeps the id when the card text changes.
+//! Cards live in the note, so a card gets a block id such as `^c-3f9a` and the review history can
+//! key on it. [`insert_missing_ids`] writes the ids a note lacks without touching anything else,
+//! which keeps the id when the card text changes.
 //!
 //! ```
 //! use std::collections::HashSet;
@@ -33,18 +36,19 @@
 //!
 //! let note = VaultPath::new("Notes/Locks.md").expect("a valid note path");
 //! let mut used = HashSet::new();
-//! let source = insert_missing_ids("Mutex :: A mutual exclusion lock\n", &note, &mut used);
+//! let update = insert_missing_ids("#flashcards\n\nMutex :: A mutual exclusion lock\n", &note, &mut used);
 //!
-//! assert!(source.starts_with("Mutex :: A mutual exclusion lock ^c-"));
-//! assert_eq!(insert_missing_ids(&source, &note, &mut used), source);
+//! assert!(update.source.contains("Mutex :: A mutual exclusion lock ^c-"));
+//! assert!(update.duplicates.is_empty());
 //! ```
 //!
 //! Code blocks, inline code, formulas, tables and frontmatter never produce cards, and the parser
-//! in `core-markdown` decides where they start and end. A card's front and back keep the Markdown of
-//! the note, so code, links and formulas render as they do in the editor. The crate does not depend
-//! on Rune and builds for `wasm32-unknown-unknown`. Scheduling cards, review logs and exam plans are
+//! in `core-markdown` reports where they are. A card's front and back keep the Markdown of the
+//! note, so code, links and formulas render as they do in the editor. The crate does not depend on
+//! Rune and builds for `wasm32-unknown-unknown`. Scheduling cards, review logs and exam plans are
 //! not part of it yet.
 
+mod blocks;
 mod card;
 mod id;
 mod line;
@@ -63,21 +67,35 @@ use core_vault::VaultPath;
 /// give every card the identity its review history needs.
 pub fn extract(source: &str, note: &VaultPath) -> Vec<Card> {
     scan::scan(source, note)
+        .blocks
         .into_iter()
         .flat_map(|block| block.cards)
         .collect()
 }
 
-/// `source` with an id appended to every card line that lacks one, and no other byte changed.
+/// The result of [`insert_missing_ids`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IdUpdate {
+    /// The note, with an id on every card and no other byte changed.
+    pub source: String,
+    /// Ids that more than one card claims: written on several lines of this note, or already in
+    /// the caller's set. They are kept as they are and reported, never rewritten.
+    pub duplicates: Vec<String>,
+}
+
+/// `source` with an id written on every card that lacks one, and no other byte changed.
 ///
-/// The id goes at the end of the line that marks the card: the card's own line, the `?` of a
-/// multiline card, or the heading of a heading card. Never on an answer line, which can be a code
-/// fence an id would break. Existing ids are kept wherever they are, so editing a card never resets
-/// its history, and a note whose cards all have ids is returned unchanged.
+/// The id goes where the note can hold one safely: at the end of the card's line, or on a line of
+/// its own when the line ends in a hard break or is a heading, when a multiline answer ends in a
+/// code fence, table or list, and always for heading cards. After an answer that ends in one of
+/// those blocks the id line follows a blank line, because a table row or a list item would absorb
+/// it. The `?` of a multiline card is a marker and never carries an id, and no id is written inside
+/// code or a formula.
 ///
-/// Ids are derived from the note path and the card text and avoid every id in `used`, which is the
-/// set of ids the vault already uses. The call adds the ids it writes and the ones it finds to
-/// `used`; pass the same set to every note of a vault so two notes never share an id.
+/// Ids already on the note are kept wherever a card can read them, so editing a card never resets
+/// its history. All of them are reserved before any new id is chosen, together with the ids in
+/// `used`, which holds the ids of the rest of the vault; pass the same set to every note so two
+/// notes never share an id. A note whose cards all have ids is returned unchanged.
 ///
 /// # Example
 ///
@@ -89,14 +107,28 @@ pub fn extract(source: &str, note: &VaultPath) -> Vec<Card> {
 ///
 /// let note = VaultPath::new("Notes/Locks.md").expect("a valid note path");
 /// let mut used = HashSet::new();
-/// let source = insert_missing_ids("Mutex :: A lock\n", &note, &mut used);
+/// let update = insert_missing_ids("#flashcards\n\nMutex :: A lock\n", &note, &mut used);
 ///
 /// assert_eq!(used.len(), 1);
-/// assert!(source.starts_with("Mutex :: A lock ^c-"));
+/// assert!(update.source.contains("Mutex :: A lock ^c-"));
+/// assert!(update.duplicates.is_empty());
 /// ```
-pub fn insert_missing_ids(source: &str, note: &VaultPath, used: &mut HashSet<String>) -> String {
+pub fn insert_missing_ids(source: &str, note: &VaultPath, used: &mut HashSet<String>) -> IdUpdate {
+    let scan = scan::scan(source, note);
+    let mut duplicates: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for id in &scan.ids {
+        let repeated = used.contains(id.as_str()) || !seen.insert(id.as_str());
+        if repeated && !duplicates.iter().any(|duplicate| duplicate == id) {
+            duplicates.push(id.clone());
+        }
+    }
+    for id in &scan.ids {
+        used.insert(id.clone());
+    }
+
     let mut edits = Vec::new();
-    for block in scan::scan(source, note) {
+    for block in scan.blocks {
         match block.id {
             Some(id) => {
                 used.insert(id);
@@ -104,14 +136,20 @@ pub fn insert_missing_ids(source: &str, note: &VaultPath, used: &mut HashSet<Str
             None => {
                 let id = id::generate(&block.seed, used);
                 used.insert(id.clone());
-                edits.push((block.insert_at, format!(" ^{id}")));
+                edits.push((block.insert, id));
             }
         }
     }
     let mut edited = source.to_string();
-    edits.sort_by_key(|(offset, _)| *offset);
-    for (offset, text) in edits.into_iter().rev() {
-        edited.insert_str(offset, &text);
+    edits.sort_by_key(|(insert, _)| insert.offset);
+    for (insert, id) in edits.into_iter().rev() {
+        edited.insert_str(
+            insert.offset,
+            &format!("{}^{id}{}", insert.before, insert.after),
+        );
     }
-    edited
+    IdUpdate {
+        source: edited,
+        duplicates,
+    }
 }

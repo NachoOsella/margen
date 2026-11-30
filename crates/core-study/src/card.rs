@@ -15,7 +15,7 @@ pub enum CardKind {
     Multiline,
     /// An `==answer==` blank. A line with several blanks produces one card per blank.
     Cloze,
-    /// A heading in a note tagged `#flashcards`, whose section is the answer.
+    /// A heading in a note tagged `#flashcards/headings`, whose section is the answer.
     Heading,
 }
 
@@ -25,7 +25,7 @@ pub enum CardKind {
 /// same way they do in the note. Only the syntax markers are removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
-    /// The block id written on the card's last line, without `^`. `None` until
+    /// The block id written on the card, without `^`. `None` until
     /// [`insert_missing_ids`](crate::insert_missing_ids) appends one.
     pub id: Option<String>,
     /// Vault-relative path of the note the card lives in.
@@ -40,6 +40,9 @@ pub struct Card {
     pub lines: Range<usize>,
     /// Zero-based index of the blank a cloze card hides, among the blanks on its line.
     pub cloze: Option<usize>,
+    /// The blank's place in the card key: a short hash of the text it hides, with an occurrence
+    /// suffix when a line repeats the same blank.
+    pub cloze_hash: Option<String>,
     /// `true` for the card that asks the second side of a `:::` line.
     pub reversed: bool,
 }
@@ -47,19 +50,19 @@ pub struct Card {
 impl Card {
     /// Identity of the review history, or `None` while the card has no id.
     ///
-    /// Cards that share a line share its id, so the key adds what tells them apart:
-    /// `c-3f9a` for a plain card, `c-3f9a#1` for the second blank of a cloze line, and
-    /// `c-3f9a#rev` for the back-to-front direction of a reversed card. Editing a card's text keeps
-    /// the id and therefore the key.
+    /// Cards that share a line share its id, so the key adds what tells them apart: `c-3f9a#1f3c2a`
+    /// for a blank, `c-3f9a#rev` for the back-to-front direction of a reversed card. Editing a
+    /// card's text keeps the id and therefore the key.
     ///
-    /// A blank is identified by its position on the line, so adding a blank before an existing one
-    /// moves the later keys and their history. Line, multiline, heading and reversed cards do not
-    /// have that limit: their identity only depends on the block id.
+    /// A blank is keyed by the text it hides, not by its position, so inserting or reordering
+    /// blanks on the line keeps the other blanks' history. Editing a blank's own text gives it a
+    /// new key, which starts that blank's history over.
     pub fn key(&self) -> Option<String> {
         let id = self.id.as_ref()?;
         let mut key = id.clone();
-        if let Some(index) = self.cloze {
-            key.push_str(&format!("#{index}"));
+        if let Some(hash) = &self.cloze_hash {
+            key.push('#');
+            key.push_str(hash);
         }
         if self.reversed {
             key.push_str("#rev");

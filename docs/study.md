@@ -15,6 +15,23 @@ Study mode starts in Phase 2. Flashcards live in notes, and review history lives
 
 Each card has a stable ID with a block reference such as `^c-3f9a`. Editing the text must not reset its history. Before finalizing the format, test how to preserve the identity of multiple clozes in one block and both directions of a reversed card. Cards use the same rendering as notes for code, images, and LaTeX when available.
 
+### Proposal: the tag gate and block ids
+
+The table above lists formats without saying when a note holds cards. The PRD wording differs from this proposal, which follows Obsidian's Spaced Repetition plugin and the first `core-study` implementation:
+
+- A note holds cards only when it is tagged `#flashcards` or a nested tag such as `#flashcards/biology`. A note without the tag never produces a card, so an ordinary `==highlight==` elsewhere stays a highlight.
+- `#flashcards/headings` additionally makes every heading a question and its section the answer. Heading cards are a Margen extension, and they add to the explicit cards instead of replacing them.
+- A reversed multiline card (`??`) is not supported.
+
+Each card block carries one id such as `^c-3f9a`:
+
+- Line, reversed and cloze cards take it at the end of their line. When the line ends in a hard break or is a heading it goes on its own line right after, because an id at the end would end the break.
+- A multiline card takes it at the end of the last answer line, unless that line closes a code fence, table or list, in which case it goes on its own line after the answer, separated by a blank line so the block cannot absorb it.
+- Heading cards always take it on its own line directly after the heading.
+- The `?` marker of a multiline card never carries an id, and no id is ever written inside code or a formula.
+
+A card is identified by its block id plus what tells the block's cards apart. The second direction of a reversed card is `<id>#rev`. A cloze is `<id>#<hash of the blank text>`, so inserting or reordering blanks keeps the other blanks' history, while editing a blank's own text starts that blank over. Ids a note already holds are reserved before new ones are chosen, and two cards that share an id are reported rather than silently rewritten.
+
 ## Reviews and exams
 
 - **Daily session.** Show due cards and a configurable number of new ones, 20 by default. Reveal with Space and rate with `1` through `4`: Again, Hard, Good, Easy. FSRS schedules the next review. Users can open the source note and filter by subject, exam, or note.

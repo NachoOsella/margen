@@ -13,12 +13,24 @@ fn locks() -> VaultPath {
     note("Notes/Locks.md")
 }
 
-/// The id at the end of a line, `^` included.
+/// Check that a line's last word is a card id and return it, `^` included.
 fn trailing(line: &str) -> &str {
     let id = line
         .rsplit_once(' ')
         .map(|(_, id)| id)
         .expect("the line has an id");
+    assert_id(id);
+    id
+}
+
+/// Check that the line holds nothing but a card id and return the id, `^` included.
+fn own(line: &str) -> &str {
+    let id = line.trim();
+    assert_id(id);
+    id
+}
+
+fn assert_id(id: &str) {
     let hex = id.strip_prefix("^c-").expect("an id starts with ^c-");
     assert!(
         (4..=6).contains(&hex.len()),
@@ -28,13 +40,14 @@ fn trailing(line: &str) -> &str {
         hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "{id} is hex"
     );
-    id
 }
 
-/// `source` without the ids this crate writes.
+/// `source` without the ids this crate writes: inline ones are dropped from their line and id-only
+/// lines disappear.
 fn without_ids(source: &str) -> String {
     let lines: Vec<&str> = source
         .lines()
+        .filter(|line| !line.trim_start().starts_with("^c-"))
         .map(|line| match line.rfind(" ^c-") {
             Some(at) => &line[..at],
             None => line,
@@ -44,148 +57,88 @@ fn without_ids(source: &str) -> String {
 }
 
 #[test]
-fn inserts_an_id_on_every_card_line() {
+fn writes_an_id_where_each_format_allows_one() {
     let source = concat!(
+        "#flashcards\n",
+        "\n",
         "What is a mutex? :: A lock\n",
         "\n",
         "Mutex ::: A lock\n",
         "\n",
-        "Why is it blue?\nbecause of scattering\n?\n",
+        "Why is it blue?\n",
+        "because of scattering\n",
+        "?\n",
         "then the sky looks blue\n",
         "\n",
         "The ==TCP== handshake\n",
     );
     let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
+    let update = insert_missing_ids(source, &locks(), &mut used);
 
-    let lines: Vec<&str> = edited.lines().collect();
-    assert_eq!(lines.len(), 10);
-    assert!(lines[0].starts_with("What is a mutex? :: A lock "));
-    assert!(lines[1].is_empty());
-    assert!(lines[2].starts_with("Mutex ::: A lock "));
-    assert!(lines[6].starts_with("? "));
-    assert_eq!(lines[7], "then the sky looks blue");
-    assert!(lines[9].starts_with("The ==TCP== handshake "));
-    assert_eq!(without_ids(&edited), source.trim_end());
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines.len(), 12);
+    assert!(lines[2].starts_with("What is a mutex? :: A lock "));
+    assert!(lines[4].starts_with("Mutex ::: A lock "));
+    assert_eq!(lines[7], "because of scattering");
+    assert_eq!(lines[8], "?");
+    assert!(lines[9].starts_with("then the sky looks blue "));
+    assert!(lines[11].starts_with("The ==TCP== handshake "));
+    assert_eq!(without_ids(&update.source), source.trim_end());
+    assert!(update.duplicates.is_empty());
     assert_eq!(used.len(), 4);
 }
 
 #[test]
-fn the_id_goes_on_the_marker_line() {
-    let source = "Why is it blue?
-because of scattering
-?
-The sky scatters light.
-";
-    let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
-
-    let lines: Vec<&str> = edited.lines().collect();
-    assert!(lines[2].starts_with("? "));
-    assert_eq!(lines[3], "The sky scatters light.");
-    assert_eq!(extract(&edited, &locks())[0].lines, 0..4);
-}
-
-#[test]
-fn the_id_goes_on_the_heading_line() {
-    let source = "#flashcards
-
-# What is osmosis?
-Water crossing a membrane.
-";
-    let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
-
-    let lines: Vec<&str> = edited.lines().collect();
-    assert!(lines[2].starts_with("# What is osmosis? "));
-    assert_eq!(lines[3], "Water crossing a membrane.");
-}
-
-#[test]
-fn never_writes_an_id_after_a_closing_fence() {
-    let source = concat!(
-        "#flashcards\n",
-        "\n",
-        "# A code card\n",
-        "```rust\n",
-        "let lock = Mutex::new(0);\n",
-        "```\n",
-    );
-    let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
-
-    let lines: Vec<&str> = edited.lines().collect();
-    let fences: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with("```"))
-        .collect();
-    assert_eq!(fences, ["```rust", "```"]);
-    assert!(lines[2].starts_with("# A code card "));
-    assert_eq!(without_ids(&edited), source.trim_end());
-}
-
-#[test]
-fn a_code_answer_keeps_its_fences_and_takes_the_id_on_the_marker() {
-    let source = "What does this print?\n?\n```rust\n1 + 1\n```\n";
-    let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
-
-    let lines: Vec<&str> = edited.lines().collect();
-    assert!(lines[1].starts_with("? "));
-    assert_eq!(lines[3], "1 + 1");
-    assert_eq!(lines[4], "```");
-    let cards = extract(&edited, &locks());
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0].back, "```rust\n1 + 1\n```");
-}
-
-#[test]
 fn insertion_is_idempotent() {
-    let source = "Mutex :: A lock\n\n==Blanks== and ==more==\n";
-    let mut used = HashSet::new();
-    let once = insert_missing_ids(source, &locks(), &mut used);
-    let ids = used.clone();
+    let source = "#flashcards\n\nMutex :: A lock\n\nThe ==TCP== handshake has ==two== sides\n";
+    let once = insert_missing_ids(source, &locks(), &mut HashSet::new());
+    let twice = insert_missing_ids(&once.source, &locks(), &mut HashSet::new());
 
-    let twice = insert_missing_ids(&once, &locks(), &mut used);
-    assert_eq!(twice, once);
-    assert_eq!(used, ids);
+    assert_eq!(twice.source, once.source);
+    assert!(twice.duplicates.is_empty());
 }
 
 #[test]
 fn keeps_the_id_when_the_card_text_changes() {
     let mut used = HashSet::new();
-    let edited = insert_missing_ids("What is a mutex? :: A lock\n", &locks(), &mut used);
-    let id = trailing(edited.trim_end()).to_string();
+    let update = insert_missing_ids(
+        "#flashcards\n\nWhat is a mutex? :: A lock\n",
+        &locks(),
+        &mut used,
+    );
+    let id = trailing(update.source.lines().nth(2).expect("the card line")).to_string();
 
-    let changed = edited.replace("A lock", "A mutual exclusion lock");
+    let changed = update.source.replace("A lock", "A mutual exclusion lock");
     let again = insert_missing_ids(&changed, &locks(), &mut used);
 
-    assert_eq!(again, changed);
-    let cards = extract(&again, &locks());
+    assert_eq!(again.source, changed);
+    let cards = extract(&again.source, &locks());
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].id.as_deref(), Some(&id[1..]));
     assert_eq!(cards[0].back, "A mutual exclusion lock");
 }
 
 #[test]
-fn finds_an_id_written_on_any_line_of_the_block() {
-    let cards = extract("Which lock? ^c-3f9a\n?\nA mutex\n", &locks());
+fn finds_an_id_left_on_an_answer_line() {
+    let source = "#flashcards\n\nWhich lock?\n?\nA mutex ^c-3f9a\nand nothing else\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
 
+    assert_eq!(update.source, source);
+    let cards = extract(source, &locks());
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].id.as_deref(), Some("c-3f9a"));
-    assert_eq!(cards[0].front, "Which lock?");
-    assert_eq!(cards[0].back, "A mutex");
+    assert_eq!(cards[0].back, "A mutex\nand nothing else");
 }
 
 #[test]
 fn ids_are_unique_within_a_note() {
     let mut used = HashSet::new();
-    let edited = insert_missing_ids("Q :: A\n\nQ :: A\n", &locks(), &mut used);
+    let update = insert_missing_ids("#flashcards\n\nQ :: A\n\nQ :: A\n", &locks(), &mut used);
 
-    let ids: Vec<&str> = edited
+    let ids: Vec<&str> = update
+        .source
         .lines()
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(trailing)
         .collect();
     assert_eq!(ids.len(), 2);
@@ -194,44 +147,185 @@ fn ids_are_unique_within_a_note() {
 
 #[test]
 fn ids_are_unique_across_a_vault() {
-    let source = "Q :: A\n";
+    let source = "#flashcards\n\nQ :: A\n";
     let mut used = HashSet::new();
     let first = insert_missing_ids(source, &locks(), &mut used);
     let second = insert_missing_ids(source, &note("Notes/Threads.md"), &mut used);
 
-    assert_ne!(trailing(first.trim_end()), trailing(second.trim_end()));
+    let first = trailing(first.source.lines().nth(2).expect("the card line"));
+    let second = trailing(second.source.lines().nth(2).expect("the card line"));
+    assert_ne!(first, second);
     assert_eq!(used.len(), 2);
 }
 
 #[test]
-fn never_adds_an_id_inside_a_code_block() {
-    let source = "```\nQ :: A\n==B==\n```\n";
+fn reserves_ids_written_later_in_the_note_before_choosing() {
     let mut used = HashSet::new();
+    let source = "#flashcards\n\nQ :: A\n\nQ :: A ^c-3f9a\n";
+    let update = insert_missing_ids(source, &locks(), &mut used);
 
-    assert_eq!(insert_missing_ids(source, &locks(), &mut used), source);
-    assert!(used.is_empty());
+    let lines: Vec<&str> = update.source.lines().collect();
+    let first = trailing(lines[2]);
+    assert_ne!(first, "^c-3f9a");
+    assert_eq!(lines[4], "Q :: A ^c-3f9a");
+    assert!(update.duplicates.is_empty());
+}
+
+#[test]
+fn never_adds_an_id_inside_a_code_block() {
+    let source = "#flashcards\n\n```\nQ :: A\n==B==\n```\n\nReal :: card\n";
+    let mut used = HashSet::new();
+    let update = insert_missing_ids(source, &locks(), &mut used);
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[3], "Q :: A");
+    assert_eq!(lines[4], "==B==");
+    assert!(lines[7].starts_with("Real :: card "));
+    assert_eq!(used.len(), 1);
 }
 
 #[test]
 fn keeps_the_line_ending() {
-    let source = "Q :: A\r\n";
+    let source = "#flashcards\r\n\r\nQ :: A\r\n";
     let mut used = HashSet::new();
-    let edited = insert_missing_ids(source, &locks(), &mut used);
+    let update = insert_missing_ids(source, &locks(), &mut used);
 
-    assert!(edited.ends_with("\r\n"));
-    let id = trailing(
-        edited
-            .strip_suffix("\r\n")
-            .expect("the line ends with CRLF"),
+    assert!(update.source.ends_with("\r\n"));
+    let id = trailing(update.source.lines().nth(2).expect("the card line"));
+    assert_eq!(update.source, format!("#flashcards\r\n\r\nQ :: A {id}\r\n"));
+}
+
+#[test]
+fn puts_the_id_on_its_own_line_after_a_hard_break() {
+    let source = "#flashcards\n\nMutex :: A lock  \n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[2], "Mutex :: A lock  ");
+    own(lines[3]);
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id.as_deref(), Some(&own(lines[3])[1..]));
+}
+
+#[test]
+fn puts_the_id_after_a_fenced_answer() {
+    let source = "#flashcards\n\nWhat does this print?\n?\n```rust\n1 + 1\n```\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[3], "?");
+    assert_eq!(lines[6], "```");
+    assert_eq!(
+        lines[7], "",
+        "a fence would absorb an id line right below it"
     );
-    assert_eq!(edited, format!("Q :: A {id}\r\n"));
+    own(lines[8]);
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id.as_deref(), Some(&own(lines[8])[1..]));
+    assert_eq!(cards[0].back, "```rust\n1 + 1\n```");
+}
+
+#[test]
+fn puts_the_id_after_a_table_answer() {
+    let source = "#flashcards\n\nRows?\n?\n| a | b |\n| --- | --- |\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[4], "| a | b |");
+    assert_eq!(lines[5], "| --- | --- |");
+    assert_eq!(
+        lines[6], "",
+        "a table row would absorb an id line right below it"
+    );
+    own(lines[7]);
+}
+
+#[test]
+fn puts_the_id_after_a_list_answer() {
+    let source = "#flashcards\n\nSteps?\n?\n- first\n- second\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[4], "- first");
+    assert_eq!(lines[5], "- second");
+    assert_eq!(
+        lines[6], "",
+        "a list item would absorb an id line right below it"
+    );
+    let id = own(lines[7]);
+
+    // The id line continues the last item, so the card reads it back without taking it as answer
+    // text and without writing a second one.
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id.as_deref(), Some(&id[1..]));
+    assert_eq!(cards[0].back, "- first\n- second");
+    assert_eq!(cards[0].lines, 2..6);
+    let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+    assert_eq!(again.source, update.source);
+}
+
+#[test]
+fn puts_the_id_after_a_heading() {
+    let source = "#flashcards/headings\n\n# What is osmosis?\nWater crossing a membrane.\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[2], "# What is osmosis?");
+    own(lines[3]);
+    assert_eq!(lines[4], "Water crossing a membrane.");
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id.as_deref(), Some(&own(lines[3])[1..]));
+    assert_eq!(cards[0].back, "Water crossing a membrane.");
+}
+
+#[test]
+fn reports_duplicate_ids_in_a_note() {
+    let source = "#flashcards\n\nQ :: A ^c-3f9a\n\nR :: B ^c-3f9a\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    assert_eq!(update.source, source);
+    assert_eq!(update.duplicates, ["c-3f9a"]);
+}
+
+#[test]
+fn reports_an_id_another_note_already_uses() {
+    let mut used = HashSet::new();
+    let first = insert_missing_ids("#flashcards\n\nQ :: A ^c-3f9a\n", &locks(), &mut used);
+    assert!(first.duplicates.is_empty());
+
+    let second = insert_missing_ids(
+        "#flashcards\n\nR :: B ^c-3f9a\n",
+        &note("Notes/Threads.md"),
+        &mut used,
+    );
+    assert_eq!(second.duplicates, ["c-3f9a"]);
+}
+
+#[test]
+fn never_reads_an_id_from_code() {
+    let source = "#flashcards\n\n```\n^c-3f9a\n```\n\nReal :: card\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[3], "^c-3f9a");
+    assert!(lines[6].starts_with("Real :: card "));
+    assert!(update.duplicates.is_empty());
 }
 
 #[test]
 fn leaves_a_note_without_cards_alone() {
-    let source = "# Title\n\nJust prose, with a question?\n";
     let mut used = HashSet::new();
-
-    assert_eq!(insert_missing_ids(source, &locks(), &mut used), source);
+    for source in [
+        "# Title\n\nJust prose, with a question?\n",
+        "#flashcards\n\n#flashcards\n",
+    ] {
+        let update = insert_missing_ids(source, &locks(), &mut used);
+        assert_eq!(update.source, source);
+        assert!(update.duplicates.is_empty());
+    }
     assert!(used.is_empty());
 }

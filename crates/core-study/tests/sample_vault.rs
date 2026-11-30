@@ -1,5 +1,5 @@
-//! The sample vault holds notes, not cards: extracting cards from every note finds none, and no
-//! note changes when missing ids are written.
+//! The sample vault holds notes, not cards: no note is tagged for cards, extracting finds none and
+//! no note changes when missing ids are written.
 
 use std::path::{Path, PathBuf};
 
@@ -51,11 +51,12 @@ fn the_sample_vault_has_no_cards() {
     for (path, source) in notes {
         let cards = extract(&source, &path);
         assert!(cards.is_empty(), "{path} yielded {} cards", cards.len());
+        let update = insert_missing_ids(&source, &path, &mut used);
         assert_eq!(
-            insert_missing_ids(&source, &path, &mut used),
-            source,
+            update.source, source,
             "{path} changed when ids were written"
         );
+        assert!(update.duplicates.is_empty(), "{path} has duplicate ids");
     }
     assert!(used.is_empty());
 }
