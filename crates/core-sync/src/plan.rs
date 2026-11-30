@@ -10,7 +10,7 @@ use crate::{
     error::Result,
     ignore::SyncIgnore,
     merge::{MergeResult, merge3},
-    paths::{PathSet, ancestors, fold},
+    paths::{PathSet, ancestors, identity},
     state::{SyncState, SyncTarget},
 };
 
@@ -49,6 +49,9 @@ pub struct PlanInput<'a> {
     /// Files listed locally, with contents. Ignored files may be included; the planner skips
     /// them.
     pub local: &'a [LocalFile],
+    /// Whether `local` includes every local file. When false, a path absent locally is unknown:
+    /// the planner does not act on it, and no deletion is planned in either direction.
+    pub local_complete: bool,
     /// The last synced blobs. Only a state for `target` is a baseline.
     pub state: &'a SyncState,
     /// The repository and branch being compared. State updates from the plan belong to this
@@ -57,6 +60,9 @@ pub struct PlanInput<'a> {
     pub target: &'a SyncTarget,
     /// The remote path-to-blob tree.
     pub remote: &'a BTreeMap<VaultPath, String>,
+    /// Whether `remote` includes every remote file. When false, a path absent remotely is
+    /// unknown: the planner does not act on it, and no deletion is planned in either direction.
+    pub remote_complete: bool,
     /// The commit the remote tree was read from, when the branch has one. The plan is only safe
     /// to apply while the ref still points here. `None` means the branch is unborn, so the ref
     /// must still be missing when it is created.
@@ -89,6 +95,9 @@ pub enum Side {
 /// A file to write locally, if its bytes differ, and then push to the remote tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Upload {
+    /// Action group. A conflict copy shares this value with the upload that replaces the same
+    /// original path, so [`SyncPlan::abort_scope`] can link them.
+    pub group: u32,
     /// Destination path, relative to the vault root.
     pub path: VaultPath,
     /// Final bytes both sides should hold, already merged when a merge succeeded.
@@ -103,6 +112,8 @@ pub struct Upload {
 /// A remote file to fetch by blob and write locally.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Download {
+    /// Action group, used by [`SyncPlan::abort_scope`].
+    pub group: u32,
     /// Destination path, relative to the vault root.
     pub path: VaultPath,
     /// Git blob SHA to fetch.
@@ -126,6 +137,8 @@ pub struct Deletion {
 /// The remote version of a note saved under a new name so no edit is lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictCopy {
+    /// Same group as the upload that replaces the original path.
+    pub group: u32,
     /// New path next to the original, named by [`conflict_copy_path`].
     pub path: VaultPath,
     /// The remote bytes.
@@ -134,6 +147,52 @@ pub struct ConflictCopy {
     pub blob: String,
     /// Must be `None`: the copy path must not exist locally before it is written.
     pub expected_local_blob: Option<String>,
+}
+
+/// A plan action that failed its local precondition.
+///
+/// Pass the failed action to [`SyncPlan::abort_scope`] to learn which work cannot be applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanAction<'a> {
+    /// An upload, or the upload that replaces a conflicted original.
+    Upload(&'a Upload),
+    /// A download.
+    Download(&'a Download),
+    /// The preserved remote half of a conflict.
+    ConflictCopy(&'a ConflictCopy),
+}
+
+impl PlanAction<'_> {
+    /// The action group. A conflict copy shares it with its source upload.
+    pub fn group(self) -> u32 {
+        match self {
+            Self::Upload(upload) => upload.group,
+            Self::Download(download) => download.group,
+            Self::ConflictCopy(copy) => copy.group,
+        }
+    }
+}
+
+/// What a failed action forces the caller to skip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbortScope {
+    /// Groups whose local writes and downloads must be skipped. When `remote_commit` is true
+    /// this includes every upload and conflict-copy group, because their remote work is cancelled.
+    pub groups: BTreeSet<u32>,
+    /// When true, abort the entire remote commit: skip every upload, conflict copy, and
+    /// remote-side deletion. Local downloads and local deletions can still apply if their own
+    /// preconditions hold.
+    pub remote_commit: bool,
+    /// Paths whose state updates must not be applied. This includes the failed group and, when
+    /// the remote commit is cancelled, every path with pending remote work.
+    pub state_paths: BTreeSet<VaultPath>,
+}
+
+impl AbortScope {
+    /// Whether actions in `group` must be skipped.
+    pub fn skips_group(&self, group: u32) -> bool {
+        self.groups.contains(&group)
+    }
 }
 
 /// One path's new baseline after a plan is applied.
@@ -170,8 +229,9 @@ pub enum Warning {
         /// The conflicted path.
         path: VaultPath,
     },
-    /// The path differs from another local or remote path only by case, or one path needs the
-    /// other's name as a directory. Every action for the path is deferred.
+    /// The path differs from another local or remote path only by case or Unicode
+    /// normalization, or one path needs the other's name as a directory. Every action for the
+    /// path is deferred.
     PathCollision {
         /// The ambiguous path.
         path: VaultPath,
@@ -197,7 +257,7 @@ impl fmt::Display for Warning {
             ),
             Self::PathCollision { path } => write!(
                 f,
-                "{path} collides with another path by case or file-versus-directory shape; left untouched"
+                "{path} collides with another path by case, normalization, or file-versus-directory shape; left untouched"
             ),
             Self::ConflictCopyIgnored { path } => write!(
                 f,
@@ -214,11 +274,13 @@ impl fmt::Display for Warning {
 /// that precondition immediately before touching the path and aborts that path when it does not
 /// hold, so a plan made from an older listing cannot overwrite an edit.
 ///
-/// [`expected_remote_head`](Self::expected_remote_head) is the commit the plan was based on. The
-/// ref update must be guarded against it: when the branch no longer points there, stop and build
-/// a new plan instead of forcing the update.
+/// [`expected_remote_head`](Self::expected_remote_head) is the confirmed commit the plan was
+/// based on. When [`needs_commit`](Self::needs_commit) is true the ref update must be guarded
+/// against it: when the branch no longer points there, stop and build a new plan instead of
+/// forcing the update. A pure pull or a state-only plan has `needs_commit == false`; there is no
+/// ref update to guard, but the head still identifies the confirmed remote tree.
 ///
-/// Apply the lists in this order:
+/// When [`needs_commit`](Self::needs_commit) is true, apply the lists in this order:
 ///
 /// 1. Check [`expected_remote_head`](Self::expected_remote_head). A mismatch stops the whole
 ///    plan.
@@ -234,10 +296,23 @@ impl fmt::Display for Warning {
 /// 7. Apply [`state_updates`](Self::state_updates) only after the remote ref update succeeds.
 ///    If it is rejected, keep the old state and build a new plan. Apply a path's update only
 ///    when every action for that path succeeded; an aborted path keeps its old baseline.
+///
+/// When `needs_commit` is false, there are no uploads, conflict copies, or remote deletions.
+/// Apply local deletions and downloads in the same order, then apply state updates after those
+/// local actions succeed. No ref update is made.
+///
+/// A conflict copy shares its [`group`](ConflictCopy::group) with the upload that replaces the
+/// same original path. If any conflict-copy precondition fails, the whole remote commit must be
+/// aborted: the original upload cannot replace the remote version when its copy was not saved.
+/// [`abort_scope`](Self::abort_scope) reports the group to skip and that the remote commit is
+/// cancelled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
-    /// The remote commit this plan was built from, if the branch has one.
+    /// The confirmed remote commit this plan was built from, if the branch has one.
     pub expected_remote_head: Option<String>,
+    /// Whether the plan changes the remote tree and therefore needs a guarded ref update. False
+    /// for pure pulls, state-only plans, and plans that only touch local files.
+    pub needs_commit: bool,
     /// Local changes to push, including merge results.
     pub uploads: Vec<Upload>,
     /// Remote changes to write locally.
@@ -262,19 +337,70 @@ impl SyncPlan {
             && self.deletions.is_empty()
             && self.conflict_copies.is_empty()
     }
+
+    /// What to skip after `failed` did not match its local precondition.
+    ///
+    /// A failed upload or download skips its group. A failed action in a conflict group, and in
+    /// particular a failed conflict copy, cancels the whole remote commit: no upload, conflict
+    /// copy, or remote-side deletion may be applied, because replacing the original without the
+    /// copy would drop the remote version. State updates for the cancelled paths must wait too.
+    pub fn abort_scope(&self, failed: PlanAction<'_>) -> AbortScope {
+        let group = failed.group();
+        let remote_commit = self.conflict_copies.iter().any(|copy| copy.group == group);
+        let mut groups = BTreeSet::from([group]);
+        let mut state_paths = BTreeSet::new();
+
+        for upload in &self.uploads {
+            if upload.group == group {
+                state_paths.insert(upload.path.clone());
+            }
+        }
+        for download in &self.downloads {
+            if download.group == group {
+                state_paths.insert(download.path.clone());
+            }
+        }
+        for copy in &self.conflict_copies {
+            if copy.group == group {
+                state_paths.insert(copy.path.clone());
+            }
+        }
+
+        if remote_commit {
+            groups.extend(self.uploads.iter().map(|upload| upload.group));
+            groups.extend(self.conflict_copies.iter().map(|copy| copy.group));
+            state_paths.extend(self.uploads.iter().map(|upload| upload.path.clone()));
+            state_paths.extend(self.conflict_copies.iter().map(|copy| copy.path.clone()));
+            state_paths.extend(
+                self.deletions
+                    .iter()
+                    .filter(|deletion| deletion.side == Side::Remote)
+                    .map(|deletion| deletion.path.clone()),
+            );
+        }
+
+        AbortScope {
+            groups,
+            remote_commit,
+            state_paths,
+        }
+    }
 }
 
 /// Builds the plan for one sync batch.
 ///
 /// The local files and remote tree are compared with the last synced blobs for
 /// [`PlanInput::target`]. A state recorded for another target is not a baseline. Ignored paths
-/// and paths that collide by case or file-versus-directory shape are skipped in every direction.
-/// Local files over [`MAX_SYNC_BYTES`] produce a [`Warning::FileTooLarge`] and no upload.
+/// and paths that collide by case, normalization, or file-versus-directory shape are skipped in
+/// every direction. When either snapshot is incomplete, a path absent from that side is left
+/// untouched and no deletion is planned in either direction. Local files over
+/// [`MAX_SYNC_BYTES`] produce a [`Warning::FileTooLarge`] and no upload.
 ///
 /// A conflicted file is merged when its extension is in [`PlanInput::merge_extensions`], it has
 /// no NUL bytes, a base is available, and all three versions are UTF-8. Otherwise the remote
 /// version is saved as a conflict copy and the local version is uploaded. Conflict copy names
-/// avoid case aliases, including directory spellings, and file-versus-directory collisions;
+/// avoid case and normalization aliases, including directory spellings, and file-versus-directory
+/// collisions;
 /// names excluded by `.syncignore` are skipped, and if no allowed name remains the path is
 /// deferred with a warning. If either side of a conflict, or a merge result, is too large to
 /// upload, the path is left alone.
@@ -316,9 +442,11 @@ impl SyncPlan {
 ///
 /// let plan = plan_changes(&PlanInput {
 ///     local: &local,
+///     local_complete: true,
 ///     state: &state,
 ///     target: &target,
 ///     remote: &remote,
+///     remote_complete: true,
 ///     remote_head: None,
 ///     bases: &bases,
 ///     remote_contents: &remote_contents,
@@ -339,9 +467,20 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
         .iter()
         .map(|file| (file.path.clone(), blob_sha(&file.content)))
         .collect();
+    let local_view = LocalView {
+        by_path: &local,
+        blobs: &local_blobs,
+    };
 
     let changes = detect_changes(&local_blobs, input.state, input.target, input.remote);
-    let ambiguous = ambiguous_paths(&changes, &local_blobs, input.remote, input.ignore);
+    let ambiguous = ambiguous_paths(
+        &changes,
+        &local_blobs,
+        input.remote,
+        input.ignore,
+        input.local_complete,
+        input.remote_complete,
+    );
 
     let mut taken: BTreeSet<VaultPath> = local_blobs
         .keys()
@@ -353,6 +492,7 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
         ..SyncPlan::default()
     };
     let mut updates: BTreeMap<VaultPath, Option<String>> = BTreeMap::new();
+    let mut next_group = 0u32;
 
     for change in changes {
         let path = change.path;
@@ -361,6 +501,17 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
             continue;
         }
         if input.ignore.is_file_ignored(&path) {
+            continue;
+        }
+
+        if !snapshot_allows(
+            change.kind,
+            &path,
+            &local_blobs,
+            input.remote,
+            input.local_complete,
+            input.remote_complete,
+        ) {
             continue;
         }
 
@@ -380,8 +531,11 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
                 let Some(blob) = local_blobs.get(&path) else {
                     continue;
                 };
+                let group = next_group;
+                next_group += 1;
                 if push_upload(
                     &mut plan,
+                    group,
                     path.clone(),
                     file.content.clone(),
                     blob.clone(),
@@ -402,7 +556,10 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
                 let Some(blob) = input.remote.get(&path) else {
                     continue;
                 };
+                let group = next_group;
+                next_group += 1;
                 plan.downloads.push(Download {
+                    group,
                     path: path.clone(),
                     blob: blob.clone(),
                     expected_local_blob: local_blobs.get(&path).cloned(),
@@ -418,11 +575,13 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
                 updates.insert(path, None);
             }
             ChangeKind::BothModified => {
+                let group = next_group;
+                next_group += 1;
                 plan_conflict(
                     &mut plan,
+                    group,
                     &path,
-                    &local,
-                    &local_blobs,
+                    &local_view,
                     input,
                     &mut taken,
                     &mut updates,
@@ -438,7 +597,35 @@ pub fn plan_changes(input: &PlanInput<'_>) -> Result<SyncPlan> {
             None => StateUpdate::Remove { path },
         })
         .collect();
+    plan.needs_commit = !plan.uploads.is_empty()
+        || !plan.conflict_copies.is_empty()
+        || plan
+            .deletions
+            .iter()
+            .any(|deletion| deletion.side == Side::Remote);
     Ok(plan)
+}
+
+/// Whether the current snapshots are trustworthy enough to act on this change.
+///
+/// A path absent from an incomplete side is unknown, so it gets no action. A deletion also
+/// requires both snapshots to be complete; a partial listing must never imply that a file was
+/// deleted on the other side.
+fn snapshot_allows(
+    kind: ChangeKind,
+    path: &VaultPath,
+    local: &BTreeMap<VaultPath, String>,
+    remote: &BTreeMap<VaultPath, String>,
+    local_complete: bool,
+    remote_complete: bool,
+) -> bool {
+    let local_absent = !local.contains_key(path);
+    let remote_absent = !remote.contains_key(path);
+    if (local_absent && !local_complete) || (remote_absent && !remote_complete) {
+        return false;
+    }
+    (local_complete && remote_complete)
+        || !matches!(kind, ChangeKind::LocalDeleted | ChangeKind::RemoteDeleted)
 }
 
 /// Marks every path that differs only by case from another path, or that needs another path's
@@ -448,6 +635,8 @@ fn ambiguous_paths(
     local: &BTreeMap<VaultPath, String>,
     remote: &BTreeMap<VaultPath, String>,
     ignore: &SyncIgnore,
+    local_complete: bool,
+    remote_complete: bool,
 ) -> BTreeSet<VaultPath> {
     let mut paths = PathSet::new();
     for path in local.keys() {
@@ -464,7 +653,7 @@ fn ambiguous_paths(
     let dir_aliases = paths.dir_alias_keys();
     if !dir_aliases.is_empty() {
         for path in local.keys().chain(remote.keys()) {
-            if ancestors(path).any(|ancestor| dir_aliases.contains(&fold(ancestor))) {
+            if ancestors(path).any(|ancestor| dir_aliases.contains(&identity(ancestor))) {
                 ambiguous.insert(path.clone());
             }
         }
@@ -481,7 +670,16 @@ fn ambiguous_paths(
     let mut local_deletes = BTreeSet::new();
     let mut downloads = BTreeSet::new();
     for change in changes {
-        if ignore.is_file_ignored(&change.path) {
+        if ignore.is_file_ignored(&change.path)
+            || !snapshot_allows(
+                change.kind,
+                &change.path,
+                local,
+                remote,
+                local_complete,
+                remote_complete,
+            )
+        {
             continue;
         }
         match change.kind {
@@ -538,19 +736,25 @@ fn ambiguous_paths(
     ambiguous
 }
 
+/// Local files and their blobs, grouped so conflict planning stays within the argument limit.
+struct LocalView<'a, 'b> {
+    by_path: &'a BTreeMap<&'b VaultPath, &'b LocalFile>,
+    blobs: &'a BTreeMap<VaultPath, String>,
+}
+
 fn plan_conflict(
     plan: &mut SyncPlan,
+    group: u32,
     path: &VaultPath,
-    local: &BTreeMap<&VaultPath, &LocalFile>,
-    local_blobs: &BTreeMap<VaultPath, String>,
+    local: &LocalView<'_, '_>,
     input: &PlanInput<'_>,
     taken: &mut BTreeSet<VaultPath>,
     updates: &mut BTreeMap<VaultPath, Option<String>>,
 ) -> Result<()> {
-    let Some(file) = local.get(path) else {
+    let Some(file) = local.by_path.get(path) else {
         return Ok(());
     };
-    let Some(local_blob) = local_blobs.get(path) else {
+    let Some(local_blob) = local.blobs.get(path) else {
         return Ok(());
     };
     let Some(remote_blob) = input.remote.get(path) else {
@@ -596,6 +800,7 @@ fn plan_conflict(
         let blob = blob_sha(&content);
         if push_upload(
             plan,
+            group,
             path.clone(),
             content,
             blob.clone(),
@@ -616,6 +821,7 @@ fn plan_conflict(
     // limit change. Adding the copy only after the upload succeeds keeps the plan consistent.
     if !push_upload(
         plan,
+        group,
         path.clone(),
         file.content.clone(),
         local_blob.clone(),
@@ -625,6 +831,7 @@ fn plan_conflict(
     }
     taken.insert(copy_path.clone());
     plan.conflict_copies.push(ConflictCopy {
+        group,
         path: copy_path.clone(),
         content: remote_content.clone(),
         blob: remote_blob.clone(),
@@ -694,6 +901,7 @@ fn is_mergeable_extension(path: &VaultPath, extensions: &[&str]) -> bool {
 
 fn push_upload(
     plan: &mut SyncPlan,
+    group: u32,
     path: VaultPath,
     content: Vec<u8>,
     blob: String,
@@ -705,6 +913,7 @@ fn push_upload(
         return false;
     }
     plan.uploads.push(Upload {
+        group,
         path,
         content,
         blob,

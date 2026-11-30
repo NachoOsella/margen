@@ -16,6 +16,13 @@ fn empty_rules_only_ignore_the_reserved_trees() {
     assert!(ignore.is_file_ignored(&path(".app/cache/deep/blob")));
     assert!(ignore.is_ignored(&path(".app/local"), true));
     assert!(ignore.is_ignored(&path(".app/cache"), true));
+
+    // Reserved trees match without ASCII case in both directions.
+    assert!(ignore.is_file_ignored(&path(".APP/LOCAL/sync-state.json")));
+    assert!(ignore.is_file_ignored(&path(".App/Cache/blob")));
+    assert!(ignore.is_ignored(&path(".aPp/LoCaL"), true));
+    assert!(!ignore.is_file_ignored(&path(".app/locality/note.md")));
+    assert!(!ignore.is_file_ignored(&path(".application/local/note.md")));
     assert_eq!(SYNCIGNORE_PATH, ".syncignore");
 }
 
@@ -66,19 +73,36 @@ fn re_including_the_directory_allows_a_child() {
 
 #[test]
 fn reserved_trees_cannot_be_reincluded() {
-    let ignore = SyncIgnore::parse("!.app/local/**\n!.app/cache/**\n").unwrap();
+    let ignore = SyncIgnore::parse("!.APP/LOCAL/**\n!.app/Cache/**\n").unwrap();
 
     assert!(ignore.is_file_ignored(&path(".app/local/sync-state.json")));
     assert!(ignore.is_file_ignored(&path(".app/cache/blob")));
+    assert!(ignore.is_file_ignored(&path(".APP/LOCAL/sync-state.json")));
+    assert!(ignore.is_file_ignored(&path(".App/Cache/blob")));
+}
+
+#[test]
+fn braces_are_literal_like_git() {
+    // `git check-ignore` treats braces literally: only the braced name matches, not an
+    // alternation of `draftold.md` and `draftnew.md`.
+    let ignore = SyncIgnore::parse("draft{old,new}.md\n").unwrap();
+    assert!(ignore.is_file_ignored(&path("draft{old,new}.md")));
+    assert!(!ignore.is_file_ignored(&path("draftold.md")));
+    assert!(!ignore.is_file_ignored(&path("draftnew.md")));
+    assert!(!ignore.is_file_ignored(&path("draft.md")));
+
+    // An already escaped brace is still a literal brace.
+    let ignore = SyncIgnore::parse("draft\\{old\\}.md\n").unwrap();
+    assert!(ignore.is_file_ignored(&path("draft{old}.md")));
 }
 
 #[test]
 fn rejects_an_invalid_pattern() {
-    let error = SyncIgnore::parse("a{b").expect_err("the alternate group is unclosed");
+    let error = SyncIgnore::parse("a\\").expect_err("the trailing backslash is dangling");
     match error {
         SyncError::Ignore {
             line: Some(line), ..
-        } => assert_eq!(line, "a{b"),
+        } => assert_eq!(line, "a\\"),
         other => panic!("expected an ignore error, got {other}"),
     }
 }

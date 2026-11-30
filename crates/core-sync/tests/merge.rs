@@ -179,6 +179,19 @@ fn conflict_copy_refuses_a_case_aliased_parent() {
 }
 
 #[test]
+fn conflict_copy_skips_a_normalization_alias() {
+    let note = path("Caf\u{e9}.md");
+    let taken = BTreeSet::from([path("Cafe\u{301} (conflict 2026-11-29).md")]);
+
+    assert_eq!(
+        conflict_copy_path(&note, "2026-11-29", &taken)
+            .unwrap()
+            .as_str(),
+        "Caf\u{e9} (conflict 2026-11-29 2).md"
+    );
+}
+
+#[test]
 fn conflict_copy_rejects_a_date_with_a_forbidden_character() {
     let error = conflict_copy_path(&path("note.md"), "2026-11-29 19:50", &BTreeSet::new())
         .expect_err("a colon is not allowed in a vault path");

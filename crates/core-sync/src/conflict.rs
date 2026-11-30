@@ -12,8 +12,8 @@ use crate::paths::PathSet;
 /// taken, a numeric suffix goes inside the parentheses: `Plan (conflict 2026-11-29 2).md`,
 /// then `3`, and so on. `taken` must hold every path the plan can see, including copies created
 /// earlier in the same plan. A name is also skipped when it differs from a taken path only by
-/// case, when one of its directories is known under another spelling, or when it would turn a
-/// taken file into a directory or the reverse.
+/// case or Unicode normalization, when one of its directories is known under another spelling,
+/// or when it would turn a taken file into a directory or the reverse.
 ///
 /// `date` is the `YYYY-MM-DD` part of a date. A value with characters that vault paths forbid,
 /// such as `:`, returns [`SyncError::InvalidPath`]. When a parent directory is already a file or

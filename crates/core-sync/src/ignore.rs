@@ -6,21 +6,14 @@ use crate::error::{Result, SyncError};
 /// Name of the ignore file at the vault root.
 pub const SYNCIGNORE_PATH: &str = ".syncignore";
 
-/// Device-local state that never syncs, whatever `.syncignore` says.
-const LOCAL_DIR: &str = ".app/local";
-const LOCAL_PREFIX: &str = ".app/local/";
-
-/// Rebuildable caches that never sync, whatever `.syncignore` says.
-const CACHE_DIR: &str = ".app/cache";
-const CACHE_PREFIX: &str = ".app/cache/";
-
 /// The `.syncignore` matcher for one vault.
 ///
 /// Patterns use `.gitignore` syntax: comments, negation with `!`, directory-only names ending
-/// in `/`, anchored names starting with `/`, and `**`. As in Git, once a directory is excluded
-/// its children stay excluded; a later `!` cannot re-include a file below it. The reserved
-/// `.app/local/` and `.app/cache/` trees are checked before the patterns and are never synced in
-/// either direction.
+/// in `/`, anchored names starting with `/`, and `**`. Braces are literal, as in Git, so
+/// `draft{old,new}.md` matches only that filename and not an alternation. As in Git, once a
+/// directory is excluded its children stay excluded; a later `!` cannot re-include a file below
+/// it. The reserved `.app/local/` and `.app/cache/` trees are checked before the patterns and
+/// matched ignoring ASCII case; they are never synced in either direction.
 ///
 /// ```
 /// use core_sync::SyncIgnore;
@@ -29,7 +22,7 @@ const CACHE_PREFIX: &str = ".app/cache/";
 /// let ignore = SyncIgnore::parse("*.tmp\n!keep.tmp\n").unwrap();
 /// assert!(ignore.is_file_ignored(&VaultPath::new("draft.tmp").unwrap()));
 /// assert!(!ignore.is_file_ignored(&VaultPath::new("keep.tmp").unwrap()));
-/// assert!(ignore.is_file_ignored(&VaultPath::new(".app/local/sync-state.json").unwrap()));
+/// assert!(ignore.is_file_ignored(&VaultPath::new(".APP/Local/sync-state.json").unwrap()));
 /// ```
 #[derive(Clone, Debug)]
 pub struct SyncIgnore {
@@ -83,7 +76,7 @@ impl SyncIgnore {
         let mut builder = GitignoreBuilder::new(".");
         for line in text.lines() {
             builder
-                .add_line(None, line)
+                .add_line(None, &escape_globset_only(line))
                 .map_err(|source| SyncError::Ignore {
                     line: Some(line.to_owned()),
                     source,
@@ -102,9 +95,41 @@ impl Default for SyncIgnore {
     }
 }
 
+/// Git has no brace alternation, but globset does. Escape literal braces for the matcher and
+/// leave existing backslash escapes alone, so a Git pattern means the same filename here.
+fn escape_globset_only(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => {
+                escaped.push('\\');
+                if let Some(next) = characters.next() {
+                    escaped.push(next);
+                }
+            }
+            '{' | '}' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+/// Whether the first path components are `.app` and then `local` or `cache`, ignoring ASCII
+/// case. Both trees hold device state and never sync, whatever the rest of the path says.
 fn is_reserved(path: &str) -> bool {
-    path == LOCAL_DIR
-        || path.starts_with(LOCAL_PREFIX)
-        || path == CACHE_DIR
-        || path.starts_with(CACHE_PREFIX)
+    let mut components = path.split('/');
+    let Some(app) = components.next() else {
+        return false;
+    };
+    if !app.eq_ignore_ascii_case(".app") {
+        return false;
+    }
+    let Some(area) = components.next() else {
+        return false;
+    };
+    area.eq_ignore_ascii_case("local") || area.eq_ignore_ascii_case("cache")
 }

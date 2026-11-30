@@ -20,7 +20,8 @@
 //!   case alias or a file-versus-directory collision.
 //! - [`plan_changes`] turns the comparison into uploads, downloads, deletions, conflict copies,
 //!   state updates, and warnings. Each local write and deletion carries the blob it expects to
-//!   find; the plan also carries the remote head it was based on.
+//!   find; the plan also carries the remote head it was based on, whether it needs a commit, and
+//!   action groups that tie a conflict copy to its source upload.
 //! - [`commit_message`] formats the batch commit.
 //!
 //! ```
@@ -70,7 +71,7 @@ pub use error::{Result, SyncError};
 pub use ignore::{SYNCIGNORE_PATH, SyncIgnore};
 pub use merge::{MergeResult, merge3};
 pub use plan::{
-    ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS, PlanInput,
-    Side, StateUpdate, SyncPlan, Upload, Warning, plan_changes,
+    AbortScope, ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS,
+    PlanAction, PlanInput, Side, StateUpdate, SyncPlan, Upload, Warning, plan_changes,
 };
 pub use state::{SYNC_STATE_PATH, SyncState, SyncTarget};

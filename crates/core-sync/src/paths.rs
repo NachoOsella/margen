@@ -1,18 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_vault::VaultPath;
+use unicode_normalization::UnicodeNormalization;
 
-/// Case fold a path component for alias detection.
+/// Conservative identity key for collision detection.
 ///
-/// The final sigma maps to the medial one, as Unicode case folding does, so two names that differ
-/// only by the Greek sigma form compare equal. File systems that are case-insensitive also treat
-/// the case-folded names as one entry.
-pub(crate) fn fold(text: &str) -> String {
-    fn fold_char(character: char) -> impl Iterator<Item = char> {
-        let character = if character == 'ς' { 'σ' } else { character };
-        character.to_lowercase()
-    }
-    text.chars().flat_map(fold_char).collect()
+/// Unicode NFC makes `Café` and `Cafe\u{301}` the same path, matching file systems that
+/// normalize names. ASCII case folding then makes `Note.md` and `note.md` the same key. Non-ASCII
+/// case pairs are left distinct rather than guessed at, because the sync contract only promises
+/// canonical normalization and ASCII case.
+pub(crate) fn identity(text: &str) -> String {
+    text.nfc().collect::<String>().to_ascii_lowercase()
 }
 
 /// The proper ancestor directories of a path, from the root down: `a/b/c.md` yields `a` and `a/b`.
@@ -22,12 +20,12 @@ pub(crate) fn ancestors(path: &VaultPath) -> impl Iterator<Item = &str> {
         .map(|(index, _)| &path.as_str()[..index])
 }
 
-/// Known file and directory paths, indexed for case-alias and file-versus-directory checks.
+/// Known file and directory paths, indexed for alias and file-versus-directory checks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PathSet {
-    /// Case-folded file path to the exact spellings seen.
+    /// Identity key of a file path to the exact spellings seen.
     files: BTreeMap<String, BTreeSet<VaultPath>>,
-    /// Case-folded directory path to the exact spellings seen.
+    /// Identity key of a directory path to the exact spellings seen.
     dirs: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -37,21 +35,21 @@ impl PathSet {
     }
 
     pub(crate) fn insert(&mut self, path: &VaultPath) {
-        let key = fold(path.as_str());
+        let key = identity(path.as_str());
         for ancestor in ancestors(path) {
             self.dirs
-                .entry(fold(ancestor))
+                .entry(identity(ancestor))
                 .or_default()
                 .insert(ancestor.to_owned());
         }
         self.files.entry(key).or_default().insert(path.clone());
     }
 
-    /// Whether `path` would collide with a known path: the same name ignoring case, a directory
+    /// Whether `path` would collide with a known path: the same identity key, a directory
     /// spelled differently, a file where one of its parents must be a directory, or a directory
     /// where it wants to be a file.
     pub(crate) fn collides(&self, path: &VaultPath) -> bool {
-        let key = fold(path.as_str());
+        let key = identity(path.as_str());
         if self.files.contains_key(&key) || self.dirs.contains_key(&key) {
             return true;
         }
@@ -61,7 +59,7 @@ impl PathSet {
     /// Whether a proper ancestor of `path` is a known file, so no name below that ancestor can
     /// be used as a file.
     pub(crate) fn has_file_ancestor(&self, path: &VaultPath) -> bool {
-        ancestors(path).any(|ancestor| self.files.contains_key(&fold(ancestor)))
+        ancestors(path).any(|ancestor| self.files.contains_key(&identity(ancestor)))
     }
 
     /// Whether one of `path`'s directories is known under another spelling or under two
@@ -69,7 +67,7 @@ impl PathSet {
     pub(crate) fn has_aliased_dir_ancestor(&self, path: &VaultPath) -> bool {
         ancestors(path).any(|ancestor| {
             self.dirs
-                .get(&fold(ancestor))
+                .get(&identity(ancestor))
                 .is_some_and(|names| names.len() > 1 || !names.contains(ancestor))
         })
     }
@@ -80,7 +78,7 @@ impl PathSet {
         self.has_file_ancestor(path) || self.has_aliased_dir_ancestor(path)
     }
 
-    /// Case-folded directory paths that are known under more than one spelling.
+    /// Identity keys of directory paths that are known under more than one spelling.
     pub(crate) fn dir_alias_keys(&self) -> BTreeSet<String> {
         self.dirs
             .iter()
@@ -89,7 +87,7 @@ impl PathSet {
             .collect()
     }
 
-    /// Groups of two or more exact paths that differ only by case.
+    /// Groups of two or more exact paths that share an identity key.
     pub(crate) fn alias_groups(&self) -> impl Iterator<Item = &BTreeSet<VaultPath>> {
         self.files.values().filter(|paths| paths.len() > 1)
     }
@@ -100,7 +98,7 @@ impl PathSet {
         for descendants in self.files.values() {
             for descendant in descendants {
                 for ancestor in ancestors(descendant) {
-                    if let Some(files) = self.files.get(&fold(ancestor)) {
+                    if let Some(files) = self.files.get(&identity(ancestor)) {
                         for file in files {
                             pairs.push((file.clone(), descendant.clone()));
                         }

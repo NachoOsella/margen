@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use core_sync::{
     BlobCache, ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS,
-    PlanInput, Side, StateUpdate, SyncIgnore, SyncPlan, SyncState, SyncTarget, Upload, Warning,
-    blob_sha, plan_changes,
+    PlanAction, PlanInput, Side, StateUpdate, SyncIgnore, SyncPlan, SyncState, SyncTarget, Upload,
+    Warning, blob_sha, plan_changes,
 };
 use core_vault::VaultPath;
 
@@ -54,8 +54,10 @@ fn empty() -> BTreeMap<VaultPath, String> {
 
 struct Fixture<'a> {
     local: &'a [LocalFile],
+    local_complete: bool,
     state: &'a SyncState,
     remote: &'a BTreeMap<VaultPath, String>,
+    remote_complete: bool,
     bases: &'a BlobCache,
     remote_contents: &'a BlobCache,
     ignore: &'a SyncIgnore,
@@ -68,9 +70,11 @@ impl Fixture<'_> {
     fn result(&self) -> core_sync::Result<SyncPlan> {
         plan_changes(&PlanInput {
             local: self.local,
+            local_complete: self.local_complete,
             state: self.state,
             target: self.target,
             remote: self.remote,
+            remote_complete: self.remote_complete,
             remote_head: self.remote_head,
             bases: self.bases,
             remote_contents: self.remote_contents,
@@ -91,8 +95,10 @@ fn try_run(
 ) -> core_sync::Result<SyncPlan> {
     Fixture {
         local,
+        local_complete: true,
         state,
         remote,
+        remote_complete: true,
         bases,
         remote_contents,
         ignore,
@@ -130,16 +136,19 @@ fn uploads_added_and_modified_files() {
     );
 
     assert_eq!(plan.expected_remote_head.as_deref(), Some("head-1"));
+    assert!(plan.needs_commit);
     assert_eq!(
         plan.uploads,
         [
             Upload {
+                group: 0,
                 path: path("a.md"),
                 content: b"new\n".to_vec(),
                 blob: blob_sha(b"new\n"),
                 expected_local_blob: blob_sha(b"new\n"),
             },
             Upload {
+                group: 1,
                 path: path("b.md"),
                 content: b"edited\n".to_vec(),
                 blob: blob_sha(b"edited\n"),
@@ -181,15 +190,19 @@ fn downloads_remote_additions_and_edits() {
         &SyncIgnore::empty(),
     );
 
+    assert_eq!(plan.expected_remote_head.as_deref(), Some("head-1"));
+    assert!(!plan.needs_commit, "a pure pull needs no ref update");
     assert_eq!(
         plan.downloads,
         [
             Download {
+                group: 0,
                 path: path("b.md"),
                 blob: blob_sha(b"new\n"),
                 expected_local_blob: Some(blob_sha(b"old\n")),
             },
             Download {
+                group: 1,
                 path: path("c.md"),
                 blob: blob_sha(b"added\n"),
                 expected_local_blob: None,
@@ -256,6 +269,7 @@ fn deletions_name_the_side_to_change() {
     );
     assert!(plan.uploads.is_empty());
     assert!(plan.downloads.is_empty());
+    assert!(plan.needs_commit, "the remote deletion needs a commit");
 }
 
 #[test]
@@ -274,6 +288,8 @@ fn a_path_deleted_on_both_sides_needs_no_action_but_drops_the_baseline() {
     );
 
     assert!(plan.is_empty());
+    assert!(!plan.needs_commit);
+    assert_eq!(plan.expected_remote_head.as_deref(), Some("head-1"));
     assert_eq!(
         plan.state_updates,
         [StateUpdate::Remove {
@@ -305,6 +321,7 @@ fn edits_win_over_deletions_on_the_other_side() {
     assert_eq!(
         plan.uploads,
         [Upload {
+            group: 1,
             path: path("remote-deleted.md"),
             content: b"edited locally\n".to_vec(),
             blob: blob_sha(b"edited locally\n"),
@@ -314,6 +331,7 @@ fn edits_win_over_deletions_on_the_other_side() {
     assert_eq!(
         plan.downloads,
         [Download {
+            group: 0,
             path: path("local-deleted.md"),
             blob: blob_sha(b"edited remotely\n"),
             expected_local_blob: None,
@@ -361,6 +379,7 @@ fn merges_edits_to_different_lines_of_a_conflicted_note() {
     assert_eq!(
         plan.uploads,
         [Upload {
+            group: 0,
             path: path("note.md"),
             content: merged.as_bytes().to_vec(),
             blob: blob_sha(merged.as_bytes()),
@@ -399,6 +418,7 @@ fn a_conflicting_merge_keeps_both_versions() {
     assert_eq!(
         plan.conflict_copies,
         [ConflictCopy {
+            group: 0,
             path: path("note (conflict 2026-11-29).md"),
             content: theirs.as_bytes().to_vec(),
             blob: blob_sha(theirs.as_bytes()),
@@ -408,6 +428,7 @@ fn a_conflicting_merge_keeps_both_versions() {
     assert_eq!(
         plan.uploads,
         [Upload {
+            group: 0,
             path: path("note.md"),
             content: ours.as_bytes().to_vec(),
             blob: blob_sha(ours.as_bytes()),
@@ -430,6 +451,8 @@ fn a_conflicting_merge_keeps_both_versions() {
     );
     assert!(plan.downloads.is_empty());
     assert!(plan.warnings.is_empty());
+    assert!(plan.needs_commit);
+    assert_eq!(plan.conflict_copies[0].group, plan.uploads[0].group);
 }
 
 #[test]
@@ -525,6 +548,7 @@ fn identical_additions_need_no_work_but_seed_the_baseline() {
     );
 
     assert!(plan.is_empty());
+    assert!(!plan.needs_commit);
     assert_eq!(
         plan.state_updates,
         [StateUpdate::Set {
@@ -674,8 +698,10 @@ fn merge_extensions_are_configurable() {
 
     let plan = Fixture {
         local: &local,
+        local_complete: true,
         state: &state,
         remote: &remote,
+        remote_complete: true,
         bases: &bases,
         remote_contents: &remote_contents,
         ignore: &ignore,
@@ -782,6 +808,7 @@ fn ignored_and_reserved_paths_get_no_actions_or_state_updates() {
     assert_eq!(
         plan.uploads,
         [Upload {
+            group: 0,
             path: path("kept.md"),
             content: b"kept\n".to_vec(),
             blob: blob_sha(b"kept\n"),
@@ -924,8 +951,10 @@ fn another_target_is_compared_from_scratch_without_deletions() {
 
     let plan = Fixture {
         local: &local,
+        local_complete: true,
         state: &state,
         remote: &remote,
+        remote_complete: true,
         bases: &BlobCache::new(),
         remote_contents: &BlobCache::new(),
         ignore: &SyncIgnore::empty(),
@@ -943,6 +972,7 @@ fn another_target_is_compared_from_scratch_without_deletions() {
     assert_eq!(
         plan.uploads,
         [Upload {
+            group: 1,
             path: path("removed.md"),
             content: b"old\n".to_vec(),
             blob: blob_sha(b"old\n"),
@@ -952,6 +982,7 @@ fn another_target_is_compared_from_scratch_without_deletions() {
     assert_eq!(
         plan.downloads,
         [Download {
+            group: 0,
             path: path("deleted.md"),
             blob: blob_sha(b"old\n"),
             expected_local_blob: None,
@@ -985,8 +1016,10 @@ fn another_target_does_not_merge_against_the_old_base() {
 
     let plan = Fixture {
         local: &local,
+        local_complete: true,
         state: &state,
         remote: &remote,
+        remote_complete: true,
         bases: &cache(&[base]),
         remote_contents: &cache(&[theirs]),
         ignore: &SyncIgnore::empty(),
@@ -1003,12 +1036,309 @@ fn another_target_does_not_merge_against_the_old_base() {
 }
 
 #[test]
+fn normalization_aliases_are_deferred() {
+    let local = files(&[("Caf\u{e9}.md", "local\n")]);
+    let remote = remote(&[("Cafe\u{301}.md", "remote\n")]);
+
+    let plan = run(
+        &local,
+        &SyncState::new(),
+        &remote,
+        &BlobCache::new(),
+        &BlobCache::new(),
+        &SyncIgnore::empty(),
+    );
+
+    assert!(plan.is_empty());
+    assert!(plan.state_updates.is_empty());
+    assert_eq!(
+        plan.warnings,
+        [
+            Warning::PathCollision {
+                path: path("Cafe\u{301}.md"),
+            },
+            Warning::PathCollision {
+                path: path("Caf\u{e9}.md"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn reserved_trees_match_without_ascii_case_in_both_directions() {
+    let local = files(&[
+        (".APP/LOCAL/local.md", "local\n"),
+        (".APP/CACHE/cached.md", "cache\n"),
+    ]);
+    let mut state = SyncState::new();
+    state.set_target(target());
+    state.set_blob(&path(".APP/LOCAL/local.md"), blob_sha(b"old\n"));
+    let remote = remote(&[
+        (".APP/LOCAL/remote.md", "remote\n"),
+        (".APP/CACHE/remote.md", "remote\n"),
+    ]);
+
+    let plan = run(
+        &local,
+        &state,
+        &remote,
+        &BlobCache::new(),
+        &BlobCache::new(),
+        &SyncIgnore::empty(),
+    );
+
+    assert!(plan.is_empty());
+    assert!(plan.state_updates.is_empty());
+    assert!(plan.warnings.is_empty());
+}
+
+#[test]
+fn an_incomplete_local_listing_skips_absent_paths_and_state_removal() {
+    let remote = remote(&[("note.md", "remote\n")]);
+    let mut state = SyncState::new();
+    state.set_target(target());
+    state.set_blob(&path("gone.md"), blob_sha(b"old\n"));
+
+    let plan = Fixture {
+        local: &[],
+        local_complete: false,
+        state: &state,
+        remote: &remote,
+        remote_complete: true,
+        bases: &BlobCache::new(),
+        remote_contents: &BlobCache::new(),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(plan.is_empty());
+    assert!(plan.state_updates.is_empty());
+    assert!(!plan.needs_commit);
+}
+
+#[test]
+fn an_incomplete_remote_listing_skips_absent_paths() {
+    let local = files(&[("note.md", "local\n")]);
+
+    let plan = Fixture {
+        local: &local,
+        local_complete: true,
+        state: &SyncState::new(),
+        remote: &empty(),
+        remote_complete: false,
+        bases: &BlobCache::new(),
+        remote_contents: &BlobCache::new(),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(plan.is_empty());
+    assert!(plan.state_updates.is_empty());
+    assert!(!plan.needs_commit);
+}
+
+#[test]
+fn any_incomplete_snapshot_suppresses_deletions() {
+    // The local side is complete, but the remote snapshot is partial: do not delete remotely.
+    // The remote side is complete, but the local snapshot is partial: do not delete locally.
+    let local = files(&[("deleted-local.md", "old\n")]);
+    let mut state = SyncState::new();
+    state.set_target(target());
+    state.set_blob(&path("deleted-remote.md"), blob_sha(b"old\n"));
+    state.set_blob(&path("deleted-local.md"), blob_sha(b"old\n"));
+    let remote = remote(&[("deleted-remote.md", "old\n")]);
+
+    let plan = Fixture {
+        local: &local,
+        local_complete: false,
+        state: &state,
+        remote: &remote,
+        remote_complete: false,
+        bases: &BlobCache::new(),
+        remote_contents: &BlobCache::new(),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(plan.is_empty());
+    assert!(plan.state_updates.is_empty());
+    assert!(!plan.needs_commit);
+}
+
+#[test]
+fn a_suppressed_deletion_does_not_free_a_path_for_a_download() {
+    let local = files(&[("notes", "old file\n")]);
+    let mut state = SyncState::new();
+    state.set_target(target());
+    state.set_blob(&path("notes"), blob_sha(b"old file\n"));
+    let remote = remote(&[("notes/a.md", "new note\n")]);
+
+    let plan = Fixture {
+        local: &local,
+        local_complete: true,
+        state: &state,
+        remote: &remote,
+        remote_complete: false,
+        bases: &BlobCache::new(),
+        remote_contents: &BlobCache::new(),
+        ignore: &SyncIgnore::empty(),
+        target: &target(),
+        remote_head: Some("head-1"),
+        merge_extensions: MERGEABLE_EXTENSIONS,
+    }
+    .result()
+    .unwrap();
+
+    assert!(plan.is_empty(), "the blocking file must not be bypassed");
+    assert!(plan.state_updates.is_empty());
+    assert_eq!(
+        plan.warnings,
+        [
+            Warning::PathCollision {
+                path: path("notes")
+            },
+            Warning::PathCollision {
+                path: path("notes/a.md"),
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_local_deletion_alone_needs_no_commit() {
+    let local = files(&[("remote-deleted.md", "old\n")]);
+    let state = state(&[("remote-deleted.md", "old\n")]);
+
+    let plan = run(
+        &local,
+        &state,
+        &empty(),
+        &BlobCache::new(),
+        &BlobCache::new(),
+        &SyncIgnore::empty(),
+    );
+
+    assert_eq!(
+        plan.deletions,
+        [Deletion {
+            path: path("remote-deleted.md"),
+            side: Side::Local,
+            expected_local_blob: Some(blob_sha(b"old\n")),
+        }]
+    );
+    assert!(!plan.needs_commit, "the ref does not change");
+    assert_eq!(
+        plan.state_updates,
+        [StateUpdate::Remove {
+            path: path("remote-deleted.md"),
+        }]
+    );
+}
+
+#[test]
+fn a_failed_conflict_copy_aborts_the_remote_commit() {
+    let base = "line\n";
+    let ours = "ours\n";
+    let theirs = "theirs\n";
+    let local = files(&[("a.md", "a\n"), ("note.md", ours)]);
+    let state = state(&[("note.md", base)]);
+    let remote = remote(&[("note.md", theirs)]);
+
+    let plan = run(
+        &local,
+        &state,
+        &remote,
+        &cache(&[base]),
+        &cache(&[theirs]),
+        &SyncIgnore::empty(),
+    );
+
+    let copy = &plan.conflict_copies[0];
+    let upload = plan
+        .uploads
+        .iter()
+        .find(|upload| upload.group == copy.group)
+        .expect("the conflict has a source upload");
+    assert_eq!(copy.group, upload.group);
+
+    let scope = plan.abort_scope(PlanAction::ConflictCopy(copy));
+    assert!(scope.remote_commit);
+    assert!(scope.skips_group(copy.group));
+    assert_eq!(scope.groups, BTreeSet::from([0, copy.group]));
+    assert_eq!(
+        scope.state_paths,
+        BTreeSet::from([
+            path("a.md"),
+            path("note (conflict 2026-11-29).md"),
+            path("note.md"),
+        ])
+    );
+    assert!(plan.abort_scope(PlanAction::Upload(upload)).remote_commit);
+}
+
+#[test]
+fn a_failed_normal_upload_skips_only_its_group() {
+    let local = files(&[("a.md", "a\n"), ("b.md", "b\n")]);
+
+    let plan = run(
+        &local,
+        &SyncState::new(),
+        &empty(),
+        &BlobCache::new(),
+        &BlobCache::new(),
+        &SyncIgnore::empty(),
+    );
+
+    assert_eq!(plan.uploads.len(), 2);
+    assert_ne!(plan.uploads[0].group, plan.uploads[1].group);
+    let scope = plan.abort_scope(PlanAction::Upload(&plan.uploads[0]));
+    assert!(!scope.remote_commit);
+    assert!(scope.skips_group(plan.uploads[0].group));
+    assert!(!scope.skips_group(plan.uploads[1].group));
+    assert_eq!(scope.state_paths, BTreeSet::from([path("a.md")]));
+}
+
+#[test]
+fn a_failed_download_skips_only_its_group() {
+    let remote = remote(&[("note.md", "remote\n")]);
+
+    let plan = run(
+        &[],
+        &SyncState::new(),
+        &remote,
+        &BlobCache::new(),
+        &BlobCache::new(),
+        &SyncIgnore::empty(),
+    );
+
+    let download = &plan.downloads[0];
+    let scope = plan.abort_scope(PlanAction::Download(download));
+    assert!(!scope.remote_commit);
+    assert!(scope.skips_group(download.group));
+    assert_eq!(scope.state_paths, BTreeSet::from([path("note.md")]));
+}
+
+#[test]
 fn a_plan_without_a_remote_head_keeps_it_unset() {
     let local = files(&[("note.md", "new\n")]);
     let plan = Fixture {
         local: &local,
+        local_complete: true,
         state: &SyncState::new(),
         remote: &empty(),
+        remote_complete: true,
         bases: &BlobCache::new(),
         remote_contents: &BlobCache::new(),
         ignore: &SyncIgnore::empty(),
@@ -1165,6 +1495,7 @@ fn a_local_deletion_may_free_a_path_for_a_download() {
     assert_eq!(
         plan.downloads,
         [Download {
+            group: 0,
             path: path("notes/a.md"),
             blob: blob_sha(b"new note\n"),
             expected_local_blob: None,
@@ -1285,9 +1616,11 @@ fn an_invalid_conflict_date_is_an_error() {
 
     let error = plan_changes(&PlanInput {
         local: &local,
+        local_complete: true,
         state: &state,
         target: &target(),
         remote: &remote,
+        remote_complete: true,
         remote_head: Some("head-1"),
         bases: &bases,
         remote_contents: &remote_contents,
