@@ -10,10 +10,14 @@ core-config = { workspace = true }
 core-editor = { workspace = true }
 core-index = { workspace = true }
 core-markdown = { workspace = true }
+core-review = { workspace = true }
+core-study = { workspace = true }
 core-vault = { workspace = true }
 # The same matcher `core-index` scores the switcher with: the palette pays for one alignment per
 # row so the highlight is exactly the match that ranked it.
 nucleo-matcher = "0.3.1"
 rune = { workspace = true }
+# `core-review` takes every timestamp from the caller, so the app needs the type to read the clock.
+time = { version = "0.3.55", default-features = false, features = ["std"] }
 # The same segmentation nucleo indexes by, so its grapheme indices become byte ranges.
 unicode-segmentation = "1.13"

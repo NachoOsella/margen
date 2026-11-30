@@ -21,6 +21,7 @@ mod save;
 mod settings;
 mod sidebar;
 mod statusbar;
+mod study;
 mod tab_menu;
 mod table;
 mod theme;
@@ -150,6 +151,7 @@ pub struct State {
     pub commands: Vec<Command>,
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
+    pub study: study::Study,
     hotkeys: Hotkeys,
     /// Notes opened, most recent first, for the switcher's empty query.
     recent: Vec<String>,
@@ -201,6 +203,7 @@ impl State {
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
+            study: study::Study::new(sync),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -249,6 +252,7 @@ impl State {
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
+            study: study::Study::new(true),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -1212,6 +1216,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
     root = root.child(shell);
+    if state.study.is_open() {
+        root = root.child(study::view(&theme, state));
+    }
     if state.settings.open {
         root = root.child(settings::view(&theme, state));
     }
@@ -1225,6 +1232,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(sidebar::commands());
     commands.extend(editor_view::commands());
     commands.extend(statusbar::commands());
+    commands.extend(study::commands());
     commands.extend(commands::shell_commands());
     commands
 }
@@ -1242,6 +1250,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     // handle Escape, and the shell's shortcuts stay out of the way.
     if state.settings.open {
         return false;
+    }
+    if study::on_key(state, event, tx) {
+        return true;
     }
     if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
         tab_menu::dismiss_open_menu(state, tx);
@@ -1356,6 +1367,7 @@ fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
+    changed |= state.drain_study(tx.clock());
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -1468,11 +1480,34 @@ fn scene_edit_heading(state: &mut State) {
     editor_view::scene(state, "## ");
 }
 
+/// Opens the session overlay on a synthetic vault in the temp folder: starting a session writes
+/// block ids into the notes, which the sample vault must never receive.
+fn scene_study(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let root = std::env::temp_dir().join(format!("margen-study-scene-{}", std::process::id()));
+    let note = "#flashcards\n\nWhat does FSRS stand for? :: Free Spaced Repetition Scheduler\n\
+                The TCP handshake has ==3== steps\n";
+    if std::fs::create_dir_all(&root)
+        .and_then(|()| std::fs::write(root.join("Networks.md"), note))
+        .is_err()
+    {
+        return;
+    }
+    state.root = root;
+    state.start_study(study::Scope::Note("Networks.md".to_owned()));
+    state.drain_study(0.0);
+    state.reveal_card();
+}
+
 fn main() {
     rune::App::new(AppSpec {
         min_size: Some((900.0, 600.0)),
         setup: Some(|state: &mut State, waker: Waker| {
             state.embeds.set_waker(waker.clone());
+            state.study.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker);
         }),
@@ -1497,6 +1532,7 @@ fn main() {
             ("palette-commands", scene_commands),
             ("edit", scene_edit),
             ("edit-heading", scene_edit_heading),
+            ("study", scene_study),
         ],
         ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
     })

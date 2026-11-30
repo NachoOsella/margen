@@ -2053,9 +2053,12 @@ dependencies = [
  "core-editor",
  "core-index",
  "core-markdown",
+ "core-review",
+ "core-study",
  "core-vault",
  "nucleo-matcher",
  "rune",
+ "time",
  "unicode-segmentation",
 ]
 
