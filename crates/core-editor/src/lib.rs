@@ -47,7 +47,7 @@ mod selection;
 mod text;
 
 pub use buffer::Buffer;
-pub use change::EditSpan;
+pub use change::{EditSpan, MarkerEdit};
 pub use command::Command;
 pub use decorate::{Decorator, LineDecoration, StyledSpan, Syntax};
 pub use editor::Editor;

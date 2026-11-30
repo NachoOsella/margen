@@ -1,6 +1,7 @@
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
+use ropey::RopeSlice;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 
 use crate::Buffer;
 
@@ -17,10 +18,45 @@ fn is_space(buffer: &Buffer, range: &Range<usize>) -> bool {
     buffer.char_at(range.start).is_some_and(char::is_whitespace)
 }
 
+/// A line's rope chunks with their byte start, for grapheme cursors and byte runs.
+fn slice_chunks(slice: RopeSlice<'_>) -> Vec<(usize, &str)> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for chunk in slice.chunks() {
+        chunks.push((start, chunk));
+        start += chunk.len();
+    }
+    chunks
+}
+
+fn chunk_index(chunks: &[(usize, &str)], at: usize) -> usize {
+    chunks
+        .partition_point(|(start, _)| *start <= at)
+        .saturating_sub(1)
+}
+
+fn byte_before(chunks: &[(usize, &str)], at: usize) -> Option<u8> {
+    if at == 0 {
+        return None;
+    }
+    let index = chunk_index(chunks, at - 1);
+    let offset = at - chunks[index].0;
+    chunks[index].1.as_bytes().get(offset - 1).copied()
+}
+
+fn provide_pre_context(cursor: &mut GraphemeCursor, chunks: &[(usize, &str)], offset: usize) {
+    if let Some((start, chunk)) = chunks
+        .iter()
+        .rev()
+        .find(|(start, chunk)| *start + chunk.len() == offset)
+    {
+        cursor.provide_context(chunk, *start);
+    }
+}
+
 /// The extended grapheme cluster that ends at `pos`, if any.
 ///
-/// Clusters do not cross a line break except for `\r\n`, which is one cluster; deleting at the
-/// start of a line therefore removes the previous line's terminator as a unit.
+/// The cursor walks the rope chunks, so a long prefix is never copied.
 pub(crate) fn grapheme_before(buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
     if pos == 0 || buffer.is_empty() {
         return None;
@@ -31,21 +67,48 @@ pub(crate) fn grapheme_before(buffer: &Buffer, pos: usize) -> Option<Range<usize
     }
     let line = buffer.byte_to_line(pos);
     let line_start = buffer.line_start(line);
-    let range = if pos > line_start {
-        let before = buffer.slice(line_start..pos);
-        let (offset, _) = before
-            .grapheme_indices(true)
-            .next_back()
-            .expect("a non-empty prefix has a grapheme");
-        line_start + offset..pos
-    } else {
-        buffer.line_end(line - 1)..pos
-    };
-    if range.start >= range.end {
-        debug_assert!(false, "grapheme_before({pos}) made no progress: {range:?}");
-        return None;
+    if pos == line_start {
+        let range = buffer.line_end(line - 1)..pos;
+        if range.start >= range.end {
+            debug_assert!(false, "grapheme_before({pos}) made no progress: {range:?}");
+            return None;
+        }
+        return Some(range);
     }
-    Some(range)
+    let slice = buffer.line_slice(line);
+    let local = pos - line_start;
+    let chunks = slice_chunks(slice);
+    let mut cursor = GraphemeCursor::new(local, slice.len_bytes(), true);
+    let mut index = chunk_index(&chunks, local.saturating_sub(1));
+    let attempts = chunks.len() + 2;
+    for _ in 0..attempts {
+        match cursor.prev_boundary(chunks[index].1, chunks[index].0) {
+            Ok(Some(start)) => {
+                let range = line_start + start..pos;
+                if range.start >= range.end {
+                    debug_assert!(false, "grapheme_before({pos}) made no progress: {range:?}");
+                    return None;
+                }
+                return Some(range);
+            }
+            Ok(None) => return None,
+            Err(GraphemeIncomplete::PrevChunk) => {
+                if index == 0 {
+                    debug_assert!(
+                        false,
+                        "grapheme_before({pos}) needs a chunk before the line"
+                    );
+                    return None;
+                }
+                index -= 1;
+            }
+            Err(GraphemeIncomplete::PreContext(offset)) => {
+                provide_pre_context(&mut cursor, &chunks, offset);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// The extended grapheme cluster that starts at `pos`, if any.
@@ -55,23 +118,47 @@ pub(crate) fn grapheme_after(buffer: &Buffer, pos: usize) -> Option<Range<usize>
         return None;
     }
     let line = buffer.byte_to_line(pos);
+    let line_start = buffer.line_start(line);
     let line_end = buffer.line_end(line);
-    let range = if pos < line_end {
-        let after = buffer.slice(pos..line_end);
-        let len = after
-            .graphemes(true)
-            .next()
-            .expect("a non-empty suffix has a grapheme")
-            .len();
-        pos..pos + len
-    } else {
-        pos..buffer.line_start(line + 1)
-    };
-    if range.start >= range.end {
-        debug_assert!(false, "grapheme_after({pos}) made no progress: {range:?}");
-        return None;
+    if pos >= line_end {
+        let range = pos..buffer.line_start(line + 1);
+        if range.start >= range.end {
+            debug_assert!(false, "grapheme_after({pos}) made no progress: {range:?}");
+            return None;
+        }
+        return Some(range);
     }
-    Some(range)
+    let slice = buffer.line_slice(line);
+    let local = pos - line_start;
+    let chunks = slice_chunks(slice);
+    let mut cursor = GraphemeCursor::new(local, slice.len_bytes(), true);
+    let mut index = chunk_index(&chunks, local);
+    let attempts = chunks.len() + 2;
+    for _ in 0..attempts {
+        match cursor.next_boundary(chunks[index].1, chunks[index].0) {
+            Ok(Some(end)) => {
+                let range = pos..line_start + end;
+                if range.start >= range.end {
+                    debug_assert!(false, "grapheme_after({pos}) made no progress: {range:?}");
+                    return None;
+                }
+                return Some(range);
+            }
+            Ok(None) => return None,
+            Err(GraphemeIncomplete::NextChunk) => {
+                index += 1;
+                if index >= chunks.len() {
+                    debug_assert!(false, "grapheme_after({pos}) needs a chunk past the line");
+                    return None;
+                }
+            }
+            Err(GraphemeIncomplete::PreContext(offset)) => {
+                provide_pre_context(&mut cursor, &chunks, offset);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// One grapheme step backward that must move the position.
@@ -121,11 +208,119 @@ pub fn word_range(buffer: &Buffer, pos: usize) -> Range<usize> {
     start..end
 }
 
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn ascii_run_back(chunks: &[(usize, &str)], at: usize, class: impl Fn(u8) -> bool) -> usize {
+    if at == 0 {
+        return 0;
+    }
+    let mut index = chunk_index(chunks, at - 1);
+    let mut offset = at - chunks[index].0;
+    loop {
+        let bytes = chunks[index].1.as_bytes();
+        while offset > 0 {
+            let byte = bytes[offset - 1];
+            if byte < 0x80 && class(byte) {
+                offset -= 1;
+            } else {
+                return chunks[index].0 + offset;
+            }
+        }
+        if index == 0 {
+            return 0;
+        }
+        index -= 1;
+        offset = chunks[index].1.len();
+    }
+}
+
 /// Start of the word deleted by a backward word deletion at `pos`.
 ///
-/// Skips the whitespace before the caret, then one word or one run of punctuation, all by
-/// grapheme clusters so emoji and combining marks stay whole.
+/// ASCII runs are scanned over the rope chunks directly; combining marks and other non-ASCII
+/// clusters go through the grapheme cursor. A line start falls back to the grapheme walk so the
+/// deletion can join the previous line.
 pub(crate) fn word_start_before(buffer: &Buffer, pos: usize) -> usize {
+    let pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
+    if pos == 0 {
+        return 0;
+    }
+    let line = buffer.byte_to_line(pos);
+    let line_start = buffer.line_start(line);
+    let slice = buffer.line_slice(line);
+    let chunks = slice_chunks(slice);
+    let mut at = pos - line_start;
+
+    loop {
+        at = ascii_run_back(&chunks, at, |byte| byte.is_ascii_whitespace());
+        if at == 0 {
+            return word_start_before_graphemes(buffer, line_start);
+        }
+        let Some(byte) = byte_before(&chunks, at) else {
+            return 0;
+        };
+        if byte < 0x80 {
+            break;
+        }
+        let Some(g) = grapheme_before(buffer, line_start + at) else {
+            break;
+        };
+        if !is_space(buffer, &g) {
+            break;
+        }
+        at = g.start - line_start;
+        if at == 0 {
+            return word_start_before_graphemes(buffer, line_start);
+        }
+    }
+
+    let Some(previous) = byte_before(&chunks, at) else {
+        return line_start;
+    };
+    let word = if previous < 0x80 {
+        is_word_byte(previous)
+    } else {
+        let Some(g) = grapheme_before(buffer, line_start + at) else {
+            return line_start + at;
+        };
+        starts_word(buffer, &g)
+    };
+
+    loop {
+        at = ascii_run_back(&chunks, at, |byte| {
+            if word {
+                is_word_byte(byte)
+            } else {
+                !byte.is_ascii_whitespace() && !is_word_byte(byte)
+            }
+        });
+        if at == 0 {
+            break;
+        }
+        let Some(byte) = byte_before(&chunks, at) else {
+            break;
+        };
+        if byte < 0x80 {
+            break;
+        }
+        let Some(g) = grapheme_before(buffer, line_start + at) else {
+            break;
+        };
+        let matches = if word {
+            starts_word(buffer, &g)
+        } else {
+            !starts_word(buffer, &g) && !is_space(buffer, &g)
+        };
+        if !matches {
+            break;
+        }
+        at = g.start - line_start;
+    }
+    line_start + at
+}
+
+fn word_start_before_graphemes(buffer: &Buffer, pos: usize) -> usize {
     let mut pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
     while let Some(g) = step_back(buffer, pos) {
         if !is_space(buffer, &g) {

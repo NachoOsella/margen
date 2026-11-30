@@ -41,7 +41,9 @@ fn fence_mask(buffer: &Buffer) -> Vec<bool> {
         }
         let text = slice.to_string();
         let (fence, next) = classify_fence(&text, state);
-        mask.push(state.is_inside() || fence.in_code);
+        // The current line is code only if the classifier says so; a line that drops the
+        // blockquote ends the fence before itself.
+        mask.push(fence.in_code);
         state = next;
     }
     mask
@@ -173,7 +175,12 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
         plans[owner] = Some((caret, caret));
     }
 
-    process_ordered_splits(buffer, &mut changes, &mut plans, &ordered);
+    let (runs, marker) = process_ordered_splits(buffer, &mut changes, &mut plans, &ordered);
+    let marker = if ordered.len() == selections.len() && runs == 1 {
+        marker
+    } else {
+        None
+    };
 
     let plans: Vec<(Plan, Plan)> = plans
         .into_iter()
@@ -190,7 +197,9 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
             })
         })
         .collect();
-    finish(buffer, changes, &plans, selections.primary_index())
+    let mut outcome = finish(buffer, changes, &plans, selections.primary_index())?;
+    outcome.marker = marker;
+    Some(outcome)
 }
 
 /// One ordered-list item that Enter splits. Its new sibling is numbered after all splits are known.
@@ -408,13 +417,15 @@ fn process_ordered_splits(
     changes: &mut ChangeSet,
     plans: &mut [Option<(Plan, Plan)>],
     splits: &[PendingSplit],
-) {
+) -> (usize, Option<crate::change::MarkerEdit>) {
     if splits.is_empty() {
-        return;
+        return (0, None);
     }
     let mut order: Vec<usize> = (0..splits.len()).collect();
     order.sort_by_key(|&index| (splits[index].line, splits[index].at));
     let mut used = vec![false; splits.len()];
+    let mut runs = 0usize;
+    let mut first_marker = None;
 
     for &first_index in &order {
         if used[first_index] {
@@ -431,6 +442,7 @@ fn process_ordered_splits(
         let quotes = prototype.quotes;
         let indent = prototype_list.start;
         let delimiter = prototype_list.delimiter;
+        let content_column = prototype_list.token_end + 1;
         let mut cursor = order
             .iter()
             .position(|&index| index == first_index)
@@ -443,6 +455,9 @@ fn process_ordered_splits(
         let mut edits: Vec<RunEdit> =
             Vec::with_capacity(buffer.line_count().saturating_sub(first_line));
         let mut ordered_ok = true;
+        let mut run_splits: Vec<usize> = Vec::new();
+        let mut widened: Vec<(usize, usize)> = Vec::new();
+        runs += 1;
 
         while line < buffer.line_count() {
             while cursor < order.len() && used[order[cursor]] {
@@ -450,12 +465,29 @@ fn process_ordered_splits(
             }
             let slice = buffer.line_slice(line);
             let prefix = parse_ordered_prefix(slice);
-            let mut in_code = false;
             if fence.is_inside() || prefix.starts_fence {
                 let text = slice.to_string();
                 let (fence_line, after) = classify_fence(&text, fence);
-                in_code = fence.is_inside() || fence_line.in_code;
-                fence = after;
+                if fence.is_inside() {
+                    fence = after;
+                    if fence_line.in_code {
+                        line_start += slice.len_bytes();
+                        line += 1;
+                        continue;
+                    }
+                    // The quote depth dropped: this line is not code and falls through.
+                } else if fence_line.is_fence {
+                    let nested = prefix.quotes > quotes
+                        || (prefix.quotes == quotes && prefix.content_start >= content_column);
+                    if !nested {
+                        // A top-level fence is a new block; the list run ends here.
+                        break;
+                    }
+                    fence = after;
+                    line_start += slice.len_bytes();
+                    line += 1;
+                    continue;
+                }
             }
 
             if line != first_line {
@@ -463,11 +495,11 @@ fn process_ordered_splits(
                     && prefix.number.is_some()
                     && prefix.indent == indent
                     && prefix.delimiter == delimiter;
-                if in_code || !sibling {
+                if !sibling {
                     let blank = slice.chars().all(char::is_whitespace);
                     let nested = prefix.quotes > quotes
-                        || (prefix.quotes == quotes && prefix.content_start > indent);
-                    if in_code || blank || nested {
+                        || (prefix.quotes == quotes && prefix.content_start >= content_column);
+                    if blank || nested {
                         line_start += slice.len_bytes();
                         line += 1;
                         continue;
@@ -495,11 +527,17 @@ fn process_ordered_splits(
                     &mut capped,
                     &mut edits,
                     &mut ordered_ok,
+                    &mut run_splits,
                 );
                 last_line = line;
                 break;
             }
             if number != next {
+                let old_width = decimal_digits(number);
+                let new_width = decimal_digits(next);
+                if old_width != new_width {
+                    widened.push((line, prefix.indent + new_width + 1));
+                }
                 edits.push(RunEdit::Number {
                     start: line_start - region_start + prefix.indent,
                     end: line_start - region_start + prefix.token_end,
@@ -520,6 +558,7 @@ fn process_ordered_splits(
                 &mut next,
                 &mut edits,
                 &mut ordered_ok,
+                &mut run_splits,
             );
             last_line = line;
             line_start += slice.len_bytes();
@@ -537,6 +576,79 @@ fn process_ordered_splits(
         } else {
             apply_run_per_line(changes, plans, region_start, &edits);
         }
+        if runs == 1 {
+            first_marker = Some(marker_edit(
+                buffer,
+                splits,
+                &run_splits,
+                &widened,
+                first_line,
+                last_line,
+            ));
+        } else {
+            first_marker = None;
+        }
+    }
+    (runs, first_marker)
+}
+
+/// Describes a marker-only run edit for the decoration cache.
+fn decimal_digits(mut value: u64) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn marker_edit(
+    buffer: &Buffer,
+    splits: &[PendingSplit],
+    run_splits: &[usize],
+    widened: &[(usize, usize)],
+    first_line: usize,
+    run_end: usize,
+) -> crate::change::MarkerEdit {
+    let mut inserted = Vec::with_capacity(run_splits.len());
+    let mut changed = Vec::new();
+    let mut extra = 0usize;
+    let mut current = None;
+    let mut on_line = 0usize;
+    for &index in run_splits {
+        let split = &splits[index];
+        if current != Some(split.line) {
+            if current.is_some() {
+                extra += on_line;
+                on_line = 0;
+            }
+            current = Some(split.line);
+        }
+        let new_line = split.line + extra;
+        inserted.push(new_line + 1 + on_line);
+        if (!split.range.is_empty() || split.at != buffer.line_end(split.line))
+            && !changed.contains(&new_line)
+        {
+            changed.push(new_line);
+        }
+        on_line += 1;
+    }
+    let widened = widened
+        .iter()
+        .map(|&(line, token_end)| {
+            let extra = run_splits
+                .iter()
+                .filter(|&&index| splits[index].line < line)
+                .count();
+            (line + extra, token_end)
+        })
+        .collect();
+    crate::change::MarkerEdit {
+        first_line,
+        last_line: run_end + run_splits.len(),
+        inserted,
+        changed,
+        widened,
     }
 }
 
@@ -554,6 +666,7 @@ fn process_run_line(
     next: &mut u64,
     edits: &mut Vec<RunEdit>,
     ordered_ok: &mut bool,
+    run_splits: &mut Vec<usize>,
 ) {
     while *cursor < order.len() {
         let index = order[*cursor];
@@ -578,6 +691,7 @@ fn process_run_line(
             text,
         });
         used[index] = true;
+        run_splits.push(index);
         *next = next.checked_add(1).unwrap_or(MAX_ORDERED + 1);
         *cursor += 1;
     }
@@ -995,6 +1109,7 @@ pub(crate) fn move_lines(
     Some(Outcome {
         changes: mapping.into_changes(),
         after: Selections::with_primary(items, selections.primary_index()),
+        marker: None,
     })
 }
 
@@ -1055,6 +1170,7 @@ pub(crate) fn duplicate_lines(buffer: &mut Buffer, selections: &Selections) -> O
     Some(Outcome {
         changes: mapping.into_changes(),
         after: Selections::with_primary(items, selections.primary_index()),
+        marker: None,
     })
 }
 

@@ -24,6 +24,22 @@ impl EditSpan {
     }
 }
 
+/// A marker-only edit hint for decorators: the edit shuffled ordered list numbers and inserted
+/// item lines, and the rest of each list line is untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkerEdit {
+    /// First line of the relabelled run in the new buffer.
+    pub first_line: usize,
+    /// Last line of the relabelled run in the new buffer.
+    pub last_line: usize,
+    /// New-buffer line indices of inserted item lines, ascending.
+    pub inserted: Vec<usize>,
+    /// New-buffer line indices of existing lines whose body text changed.
+    pub changed: Vec<usize>,
+    /// `(line, new marker token end)` for lines whose ordered marker changed width.
+    pub widened: Vec<(usize, usize)>,
+}
+
 /// One replacement in a transaction, in the coordinates of the text before the transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Change {

@@ -26,6 +26,7 @@ pub struct Editor {
     selections: Selections,
     history: History,
     pending_edit: Option<EditSpan>,
+    pending_marker: Option<crate::change::MarkerEdit>,
 }
 
 impl Editor {
@@ -35,6 +36,7 @@ impl Editor {
             selections: Selections::caret(0),
             history: History::default(),
             pending_edit: None,
+            pending_marker: None,
         }
     }
 
@@ -94,9 +96,11 @@ impl Editor {
             _ => EditKind::Other,
         };
         let old_lines = self.buffer.line_count();
+        let had_pending = self.pending_edit.is_some();
         let Some(outcome) = command::run(&mut self.buffer, &self.selections, command) else {
             return false;
         };
+        self.pending_marker = if had_pending { None } else { outcome.marker };
         let span = span_of(&self.buffer, &outcome.changes, old_lines);
         let transaction = Transaction {
             changes: outcome.changes,
@@ -111,6 +115,7 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.pending_marker = None;
         let Some(group) = self.history.undo() else {
             return false;
         };
@@ -130,6 +135,7 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.pending_marker = None;
         let Some(group) = self.history.redo() else {
             return false;
         };
@@ -164,6 +170,12 @@ impl Editor {
         self.pending_edit.take()
     }
 
+    /// Takes the marker-only hint from the last Enter, when the edit only relabelled one ordered
+    /// list and inserted item lines.
+    pub fn take_marker_edit(&mut self) -> Option<crate::change::MarkerEdit> {
+        self.pending_marker.take()
+    }
+
     fn record_edit(&mut self, span: EditSpan) {
         self.pending_edit = Some(match self.pending_edit.take() {
             None => span,
@@ -191,6 +203,7 @@ impl Editor {
         options: SearchOptions,
         now_ms: u64,
     ) -> Result<usize, SearchError> {
+        self.pending_marker = None;
         let replacements = search::replacements(&self.buffer, query, replacement, options)?;
         if replacements.is_empty() {
             return Ok(0);

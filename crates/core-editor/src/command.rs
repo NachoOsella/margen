@@ -56,6 +56,8 @@ pub enum Command {
 pub(crate) struct Outcome {
     pub changes: Vec<Change>,
     pub after: Selections,
+    /// Set by Enter when the edit only relabelled an ordered list and inserted item lines.
+    pub marker: Option<crate::change::MarkerEdit>,
 }
 
 pub(crate) fn run(
@@ -120,6 +122,7 @@ pub(crate) fn finish(
     Some(Outcome {
         changes: mapping.into_changes(),
         after: Selections::with_primary(items, new_primary.unwrap_or(0)),
+        marker: None,
     })
 }
 

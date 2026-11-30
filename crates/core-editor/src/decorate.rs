@@ -52,6 +52,15 @@ pub struct LineDecoration {
     pub in_frontmatter: bool,
 }
 
+/// The item body of an ordered list line, used to relabel markers without rescanning the body.
+#[derive(Clone, Copy)]
+struct BodyInfo {
+    hash: u64,
+    rest_start: usize,
+    quotes: usize,
+    task: Option<char>,
+}
+
 #[derive(Clone, Copy)]
 struct Cached {
     hash: u64,
@@ -59,6 +68,187 @@ struct Cached {
     before: Fence,
     after: Fence,
     frontmatter: bool,
+    body: Option<BodyInfo>,
+}
+
+fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash_body_text(text: &str, from: usize) -> u64 {
+    fnv(text.as_bytes().get(from..).unwrap_or_default(), FNV_OFFSET)
+}
+
+/// The ordered-item part of a line prefix, parsed without allocating.
+struct OrderedItem {
+    quotes: usize,
+    marker_start: usize,
+    token_end: usize,
+    rest_start: usize,
+    task: Option<char>,
+    task_span: Option<Range<usize>>,
+}
+
+fn ordered_item(text: &str) -> Option<OrderedItem> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut at = 0;
+    while at < len && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    let mut quotes = 0;
+    let mut quote_end = at;
+    loop {
+        let mut probe = quote_end;
+        while probe < len && matches!(bytes[probe], b' ' | b'\t') {
+            probe += 1;
+        }
+        if probe < len && bytes[probe] == b'>' {
+            quotes += 1;
+            quote_end = probe + 1;
+            if quote_end < len && matches!(bytes[quote_end], b' ' | b'\t') {
+                quote_end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let mut at = quote_end;
+    while at < len && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    let marker_start = at;
+    let mut digits = 0;
+    while at + digits < len && bytes[at + digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if !(1..=9).contains(&digits)
+        || at + digits >= len
+        || !matches!(bytes[at + digits], b'.' | b')')
+    {
+        return None;
+    }
+    let token_end = at + digits + 1;
+    if token_end >= len || !matches!(bytes[token_end], b' ' | b'\t') {
+        return None;
+    }
+    let mut rest = token_end;
+    while rest < len && matches!(bytes[rest], b' ' | b'\t') {
+        rest += 1;
+    }
+    let mut task = None;
+    let mut task_span = None;
+    if rest + 2 < len
+        && bytes[rest] == b'['
+        && matches!(bytes[rest + 1], b' ' | b'x' | b'X')
+        && bytes[rest + 2] == b']'
+        && (rest + 3 == len || matches!(bytes[rest + 3], b' ' | b'\t'))
+    {
+        task = Some(char::from(bytes[rest + 1]));
+        task_span = Some(rest..rest + 3);
+        rest = (rest + 3).min(len);
+        while rest < len && matches!(bytes[rest], b' ' | b'\t') {
+            rest += 1;
+        }
+    }
+    Some(OrderedItem {
+        quotes,
+        marker_start,
+        token_end,
+        rest_start: rest,
+        task,
+        task_span,
+    })
+}
+
+/// A fast hasher for the body index; the default hasher is overkill for short keys.
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        if self.0 == 0 { FNV_OFFSET } else { self.0 }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let hash = if self.0 == 0 { FNV_OFFSET } else { self.0 };
+        self.0 = fnv(bytes, hash);
+    }
+}
+
+type BodyMap = std::collections::HashMap<
+    (u64, usize, Option<char>),
+    usize,
+    std::hash::BuildHasherDefault<FnvHasher>,
+>;
+
+struct LineInfo {
+    item: Option<OrderedItem>,
+    full_hash: u64,
+    body_hash: Option<u64>,
+}
+
+/// Parses a line and hashes it without allocating when its first rope chunk covers it.
+fn line_info(buffer: &Buffer, line: usize) -> LineInfo {
+    let slice = buffer.line_slice(line);
+    if let Some(chunk) = slice.chunks().next()
+        && chunk.len() >= slice.len_bytes()
+    {
+        let content_len = buffer.line_end(line) - buffer.line_start(line);
+        let content = &chunk[..content_len];
+        let item = ordered_item(content);
+        let body_hash = item
+            .as_ref()
+            .map(|item| hash_body_text(content, item.rest_start));
+        return LineInfo {
+            item,
+            full_hash: fnv(&chunk.as_bytes()[..slice.len_bytes()], FNV_OFFSET),
+            body_hash,
+        };
+    }
+    let text = buffer.line(line);
+    let item = ordered_item(&text);
+    let body_hash = item
+        .as_ref()
+        .map(|item| hash_body_text(&text, item.rest_start));
+    LineInfo {
+        item,
+        full_hash: buffer.line_hash(line),
+        body_hash,
+    }
+}
+
+/// Relabels a cached ordered-item decoration for a new marker width.
+fn relabel(decoration: &mut LineDecoration, source: BodyInfo, item: &OrderedItem, line: usize) {
+    let delta = item.rest_start as isize - source.rest_start as isize;
+    for span in &mut decoration.spans {
+        match span.syntax {
+            Syntax::ListMarker => span.range = item.marker_start..item.token_end,
+            Syntax::Task { .. } => {
+                if let Some(range) = &item.task_span {
+                    span.range = range.clone();
+                }
+            }
+            _ if span.range.start >= source.rest_start => {
+                span.range.start = (span.range.start as isize + delta).max(0) as usize;
+                span.range.end = (span.range.end as isize + delta).max(0) as usize;
+            }
+            _ => {}
+        }
+    }
+    for range in &mut decoration.conceal {
+        if range.start >= source.rest_start {
+            range.start = (range.start as isize + delta).max(0) as usize;
+            range.end = (range.end as isize + delta).max(0) as usize;
+        }
+    }
+    decoration.line = line;
 }
 
 /// Builds [`LineDecoration`]s and reuses the ones whose line did not change.
@@ -117,6 +307,132 @@ impl Decorator {
         self.update(buffer, active_lines, Some(edit))
     }
 
+    /// Relabels a marker-only ordered-list edit without parsing the item bodies.
+    ///
+    /// `markers` comes from [`crate::Editor::take_marker_edit`] together with the same edit. When
+    /// the hint does not match the buffer, this falls back to [`Self::decorate_after_edit`].
+    pub fn decorate_after_marker_edit(
+        &mut self,
+        buffer: &Buffer,
+        active_lines: &BTreeSet<usize>,
+        edit: EditSpan,
+        markers: &crate::change::MarkerEdit,
+    ) -> &[LineDecoration] {
+        let count = buffer.line_count();
+        let valid = self.states.len() as isize == count as isize - edit.line_delta
+            && markers.inserted.len() as isize == edit.line_delta
+            && markers.inserted.windows(2).all(|pair| pair[0] < pair[1])
+            && markers
+                .inserted
+                .iter()
+                .chain(markers.changed.iter())
+                .all(|&line| {
+                    line >= markers.first_line && line <= markers.last_line && line < count
+                })
+            && markers.widened.iter().all(|&(line, _)| line < count);
+        if !valid {
+            return self.decorate_after_edit(buffer, active_lines, edit);
+        }
+
+        let inserted: BTreeSet<usize> = markers.inserted.iter().copied().collect();
+        let mut old_states = std::mem::take(&mut self.states);
+        let mut old_decorations = std::mem::take(&mut self.decorations);
+        self.states = vec![None; count];
+        self.decorations = vec![LineDecoration::default(); count];
+        let mut old = 0;
+        for new in 0..count {
+            if inserted.contains(&new) {
+                continue;
+            }
+            if old < old_states.len() {
+                self.states[new] = old_states[old].take();
+                self.decorations[new] = std::mem::take(&mut old_decorations[old]);
+                self.decorations[new].line = new;
+            }
+            old += 1;
+        }
+
+        let changed: BTreeSet<usize> = markers.changed.iter().copied().collect();
+        let first = markers.first_line.min(count.saturating_sub(1));
+        let last = markers.last_line.min(count.saturating_sub(1));
+        let mut redone = inserted.clone();
+        redone.extend(changed.iter().copied());
+        let mut fence = if first == 0 {
+            Fence::default()
+        } else {
+            self.states
+                .get(first - 1)
+                .and_then(|cached| *cached)
+                .map_or(Fence::default(), |cached| cached.after)
+        };
+        for line in redone {
+            let active = active_lines.contains(&line);
+            let text = buffer.line(line);
+            let (fence_line, after) = classify_fence(&text, fence);
+            let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+            self.decorations[line] = decoration;
+            self.states[line] = Some(Cached {
+                hash: buffer.line_hash(line),
+                active,
+                before: fence,
+                after,
+                frontmatter: false,
+                body,
+            });
+            fence = after;
+        }
+        for &(line, token_end) in &markers.widened {
+            if line < first || line > last {
+                continue;
+            }
+            let active = active_lines.contains(&line);
+            let Some(mut cached) = self.states[line] else {
+                continue;
+            };
+            if cached.active != active {
+                continue;
+            }
+            if let Some(mut body) = cached.body {
+                adjust_marker_width(&mut self.decorations[line], &mut body, token_end);
+                cached.body = Some(body);
+                cached.hash = u64::MAX;
+                self.states[line] = Some(cached);
+            }
+        }
+
+        // Cursor movement outside the relabelled range still has to update concealment.
+        for line in 0..count {
+            if line >= first && line <= last {
+                continue;
+            }
+            let active = active_lines.contains(&line);
+            let Some(mut cached) = self.states[line] else {
+                continue;
+            };
+            self.decorations[line].line = line;
+            if cached.active == active {
+                continue;
+            }
+            if cached.frontmatter {
+                self.decorations[line] = LineDecoration {
+                    line,
+                    in_frontmatter: true,
+                    ..LineDecoration::default()
+                };
+                cached.body = None;
+            } else {
+                let text = buffer.line(line);
+                let (fence_line, _) = classify_fence(&text, cached.before);
+                let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+                self.decorations[line] = decoration;
+                cached.body = body;
+            }
+            cached.active = active;
+            self.states[line] = Some(cached);
+        }
+        &self.decorations
+    }
+
     /// Re-decorates only the lines whose cursor moved, reusing every other line as is.
     ///
     /// Use after a caret or selection change that did not edit the text, so moving the caret does
@@ -155,7 +471,9 @@ impl Decorator {
             } else {
                 let text = buffer.line(line);
                 let (fence_line, _) = classify_fence(&text, cached.before);
-                self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+                let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+                self.decorations[line] = decoration;
+                cached.body = body;
             }
             cached.active = active;
             self.states[line] = Some(cached);
@@ -233,10 +551,24 @@ impl Decorator {
             } else {
                 let text = buffer.line(line);
                 let (fence_line, _) = classify_fence(&text, cached.before);
-                self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+                let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+                self.decorations[line] = decoration;
+                cached.body = body;
             }
             cached.active = active;
             self.states[line] = Some(cached);
+        }
+
+        // Bodies of ordered list items in the dirty region, for marker-only relabelling.
+        let mut by_body: BodyMap = BodyMap::default();
+        for index in first..=last {
+            if let Some(cached) = self.states[index]
+                && let Some(body) = cached.body
+            {
+                by_body
+                    .entry((body.hash, body.quotes, body.task))
+                    .or_insert(index);
+            }
         }
 
         for line in first..count {
@@ -257,6 +589,7 @@ impl Decorator {
                     before: fence,
                     after: fence,
                     frontmatter: true,
+                    body: None,
                 });
                 continue;
             }
@@ -270,15 +603,50 @@ impl Decorator {
                 self.decorations[line].line = line;
                 continue;
             }
+            if line <= last && !fence.is_inside() {
+                let info = line_info(buffer, line);
+                if let Some(body_hash) = info.body_hash
+                    && let Some(item) = info.item.as_ref()
+                {
+                    let key = (body_hash, item.quotes, item.task);
+                    if let Some(&source) = by_body.get(&key)
+                        && let Some(source_cached) = self.states[source]
+                        && source_cached.active == active
+                        && source_cached.before == fence
+                        && !source_cached.frontmatter
+                        && let Some(source_body) = source_cached.body
+                    {
+                        let mut decoration = self.decorations[source].clone();
+                        relabel(&mut decoration, source_body, item, line);
+                        self.decorations[line] = decoration;
+                        self.states[line] = Some(Cached {
+                            hash: info.full_hash,
+                            active,
+                            before: fence,
+                            after: fence,
+                            frontmatter: false,
+                            body: Some(BodyInfo {
+                                hash: body_hash,
+                                rest_start: item.rest_start,
+                                quotes: item.quotes,
+                                task: item.task,
+                            }),
+                        });
+                        continue;
+                    }
+                }
+            }
             let text = buffer.line(line);
             let (fence_line, after) = classify_fence(&text, fence);
-            self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+            let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+            self.decorations[line] = decoration;
             self.states[line] = Some(Cached {
                 hash: buffer.line_hash(line),
                 active,
                 before: fence,
                 after,
                 frontmatter: false,
+                body,
             });
             fence = after;
         }
@@ -355,18 +723,21 @@ impl Decorator {
                     before: fence,
                     after: fence,
                     frontmatter: true,
+                    body: None,
                 });
                 continue;
             }
             let text = buffer.line(line);
             let (fence_line, after) = classify_fence(&text, fence);
-            self.decorations[line] = decorate_line(line, &text, Some(fence_line), active);
+            let (decoration, body) = decorate_line(line, &text, Some(fence_line), active);
+            self.decorations[line] = decoration;
             self.states[line] = Some(Cached {
                 hash,
                 active,
                 before: fence,
                 after,
                 frontmatter: false,
+                body,
             });
             fence = after;
         }
@@ -396,7 +767,7 @@ fn decorate_line(
     text: &str,
     fence: Option<crate::text::FenceLine>,
     active: bool,
-) -> LineDecoration {
+) -> (LineDecoration, Option<BodyInfo>) {
     let fence = fence.unwrap_or_default();
     let mut spans = Vec::new();
     let mut conceal = Vec::new();
@@ -405,17 +776,28 @@ fn decorate_line(
         if fence.is_fence && !active {
             conceal.push(0..text.len());
         }
-        return LineDecoration {
-            line,
-            spans,
-            conceal,
-            in_code: true,
-            is_fence: fence.is_fence,
-            in_frontmatter: false,
-        };
+        return (
+            LineDecoration {
+                line,
+                spans,
+                conceal,
+                in_code: true,
+                is_fence: fence.is_fence,
+                in_frontmatter: false,
+            },
+            None,
+        );
     }
 
     let start = parse_line_start(text);
+    let body = start.list.as_ref().and_then(|list| {
+        list.number.map(|_| BodyInfo {
+            hash: hash_body_text(text, start.rest_start),
+            rest_start: start.rest_start,
+            quotes: start.quotes,
+            task: list.task,
+        })
+    });
     if start.quote_end > start.quote_start {
         spans.push(StyledSpan {
             range: start.quote_start..start.quote_end,
@@ -457,14 +839,48 @@ fn decorate_line(
     } else {
         merge_ranges(&mut conceal);
     }
-    LineDecoration {
-        line,
-        spans,
-        conceal,
-        in_code: false,
-        is_fence: false,
-        in_frontmatter: false,
+    (
+        LineDecoration {
+            line,
+            spans,
+            conceal,
+            in_code: false,
+            is_fence: false,
+            in_frontmatter: false,
+        },
+        body,
+    )
+}
+
+/// Relabels the cached ListMarker span and shifts the body spans by the marker width delta.
+fn adjust_marker_width(decoration: &mut LineDecoration, body: &mut BodyInfo, new_end: usize) {
+    let Some(span) = decoration
+        .spans
+        .iter()
+        .find(|span| span.syntax == Syntax::ListMarker)
+    else {
+        return;
+    };
+    let old_end = span.range.end;
+    let delta = new_end as isize - old_end as isize;
+    if delta == 0 {
+        return;
     }
+    for span in &mut decoration.spans {
+        if span.syntax == Syntax::ListMarker {
+            span.range.end = new_end;
+        } else if span.range.start >= old_end {
+            span.range.start = (span.range.start as isize + delta).max(0) as usize;
+            span.range.end = (span.range.end as isize + delta).max(0) as usize;
+        }
+    }
+    for range in &mut decoration.conceal {
+        if range.start >= body.rest_start {
+            range.start = (range.start as isize + delta).max(0) as usize;
+            range.end = (range.end as isize + delta).max(0) as usize;
+        }
+    }
+    body.rest_start = (body.rest_start as isize + delta).max(0) as usize;
 }
 
 /// An ATX heading at `at`: level, marker range and where its text starts.

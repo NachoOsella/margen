@@ -615,3 +615,78 @@ fn grouped_undo_of_a_small_typing_group() {
     eprintln!("grouped undo on 12.5k lines: {elapsed:?}");
     assert!(elapsed < limit, "grouped undo took {elapsed:?}");
 }
+
+#[test]
+#[ignore = "benchmark: Enter at the head of a 12.5k ordered list with incremental decoration"]
+fn enter_at_the_head_with_incremental_decoration() {
+    let mut source = String::new();
+    for index in 1..=12_500 {
+        source.push_str(&format!("{index}. item {index}\n"));
+    }
+    let mut editor = core_editor::Editor::new(&source);
+    let mut decorator = Decorator::new();
+    decorator.decorate(editor.buffer(), &BTreeSet::new());
+    editor.set_caret(editor.buffer().line_end(0));
+    let start = Instant::now();
+    assert!(editor.apply(core_editor::Command::Enter, 0));
+    let edit = editor.take_edit().unwrap();
+    if let Some(markers) = editor.take_marker_edit() {
+        decorator.decorate_after_marker_edit(editor.buffer(), &BTreeSet::new(), edit, &markers);
+    } else {
+        decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    }
+    let elapsed = start.elapsed();
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(3)
+    } else {
+        // The review target is 5 ms; 8 ms is the hard limit.
+        Duration::from_millis(8)
+    };
+    eprintln!("Enter + incremental decoration on 12.5k ordered lines (target < 5 ms): {elapsed:?}");
+    assert!(elapsed < limit, "Enter plus decoration took {elapsed:?}");
+}
+
+#[test]
+fn marker_edit_relabels_decorations_and_shifts_widened_markers() {
+    let mut source = String::new();
+    for index in [8, 9, 10] {
+        source.push_str(&format!("{index}. **item {index}**\n"));
+    }
+    let mut editor = core_editor::Editor::new(&source);
+    let mut decorator = Decorator::new();
+    let first = decorator
+        .decorate(editor.buffer(), &BTreeSet::new())
+        .to_vec();
+    assert_eq!(
+        first[0].spans,
+        [span(0..2, Syntax::ListMarker), span(5..11, Syntax::Bold)]
+    );
+    assert_eq!(
+        first[1].spans,
+        [span(0..2, Syntax::ListMarker), span(5..11, Syntax::Bold)]
+    );
+
+    editor.set_caret(editor.buffer().line_end(0));
+    assert!(editor.apply(core_editor::Command::Enter, 0));
+    assert_eq!(
+        editor.text(),
+        "8. **item 8**\n9. \n10. **item 9**\n11. **item 10**\n"
+    );
+    let edit = editor.take_edit().unwrap();
+    let markers = editor.take_marker_edit().expect("marker hint");
+    let lines =
+        decorator.decorate_after_marker_edit(editor.buffer(), &BTreeSet::new(), edit, &markers);
+    assert_eq!(
+        lines[0].spans,
+        [span(0..2, Syntax::ListMarker), span(5..11, Syntax::Bold)]
+    );
+    assert_eq!(lines[1].spans, [span(0..2, Syntax::ListMarker)]);
+    assert_eq!(
+        lines[2].spans,
+        [span(0..3, Syntax::ListMarker), span(6..12, Syntax::Bold)]
+    );
+    assert_eq!(
+        lines[3].spans,
+        [span(0..3, Syntax::ListMarker), span(6..13, Syntax::Bold)]
+    );
+}

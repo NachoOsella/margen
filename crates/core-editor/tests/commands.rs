@@ -982,3 +982,40 @@ fn enter_on_a_parent_and_a_nested_ordered_item_keeps_both() {
         "1. first\n2. \n   1. child\n   2. \n3. second"
     );
 }
+
+#[test]
+fn a_top_level_fence_ends_the_list_run() {
+    let (text, _) = run(
+        "1. first\n\n```\ncode\n```\n\n1. independent",
+        8,
+        Command::Enter,
+    );
+    assert_eq!(text, "1. first\n2. \n\n```\ncode\n```\n\n1. independent");
+}
+
+#[test]
+fn the_line_that_leaves_a_quoted_fence_continues_a_list() {
+    let (text, caret) = run("> ```\n> code\n- item", 19, Command::Enter);
+    assert_eq!(text, "> ```\n> code\n- item\n- ");
+    assert_eq!(caret, 22);
+}
+
+#[test]
+#[ignore = "benchmark: word-backspace over a 100k-byte token"]
+fn delete_word_backward_over_a_100k_token() {
+    let mut source = "a".repeat(100_000);
+    source.push_str(" tail");
+    let mut editor = Editor::new(&source);
+    editor.set_caret(100_000);
+    let start = Instant::now();
+    assert!(editor.apply(Command::DeleteWordBackward, 0));
+    let elapsed = start.elapsed();
+    assert_eq!(editor.text(), " tail");
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(2)
+    };
+    eprintln!("word-backspace over 100k bytes: {elapsed:?}");
+    assert!(elapsed < limit, "word-backspace took {elapsed:?}");
+}
