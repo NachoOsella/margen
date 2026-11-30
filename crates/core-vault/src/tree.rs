@@ -138,8 +138,9 @@ fn child_path(parent: &str, name: &str) -> VaultPath {
 }
 
 /// Case-insensitive natural comparison: digit runs compare by value, then by the length of the
-/// run (leading zeros), everything else by lowercase character. The exact bytes break a tie only
-/// after the whole name compares equal, which keeps the order total and transitive.
+/// run (leading zeros), everything else by lowercase character. If one semantic stream is a
+/// prefix of the other, the shorter one wins; the exact bytes break a tie only once both streams
+/// are exhausted, which keeps the order total even when case folding changes byte lengths.
 fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a_index, mut b_index) = (0, 0);
     while a_index < a.len() && b_index < b.len() {
@@ -168,7 +169,14 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
             b_index += b_len;
         }
     }
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    if a_index == a.len() && b_index == b.len() {
+        a.cmp(b)
+    } else if a_index == a.len() {
+        // The shorter semantic stream is a prefix of the other.
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    }
 }
 
 fn next_char(text: &str) -> (char, usize) {
@@ -299,6 +307,16 @@ mod tests {
     }
 
     #[test]
+    fn natural_order_handles_case_folding_that_changes_byte_lengths() {
+        // U+212A KELVIN SIGN lowercases to ASCII k but takes three bytes. Comparing byte
+        // lengths after the semantic streams ended used to make these three names cycle.
+        let kelvin = "\u{212a}";
+        assert_eq!(natural_cmp(kelvin, "kaaa"), Ordering::Less);
+        assert_eq!(natural_cmp("kaaa", "kz"), Ordering::Less);
+        assert_eq!(natural_cmp("kz", kelvin), Ordering::Greater);
+    }
+
+    #[test]
     fn natural_order_is_total_and_transitive() {
         let names = [
             "",
@@ -331,6 +349,10 @@ mod tests {
             "aΩ",
             "apple",
             "Banana",
+            "K",
+            "\u{212a}",
+            "kaaa",
+            "kz",
             "Note 2",
             "Note 10",
             "note 02",
