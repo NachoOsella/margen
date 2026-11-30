@@ -186,6 +186,11 @@ struct Pending {
 
 impl Pending {
     fn record(&mut self, event: Event, root: &Path) {
+        // Some backends flag the event itself when events may have been lost, even without an
+        // error or a path.
+        if event.need_rescan() {
+            self.rescan = true;
+        }
         let tracker = event.tracker();
         let paths: Vec<PathBuf> = event
             .paths
@@ -475,6 +480,22 @@ mod tests {
                 to: path("New.md")
             }]
         );
+    }
+
+    #[test]
+    fn a_rescan_flag_event_asks_for_a_rescan() {
+        let directory = TempDir::new().unwrap();
+        let mut pending = Pending::default();
+        pending.record(
+            Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan),
+            directory.path(),
+        );
+
+        let mut known = BTreeSet::new();
+        let (sender, receiver) = mpsc::channel();
+        flush(&mut pending, &mut known, directory.path(), &sender).unwrap();
+
+        assert_eq!(receiver.try_recv().unwrap(), vec![Change::Rescan]);
     }
 
     #[test]
