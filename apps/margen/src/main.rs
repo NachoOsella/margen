@@ -107,6 +107,7 @@ pub struct Pane {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub scroll_live: Arc<Mutex<f32>>,
+    pub tab_list_width: f32,
 }
 
 impl Pane {
@@ -145,6 +146,7 @@ impl State {
                 tabs: vec![Tab::empty(0)],
                 active: 0,
                 scroll_live: Arc::new(Mutex::new(0.0)),
+                tab_list_width: 0.0,
             }],
             active_pane: 0,
             more_menu: None,
@@ -180,6 +182,7 @@ impl State {
                 tabs: vec![Tab::empty(0)],
                 active: 0,
                 scroll_live: Arc::new(Mutex::new(0.0)),
+                tab_list_width: 0.0,
             }],
             active_pane: 0,
             more_menu: None,
@@ -540,6 +543,7 @@ impl State {
                 tabs: vec![Tab::empty(id)],
                 active: 0,
                 scroll_live: Arc::new(Mutex::new(0.0)),
+                tab_list_width: 0.0,
             },
         );
         self.active_pane = at;
@@ -794,6 +798,17 @@ impl State {
         }
     }
 
+    fn set_tab_list_width(&mut self, pane: usize, width: f32, tx: &mut Tx) {
+        let Some(pane_state) = self.panes.get_mut(pane) else {
+            return;
+        };
+        if (pane_state.tab_list_width - width).abs() < 0.5 {
+            return;
+        }
+        pane_state.tab_list_width = width;
+        self.reveal_active_tab(pane, tx);
+    }
+
     fn reveal_active_tab(&mut self, pane: usize, tx: &mut Tx) {
         // The tab strip key is stable per pane; the active tab may be off-screen after many tabs.
         if pane >= self.panes.len() {
@@ -865,6 +880,7 @@ impl State {
                     tabs: vec![tab],
                     active: 0,
                     scroll_live: Arc::new(Mutex::new(0.0)),
+                    tab_list_width: 0.0,
                 }];
                 self.active_pane = 0;
                 self.more_menu = None;

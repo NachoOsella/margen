@@ -1083,6 +1083,11 @@ fn many_tabs_shrink_scroll_and_list_open_tabs() {
         let key = format!("pane:0:tab-frame:{}", tab.id);
         let rect = rt.presented(&key).expect("tab frame").0;
         assert!(rect[2] >= 89.0, "tab shrinks to its minimum: {}", rect[2]);
+        assert!(
+            rect[2] <= 95.0,
+            "tab shrinks toward the collapsed width: {}",
+            rect[2]
+        );
         assert!(rect[2] <= 200.0, "tab keeps its maximum: {}", rect[2]);
         total += rect[2];
     }

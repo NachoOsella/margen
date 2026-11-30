@@ -82,14 +82,13 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
 
 fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
     let mut tabs = row()
-        .key(pane_key(pane_index, "tab-list"))
+        .key(pane_key(pane_index, "tab-list-content"))
         .role("tablist")
         .label("Open notes")
-        .grow(1.0)
-        .min_w(0.0)
+        .w_full()
+        .min_w(theme::TAB_MIN_WIDTH * pane.tabs.len() as f32)
         .h_full()
         .items_center()
-        .scroll_x()
         .focus_group();
     for (index, tab) in pane.tabs.iter().enumerate() {
         tabs = tabs.child(tab_view(theme, state, pane_index, pane, index, tab));
@@ -101,7 +100,20 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
         .pr(10.0)
         .fill(theme.bg_secondary)
         .items_center()
-        .child(tabs)
+        .child(
+            row()
+                .key(pane_key(pane_index, "tab-list"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .scroll_x()
+                .on_layout_tx(move |state: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                    if rect[2] > 0.0 {
+                        state.set_tab_list_width(pane_index, rect[2], tx);
+                    }
+                })
+                .child(tabs),
+        )
         .child(
             icon_button(
                 theme,
@@ -137,20 +149,27 @@ fn tab_view(
     theme: &Theme,
     _state: &State,
     pane_index: usize,
-    _pane: &Pane,
+    pane: &Pane,
     index: usize,
     tab: &crate::Tab,
 ) -> El {
-    let active = _pane.active == index;
+    let active = pane.active == index;
     let title = tab.title();
-    let width =
-        (title.chars().count() as f32 * 5.8 + 48.0).clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
+    let natural = (title.chars().count() as f32 * 5.8 + 48.0)
+        .clamp(theme::TAB_NATURAL_MIN_WIDTH, theme::TAB_WIDTH);
+    let available = if pane.tab_list_width > 0.0 {
+        pane.tab_list_width
+    } else {
+        theme::TAB_WIDTH * pane.tabs.len().max(1) as f32
+    };
+    let fitted =
+        (available / pane.tabs.len().max(1) as f32).clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
+    let width = natural.min(fitted);
     row()
         .key(format!("pane:{pane_index}:tab-frame:{}", tab.id))
         .w(width)
         .min_w(theme::TAB_MIN_WIDTH)
         .max_w(theme::TAB_WIDTH)
-        .shrink()
         .h_full()
         .corners(if active {
             [theme::TAB_RADIUS, theme::TAB_RADIUS, 0.0, 0.0]
