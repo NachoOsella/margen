@@ -7,28 +7,34 @@
 //! list continuation, indentation, inline toggles and line moves.
 //!
 //! Syntax markers cannot be hidden in a Rune text field (a `Span` can restyle but not remove
-//! bytes), so a marker that is concealed on every other line draws in `text_faint` while the caret
-//! is on its line, and in `text_faint` always. That is the documented gap against Obsidian.
+//! bytes), so a marker that is concealed on every other line draws in `text_faint`.
 //!
 //! The frontmatter is not editable: the reading view's Properties block draws above the field and
-//! the raw YAML bytes are kept aside and written back untouched.
+//! the raw YAML bytes are kept aside and written back untouched. A frontmatter-only file without a
+//! final newline gets one on its first save, so typing never lands on the closing fence.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_editor::{Buffer, Command, Decorator, EditSpan, Editor, Selection, Selections, Syntax};
 use core_markdown::{char_count, parse, word_count};
-use rune::{Color, El, Key, KeyEvent, LineFill, Mods, Span, TextEdit, Tx, col, text_input};
+use rune::{Caret, Color, El, Key, KeyEvent, LineFill, Mods, Span, TextEdit, Tx, col, text_input};
 
+use crate::i18n::{self, Msg};
 use crate::reading;
 use crate::save::{self, SaveJob, SaveMessage, SaveResult};
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
-use crate::{State, Tab, pane_key, pane_viewport};
+use crate::{PendingAction, State, Tab, pane_key, pane_viewport};
 
 /// How long after the last edit the note is written.
 pub const SAVE_DEBOUNCE: f64 = 0.3;
+/// The longest a continuous typing run may stay unsaved, matching the PRD's one-second budget.
+pub const MAX_SAVE_AGE: f64 = 1.0;
+/// Backoff between retries after a failed save, capped at 30 s.
+const RETRY_BASE: f64 = 0.5;
+const RETRY_CAP: f64 = 30.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -47,15 +53,25 @@ pub struct EditorTab {
     pub conflict: bool,
     pub words: usize,
     pub chars: usize,
-    /// Hash of the content last read from or written to disk.
-    disk_hash: u64,
+    /// The content last read from or written to disk: the exact bytes the next `replace_if` is
+    /// based on, which is what keeps a stale draft from overwriting a renamed or replaced note.
+    pub(crate) saved: String,
+    /// Bumped by `load`, so a save result for a previous note cannot touch this editor.
+    pub(crate) epoch: u64,
     /// Monotonic edit counter, so a save result knows whether newer edits exist.
-    revision: u64,
+    pub(crate) revision: u64,
     /// Request id of the save in flight, or 0.
-    in_flight: u64,
+    pub(crate) in_flight: u64,
+    /// A newer edit arrived while a save was in flight; save again when it finishes.
+    pub(crate) queued: bool,
+    /// What to do once the buffer is clean: a close or a note switch waiting for the save.
+    pub(crate) pending: Option<PendingAction>,
     save_due: Option<f64>,
-    /// The last save failed. Autosave waits for the next edit instead of retrying every poll.
-    save_failed: bool,
+    /// When the current unsaved run began, for the one-second maximum age.
+    dirty_since: Option<f64>,
+    /// Earliest retry after a failed save.
+    retry_at: Option<f64>,
+    failures: u32,
     prefix: String,
     buffer: Buffer,
     decorator: RefCell<Decorator>,
@@ -72,11 +88,16 @@ impl EditorTab {
             conflict: false,
             words: 0,
             chars: 0,
-            disk_hash: save::content_hash(""),
+            saved: String::new(),
+            epoch: 0,
             revision: 0,
             in_flight: 0,
+            queued: false,
+            pending: None,
             save_due: None,
-            save_failed: false,
+            dirty_since: None,
+            retry_at: None,
+            failures: 0,
             prefix: String::new(),
             buffer: Buffer::new(""),
             decorator: RefCell::new(Decorator::new()),
@@ -100,13 +121,18 @@ impl EditorTab {
         self.buffer = Buffer::new(body);
         *self.decorator.get_mut() = Decorator::new();
         self.pending_edit.set(None);
-        self.disk_hash = save::content_hash(&note.source);
+        self.saved = note.source.clone();
+        self.epoch += 1;
         self.dirty = false;
         self.conflict = false;
         self.revision = 0;
         self.in_flight = 0;
+        self.queued = false;
+        self.pending = None;
         self.save_due = None;
-        self.save_failed = false;
+        self.dirty_since = None;
+        self.retry_at = None;
+        self.failures = 0;
         self.words = word_count(body);
         self.chars = char_count(body);
     }
@@ -115,83 +141,115 @@ impl EditorTab {
         &self.text.text
     }
 
-    /// The whole file: untouched frontmatter bytes followed by the edited body.
+    /// The whole file: the untouched frontmatter bytes followed by the edited body. A frontmatter
+    /// block without a final newline gets one before the body, so it stays parseable.
     pub fn source(&self) -> String {
-        let mut source = String::with_capacity(self.prefix.len() + self.body().len());
+        let mut source = String::with_capacity(self.prefix.len() + self.body().len() + 1);
         source.push_str(&self.prefix);
+        if self.needs_fence_newline() {
+            source.push('\n');
+        }
         source.push_str(self.body());
         source
+    }
+
+    fn needs_fence_newline(&self) -> bool {
+        !self.prefix.is_empty() && !self.prefix.ends_with('\n')
+    }
+
+    /// Whether the buffer differs from the bytes last read from or written to disk. Comparing
+    /// against disk rather than against the decoration mirror means a command, an undo or any
+    /// other divergence marks the tab dirty.
+    fn dirty_now(&self) -> bool {
+        let body = self.body();
+        if self.needs_fence_newline() {
+            // The file ended on the closing fence: any save has to add the newline.
+            return !body.is_empty() || self.saved != self.prefix;
+        }
+        if self.saved.len() < self.prefix.len() {
+            return true;
+        }
+        let saved_body = &self.saved[self.prefix.len()..];
+        saved_body != body
     }
 
     pub fn counts(&self) -> (usize, usize) {
         (self.words, self.chars)
     }
 
-    /// Mirrors a change the text field already applied into the decoration buffer.
+    /// Mirrors the field's text into the decoration buffer and marks the tab dirty when it
+    /// diverged from the saved bytes. Runs for native edits, commands and undo alike.
     fn on_change(&mut self, now: f64) {
-        let EditorTab {
-            text,
-            buffer,
-            pending_edit,
-            revision,
-            dirty,
-            words,
-            chars,
-            save_due,
-            save_failed,
-            ..
-        } = self;
-        let new = &text.text;
-        if buffer.text() == *new {
+        let changed = self.mirror();
+        if changed {
+            self.revision += 1;
+            self.words = word_count(self.body());
+            self.chars = char_count(self.body());
+        }
+        self.dirty = self.dirty_now();
+        if !self.dirty {
+            self.save_due = None;
+            self.dirty_since = None;
             return;
         }
-        let old = buffer.text();
-        let Some((start, old_end, new_end)) = changed_range(&old, new) else {
-            return;
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(now);
+        }
+        let debounce = (now + SAVE_DEBOUNCE).max(self.retry_at.unwrap_or(0.0));
+        self.save_due = Some(debounce);
+    }
+
+    /// Copies `TextEdit.text` into the rope when it changed, with a bounded `EditSpan` for the
+    /// decorator. Returns whether the text differed.
+    fn mirror(&mut self) -> bool {
+        if self.buffer.text() == self.text.text {
+            return false;
+        }
+        let old = self.buffer.text();
+        let new = self.text.text.clone();
+        let Some((start, old_end, new_end)) = changed_range(&old, &new) else {
+            return false;
         };
         let inserted = new[start..new_end].to_owned();
-        let old_lines = buffer.line_count();
-        let first_line = buffer.byte_to_line(start);
-        buffer.replace(start..old_end, &inserted);
-        let last_line = buffer.byte_to_line(start + inserted.len());
+        let old_lines = self.buffer.line_count();
+        let first_line = self.buffer.byte_to_line(start);
+        self.buffer.replace(start..old_end, &inserted);
+        let last_line = self.buffer.byte_to_line(start + inserted.len());
         let span = EditSpan {
             first_line,
             last_line,
-            line_delta: buffer.line_count() as isize - old_lines as isize,
+            line_delta: self.buffer.line_count() as isize - old_lines as isize,
         };
-        let span = match pending_edit.get() {
+        let span = match self.pending_edit.get() {
             None => span,
             // Several edits before one render: the cache cannot describe them at once.
-            Some(_) => EditSpan::whole(buffer.line_count()),
+            Some(_) => EditSpan::whole(self.buffer.line_count()),
         };
-        pending_edit.set(Some(span));
-        *revision += 1;
-        *dirty = true;
-        *words = word_count(new);
-        *chars = char_count(new);
-        *save_due = Some(now + SAVE_DEBOUNCE);
-        *save_failed = false;
+        self.pending_edit.set(Some(span));
+        true
     }
 
-    /// Runs a Markdown command from `core_editor` and applies the result as one undo step.
+    /// Runs a Markdown command from `core_editor` and applies the result as one undo step,
+    /// keeping every caret and each selection's direction.
     fn apply(&mut self, command: Command, now_ms: u64) -> bool {
         let old = self.text.text.clone();
-        let mut editor = Editor::new(&old);
-        let (anchor, head) = self.text.range();
-        let selections = if anchor == head {
-            Selections::caret(head)
-        } else {
-            Selections::new(vec![Selection::new(anchor, head)])
+        let carets = self.text.carets();
+        let Some(primary) = carets.first().copied() else {
+            return false;
         };
-        editor.set_selections(selections);
+        let mut selections = Vec::with_capacity(carets.len());
+        selections.push(Selection::new(primary.anchor, primary.focus));
+        for caret in carets.iter().skip(1) {
+            selections.push(Selection::new(caret.anchor, caret.focus));
+        }
+        let mut editor = Editor::new(&old);
+        editor.set_selections(Selections::with_primary(selections, 0));
         if !editor.apply(command, now_ms) {
             return false;
         }
         let new = editor.text();
-        let (anchor, head) = {
-            let selection = editor.selections().primary();
-            (selection.anchor, selection.head)
-        };
+        let after = editor.selections().to_vec();
+        let primary_index = editor.selections().primary_index();
         let Some((start, old_end, new_end)) = changed_range(&old, &new) else {
             return false;
         };
@@ -200,7 +258,25 @@ impl EditorTab {
         self.text.undo_group(|text| {
             text.set_selection(start, start + removed);
             text.insert(&inserted);
-            text.set_selection(anchor, head);
+            let Some(primary) = after.get(primary_index).copied() else {
+                return;
+            };
+            let secondary: Vec<Caret> = after
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != primary_index)
+                .map(|(_, selection)| Caret {
+                    anchor: selection.anchor,
+                    focus: selection.head,
+                })
+                .collect();
+            text.set_carets(
+                Caret {
+                    anchor: primary.anchor,
+                    focus: primary.head,
+                },
+                secondary,
+            );
         });
         true
     }
@@ -208,9 +284,7 @@ impl EditorTab {
     fn caret_on_heading(&mut self, needle: &str) {
         let body = self.text.text.clone();
         if let Some(at) = body.find(needle) {
-            let line = body[..at].matches('\n').count();
             let start = body[..at].rfind('\n').map_or(0, |index| index + 1);
-            let _ = line;
             self.text.set_caret(start);
         }
         self.text.focused = true;
@@ -356,7 +430,7 @@ impl State {
         }
     }
 
-    /// The caret moved or the field was edited through Rune's own input path.
+    /// A native edit, caret move or command changed the field.
     pub fn editor_changed(&mut self, id: u64, tx: &mut Tx) {
         let now = tx.clock();
         if let Some(tab) = self.tab_with_id_mut(id) {
@@ -367,31 +441,88 @@ impl State {
         }
     }
 
-    /// Captures the tab's buffer and starts an off-thread atomic save, or writes it inline in a
-    /// synchronous (headless or test) state.
-    pub fn save_tab(&mut self, id: u64) -> bool {
+    /// Asks to close or replace a tab. Saves first when needed; returns whether the caller may
+    /// proceed now. A save in flight defers the action until it finishes, and a failed or
+    /// conflicted save keeps the tab open with a notice.
+    pub(crate) fn prepare_tab_change(
+        &mut self,
+        id: u64,
+        action: PendingAction,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(tab) = self.tab_with_id(id) else {
+            return true;
+        };
+        let path = tab.editor.path.clone();
+        if tab.editor.conflict {
+            let notice = i18n::fill(Msg::UnsavedChangesKept, &path);
+            self.show_notice(notice);
+            return false;
+        }
+        if !tab.editor.dirty && tab.editor.in_flight == 0 {
+            return true;
+        }
+        let now = tx.clock();
+        let defer = !self.is_sync() || tab.editor.in_flight != 0;
+        if !defer {
+            // A synchronous state writes inline, so the caller can proceed immediately.
+            let _ = self.save_tab(id, now);
+            return self.tab_with_id(id).is_some_and(|tab| {
+                !tab.editor.dirty && tab.editor.in_flight == 0 && !tab.editor.conflict
+            });
+        }
+        if let Some(tab) = self.tab_with_id_mut(id) {
+            tab.editor.pending = Some(action);
+        }
+        let _ = self.save_tab(id, now);
+        false
+    }
+
+    /// Starts an off-thread atomic save, or writes it inline in a synchronous (headless or test)
+    /// state. Never starts a second job while one is in flight; it queues the next instead, so
+    /// every save is based on the bytes the previous one wrote.
+    pub fn save_tab(&mut self, id: u64, now: f64) -> bool {
         let Some(tab) = self.tab_with_id(id) else {
             return false;
         };
-        if !tab.editor.dirty || tab.editor.conflict || tab.editor.in_flight != 0 {
+        if tab.editor.conflict {
+            return false;
+        }
+        if tab.editor.in_flight != 0 {
+            if tab.editor.dirty
+                && let Some(tab) = self.tab_with_id_mut(id)
+            {
+                tab.editor.queued = true;
+            }
+            return false;
+        }
+        if !tab.editor.dirty {
+            return false;
+        }
+        if tab.editor.retry_at.is_some_and(|retry| now < retry) {
             return false;
         }
         let Some(note) = &tab.note else {
             return false;
         };
+        // A draft is tied to the note it was loaded from; never write it to another path.
+        if tab.editor.path != note.path {
+            return false;
+        }
         let content = tab.editor.source();
-        let revision = tab.editor.revision;
-        let expected = tab.editor.disk_hash;
+        let epoch = tab.editor.epoch;
+        let expected = tab.editor.saved.clone();
         let path = note.path.clone();
         let request = self.allocate_save_request();
         if let Some(tab) = self.tab_with_id_mut(id) {
             tab.editor.in_flight = request;
+            tab.editor.queued = false;
             tab.editor.save_due = None;
         }
         let job = SaveJob {
             tab_id: id,
             request,
-            revision,
+            epoch,
             path: path.clone(),
             content,
             expected,
@@ -399,18 +530,20 @@ impl State {
         if self.is_sync() {
             let result = save::save_blocking(self.vault_root(), &job);
             let content = job.content;
+            let result = match result {
+                SaveResult::Saved { .. } => SaveResult::Saved { content },
+                other => other,
+            };
             apply_save_message(
                 self,
                 SaveMessage {
                     tab_id: id,
                     request,
-                    revision,
+                    epoch,
                     path,
-                    result: match result {
-                        SaveResult::Saved { hash, .. } => SaveResult::Saved { hash, content },
-                        other => other,
-                    },
+                    result,
                 },
+                now,
                 None,
             );
         } else {
@@ -419,37 +552,38 @@ impl State {
         true
     }
 
-    /// Starts a save for every dirty tab: on tab close, note switch and quit.
-    pub fn flush_tabs(&mut self) {
-        let ids: Vec<u64> = self
-            .panes
-            .iter()
-            .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| tab.editor.dirty && !tab.editor.conflict)
-            .map(|tab| tab.id)
-            .collect();
-        for id in ids {
-            if self.save_tab(id) {
-                // The index follows the buffer even if the tab is about to disappear.
-                if let Some(tab) = self.tab_with_id(id)
-                    && let Some(note) = &tab.note
-                {
-                    let source = tab.editor.source();
-                    let path = note.path.clone();
-                    let _ = (source, path);
-                }
+    /// Writes every dirty buffer from the UI thread with no worker left running. Runs only while
+    /// closing or replacing a vault, when no frame can wait on a task. Conflicted or failed
+    /// buffers are preserved as conflict copies rather than skipped.
+    pub fn flush_tabs_blocking(&mut self) {
+        // Let in-flight jobs land first, so an older worker cannot write after this flush.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for tab in self.panes.iter_mut().flat_map(|pane| pane.tabs.iter_mut()) {
+            tab.editor.pending = None;
+        }
+        loop {
+            let in_flight = self
+                .panes
+                .iter()
+                .flat_map(|pane| pane.tabs.iter())
+                .any(|tab| tab.editor.in_flight != 0);
+            if !in_flight || Instant::now() >= deadline {
+                break;
+            }
+            let messages = self.saver().take();
+            if messages.is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            for message in messages {
+                apply_save_message(self, message, 0.0, None);
             }
         }
-    }
-
-    /// Writes every dirty buffer from the UI thread. Runs only while closing, when no frame can
-    /// wait on a task.
-    pub fn flush_tabs_blocking(&mut self) {
         let ids: Vec<u64> = self
             .panes
             .iter()
             .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| tab.editor.dirty && !tab.editor.conflict)
+            .filter(|tab| tab.editor.dirty || tab.editor.conflict)
             .map(|tab| tab.id)
             .collect();
         for id in ids {
@@ -459,46 +593,69 @@ impl State {
             let Some(note) = &tab.note else {
                 continue;
             };
+            if tab.editor.path != note.path {
+                continue;
+            }
+            let path = note.path.clone();
+            let content = tab.editor.source();
+            if tab.editor.conflict {
+                match save::save_conflict_copy(self.vault_root(), &path, &content) {
+                    Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
+                    Err(error) => eprintln!("margen: could not keep {path}: {error}"),
+                }
+                continue;
+            }
             let job = SaveJob {
                 tab_id: id,
                 request: 0,
-                revision: tab.editor.revision,
-                path: note.path.clone(),
-                content: tab.editor.source(),
-                expected: tab.editor.disk_hash,
+                epoch: tab.editor.epoch,
+                path: path.clone(),
+                content,
+                expected: tab.editor.saved.clone(),
             };
-            let result = save::save_blocking(self.vault_root(), &job);
-            apply_save_message(
-                self,
-                SaveMessage {
-                    tab_id: id,
-                    request: 0,
-                    revision: job.revision,
-                    path: job.path,
-                    result,
-                },
-                None,
-            );
+            match save::save_blocking(self.vault_root(), &job) {
+                SaveResult::Saved { content } => {
+                    if let Some(tab) = self.tab_with_id_mut(id) {
+                        if tab.editor.needs_fence_newline() {
+                            tab.editor.prefix.push('\n');
+                        }
+                        tab.editor.saved = content;
+                        tab.editor.dirty = tab.editor.dirty_now();
+                    }
+                }
+                SaveResult::Conflict => {
+                    match save::save_conflict_copy(self.vault_root(), &path, &job.content) {
+                        Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
+                        Err(error) => eprintln!("margen: could not keep {path}: {error}"),
+                    }
+                }
+                SaveResult::Failed(error) => eprintln!("margen: could not save {path}: {error}"),
+            }
         }
     }
 
+    /// What the poll should save now, and when the next timer is due.
     pub fn editor_due_saves(&self, now: f64) -> (Vec<u64>, Option<f64>) {
         let mut due = Vec::new();
         let mut soon = f64::INFINITY;
         for pane in &self.panes {
             for tab in &pane.tabs {
                 let editor = &tab.editor;
-                if !editor.dirty
-                    || editor.conflict
-                    || editor.save_failed
-                    || editor.in_flight != 0
-                {
+                if !editor.dirty || editor.conflict || editor.in_flight != 0 {
                     continue;
                 }
-                match editor.save_due {
-                    Some(at) if at <= now => due.push(tab.id),
-                    Some(at) => soon = soon.min(at),
-                    None => due.push(tab.id),
+                if let Some(retry) = editor.retry_at {
+                    soon = soon.min(retry);
+                    if now < retry {
+                        continue;
+                    }
+                }
+                let debounce = editor.save_due.unwrap_or(now);
+                let oldest = editor.dirty_since.map_or(now, |since| since + MAX_SAVE_AGE);
+                if debounce <= now || oldest <= now {
+                    due.push(tab.id);
+                } else {
+                    soon = soon.min(debounce.min(oldest));
                 }
             }
         }
@@ -506,45 +663,73 @@ impl State {
     }
 }
 
-fn apply_save_message(state: &mut State, message: SaveMessage, tx: Option<&mut Tx>) -> bool {
+pub(crate) fn apply_save_message(
+    state: &mut State,
+    message: SaveMessage,
+    now: f64,
+    tx: Option<&mut Tx>,
+) -> bool {
     let SaveMessage {
         tab_id,
         request,
-        revision,
+        epoch,
         path,
         result,
     } = message;
+    let matches = state.tab_with_id(tab_id).is_some_and(|tab| {
+        (request == 0 || tab.editor.in_flight == request)
+            && tab.editor.epoch == epoch
+            && tab.editor.path == path
+    });
+    if !matches {
+        // The editor was reset or removed while the job ran. The write is already done; keep the
+        // index and the user informed instead of discarding the result silently.
+        return match result {
+            SaveResult::Saved { content } => {
+                state.upsert_index(&path, &content);
+                true
+            }
+            SaveResult::Conflict => {
+                state.show_notice(i18n::fill(Msg::SaveConflict, &path));
+                true
+            }
+            SaveResult::Failed(error) => {
+                state.show_notice(format!("{}: {error}", i18n::fill(Msg::CouldNotSave, &path)));
+                true
+            }
+        };
+    }
     let Some(tab) = state.tab_with_id_mut(tab_id) else {
         return false;
     };
-    if tab.editor.in_flight != request && request != 0 {
-        return false;
-    }
     tab.editor.in_flight = 0;
     match result {
-        SaveResult::Saved { hash, content } => {
-            tab.editor.disk_hash = hash;
-            if tab.editor.revision == revision {
-                tab.editor.dirty = false;
-                tab.editor.save_due = None;
+        SaveResult::Saved { content } => {
+            if tab.editor.needs_fence_newline() {
+                tab.editor.prefix.push('\n');
             }
+            tab.editor.saved = content.clone();
+            tab.editor.failures = 0;
+            tab.editor.retry_at = None;
+            tab.editor.dirty = tab.editor.dirty_now();
+            tab.editor.dirty_since = tab.editor.dirty.then_some(now);
+            tab.editor.save_due = if tab.editor.dirty { Some(now) } else { None };
             state.upsert_index(&path, &content);
+            state.finish_pending_action(tab_id, tx);
             true
         }
         SaveResult::Conflict => {
             tab.editor.conflict = true;
             tab.editor.save_due = None;
-            state.show_notice(crate::i18n::fill(crate::i18n::Msg::SaveConflict, &path));
+            state.show_notice(i18n::fill(Msg::SaveConflict, &path));
             true
         }
         SaveResult::Failed(error) => {
-            tab.editor.save_due = None;
-            tab.editor.save_failed = true;
-            let _ = tx;
-            state.show_notice(format!(
-                "{}: {error}",
-                crate::i18n::fill(crate::i18n::Msg::CouldNotSave, &path)
-            ));
+            tab.editor.failures = tab.editor.failures.saturating_add(1);
+            let backoff = (RETRY_BASE * 2f64.powi(tab.editor.failures as i32 - 1)).min(RETRY_CAP);
+            tab.editor.retry_at = Some(now + backoff);
+            tab.editor.save_due = Some(now + backoff);
+            state.show_notice(format!("{}: {error}", i18n::fill(Msg::CouldNotSave, &path)));
             true
         }
     }
@@ -570,7 +755,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, editor: &EditorTab)
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut fills = Vec::new();
-    let active = active_lines(editor.text.range(), &editor.buffer);
+    let active = active_lines((editor.text.anchor, editor.text.focus), &editor.buffer);
     let mut decorator = editor.decorator.borrow_mut();
     let lines = match editor.pending_edit.take() {
         Some(edit) => decorator.decorate_after_edit(&editor.buffer, &active, edit),
@@ -728,16 +913,20 @@ fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> b
     let Some(command) = command_for(event) else {
         return false;
     };
-    let Some(tab) = state.tab_with_id_mut(tab_id) else {
-        return false;
-    };
-    if tab.editor.mode != Mode::Live {
-        return false;
-    }
     let now_ms = (tx.clock() * 1000.0) as u64;
-    // A mapped key is consumed even when the command is a no-op, so Rune never moves focus or
-    // submits the field instead.
-    let _ = tab.editor.apply(command, now_ms);
+    match state.tab_with_id_mut(tab_id) {
+        Some(tab) if tab.editor.mode == Mode::Live => {
+            // A mapped key is consumed even when the command is a no-op, so Rune never moves
+            // focus or submits the field instead.
+            let _ = tab.editor.apply(command, now_ms);
+        }
+        Some(_) => return false,
+        None => return false,
+    }
+    // Rune returns from a consumed key without running `on_input_change`, so the mirror, the
+    // dirty flag and the autosave timer are refreshed here. Without this a command on a clean
+    // note left it clean and the edit never reached disk.
+    state.editor_changed(tab_id, tx);
     true
 }
 
@@ -759,28 +948,34 @@ fn press(_state: &mut State, tab_id: u64, key: &str, tx: &mut Tx) -> bool {
 }
 
 fn follow_wikilink(state: &mut State, tab_id: u64, at: usize, tx: &mut Tx) {
-    let Some(tab) = state.tab_with_id(tab_id) else {
+    let Some((pane, target, heading)) = wikilink_at(state, tab_id, at) else {
         return;
     };
-    let Some(note) = &tab.note else {
-        return;
-    };
-    let source = note.path.clone();
+    state.open_wikilink(pane, &target, heading.as_deref(), tx, true);
+}
+
+/// The wikilink around a byte offset in the field's own text, and the pane that holds it.
+fn wikilink_at(state: &State, tab_id: u64, at: usize) -> Option<(usize, String, Option<String>)> {
+    let tab = state.tab_with_id(tab_id)?;
+    tab.note.as_ref()?;
     let pane = state
         .panes
         .iter()
         .position(|pane| pane.tabs.iter().any(|tab| tab.id == tab_id))
         .unwrap_or(state.active_pane);
-    let line = tab.editor.buffer.byte_to_line(at);
-    let start = tab.editor.buffer.line_start(line);
-    let text = tab.editor.buffer.line(line);
-    let offset = at.saturating_sub(start).min(text.len());
-    let Some(open) = text[..offset].rfind("[[") else {
-        return;
-    };
-    let Some(close) = text[open + 2..].find("]]").map(|index| open + 2 + index) else {
-        return;
-    };
+    // The field's own text is the authority: the decoration mirror may lag one edit behind, and
+    // a byte offset reported for one version must never slice another.
+    let body = &tab.editor.text.text;
+    let mut at = at.min(body.len());
+    while at > 0 && !body.is_char_boundary(at) {
+        at -= 1;
+    }
+    let start = body[..at].rfind('\n').map_or(0, |index| index + 1);
+    let end = body[at..].find('\n').map_or(body.len(), |index| at + index);
+    let text = &body[start..end];
+    let offset = at - start;
+    let open = text[..offset].rfind("[[")?;
+    let close = text[open + 2..].find("]]").map(|index| open + 2 + index)?;
     let inner = &text[open + 2..close];
     let (before_alias, _alias) = inner
         .split_once('|')
@@ -792,22 +987,22 @@ fn follow_wikilink(state: &mut State, tab_id: u64, at: usize, tx: &mut Tx) {
         });
     let target = target.trim();
     if target.is_empty() && heading.is_none() {
-        return;
+        return None;
     }
-    let _ = source;
-    state.open_wikilink(pane, target, heading.as_deref(), tx, true);
+    Some((pane, target.to_owned(), heading))
 }
 
 /// Autosave, save results and editor loading, called from the app's poll hook.
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
-    for message in state.saver().take() {
-        changed |= apply_save_message(state, message, None);
+    let messages = state.saver().take();
+    for message in messages {
+        changed |= apply_save_message(state, message, now, Some(tx));
     }
     changed |= state.sync_editors();
     let (due, soon) = state.editor_due_saves(now);
     for id in due {
-        changed |= state.save_tab(id);
+        changed |= state.save_tab(id, now);
     }
     if let Some(soon) = soon {
         tx.wake_after(Duration::from_secs_f64((soon - now).max(0.001)));

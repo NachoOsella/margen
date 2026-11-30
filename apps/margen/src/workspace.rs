@@ -88,10 +88,14 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
         .child(view_header(theme, state, index, pane))
         .child(note(theme, state, index, pane));
     if state.more_menu == Some(index) {
-        view = view.child(crate::motion::popover(crate::tab_menu::more_menu(theme, index)));
+        view = view.child(crate::motion::popover(crate::tab_menu::more_menu(
+            theme, index,
+        )));
     }
     if state.tab_menu == Some(index) {
-        view = view.child(crate::motion::popover(crate::tab_menu::tab_menu(theme, index, pane)));
+        view = view.child(crate::motion::popover(crate::tab_menu::tab_menu(
+            theme, index, pane,
+        )));
     }
     view
 }
@@ -495,4 +499,3 @@ fn empty_action(
     }
     action
 }
-

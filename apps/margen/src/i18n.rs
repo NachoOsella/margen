@@ -210,6 +210,8 @@ catalog! {
     SaveConflict => "{} changed on disk. Margen kept your version and did not overwrite it.",
         "{} cambió en el disco. Margen conservó tu versión y no la sobrescribió.";
     CouldNotSave => "Could not save {}", "No se pudo guardar {}";
+    UnsavedChangesKept => "{} has unsaved changes and stays open.",
+        "{} tiene cambios sin guardar y sigue abierto.";
 
     // Reading view
     Properties => "Properties", "Propiedades";

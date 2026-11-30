@@ -2,8 +2,9 @@
 
 use crate::*;
 
+use crate::save::{SaveJob, SaveMessage, SaveResult};
 use core_markdown::parse;
-use rune::{Env, Key, KeyEvent, Mods, PointerButton, Runtime};
+use rune::{Caret, Env, Key, KeyEvent, Mods, PointerButton, Runtime};
 
 fn sample_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
@@ -1978,26 +1979,25 @@ fn typing_inserts_text_and_autosave_writes_the_file() {
 }
 
 #[test]
-fn a_failed_save_is_not_retried_until_the_next_edit() {
+fn a_directory_in_place_of_the_note_is_a_conflict() {
     let (mut rt, file) = live_vault("Hello\n");
     focus_editor(&mut rt);
     set_caret(&mut rt, 5);
-    // A directory in place of the note makes every write fail.
+    // A directory in place of the note makes every write a conflict.
     std::fs::remove_file(&file).expect("the note is removed");
     std::fs::create_dir(&file).expect("a directory takes its place");
     type_text(&mut rt, "!");
     settle_save(&mut rt);
-    let editor = &rt.state.panes[0].tabs[0].editor;
-    assert!(editor.dirty, "the failed save keeps the buffer dirty");
     assert!(
-        rt.state.editor_due_saves(1.0e9).0.is_empty(),
-        "a failed save must not be due again without an edit"
+        rt.state.panes[0].tabs[0].editor.dirty,
+        "the conflict keeps the buffer dirty"
     );
-    type_text(&mut rt, "?");
     assert!(
-        !rt.state.editor_due_saves(1.0e9).0.is_empty(),
-        "typing makes the tab due again"
+        rt.state.panes[0].tabs[0].editor.conflict,
+        "the directory is not overwritten"
     );
+    assert!(rt.state.notice.is_some(), "the conflict is visible");
+    assert!(file.is_dir(), "the directory is untouched");
 }
 
 #[test]
@@ -2066,6 +2066,373 @@ fn autosave_keeps_the_frontmatter_bytes_exact() {
     settle_save(&mut rt);
     let written = std::fs::read_to_string(&file).expect("the note is written");
     assert_eq!(written, source.replace("Body", "Body again"));
+}
+
+#[test]
+fn a_bold_command_on_a_clean_note_marks_it_dirty_and_saves() {
+    let (mut rt, file) = live_vault("word\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 2);
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty, "the note is clean");
+    command_key(&mut rt, 'b', false);
+    assert_eq!(editor_body(&rt), "**word**\n");
+    assert!(
+        rt.state.panes[0].tabs[0].editor.dirty,
+        "a structural command marks the tab dirty without a native edit"
+    );
+    settle_save(&mut rt);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the command reached disk"),
+        "**word**\n"
+    );
+}
+
+#[test]
+fn enter_on_a_clean_note_marks_it_dirty_and_saves() {
+    let (mut rt, file) = live_vault("# Title\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 8);
+    key_with(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(editor_body(&rt), "# Title\n\n");
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
+    settle_save(&mut rt);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the command reached disk"),
+        "# Title\n\n"
+    );
+}
+
+#[test]
+fn undoing_a_command_after_the_autosave_writes_the_restored_text() {
+    let (mut rt, file) = live_vault("x\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 1);
+    type_text(&mut rt, "y");
+    command_key(&mut rt, 'b', false);
+    assert_eq!(editor_body(&rt), "**xy**\n");
+    settle_save(&mut rt);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the wrapped text was saved"),
+        "**xy**\n"
+    );
+    command_key(&mut rt, 'z', false);
+    assert_eq!(editor_body(&rt), "xy\n");
+    assert!(
+        rt.state.panes[0].tabs[0].editor.dirty,
+        "an undo that diverges from the saved bytes marks the tab dirty"
+    );
+    settle_save(&mut rt);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the undo reached disk"),
+        "xy\n"
+    );
+}
+
+#[test]
+fn a_command_keeps_selection_direction_and_every_caret() {
+    let (mut rt, _) = live_vault("alpha beta\n");
+    focus_editor(&mut rt);
+    let editor = &mut rt.state.panes[0].tabs[0].editor;
+    // Backwards selection over "beta".
+    editor.text.set_selection(10, 6);
+    command_key(&mut rt, 'b', false);
+    let carets = rt.state.panes[0].tabs[0].editor.text.carets();
+    assert_eq!(carets.len(), 1);
+    assert!(
+        carets[0].anchor > carets[0].focus,
+        "the backwards selection keeps its direction"
+    );
+    assert_eq!(rt.state.panes[0].tabs[0].editor.body(), "alpha **beta**\n");
+
+    // Two carets, one inside each word, on a fresh note.
+    let (mut multi, _) = live_vault("alpha beta\n");
+    focus_editor(&mut multi);
+    multi.state.panes[0].tabs[0]
+        .editor
+        .text
+        .set_carets(Caret::caret(2), [Caret::caret(8)]);
+    command_key(&mut multi, 'i', false);
+    let body = multi.state.panes[0].tabs[0].editor.body().to_owned();
+    assert_eq!(body, "*alpha* *beta*\n", "both carets wrapped");
+    assert_eq!(
+        multi.state.panes[0].tabs[0].editor.text.carets().len(),
+        2,
+        "both carets are kept"
+    );
+}
+
+#[test]
+fn closing_a_tab_with_a_save_in_flight_waits_for_it() {
+    let (mut rt, _file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    let id = rt.state.panes[0].tabs[0].id;
+    rt.state.panes[0].tabs[0].editor.in_flight = 41;
+    command(&mut rt, 'w');
+    assert_eq!(
+        rt.state.panes[0].tabs.len(),
+        1,
+        "the tab waits for the save instead of dropping the draft"
+    );
+    assert_eq!(rt.state.panes[0].tabs[0].id, id);
+    assert!(rt.state.panes[0].tabs[0].editor.pending.is_some());
+
+    let epoch = rt.state.panes[0].tabs[0].editor.epoch;
+    let message = SaveMessage {
+        tab_id: id,
+        request: 41,
+        epoch,
+        path: "Note.md".to_owned(),
+        result: SaveResult::Saved {
+            content: "One two\n".to_owned(),
+        },
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 0.5, Some(&mut tx));
+    assert_eq!(rt.state.panes[0].tabs.len(), 1);
+    assert_ne!(
+        rt.state.panes[0].tabs[0].id, id,
+        "the close ran once the buffer was clean"
+    );
+}
+
+#[test]
+fn navigating_with_a_save_in_flight_waits_for_it() {
+    let (mut rt, file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    let id = rt.state.panes[0].tabs[0].id;
+    let other = file.parent().expect("temp vault").join("Other.md");
+    std::fs::write(&other, "Other\n").expect("second note");
+    rt.state.panes[0].tabs[0].editor.in_flight = 42;
+    rt.update(|state, tx| state.open_path("Other.md", false, tx));
+    rt.frame(0.0);
+    assert_eq!(active_path(&rt), "Note.md", "the switch waits for the save");
+    assert_eq!(editor_body(&rt), "One two\n");
+
+    let epoch = rt.state.panes[0].tabs[0].editor.epoch;
+    let message = SaveMessage {
+        tab_id: id,
+        request: 42,
+        epoch,
+        path: "Note.md".to_owned(),
+        result: SaveResult::Saved {
+            content: "One two\n".to_owned(),
+        },
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 0.5, Some(&mut tx));
+    assert_eq!(
+        active_path(&rt),
+        "Other.md",
+        "the switch ran after the save"
+    );
+}
+
+#[test]
+fn a_failed_save_keeps_the_tab_open_and_surfaces_the_error() {
+    let (mut rt, _file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    let id = rt.state.panes[0].tabs[0].id;
+    rt.state.panes[0].tabs[0].editor.in_flight = 43;
+    command(&mut rt, 'w');
+    assert_eq!(rt.state.panes[0].tabs.len(), 1);
+    let epoch = rt.state.panes[0].tabs[0].editor.epoch;
+    let message = SaveMessage {
+        tab_id: id,
+        request: 43,
+        epoch,
+        path: "Note.md".to_owned(),
+        result: SaveResult::Failed("read-only".to_owned()),
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 0.5, Some(&mut tx));
+    assert_eq!(rt.state.panes[0].tabs[0].id, id, "the tab stays open");
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
+    assert!(rt.state.notice.is_some(), "the failure is visible");
+}
+
+#[test]
+fn a_conflicted_save_keeps_the_tab_open_with_a_notice() {
+    let (mut rt, _file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    let id = rt.state.panes[0].tabs[0].id;
+    rt.state.panes[0].tabs[0].editor.in_flight = 44;
+    command(&mut rt, 'w');
+    let epoch = rt.state.panes[0].tabs[0].editor.epoch;
+    let message = SaveMessage {
+        tab_id: id,
+        request: 44,
+        epoch,
+        path: "Note.md".to_owned(),
+        result: SaveResult::Conflict,
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 0.5, Some(&mut tx));
+    assert_eq!(rt.state.panes[0].tabs[0].id, id, "the tab stays open");
+    assert!(rt.state.panes[0].tabs[0].editor.conflict);
+    assert!(rt.state.notice.is_some());
+}
+
+#[test]
+fn saving_over_an_external_edit_is_a_conflict_and_preserves_it() {
+    let (dir, file) = temp_vault("Original\n");
+    std::fs::write(&file, "External\n").expect("external edit");
+    let job = SaveJob {
+        tab_id: 1,
+        request: 1,
+        epoch: 1,
+        path: "Note.md".to_owned(),
+        content: "Mine\n".to_owned(),
+        expected: "Original\n".to_owned(),
+    };
+    assert!(matches!(
+        save::save_blocking(&dir, &job),
+        SaveResult::Conflict
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("external bytes kept"),
+        "External\n"
+    );
+}
+
+#[test]
+fn a_result_for_a_removed_editor_is_surfaced_not_discarded() {
+    let (mut rt, _file) = live_vault("One\n");
+    let message = SaveMessage {
+        tab_id: 9999,
+        request: 5,
+        epoch: 1,
+        path: "Gone.md".to_owned(),
+        result: SaveResult::Failed("boom".to_owned()),
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 0.0, Some(&mut tx));
+    assert!(
+        rt.state.notice.is_some(),
+        "a failure for a closed tab is still shown"
+    );
+}
+
+#[test]
+fn a_replaced_note_file_is_not_overwritten_by_a_stale_draft() {
+    // The rename-and-new-file case: the draft is based on the old A.md bytes.
+    let (dir, file) = temp_vault("Original A\n");
+    std::fs::write(&file, "Replacement A\n").expect("a new file took the name");
+    let job = SaveJob {
+        tab_id: 1,
+        request: 1,
+        epoch: 7,
+        path: "Note.md".to_owned(),
+        content: "My draft\n".to_owned(),
+        expected: "Original A\n".to_owned(),
+    };
+    assert!(matches!(
+        save::save_blocking(&dir, &job),
+        SaveResult::Conflict
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the replacement survives"),
+        "Replacement A\n"
+    );
+}
+
+#[test]
+fn quitting_flushes_dirty_buffers_and_keeps_conflicts_as_copies() {
+    let (mut rt, file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    rt.state.flush_tabs_blocking();
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the quit flush wrote the buffer"),
+        "One two\n"
+    );
+
+    let (mut conflicted, conflicted_file) = live_vault("One\n");
+    focus_editor(&mut conflicted);
+    set_caret(&mut conflicted, 3);
+    type_text(&mut conflicted, " two");
+    std::fs::write(&conflicted_file, "External\n").expect("external edit");
+    conflicted.state.flush_tabs_blocking();
+    assert_eq!(
+        std::fs::read_to_string(&conflicted_file).expect("the external file is kept"),
+        "External\n"
+    );
+    let copy = conflicted_file
+        .parent()
+        .expect("temp vault")
+        .join("Note (conflict 1).md");
+    assert_eq!(
+        std::fs::read_to_string(&copy).expect("the buffer is kept as a conflict copy"),
+        "One two\n"
+    );
+}
+
+#[test]
+fn a_frontmatter_only_file_survives_the_first_keystroke() {
+    let source = "---\ntitle: Bare\n---";
+    let (mut rt, file) = live_vault(source);
+    assert_eq!(rt.state.panes[0].tabs[0].editor.body(), "");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 0);
+    type_text(&mut rt, "x");
+    settle_save(&mut rt);
+    let written = std::fs::read_to_string(&file).expect("the note is written");
+    assert_eq!(written, "---\ntitle: Bare\n---\nx");
+    let document = parse(&written);
+    assert!(
+        document.frontmatter.is_some(),
+        "the frontmatter stays parseable: {written:?}"
+    );
+}
+
+#[test]
+fn continuous_typing_saves_within_one_second() {
+    let (mut rt, file) = live_vault("Hello\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    type_text(&mut rt, " a");
+    for _ in 0..4 {
+        rt.frame(0.25);
+        type_text(&mut rt, "x");
+    }
+    let written = std::fs::read_to_string(&file).expect("a save happened during the run");
+    assert_ne!(written, "Hello\n", "the one-second maximum age flushed");
+    assert!(
+        written.starts_with("Hello a"),
+        "the saved text is a prefix of the buffer: {written:?}"
+    );
+}
+
+#[test]
+fn a_failed_save_backs_off_before_retrying() {
+    let (mut rt, _file) = live_vault("One\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 3);
+    type_text(&mut rt, " two");
+    rt.state.panes[0].tabs[0].editor.in_flight = 45;
+    let id = rt.state.panes[0].tabs[0].id;
+    let epoch = rt.state.panes[0].tabs[0].editor.epoch;
+    let message = SaveMessage {
+        tab_id: id,
+        request: 45,
+        epoch,
+        path: "Note.md".to_owned(),
+        result: SaveResult::Failed("read-only".to_owned()),
+    };
+    let mut tx = Tx::default();
+    editor_view::apply_save_message(&mut rt.state, message, 1.0, Some(&mut tx));
+    let (due, soon) = rt.state.editor_due_saves(1.1);
+    assert!(due.is_empty(), "no tight retry after a failure");
+    assert!(soon.is_some_and(|soon| soon > 1.1), "the retry backs off");
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
 }
 
 /// Frames of 1/60 s until nothing animates. What remains is the hover highlight of the row the

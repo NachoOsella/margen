@@ -52,7 +52,7 @@ pub const ACTIVE_PROJECTS_NOTE: &str = "index/active-projects.md";
 const RECENT_NOTES: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenKind {
+pub(crate) enum OpenKind {
     Replace,
     NewTab,
     History(usize),
@@ -63,6 +63,22 @@ pub struct HistoryEntry {
     pub path: String,
     pub heading: Option<String>,
     pub scroll: f32,
+}
+
+/// What a tab should do once its buffer is safely on disk. A close or a note switch waits for the
+/// save in flight instead of dropping the draft.
+pub(crate) enum PendingAction {
+    Close {
+        pane: usize,
+        index: usize,
+    },
+    Navigate {
+        pane: usize,
+        path: String,
+        heading: Option<String>,
+        kind: OpenKind,
+        restore_scroll: Option<f32>,
+    },
 }
 
 struct PendingOpen {
@@ -470,6 +486,34 @@ impl State {
         self.notice = Some(message);
     }
 
+    /// Runs the close or navigation a deferred save was waiting for, once the tab is clean.
+    pub(crate) fn finish_pending_action(&mut self, id: u64, tx: Option<&mut Tx>) {
+        let clean = self.tab_with_id(id).is_some_and(|tab| {
+            !tab.editor.dirty && !tab.editor.conflict && tab.editor.in_flight == 0
+        });
+        if !clean {
+            return;
+        }
+        let Some(tab) = self.tab_with_id_mut(id) else {
+            return;
+        };
+        let Some(action) = tab.editor.pending.take() else {
+            return;
+        };
+        let mut local = Tx::default();
+        let tx = tx.unwrap_or(&mut local);
+        match action {
+            PendingAction::Close { pane, index } => self.close_tab_now(pane, index, tx),
+            PendingAction::Navigate {
+                pane,
+                path,
+                heading,
+                kind,
+                restore_scroll,
+            } => self.navigate_now(pane, &path, heading.as_deref(), kind, tx, restore_scroll),
+        }
+    }
+
     /// The counter the palette's cache is keyed on: it moves when the index or the recent list
     /// changes, and every other result input (query, mode) is part of the key too.
     pub fn revision(&self) -> u64 {
@@ -697,7 +741,17 @@ impl State {
         if pane >= self.panes.len() || index >= self.panes[pane].tabs.len() {
             return;
         }
-        self.flush_tabs();
+        let id = self.panes[pane].tabs[index].id;
+        if !self.prepare_tab_change(id, PendingAction::Close { pane, index }, tx) {
+            return;
+        }
+        self.close_tab_now(pane, index, tx);
+    }
+
+    fn close_tab_now(&mut self, pane: usize, index: usize, tx: &mut Tx) {
+        if pane >= self.panes.len() || index >= self.panes[pane].tabs.len() {
+            return;
+        }
         self.more_menu = None;
         self.tab_menu = None;
         let was_active = self.panes[pane].active == index;
@@ -797,8 +851,35 @@ impl State {
         if pane >= self.panes.len() {
             return;
         }
+        if kind != OpenKind::NewTab {
+            let id = self.panes[pane].tabs[self.panes[pane].active].id;
+            let action = PendingAction::Navigate {
+                pane,
+                path: path.to_owned(),
+                heading: heading.map(str::to_owned),
+                kind,
+                restore_scroll,
+            };
+            if !self.prepare_tab_change(id, action, tx) {
+                return;
+            }
+        }
+        self.navigate_now(pane, path, heading, kind, tx, restore_scroll);
+    }
+
+    fn navigate_now(
+        &mut self,
+        pane: usize,
+        path: &str,
+        heading: Option<&str>,
+        kind: OpenKind,
+        tx: &mut Tx,
+        restore_scroll: Option<f32>,
+    ) {
+        if pane >= self.panes.len() {
+            return;
+        }
         self.capture_scroll(pane);
-        self.flush_tabs();
         self.active_pane = pane;
         self.more_menu = None;
         self.tab_menu = None;
@@ -893,7 +974,18 @@ impl State {
             .as_ref()
             .map(|note| note.path.clone());
         if old_path.as_deref() != Some(path.as_str()) {
-            self.flush_tabs();
+            // The note that is being replaced must be on disk before its editor is dropped. A
+            // conflict keeps the old note open so the buffer stays visible.
+            self.flush_tabs_blocking();
+            let unresolved = self.panes[pane].tabs[tab_index].editor.dirty
+                || self.panes[pane].tabs[tab_index].editor.conflict;
+            if unresolved {
+                let old = old_path.clone().unwrap_or_default();
+                let notice = crate::i18n::fill(crate::i18n::Msg::UnsavedChangesKept, &old);
+                self.panes[pane].tabs[tab_index].pending = None;
+                self.notice = Some(notice);
+                return Err("the open note has unsaved changes".to_owned());
+            }
         }
         let pending = self.panes[pane].tabs[tab_index].pending.take();
         let (push_history, history_step, heading, restore_scroll) =
@@ -1082,6 +1174,8 @@ impl State {
     fn apply_vault(&mut self, loaded: Result<vault::LoadedVault, String>) {
         match loaded {
             Ok(vault) => {
+                // A vault reload replaces every tab, so its drafts go to disk first.
+                self.flush_tabs_blocking();
                 self.root = vault.root;
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
