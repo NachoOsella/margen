@@ -2,8 +2,8 @@
 //!
 //! A query is a list of terms that must all match: bare words and `"exact phrases"` are
 //! case-insensitive substrings, `/regex/` runs on the original text, and `tag:`, `path:` and
-//! `file:` narrow the candidate notes. Matching happens on a folded copy of the note whose byte
-//! layout is identical to the source, so every reported range slices the source correctly.
+//! `file:` narrow the candidate notes. Matching happens on a case-folded copy of the note that
+//! maps back to the source, so every reported range slices the original text.
 //!
 //! Each hit carries up to three matching lines. A snippet shows at most [`MAX_SNIPPET_BYTES`]
 //! bytes around the first match on that line and reports the byte ranges to highlight.
@@ -39,7 +39,8 @@ impl Index {
     ///
     /// # Errors
     ///
-    /// Returns [`QueryError`] when a quote, a regex delimiter or the regex itself is invalid.
+    /// Returns [`QueryError`] when a quote, a regex delimiter or the regex itself is invalid, or
+    /// when a `tag:`, `path:` or `file:` filter has no value.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, QueryError> {
         let query = Query::parse(query)?;
         if query.is_empty() || limit == 0 {
@@ -134,6 +135,8 @@ pub enum QueryError {
     UnclosedRegex,
     /// The regular expression does not compile.
     InvalidRegex(String),
+    /// A `tag:`, `path:` or `file:` filter has no value.
+    EmptyOperand,
 }
 
 impl fmt::Display for QueryError {
@@ -144,6 +147,7 @@ impl fmt::Display for QueryError {
             Self::InvalidRegex(message) => {
                 write!(formatter, "the regular expression is invalid: {message}")
             }
+            Self::EmptyOperand => formatter.write_str("a tag:, path: or file: filter has no value"),
         }
     }
 }
@@ -179,7 +183,7 @@ impl Query {
                 let Some(end) = closing(inner, '"') else {
                     return Err(QueryError::UnclosedQuote);
                 };
-                query.push_text(&inner[..end]);
+                query.push_text(&unescape(&inner[..end]));
                 rest = &inner[end + 1..];
                 continue;
             }
@@ -219,7 +223,7 @@ impl Query {
             match operator {
                 Some((length, filter)) => {
                     let (value, remaining) = take_value(&rest[length..])?;
-                    query.push_filter(filter, value);
+                    query.push_filter(filter, value)?;
                     rest = remaining;
                 }
                 None => {
@@ -239,14 +243,15 @@ impl Query {
         }
     }
 
-    fn push_filter(&mut self, filter: Filter, value: &str) {
+    fn push_filter(&mut self, filter: Filter, value: &str) -> Result<(), QueryError> {
+        let value = unescape(value);
         let value = value.trim();
         let value = match filter {
             Filter::Tag => value.trim_start_matches('#'),
             Filter::Path | Filter::File => value,
         };
         if value.is_empty() {
-            return;
+            return Err(QueryError::EmptyOperand);
         }
         let value = fold(value);
         match filter {
@@ -254,6 +259,7 @@ impl Query {
             Filter::Path => self.paths.push(value),
             Filter::File => self.files.push(value),
         }
+        Ok(())
     }
 
     fn is_empty(&self) -> bool {
@@ -291,6 +297,7 @@ impl TextTerm {
         match self {
             Self::Text(term) => note
                 .folded
+                .text()
                 .match_indices(term.as_str())
                 .take(MAX_MATCHES)
                 .count(),
@@ -302,9 +309,13 @@ impl TextTerm {
         match self {
             Self::Text(term) => note
                 .folded
+                .text()
                 .match_indices(term.as_str())
                 .take(MAX_MATCHES)
-                .map(|(start, found)| start..start + found.len())
+                .map(|(start, found)| {
+                    note.folded
+                        .source_range(&note.source, start..start + found.len())
+                })
                 .collect(),
             Self::Regex(regex) => regex
                 .find_iter(&note.source)
@@ -327,6 +338,27 @@ fn tag_matches(tag: &str, wanted: &str) -> bool {
         || tag
             .strip_prefix(wanted)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Resolve `\"` and `\\` escapes inside a quoted value.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some(next @ ('"' | '\\')) => out.push(next),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn closing(text: &str, delimiter: char) -> Option<usize> {
@@ -516,5 +548,55 @@ mod tests {
             }
         }
         assert_eq!(hit.snippets[0].line, 3);
+    }
+
+    #[test]
+    fn case_folding_maps_ranges_over_characters_that_change_length() {
+        let mut index = Index::new();
+        index.upsert(path("Kelvin.md"), "A \u{212A} value and a K value.\n");
+
+        let hits = index.search("k", 10).unwrap();
+        assert_eq!(paths(&hits), ["Kelvin.md"]);
+        let matched: Vec<&str> = hits[0]
+            .snippets
+            .iter()
+            .flat_map(|snippet| {
+                snippet
+                    .ranges
+                    .iter()
+                    .map(|range| &snippet.text[range.clone()])
+            })
+            .collect();
+        assert_eq!(matched, ["\u{212A}", "K"]);
+    }
+
+    #[test]
+    fn rejects_empty_filter_operands() {
+        let index = index();
+        for query in ["tag:", "path:", "file:", "tag:#", "tag:\"\"", "path:\" \""] {
+            assert_eq!(
+                index.search(query, 10),
+                Err(QueryError::EmptyOperand),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn unescapes_quotes_inside_phrases_and_filters() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Quotes.md"),
+            "A \"quoted\" phrase and a path C:\\notes.\n",
+        );
+
+        let hits = index.search("\"\\\"quoted\\\" phrase\"", 10).unwrap();
+        assert_eq!(paths(&hits), ["Quotes.md"]);
+
+        let hits = index.search("\"C:\\\\notes\"", 10).unwrap();
+        assert_eq!(paths(&hits), ["Quotes.md"]);
+
+        let hits = index.search("file:\"Quotes\"", 10).unwrap();
+        assert_eq!(paths(&hits), ["Quotes.md"]);
     }
 }

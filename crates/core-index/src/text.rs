@@ -106,7 +106,7 @@ pub(crate) fn clip(line: &str, focus: Range<usize>, max: usize) -> Window {
     }
 }
 
-fn floor_boundary(line: &str, mut index: usize) -> usize {
+pub(crate) fn floor_boundary(line: &str, mut index: usize) -> usize {
     index = index.min(line.len());
     while index > 0 && !line.is_char_boundary(index) {
         index -= 1;
@@ -114,7 +114,7 @@ fn floor_boundary(line: &str, mut index: usize) -> usize {
     index
 }
 
-fn ceil_boundary(line: &str, mut index: usize) -> usize {
+pub(crate) fn ceil_boundary(line: &str, mut index: usize) -> usize {
     index = index.min(line.len());
     while index < line.len() && !line.is_char_boundary(index) {
         index += 1;

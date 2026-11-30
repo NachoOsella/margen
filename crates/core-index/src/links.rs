@@ -1,12 +1,24 @@
-//! Backlinks and unresolved links.
+//! Backlinks, inbound occurrences and unresolved links.
 //!
 //! Links are stored by their folded target, so the work of deciding which notes point at a note
-//! happens only when a panel asks for it. Resolution is a pure function of the indexed paths, which
-//! keeps `upsert`, `remove` and `rename` cheap and makes the result follow renames automatically.
+//! happens only when a panel asks for it. Resolution is a pure function of the indexed paths and
+//! the source note, which keeps `upsert`, `remove` and `rename` cheap and makes the result follow
+//! renames and competing notes automatically.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+
+use core_markdown::LinkOccurrence;
+use core_vault::VaultPath;
 
 use crate::Index;
 use crate::fold::fold;
-use core_vault::VaultPath;
+use crate::note::Note;
+use crate::paths::{note_stem, path_keys};
+use crate::text::{clip, line_of, line_span};
+
+/// Bytes kept from the line around a link in a backlink context.
+const CONTEXT_BYTES: usize = 240;
 
 /// A note that links to the one asked about, and the line that does it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,50 +45,21 @@ pub struct UnresolvedLink {
 impl Index {
     /// Notes that link to `path`, one entry per link occurrence.
     ///
-    /// Entries are ordered by source path, case-insensitively, then by line. The result is empty
-    /// when `path` is not indexed.
+    /// Entries are ordered by source path, case-insensitively, then by the link's position. The
+    /// result is empty when `path` is not indexed.
     pub fn backlinks(&self, path: &VaultPath) -> Vec<Backlink> {
-        if !self.notes.contains_key(path) {
-            return Vec::new();
-        }
-        let stem = note_stem(path);
-        let Some(targets) = self.targets_by_stem.get(&stem) else {
-            return Vec::new();
-        };
-
-        let mut sources = std::collections::BTreeSet::new();
-        for target in targets {
-            if self
-                .paths
-                .resolve(target)
-                .is_some_and(|resolved| resolved == path)
-                && let Some(linkers) = self.sources_by_target.get(target)
-            {
-                sources.extend(linkers.iter().cloned());
-            }
-        }
-
-        let mut backlinks = Vec::new();
-        for source in sources {
-            let Some(note) = self.notes.get(&source) else {
-                continue;
-            };
-            for link in &note.links {
-                if self.paths.resolve(&link.target) == Some(path) {
-                    backlinks.push(Backlink {
-                        source: source.clone(),
-                        line: link.line,
-                        context: link.context.clone(),
-                    });
-                }
-            }
-        }
-        backlinks.sort_by(|left, right| {
-            fold(left.source.as_str())
-                .cmp(&fold(right.source.as_str()))
-                .then_with(|| left.line.cmp(&right.line))
-        });
-        backlinks
+        self.inbound_occurrences(path)
+            .into_iter()
+            .filter_map(|(source, occurrence)| {
+                let note = self.notes.get(&source)?;
+                let (line, context) = position(note, &occurrence.span);
+                Some(Backlink {
+                    source,
+                    line,
+                    context,
+                })
+            })
+            .collect()
     }
 
     /// Number of backlink occurrences `backlinks` would return.
@@ -84,21 +67,73 @@ impl Index {
         self.backlinks(path).len()
     }
 
+    /// Every link occurrence that resolves to `path`, with the note that holds it.
+    ///
+    /// This is the raw material for an app-level rename that rewrites links: the occurrence keeps
+    /// its heading, alias and source span, so the caller can replace only the target text. The
+    /// index itself never edits note sources.
+    ///
+    /// Ordered by source path, case-insensitively, then by position.
+    pub fn inbound_occurrences(&self, path: &VaultPath) -> Vec<(VaultPath, LinkOccurrence)> {
+        if !self.notes.contains_key(path) {
+            return Vec::new();
+        }
+
+        let mut sources = BTreeSet::new();
+        for key in path_keys(path) {
+            if let Some(linkers) = self.sources_by_target.get(&key) {
+                sources.extend(linkers.iter().cloned());
+            }
+        }
+        if let Some(targets) = self.targets_by_stem.get(&note_stem(path)) {
+            for target in targets {
+                if let Some(linkers) = self.sources_by_target.get(target) {
+                    sources.extend(linkers.iter().cloned());
+                }
+            }
+        }
+
+        let mut occurrences = Vec::new();
+        for source in sources {
+            let Some(note) = self.notes.get(&source) else {
+                continue;
+            };
+            for link in &note.links {
+                if link.target.trim().is_empty() {
+                    continue;
+                }
+                if self.paths.resolve(&source, &link.target) == Some(path) {
+                    occurrences.push((source.clone(), link.clone()));
+                }
+            }
+        }
+        occurrences.sort_by(|(left_source, left), (right_source, right)| {
+            fold(left_source.as_str())
+                .cmp(&fold(right_source.as_str()))
+                .then_with(|| left.span.start.cmp(&right.span.start))
+        });
+        occurrences
+    }
+
     /// Every link in the index whose target does not resolve to a note.
     ///
     /// Only indexed entries can resolve a target. Attachments are not indexed in this iteration,
     /// so an embed such as `![[image.png]]` is reported until the caller indexes the file.
     ///
-    /// Ordered by source path, then by line.
+    /// Ordered by source path, then by position.
     pub fn unresolved_links(&self) -> Vec<UnresolvedLink> {
         let mut unresolved = Vec::new();
         for (source, note) in &self.notes {
             for link in &note.links {
-                if self.paths.resolve(&link.target).is_none() {
+                if link.target.trim().is_empty() {
+                    continue;
+                }
+                if self.paths.resolve(source, &link.target).is_none() {
+                    let line = line_of(&note.line_starts, link.span.start);
                     unresolved.push(UnresolvedLink {
                         source: source.clone(),
                         target: link.target.clone(),
-                        line: link.line,
+                        line,
                     });
                 }
             }
@@ -107,14 +142,13 @@ impl Index {
     }
 }
 
-/// Folded stem of a note path; every target that can resolve to the note carries this stem.
-fn note_stem(path: &VaultPath) -> String {
-    let name = path.file_name();
-    if path.is_markdown() {
-        fold(&name[..name.len() - 3])
-    } else {
-        fold(name)
-    }
+/// 1-based line and clipped line text around an occurrence's span.
+fn position(note: &Note, span: &Range<usize>) -> (usize, String) {
+    let line = line_of(&note.line_starts, span.start);
+    let bounds = line_span(&note.source, &note.line_starts, line);
+    let text = note.source.get(bounds.clone()).unwrap_or_default();
+    let focus = span.start.saturating_sub(bounds.start)..span.end.saturating_sub(bounds.start);
+    (line, clip(text, focus, CONTEXT_BYTES).text)
 }
 
 #[cfg(test)]
@@ -140,6 +174,7 @@ mod tests {
         assert_eq!(backlinks[0].line, 1);
         assert_eq!(backlinks[1].line, 1);
         assert_eq!(backlinks[2].line, 3);
+        assert!(backlinks[0].context.contains("[[Target]]"));
         assert_eq!(index.backlink_count(&path("Target.md")), 3);
         assert_eq!(index.backlink_count(&path("Missing.md")), 0);
     }
@@ -153,5 +188,67 @@ mod tests {
         assert_eq!(unresolved[0].source.as_str(), "Note.md");
         assert_eq!(unresolved[0].target, "Missing note");
         assert_eq!(unresolved[0].line, 1);
+    }
+
+    #[test]
+    fn skips_same_note_links_and_yaml_comments() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Note.md"),
+            "---\n# [[Commented]]\n---\n\nSee [[#Heading]] and [[Missing]].\n",
+        );
+        let unresolved = index.unresolved_links();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].target, "Missing");
+    }
+
+    #[test]
+    fn finds_links_that_resolve_through_a_path_key_instead_of_the_stem() {
+        let mut index = Index::new();
+        index.upsert(path("Report.md.md"), "Body.\n");
+        index.upsert(
+            path("Daily/One.md"),
+            "See [[Report.md]] and [[report.md.md]].\n",
+        );
+
+        assert_eq!(index.backlink_count(&path("Report.md.md")), 2);
+        assert!(index.unresolved_links().is_empty());
+    }
+
+    #[test]
+    fn follows_competing_notes_without_reindexing_the_sources() {
+        let mut index = Index::new();
+        index.upsert(path("Other/Config.md"), "Body.\n");
+        index.upsert(path("Daily/One.md"), "See [[Config]].\n");
+        assert_eq!(index.backlink_count(&path("Other/Config.md")), 1);
+
+        index.upsert(path("Daily/Config.md"), "Body.\n");
+        assert_eq!(index.backlink_count(&path("Other/Config.md")), 0);
+        assert_eq!(index.backlink_count(&path("Daily/Config.md")), 1);
+
+        index.remove(&path("Daily/Config.md"));
+        assert_eq!(index.backlink_count(&path("Other/Config.md")), 1);
+    }
+
+    #[test]
+    fn returns_inbound_occurrences_with_heading_alias_and_span() {
+        let mut index = Index::new();
+        index.upsert(path("Target.md"), "Body.\n");
+        index.upsert(
+            path("Notes/Source.md"),
+            "See [[Target#Heading|the target]].\n",
+        );
+
+        let inbound = index.inbound_occurrences(&path("Target.md"));
+        assert_eq!(inbound.len(), 1);
+        let (source, occurrence) = &inbound[0];
+        assert_eq!(source.as_str(), "Notes/Source.md");
+        assert_eq!(occurrence.heading.as_deref(), Some("Heading"));
+        assert_eq!(occurrence.alias.as_deref(), Some("the target"));
+        let note = index.note(source).expect("the source is indexed");
+        assert_eq!(
+            &note.source()[occurrence.span.clone()],
+            "[[Target#Heading|the target]]"
+        );
     }
 }

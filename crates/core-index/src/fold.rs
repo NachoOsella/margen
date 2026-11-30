@@ -1,24 +1,76 @@
-//! Case folding that keeps byte offsets intact.
+//! Case folding for matching and for stable identity keys.
 //!
-//! Search reports byte ranges into the source it was given, so the haystack it scans must have the
-//! same layout as the source. A character whose lowercase form changes its UTF-8 length, such as
-//! `İ`, is kept as written: matching it case-insensitively is less important than a range that
-//! slices the note correctly.
+//! Two jobs need different output. Identity keys (tags, paths, link targets) only need a canonical
+//! spelling, so [`fold`] returns a full lowercase copy. Search needs to report byte ranges into the
+//! source it scanned, and lowercasing can change a character's byte length (`K` U+212A becomes
+//! `k`), so [`Folded`] keeps a sparse map from the folded text back to the source.
 
-/// Lowercase `text` without changing its byte length.
+use std::ops::Range;
+
+use crate::text::{ceil_boundary, floor_boundary};
+
+/// Lowercase `text` for identity comparisons.
 pub(crate) fn fold(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    for character in text.chars() {
-        let mut lower = character.to_lowercase();
-        match (lower.next(), lower.next()) {
-            (Some(single), None) if single.len_utf8() == character.len_utf8() => {
-                folded.push(single)
+    text.to_lowercase()
+}
+
+/// Lowercase text plus the map needed to report offsets in the source.
+#[derive(Debug)]
+pub(crate) struct Folded {
+    text: String,
+    /// Folded byte offset where the length delta changes, and the new delta.
+    ///
+    /// The delta is `source bytes - folded bytes` after the character ending at that offset.
+    /// Entries exist only where the delta changes, which is rare: most characters fold in place.
+    deltas: Vec<(u32, i32)>,
+}
+
+impl Folded {
+    pub(crate) fn new(source: &str) -> Self {
+        let mut text = String::with_capacity(source.len());
+        let mut deltas = Vec::new();
+        let mut source_len = 0;
+        for character in source.chars() {
+            for lower in character.to_lowercase() {
+                text.push(lower);
             }
-            _ => folded.push(character),
+            source_len += character.len_utf8();
+            let delta = source_len as i64 - text.len() as i64;
+            if deltas
+                .last()
+                .is_none_or(|(_, previous): &(u32, i32)| *previous as i64 != delta)
+            {
+                deltas.push((text.len() as u32, delta as i32));
+            }
         }
+        Folded { text, deltas }
     }
-    debug_assert_eq!(folded.len(), text.len());
-    folded
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Map a byte range in the folded text to the source it came from.
+    ///
+    /// Lowercasing one character can produce several, so the ends of the range are moved to the
+    /// nearest character boundary in `source`.
+    pub(crate) fn source_range(&self, source: &str, range: Range<usize>) -> Range<usize> {
+        let start = floor_boundary(source, self.source_offset(source.len(), range.start));
+        let end = ceil_boundary(source, self.source_offset(source.len(), range.end));
+        start..end.max(start)
+    }
+
+    fn source_offset(&self, source_len: usize, folded: usize) -> usize {
+        let folded = folded.min(self.text.len());
+        let delta = match self
+            .deltas
+            .partition_point(|(at, _)| *at as usize <= folded)
+        {
+            0 => 0,
+            count => self.deltas[count - 1].1,
+        };
+        (folded as i64 + delta as i64).clamp(0, source_len as i64) as usize
+    }
 }
 
 #[cfg(test)]
@@ -26,20 +78,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowercases_without_moving_offsets() {
-        let text = "Árbol LOCAL ñandú";
-        let folded = fold(text);
-        assert_eq!(folded, "árbol local ñandú");
-        assert_eq!(folded.len(), text.len());
+    fn fold_normalizes_kelvin_and_accented_letters() {
+        assert_eq!(fold("AUDIO \u{212A}"), "audio k");
+        assert_eq!(fold("Árbol"), "árbol");
+        assert_eq!(fold("\u{212A}"), "k");
     }
 
     #[test]
-    fn keeps_characters_whose_lowercase_changes_length() {
-        // `İ` lowercases to two code points in total, so folding it would shift every later byte.
-        let text = "İstanbul";
-        let folded = fold(text);
-        assert_eq!(folded.len(), text.len());
-        assert!(folded.starts_with('İ'));
-        assert!(folded.ends_with("stanbul"));
+    fn folded_maps_offsets_back_to_the_source() {
+        let source = "Árbol \u{212A}";
+        let folded = Folded::new(source);
+        assert_eq!(folded.text(), "árbol k");
+        assert_eq!(folded.source_range(source, 0..6), 0..6);
+        // `K` (U+212A) is three bytes in the source and one byte folded.
+        let start = folded.text().find('k').unwrap();
+        assert_eq!(folded.source_range(source, start..start + 1), 7..10);
+        assert_eq!(&source[7..10], "\u{212A}");
+    }
+
+    #[test]
+    fn folded_expands_characters_that_lowercase_to_several() {
+        let source = "aİb";
+        let folded = Folded::new(source);
+        assert_eq!(folded.text(), "ai̇b");
+        assert_eq!(folded.source_range(source, 1..4), 1..3);
+        assert_eq!(folded.source_range(source, 4..5), 3..4);
     }
 }

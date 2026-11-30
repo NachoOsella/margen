@@ -1,13 +1,15 @@
 //! The quick switcher: fuzzy matching over titles, aliases and paths.
 //!
-//! Matching uses `nucleo-matcher`, the fuzzy matcher behind fzf-style pickers. Every
-//! whitespace-separated token of the query has to match, so the order of words does not matter.
-//! Scoring runs over the title, the frontmatter aliases and the path without its extension; the
-//! best match for each token counts. With no query, notes come back alphabetically by title.
+//! Matching uses `nucleo-matcher`'s pattern API, the fuzzy matcher behind fzf-style pickers. Every
+//! whitespace-separated token has to match, so the order of words does not matter, and matching
+//! ignores case and normalizes Latin script, so `AUDIO` finds `Audio.md` and `cafe` finds
+//! `Café.md`. Scoring runs over the title, the frontmatter aliases and the path without its
+//! extension. With no query, notes come back alphabetically by title.
 
 use std::cmp::Reverse;
 
 use core_vault::VaultPath;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::Index;
@@ -29,13 +31,12 @@ impl Index {
         if limit == 0 {
             return Vec::new();
         }
-        let tokens: Vec<&str> = query.split_whitespace().collect();
-        if tokens.is_empty() {
+        if query.trim().is_empty() {
             return alphabetical(self.notes.values(), limit);
         }
+        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
 
         let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut needle_buffer = Vec::new();
         let mut haystack_buffer = Vec::new();
         let mut haystack = String::new();
         let mut matches = Vec::new();
@@ -50,20 +51,9 @@ impl Index {
             haystack.push('\n');
             haystack.push_str(path_text(&note.path));
 
-            let mut score = 0;
-            let mut matched = true;
-            for token in &tokens {
-                let needle = Utf32Str::new(token, &mut needle_buffer);
-                let candidate = Utf32Str::new(&haystack, &mut haystack_buffer);
-                match matcher.fuzzy_match(candidate, needle) {
-                    Some(points) => score += u32::from(points),
-                    None => {
-                        matched = false;
-                        break;
-                    }
-                }
-            }
-            if matched {
+            if let Some(score) =
+                pattern.score(Utf32Str::new(&haystack, &mut haystack_buffer), &mut matcher)
+            {
                 matches.push(QuickMatch {
                     path: note.path.clone(),
                     title: note.title.clone(),
@@ -131,6 +121,16 @@ mod tests {
         assert_eq!(titles(&matches), ["alpha", "Beta"]);
         assert_eq!(matches[0].score, 0);
         assert!(index.quick_switch("a", 0).is_empty());
+    }
+
+    #[test]
+    fn ignores_case_and_normalizes_accents() {
+        let mut index = Index::new();
+        index.upsert(path("Audio.md"), "");
+        index.upsert(path("Café notes.md"), "");
+
+        assert_eq!(titles(&index.quick_switch("AUDIO", 5)), ["Audio"]);
+        assert_eq!(titles(&index.quick_switch("cafe", 5)), ["Café notes"]);
     }
 
     #[test]

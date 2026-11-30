@@ -22,10 +22,10 @@
 //! - The title is the file name without `.md`.
 //! - `aliases` in frontmatter feeds the quick switcher.
 //! - Tags come from the body and from frontmatter `tags` or `tag` values, without the leading `#`.
-//! - Wikilinks and embeds come from the body and from wikilinks written in frontmatter values,
-//!   such as `categories: ["[[Pitches]]"]`.
+//! - Wikilinks and embeds come from [`core_markdown::link_occurrences`]: body inlines and
+//!   frontmatter values, each with the exact source span, and never YAML keys or comments.
 //! - The source is kept twice: once as written for snippets, once case-folded for matching. The
-//!   folded copy has the same byte layout, so every reported range slices the original.
+//!   folded copy maps back to the source, so every reported range slices the original.
 //!
 //! Indexes are in memory and rebuilt from the vault. [`Index::upsert`], [`Index::remove`] and
 //! [`Index::rename`] are cheap; work that depends on which notes exist happens when a panel asks
@@ -43,8 +43,9 @@ mod search;
 mod tags;
 mod text;
 
+pub use core_markdown::LinkOccurrence;
 pub use links::{Backlink, UnresolvedLink};
-pub use note::{Heading, Note, OutgoingLink};
+pub use note::{Heading, Note};
 pub use quick::QuickMatch;
 pub use search::{QueryError, SearchHit, Snippet};
 pub use tags::TagCount;
@@ -104,12 +105,13 @@ impl Index {
         self.notes.keys()
     }
 
-    /// Resolve a wikilink target as written, without its heading and alias.
+    /// Resolve a link target as written, without its heading and alias, from `source`.
     ///
-    /// An exact vault path wins, with or without `.md`. Otherwise the target matches a file stem,
-    /// and the shortest path wins when several notes share it.
-    pub fn resolve(&self, target: &str) -> Option<&VaultPath> {
-        self.paths.resolve(target)
+    /// Relative targets use the source's folder. Slash-qualified targets match a path suffix only.
+    /// Otherwise an exact vault path wins, with or without `.md`, and then a file stem. An
+    /// ambiguous stem prefers the source's folder, then the shortest path.
+    pub fn resolve(&self, source: &VaultPath, target: &str) -> Option<&VaultPath> {
+        self.paths.resolve(source, target)
     }
 
     /// Add a note, or replace the record of an existing path.
@@ -140,13 +142,16 @@ impl Index {
 
     /// Move a note from one path to another, replacing the destination when it exists.
     ///
-    /// Link targets are not rewritten: they resolve against the new paths, so links that named
-    /// the old file by path become unresolved while stem matches keep working.
+    /// This is watcher bookkeeping: the note is rebuilt under the new path, so its title and
+    /// quick-switch data follow the file name, but no source text is changed. Link targets resolve
+    /// against the new paths, so links that named the old file by path become unresolved while
+    /// stem and folder-local matches keep working. An app-level rename workflow that wants to
+    /// rewrite links instead can read them from [`Index::inbound_occurrences`].
     pub fn rename(&mut self, from: &VaultPath, to: VaultPath) -> bool {
         if &to == from {
             return self.notes.contains_key(from);
         }
-        let Some(mut note) = self.notes.remove(from) else {
+        let Some(note) = self.notes.remove(from) else {
             return false;
         };
         self.paths.remove(from);
@@ -155,10 +160,11 @@ impl Index {
             self.paths.remove(&to);
             self.detach_links(&to, &replaced);
         }
-        note.path = to.clone();
+        // Rebuild under the new path so the title and quick-switch data follow the file name.
+        let rebuilt = Note::build(to.clone(), note.source());
         self.paths.insert(&to);
-        self.attach_links(&to, &note);
-        self.notes.insert(to, note);
+        self.attach_links(&to, &rebuilt);
+        self.notes.insert(to, rebuilt);
         true
     }
 
@@ -273,7 +279,29 @@ mod tests {
 
         assert!(index.rename(&path("Notes/Old.md"), path("Notes/New.md")));
         assert_eq!(index.unresolved_links().len(), 2);
-        assert_eq!(index.resolve("Old"), None);
+        assert_eq!(index.resolve(&path("Daily/One.md"), "Old"), None);
+    }
+
+    #[test]
+    fn rename_rebuilds_the_title_for_the_quick_switcher() {
+        let mut index = Index::new();
+        index.upsert(path("Notes/Old.md"), "#old\n\nBody.\n");
+        assert_eq!(
+            index.quick_switch("old", 1)[0].path.as_str(),
+            "Notes/Old.md"
+        );
+
+        assert!(index.rename(&path("Notes/Old.md"), path("Notes/New name.md")));
+        let note = index
+            .note(&path("Notes/New name.md"))
+            .expect("the note moved");
+        assert_eq!(note.title, "New name");
+        assert_eq!(note.tags, ["old"]);
+        assert_eq!(note.source(), "#old\n\nBody.\n");
+        assert_eq!(
+            index.quick_switch("new name", 1)[0].path.as_str(),
+            "Notes/New name.md"
+        );
     }
 
     #[test]

@@ -70,37 +70,45 @@ fn indexes_every_note_in_the_vault() {
 #[test]
 fn resolves_full_paths_stems_and_case() {
     let index = sample_vault();
+    let source = path("Daily/2026-07-19.md");
     assert_eq!(
         index
-            .resolve("Pitches")
+            .resolve(&source, "Pitches")
             .expect("the category stem")
             .as_str(),
         CATEGORY
     );
     assert_eq!(
-        index.resolve("index/config").expect("the path").as_str(),
+        index
+            .resolve(&source, "index/config")
+            .expect("the path")
+            .as_str(),
         "index/config.md"
     );
     assert_eq!(
         index
-            .resolve("INDEX/skill.MD")
+            .resolve(&source, "INDEX/skill.MD")
             .expect("the path, any case")
             .as_str(),
         "index/SKILL.md"
     );
     assert_eq!(
-        index.resolve("2026-08-12").expect("a daily stem").as_str(),
+        index
+            .resolve(&source, "2026-08-12")
+            .expect("a daily stem")
+            .as_str(),
         "Daily/2026-08-12.md"
     );
     assert_eq!(
         index
-            .resolve("Local LLMs make note-taking private again")
+            .resolve(&source, "Local LLMs make note-taking private again")
             .expect("the pitch stem")
             .as_str(),
         PITCH
     );
-    assert!(index.resolve("margen-diagram.png").is_none());
-    assert!(index.resolve("  ").is_none());
+    assert!(index.resolve(&source, "Missing/Pitches").is_none());
+    assert!(index.resolve(&source, "margen-diagram.png").is_none());
+    assert!(index.resolve(&source, "  ").is_none());
 }
 
 #[test]
