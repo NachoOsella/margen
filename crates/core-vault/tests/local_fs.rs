@@ -95,6 +95,63 @@ fn write_atomic_does_not_truncate_or_remove_existing_temporary_files() {
 }
 
 #[test]
+fn create_new_writes_complete_contents_and_refuses_to_replace() {
+    let (directory, storage) = open_vault();
+    let note = path("Notes/first.md");
+
+    block_on(storage.create_new(&note, b"# one")).unwrap();
+    assert_eq!(block_on(storage.read_to_string(&note)).unwrap(), "# one");
+    assert_eq!(temporary_files(&directory.path().join("Notes")), 0);
+
+    assert!(matches!(
+        block_on(storage.create_new(&note, b"# two")),
+        Err(VaultError::AlreadyExists { .. })
+    ));
+    assert_eq!(block_on(storage.read_to_string(&note)).unwrap(), "# one");
+
+    // A folder occupies the name too.
+    fs::create_dir_all(directory.path().join("Folder.md")).unwrap();
+    assert!(matches!(
+        block_on(storage.create_new(&path("Folder.md"), b"data")),
+        Err(VaultError::AlreadyExists { .. })
+    ));
+}
+
+#[test]
+fn create_new_creates_missing_parent_folders() {
+    let (directory, storage) = open_vault();
+
+    block_on(storage.create_new(&path("Deep/New/note.md"), b"x")).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(directory.path().join("Deep/New/note.md")).unwrap(),
+        "x"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn create_new_creates_an_owner_only_file_and_refuses_a_dangling_symlink() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (directory, storage) = open_vault();
+    block_on(storage.create_new(&path("note.md"), b"x")).unwrap();
+    let mode = fs::metadata(directory.path().join("note.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    symlink("gone", directory.path().join("linked.md")).unwrap();
+    assert!(matches!(
+        block_on(storage.create_new(&path("linked.md"), b"x")),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(!directory.path().join("gone").exists());
+}
+
+#[test]
 fn read_to_string_reports_invalid_utf8() {
     let (_directory, storage) = open_vault();
     let note = path("binary.md");

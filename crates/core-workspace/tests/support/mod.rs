@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::io;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
@@ -36,6 +37,8 @@ pub fn path(value: &str) -> VaultPath {
 pub struct MemoryStorage {
     files: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
     folders: Rc<RefCell<BTreeSet<String>>>,
+    /// Paths whose next `write_atomic` fails, to exercise partial-failure reporting.
+    fail_writes: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl MemoryStorage {
@@ -87,6 +90,11 @@ impl MemoryStorage {
         let mut files = self.files.borrow_mut();
         let contents = files.remove(from).expect("the file exists");
         files.insert(to.to_owned(), contents);
+    }
+
+    /// Makes the next write to `path` fail with an I/O error.
+    pub fn fail_next_write(&self, path: &str) {
+        self.fail_writes.borrow_mut().insert(path.to_owned());
     }
 
     pub fn file(&self, path: &str) -> Option<String> {
@@ -142,7 +150,21 @@ impl Storage for MemoryStorage {
     }
 
     async fn write_atomic(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
+        if self.fail_writes.borrow_mut().remove(path.as_str()) {
+            return Err(VaultError::Io(io::Error::other("injected write failure")));
+        }
         self.write_bytes(path.as_str(), contents);
+        Ok(())
+    }
+
+    async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
+        let mut files = self.files.borrow_mut();
+        let mut folders = self.folders.borrow_mut();
+        if files.contains_key(path.as_str()) || folders.contains(path.as_str()) {
+            return Err(VaultError::AlreadyExists { path: path.clone() });
+        }
+        add_parents(&mut folders, path.as_str());
+        files.insert(path.as_str().to_owned(), contents.to_vec());
         Ok(())
     }
 

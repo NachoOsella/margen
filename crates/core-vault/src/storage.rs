@@ -56,6 +56,8 @@ impl Entry {
 /// - `write_atomic` either leaves the previous contents or the complete new contents; a crash
 ///   never leaves a partially written note under the note's path. Existing permissions are
 ///   preserved.
+/// - `create_new` writes a complete file only when nothing exists at the path, so a caller that
+///   lost a name race never replaces another window's note.
 /// - `delete` moves the entry into a uniquely named folder inside the vault's `.trash/` folder
 ///   instead of destroying it, with the original path preserved inside that folder.
 /// - `rename` refuses to overwrite an existing entry, including a dangling symlink.
@@ -75,6 +77,13 @@ pub trait Storage {
     ///
     /// Missing parent folders are created and existing permissions are preserved.
     async fn write_atomic(&self, path: &VaultPath, contents: &[u8]) -> Result<()>;
+
+    /// Creates a file with `contents`, failing when anything already exists at `path`.
+    ///
+    /// Missing parent folders are created. The file appears with its complete contents or not at
+    /// all, and an existing file, folder or symlink at `path` is never replaced:
+    /// [`VaultError::AlreadyExists`] is returned instead.
+    async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()>;
 
     /// Creates a folder and any missing parents. Succeeds when it already exists.
     async fn create_dir(&self, path: &VaultPath) -> Result<()>;

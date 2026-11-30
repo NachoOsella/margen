@@ -160,6 +160,39 @@ impl Storage for LocalFs {
         result.map_err(|error| VaultError::io(path, error))
     }
 
+    async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
+        let target = self.resolve(path)?;
+        // Check first so an existing entry fails without writing a temporary file. The rename
+        // below still closes the race between this check and another writer.
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(VaultError::AlreadyExists { path: path.clone() }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VaultError::io(path, error)),
+        }
+
+        let parent = target.parent().expect("a vault path has a file name");
+        // Compute this before creating folders: afterwards everything exists and the parent of
+        // each new folder would be missed.
+        let directories =
+            directories_to_sync(&self.root, parent).map_err(|error| VaultError::io(path, error))?;
+        fs::create_dir_all(parent).map_err(|error| VaultError::io(path, error))?;
+
+        let (file, temporary) =
+            create_temporary(&target).map_err(|error| VaultError::io(path, error))?;
+        let result = create_new_file(file, &temporary, &target, contents, &directories);
+        if result.is_err() {
+            // Only this call created `temporary`; a file with the same name is never reused.
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                VaultError::AlreadyExists { path: path.clone() }
+            } else {
+                VaultError::io(path, error)
+            }
+        })
+    }
+
     async fn create_dir(&self, path: &VaultPath) -> Result<()> {
         let directory = self.resolve(path)?;
         fs::create_dir_all(directory).map_err(|error| VaultError::io(path, error))
@@ -267,6 +300,21 @@ fn create_temporary(target: &Path) -> io::Result<(File, PathBuf)> {
         io::ErrorKind::AlreadyExists,
         "no free temporary name next to the note",
     ))
+}
+
+/// Writes a brand-new file through a temporary sibling and links it into place without replacing.
+fn create_new_file(
+    mut file: File,
+    temporary: &Path,
+    target: &Path,
+    contents: &[u8],
+    directories: &[PathBuf],
+) -> io::Result<()> {
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    rename_noreplace(temporary, target)?;
+    flush_directories(directories)
 }
 
 fn replace_file(
