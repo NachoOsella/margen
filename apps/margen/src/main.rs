@@ -11,6 +11,7 @@ mod commands;
 mod editor_view;
 mod hotkeys;
 mod icons;
+mod motion;
 mod palette;
 mod reading;
 mod ribbon;
@@ -1174,7 +1175,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.settings.open {
         root = root.child(settings::view(&theme, state));
     }
-    root
+    motion::root(root)
 }
 
 /// The registry the palette lists and hotkeys dispatch to: every feature module's commands plus

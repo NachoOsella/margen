@@ -2038,3 +2038,47 @@ fn autosave_keeps_the_frontmatter_bytes_exact() {
     let written = std::fs::read_to_string(&file).expect("the note is written");
     assert_eq!(written, source.replace("Body", "Body again"));
 }
+
+/// Frames of 1/60 s until nothing animates. What remains is the hover highlight of the row the
+/// pointer left (80 ms); Rune's default 0.3 s layout spring takes about 30 frames.
+const HOVER_BUDGET: usize = 7;
+
+fn frames_to_rest(rt: &mut Runtime<State>) -> usize {
+    let mut frames = 0;
+    while rt.animating && frames < 120 {
+        rt.frame(1.0 / 60.0);
+        frames += 1;
+    }
+    frames
+}
+
+#[test]
+fn content_swaps_leave_only_the_hover_fade() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    settle(&mut rt);
+    assert!(!rt.animating, "the shell is at rest");
+
+    click(&mut rt, "tree:Welcome.md");
+    assert_eq!(active_path(&rt), "Welcome.md");
+    assert!(frames_to_rest(&mut rt) <= HOVER_BUDGET, "opening a note");
+
+    click(&mut rt, "tree:index");
+    assert!(!rt.state.expanded.contains("index"));
+    assert!(
+        frames_to_rest(&mut rt) <= HOVER_BUDGET,
+        "collapsing a folder"
+    );
+    click(&mut rt, "tree:index");
+    assert!(rt.state.expanded.contains("index"));
+    assert!(
+        frames_to_rest(&mut rt) <= HOVER_BUDGET,
+        "expanding a folder"
+    );
+
+    click(&mut rt, "sidebar-toggle");
+    assert!(!rt.state.sidebar_open);
+    assert!(
+        frames_to_rest(&mut rt) <= HOVER_BUDGET,
+        "collapsing the sidebar"
+    );
+}

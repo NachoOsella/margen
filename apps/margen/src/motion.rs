@@ -1,0 +1,38 @@
+//! Motion policy: content swaps land in the same frame, only small affordances fade.
+//!
+//! Rune's default for a commit is a 0.3 s layout spring plus a 0.3 s fade on every mounted or
+//! removed element. The shell root carries `El::instant_changes`, so opening a note, switching
+//! tabs or panes, expanding a folder, collapsing the sidebar and scrolling to a heading all land
+//! at once. What still animates is named here, with its duration.
+
+use rune::{Anim, Curve, Easing, El, Spring, Transition};
+
+/// Hover highlight out. It lights at once.
+pub const HOVER_FADE: f32 = 0.08;
+/// Menu, popover and palette enter.
+pub const POPOVER_ENTER: f32 = 0.12;
+/// Menu, popover and palette exit.
+pub const POPOVER_EXIT: f32 = 0.08;
+
+fn tween(seconds: f32, easing: Easing) -> Anim {
+    Anim::new(Curve::tween(seconds, easing))
+}
+
+/// Applies the policy to the shell root: every layout, opacity and presence change inside lands
+/// in the frame that caused it, and hover fades are short.
+pub fn root(el: El) -> El {
+    el.instant_changes()
+        .motion(Spring::NONE)
+        .hover_motion_within(Anim::INSTANT, tween(HOVER_FADE, Easing::EASE_OUT))
+}
+
+/// A short opacity fade for a menu, popover or palette. It keeps its own entrance and exit under
+/// the root's `instant_changes`.
+pub fn popover(el: El) -> El {
+    el.animated_changes()
+        .transition(Transition::opacity())
+        .transition_motion(
+            tween(POPOVER_ENTER, Easing::EASE_OUT),
+            tween(POPOVER_EXIT, Easing::EASE_IN),
+        )
+}

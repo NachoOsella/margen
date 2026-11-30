@@ -396,7 +396,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
     if let Some(menu) = state.settings.open_menu {
         layer = layer.child(pages::menu(theme, state, menu));
     }
-    layer
+    crate::motion::popover(layer)
 }
 
 fn modal(theme: &Theme, state: &State) -> El {

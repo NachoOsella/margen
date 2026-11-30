@@ -82,10 +82,10 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
         .child(view_header(theme, state, index, pane))
         .child(note(theme, state, index, pane));
     if state.more_menu == Some(index) {
-        view = view.child(more_menu(theme, index));
+        view = view.child(crate::motion::popover(more_menu(theme, index)));
     }
     if state.tab_menu == Some(index) {
-        view = view.child(tab_menu(theme, state, index, pane));
+        view = view.child(crate::motion::popover(tab_menu(theme, state, index, pane)));
     }
     view
 }

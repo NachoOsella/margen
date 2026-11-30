@@ -288,13 +288,15 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .child(list)
         .child(footer);
 
-    col()
-        .key("palette-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(theme.scrim())
-        .items_center()
-        .pt(theme::PALETTE_TOP)
-        .child(panel)
+    crate::motion::popover(
+        col()
+            .key("palette-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(theme.scrim())
+            .items_center()
+            .pt(theme::PALETTE_TOP)
+            .child(panel),
+    )
 }
 
 /// The "Enter to create ..." row under a switcher query that matches no note.
