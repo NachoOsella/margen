@@ -16,7 +16,7 @@ use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
 use crate::{State, pane_key};
 
-type LinkSeq = Rc<Cell<usize>>;
+pub(crate) type LinkSeq = Rc<Cell<usize>>;
 
 pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let links: LinkSeq = Rc::new(Cell::new(0));
@@ -46,7 +46,7 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
     content
 }
 
-fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
+pub(crate) fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
     text(vault::note_title(&note.path))
         .key(pane_key(pane, "note-title"))
         .font(theme::inline_title())
@@ -56,7 +56,13 @@ fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
         .mb(8.0)
 }
 
-fn properties(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, links: &LinkSeq) -> El {
+pub(crate) fn properties(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    note: &LoadedNote,
+    links: &LinkSeq,
+) -> El {
     if note.document.properties.is_empty() {
         return col();
     }

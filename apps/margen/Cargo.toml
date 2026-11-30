@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 core-config = { workspace = true }
+core-editor = { workspace = true }
 core-index = { workspace = true }
 core-markdown = { workspace = true }
 core-vault = { workspace = true }

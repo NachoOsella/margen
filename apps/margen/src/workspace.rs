@@ -2,12 +2,13 @@
 
 use rune::{Color, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 
+use crate::editor_view;
 use crate::icons;
 use crate::reading;
 use crate::statusbar;
 use crate::theme::{self, Theme};
 use crate::vault;
-use crate::widgets::{icon_button, placeholder_button};
+use crate::widgets::icon_button;
 use crate::{Pane, State, pane_key, pane_viewport};
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -27,7 +28,16 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .fill(theme.bg_primary)
         .child(panes);
     if let Some(note) = state.active_note() {
-        workspace = workspace.child(statusbar::view(theme, note));
+        let counts = match state.active_editor() {
+            Some(editor) if state.active_mode() == editor_view::Mode::Live => Some(editor.counts()),
+            _ => None,
+        };
+        workspace = workspace.child(match counts {
+            Some((words, characters)) => {
+                statusbar::view_counts(theme, note.document.properties.len(), words, characters)
+            }
+            None => statusbar::view(theme, note),
+        });
     }
     if let Some(notice) = &state.notice {
         workspace = workspace.child(
@@ -295,13 +305,16 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 .items_center()
                 .justify_end()
                 .child(
-                    placeholder_button(
+                    icon_button(
                         theme,
                         &pane_key(pane_index, "reading-mode"),
-                        "Reading view",
+                        "Toggle reading view",
                         &icons::BOOK_OPEN,
                     )
-                    .size(24.0, 24.0),
+                    .size(24.0, 24.0)
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        state.toggle_editor_mode(pane_index, tx);
+                    }),
                 )
                 .child(
                     icon_button(
@@ -386,7 +399,11 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
             }
         });
     if let Some(note) = &tab.note {
-        viewport = viewport.child(reading::content(theme, state, pane_index, note));
+        viewport = viewport.child(if tab.editor.mode == editor_view::Mode::Live {
+            editor_view::view(theme, state, pane_index, note, tab)
+        } else {
+            reading::content(theme, state, pane_index, note)
+        });
     } else {
         viewport = viewport.child(empty_view(theme, state, pane_index));
     }

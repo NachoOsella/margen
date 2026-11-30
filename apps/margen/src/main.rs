@@ -8,11 +8,13 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod editor_view;
 mod hotkeys;
 mod icons;
 mod palette;
 mod reading;
 mod ribbon;
+mod save;
 mod settings;
 mod sidebar;
 mod statusbar;
@@ -73,6 +75,7 @@ struct PendingView {
 pub struct Tab {
     pub id: u64,
     pub note: Option<LoadedNote>,
+    pub editor: editor_view::EditorTab,
     pub history: Vec<HistoryEntry>,
     pub history_index: usize,
     pub scroll: f32,
@@ -86,6 +89,7 @@ impl Tab {
         Self {
             id,
             note: None,
+            editor: editor_view::EditorTab::empty(),
             history: Vec::new(),
             history_index: 0,
             scroll: 0.0,
@@ -152,7 +156,10 @@ pub struct State {
     persist: bool,
     next_tab_id: u64,
     next_request: u64,
+    next_save_request: u64,
     loader: Loader,
+    saver: save::Saver,
+    scratch: rune::TextEdit,
 }
 
 impl State {
@@ -194,7 +201,10 @@ impl State {
             persist,
             next_tab_id: 0,
             next_request: 0,
+            next_save_request: 0,
             loader,
+            saver: save::Saver::default(),
+            scratch: rune::TextEdit::new(""),
         };
         if sync {
             let loaded = vault::load_vault(&candidates);
@@ -236,7 +246,30 @@ impl State {
             persist: false,
             next_tab_id: 0,
             next_request: 0,
+            next_save_request: 0,
             loader: Loader::default(),
+            saver: save::Saver::default(),
+            scratch: rune::TextEdit::new(""),
+        }
+    }
+
+    pub(crate) fn saver(&self) -> &save::Saver {
+        &self.saver
+    }
+
+    pub(crate) fn is_sync(&self) -> bool {
+        self.sync
+    }
+
+    pub(crate) fn allocate_save_request(&mut self) -> u64 {
+        self.next_save_request += 1;
+        self.next_save_request
+    }
+
+    /// Replaces the note's index record after a save, so backlinks and tags stay current.
+    pub(crate) fn upsert_index(&mut self, path: &str, source: &str) {
+        if let Ok(path) = VaultPath::new(path) {
+            self.index.upsert(path, source);
         }
     }
 
@@ -628,6 +661,7 @@ impl State {
         if pane >= self.panes.len() || index >= self.panes[pane].tabs.len() {
             return;
         }
+        self.flush_tabs();
         self.more_menu = None;
         self.tab_menu = None;
         let was_active = self.panes[pane].active == index;
@@ -728,6 +762,7 @@ impl State {
             return;
         }
         self.capture_scroll(pane);
+        self.flush_tabs();
         self.active_pane = pane;
         self.more_menu = None;
         self.tab_menu = None;
@@ -819,6 +854,9 @@ impl State {
             .note
             .as_ref()
             .map(|note| note.path.clone());
+        if old_path.as_deref() != Some(path.as_str()) {
+            self.flush_tabs();
+        }
         let pending = self.panes[pane].tabs[tab_index].pending.take();
         let (push_history, history_step, heading, restore_scroll) =
             pending.map_or((true, None, None, None), |pending| {
@@ -873,6 +911,7 @@ impl State {
         self.error = None;
         self.notice = None;
         self.loading = false;
+        self.sync_editors();
         if tab_active {
             self.expand_ancestors(&path);
             if let Some(tx) = tx {
@@ -1038,6 +1077,7 @@ impl State {
                 self.hotkeys
                     .set_bindings(self.settings.config.hotkeys.clone());
                 self.revision += 1;
+                self.sync_editors();
                 if let Some(path) = self.active_path().map(str::to_owned) {
                     self.expand_ancestors(&path);
                 }
@@ -1142,6 +1182,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
 fn command_registry() -> Vec<Command> {
     let mut commands = palette::commands();
     commands.extend(sidebar::commands());
+    commands.extend(editor_view::commands());
     commands.extend(commands::shell_commands());
     commands
 }
@@ -1163,9 +1204,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some(chord) = binding_chord(event) {
-        // A plain key bound globally must not take keystrokes from a text field: the prompt is
-        // Margen's only one until the editor lands. Mod, Ctrl and Alt chords still fire, as a
-        // menu bar's equivalents do over a web field.
+        // A plain key bound globally must not take keystrokes from a text field: the editor and
+        // the palette prompt are text fields. Mod, Ctrl and Alt chords still fire, as a menu
+        // bar's equivalents do over a web field.
         let modified = event.mods.cmd || event.mods.ctrl || event.mods.logo || event.mods.alt;
         if modified || !state.palette.is_open() {
             match state
@@ -1279,6 +1320,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         commands::run(state, id, tx);
         changed = true;
     }
+    changed |= editor_view::poll(state, now, tx);
     changed
 }
 
@@ -1354,10 +1396,31 @@ fn scene_settings_hotkeys(state: &mut State) {
     state.settings.open = true;
 }
 
+fn scene_edit(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.sync_editors();
+    editor_view::scene(state, "For three years");
+}
+
+fn scene_edit_heading(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(KITCHEN_SINK_NOTE);
+    state.sync_editors();
+    editor_view::scene(state, "## ");
+}
+
 fn main() {
-    rune::run(AppSpec {
+    rune::App::new(AppSpec {
         min_size: Some((900.0, 600.0)),
-        setup: Some(|state: &mut State, waker: Waker| state.loader.set_waker(waker)),
+        setup: Some(|state: &mut State, waker: Waker| {
+            state.loader.set_waker(waker.clone());
+            state.saver.set_waker(waker);
+        }),
         poll: Some(poll),
         on_key: Some(on_key),
         scenes: &[
@@ -1370,9 +1433,14 @@ fn main() {
             ("settings-hotkeys", scene_settings_hotkeys),
             ("palette-switcher", scene_switcher),
             ("palette-commands", scene_commands),
+            ("edit", scene_edit),
+            ("edit-heading", scene_edit_heading),
         ],
         ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
-    });
+    })
+    .on_close(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())
+    .on_quit(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())
+    .run();
 }
 
 #[cfg(test)]

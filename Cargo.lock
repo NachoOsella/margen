@@ -2050,6 +2050,7 @@ name = "margen"
 version = "0.0.1"
 dependencies = [
  "core-config",
+ "core-editor",
  "core-index",
  "core-markdown",
  "core-vault",

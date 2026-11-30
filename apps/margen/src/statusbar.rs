@@ -6,9 +6,16 @@ use crate::theme::{self, Theme};
 use crate::vault::LoadedNote;
 
 pub fn view(theme: &Theme, note: &LoadedNote) -> El {
-    let properties = note.document.properties.len();
-    let words = note.document.word_count(&note.source);
-    let characters = note.document.char_count(&note.source);
+    view_counts(
+        theme,
+        note.document.properties.len(),
+        note.document.word_count(&note.source),
+        note.document.char_count(&note.source),
+    )
+}
+
+/// The same box for an editor whose counts come from the live buffer.
+pub fn view_counts(theme: &Theme, properties: usize, words: usize, characters: usize) -> El {
     row()
         .key("status-bar")
         .role("status")

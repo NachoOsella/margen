@@ -18,6 +18,17 @@ fn shell(note: Option<&str>, size: (f32, f32)) -> Runtime<State> {
 }
 
 fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {
+    // The shell tests assert on the reading view; the editor tests use `runtime_live`.
+    let mut state = state;
+    for pane in &mut state.panes {
+        for tab in &mut pane.tabs {
+            tab.editor.mode = editor_view::Mode::Reading;
+        }
+    }
+    runtime_live(state, size)
+}
+
+fn runtime_live(state: State, size: (f32, f32)) -> Runtime<State> {
     let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
     rt.on_key = Some(on_key);
     rt.poll = Some(poll);
@@ -329,7 +340,6 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         "status box meets the bottom edge"
     );
     for key in [
-        pane_key(0, "reading-mode"),
         "help".to_owned(),
         pane_key(0, "back"),
         pane_key(0, "forward"),
@@ -340,7 +350,11 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
             .unwrap_or_else(|| panic!("{key} is in the shell"));
         assert!(!control.focusable, "{key} is inert or has no history");
     }
-    for key in [pane_key(0, "new-tab"), pane_key(0, "view-more")] {
+    for key in [
+        pane_key(0, "reading-mode"),
+        pane_key(0, "new-tab"),
+        pane_key(0, "view-more"),
+    ] {
         let control = elements
             .iter()
             .find(|element| element.key.as_deref() == Some(&key[..]))
@@ -1877,4 +1891,150 @@ fn a_mod_chord_still_runs_while_the_prompt_has_focus() {
     );
     assert_eq!(rt.state.palette.query.text, "", "the new mode starts empty");
     assert_eq!(rt.presented_focus_key(), Some("palette-input"));
+}
+
+// ── Live preview ────────────────────────────────────────────────────────────────────────────
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static VAULT_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_vault(source: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "margen-editor-{}-{}",
+        std::process::id(),
+        VAULT_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp vault");
+    let file = dir.join("Note.md");
+    std::fs::write(&file, source).expect("seed note");
+    (dir, file)
+}
+
+fn live_vault(source: &str) -> (Runtime<State>, PathBuf) {
+    let (dir, file) = temp_vault(source);
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Note.md").expect("the note opens");
+    state.sync_editors();
+    (runtime_live(state, (900.0, 700.0)), file)
+}
+
+fn focus_editor(rt: &mut Runtime<State>) {
+    rt.update(|_, tx| tx.focus(pane_key(0, "editor"), true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some(&pane_key(0, "editor")[..]));
+}
+
+fn editor_body(rt: &Runtime<State>) -> String {
+    rt.state.panes[0].tabs[0].editor.body().to_owned()
+}
+
+fn set_caret(rt: &mut Runtime<State>, at: usize) {
+    rt.state.panes[0].tabs[0].editor.text.set_caret(at);
+}
+
+fn key_with(rt: &mut Runtime<State>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(0.0);
+}
+
+fn command_key(rt: &mut Runtime<State>, character: char, shift: bool) {
+    key_with(
+        rt,
+        Key::Command(character),
+        Mods {
+            cmd: true,
+            ctrl: true,
+            shift,
+            ..Mods::default()
+        },
+    );
+}
+
+fn settle_save(rt: &mut Runtime<State>) {
+    rt.frame(0.31);
+}
+
+#[test]
+fn typing_inserts_text_and_autosave_writes_the_file() {
+    let (mut rt, file) = live_vault("Hello\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    type_text(&mut rt, " there");
+    assert_eq!(editor_body(&rt), "Hello there\n");
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
+    settle_save(&mut rt);
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the note is written"),
+        "Hello there\n"
+    );
+}
+
+#[test]
+fn enter_continues_a_list() {
+    let (mut rt, _) = live_vault("- one\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    key_with(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(editor_body(&rt), "- one\n- \n");
+    type_text(&mut rt, "two");
+    assert_eq!(editor_body(&rt), "- one\n- two\n");
+}
+
+#[test]
+fn mod_b_toggles_bold_on_the_word_and_undo_restores_it() {
+    let (mut rt, _) = live_vault("hola mundo\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 7);
+    command_key(&mut rt, 'b', false);
+    assert_eq!(editor_body(&rt), "hola **mundo**\n");
+    command_key(&mut rt, 'z', false);
+    assert_eq!(editor_body(&rt), "hola mundo\n");
+    command_key(&mut rt, 'z', true);
+    assert_eq!(editor_body(&rt), "hola **mundo**\n");
+}
+
+#[test]
+fn ctrl_e_toggles_reading_mode_per_tab() {
+    let (mut rt, _) = live_vault("# Title\n\nBody\n");
+    assert_eq!(rt.state.active_mode(), editor_view::Mode::Live);
+    assert!(rt.find(&pane_key(0, "editor")).is_some());
+    command(&mut rt, 'e');
+    assert_eq!(rt.state.active_mode(), editor_view::Mode::Reading);
+    assert!(rt.find(&pane_key(0, "editor")).is_none());
+    assert!(rt.find(&pane_key(0, "note-content")).is_some());
+    command(&mut rt, 'e');
+    assert_eq!(rt.state.active_mode(), editor_view::Mode::Live);
+    assert!(rt.find(&pane_key(0, "editor")).is_some());
+}
+
+#[test]
+fn an_external_change_prevents_the_overwrite() {
+    let (mut rt, file) = live_vault("Original\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 8);
+    std::fs::write(&file, "Changed outside\n").expect("external edit");
+    type_text(&mut rt, "!");
+    settle_save(&mut rt);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("external content kept"),
+        "Changed outside\n"
+    );
+    assert!(rt.state.panes[0].tabs[0].editor.conflict);
+    assert!(rt.state.notice.is_some());
+    assert_eq!(editor_body(&rt), "Original!\n");
+}
+
+#[test]
+fn autosave_keeps_the_frontmatter_bytes_exact() {
+    let source = "---\ntitle: Example\ntags:\n  - demo\n---\n\nBody\n";
+    let (mut rt, file) = live_vault(source);
+    assert_eq!(rt.state.panes[0].tabs[0].editor.body(), "\nBody\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    type_text(&mut rt, " again");
+    settle_save(&mut rt);
+    let written = std::fs::read_to_string(&file).expect("the note is written");
+    assert_eq!(written, source.replace("Body", "Body again"));
 }
