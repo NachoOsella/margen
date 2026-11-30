@@ -67,6 +67,11 @@ fn read(root: &Path, path: &str) -> Option<String> {
 fn trash(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
     collect(&root.join(".trash"), &mut found);
+    // Bucket manifests and markers sit beside the bucket folders; only trashed notes count.
+    found.retain(|(path, _)| {
+        path.strip_prefix(root.join(".trash"))
+            .is_ok_and(|relative| relative.components().count() > 1)
+    });
     found
 }
 
