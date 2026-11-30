@@ -1,8 +1,10 @@
 //! Backlinks, inbound occurrences and unresolved links.
 //!
 //! Links are stored by their folded target, so the work of deciding which notes point at a note
-//! happens only when a panel asks for it. Resolution is a pure function of the indexed paths and
-//! the source note, which keeps `upsert`, `remove` and `rename` cheap and makes the result follow
+//! happens only when a panel asks for it. The reverse lookup groups targets by basename, with and
+//! without one `.md`, and then confirms each candidate with the resolver; relative and
+//! slash-qualified links are found too. Resolution is a pure function of the indexed paths and the
+//! source note, which keeps `upsert`, `remove` and `rename` cheap and makes the result follow
 //! renames and competing notes automatically.
 
 use std::collections::BTreeSet;
@@ -14,7 +16,7 @@ use core_vault::VaultPath;
 use crate::Index;
 use crate::fold::fold;
 use crate::note::Note;
-use crate::paths::{note_stem, path_keys};
+use crate::paths::{note_name_keys, path_keys};
 use crate::text::{clip, line_of, line_span};
 
 /// Bytes kept from the line around a link in a backlink context.
@@ -85,10 +87,12 @@ impl Index {
                 sources.extend(linkers.iter().cloned());
             }
         }
-        if let Some(targets) = self.targets_by_stem.get(&note_stem(path)) {
-            for target in targets {
-                if let Some(linkers) = self.sources_by_target.get(target) {
-                    sources.extend(linkers.iter().cloned());
+        for key in note_name_keys(path) {
+            if let Some(targets) = self.targets_by_name.get(&key) {
+                for target in targets {
+                    if let Some(linkers) = self.sources_by_target.get(target) {
+                        sources.extend(linkers.iter().cloned());
+                    }
                 }
             }
         }
@@ -228,6 +232,29 @@ mod tests {
 
         index.remove(&path("Daily/Config.md"));
         assert_eq!(index.backlink_count(&path("Other/Config.md")), 1);
+    }
+
+    #[test]
+    fn finds_relative_and_suffix_links_that_resolve() {
+        let mut index = Index::new();
+        index.upsert(path("Folder/Report.md.md"), "Body.\n");
+        index.upsert(path("Deep/Sub/Report.md.md"), "Body.\n");
+        index.upsert(
+            path("Folder/One.md"),
+            "See [[./Report.md]] and [[Sub/Report.md]].\n",
+        );
+
+        let relative = index.inbound_occurrences(&path("Folder/Report.md.md"));
+        assert_eq!(relative.len(), 1);
+        assert_eq!(relative[0].0.as_str(), "Folder/One.md");
+        assert_eq!(relative[0].1.target, "./Report.md");
+        assert_eq!(index.backlink_count(&path("Folder/Report.md.md")), 1);
+
+        let suffix = index.inbound_occurrences(&path("Deep/Sub/Report.md.md"));
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(suffix[0].0.as_str(), "Folder/One.md");
+        assert_eq!(suffix[0].1.target, "Sub/Report.md");
+        assert_eq!(index.backlink_count(&path("Deep/Sub/Report.md.md")), 1);
     }
 
     #[test]

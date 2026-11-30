@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 
 use core_vault::VaultPath;
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::Index;
@@ -34,7 +34,14 @@ impl Index {
         if query.trim().is_empty() {
             return alphabetical(self.notes.values(), limit);
         }
-        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        // `Pattern::new` treats the query literally; `Pattern::parse` would read `!`, `^`, `$` and
+        // `'` as match syntax, so a search for a note named `!Important` would exclude it.
+        let pattern = Pattern::new(
+            query,
+            CaseMatching::Ignore,
+            Normalization::Smart,
+            AtomKind::Fuzzy,
+        );
 
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut haystack_buffer = Vec::new();
@@ -131,6 +138,20 @@ mod tests {
 
         assert_eq!(titles(&index.quick_switch("AUDIO", 5)), ["Audio"]);
         assert_eq!(titles(&index.quick_switch("cafe", 5)), ["Café notes"]);
+    }
+
+    #[test]
+    fn treats_pattern_syntax_characters_literally() {
+        let mut index = Index::new();
+        index.upsert(path("!Important.md"), "");
+        index.upsert(path("^Draft.md"), "");
+        index.upsert(path("$Cost.md"), "");
+        index.upsert(path("Don't panic.md"), "");
+
+        assert_eq!(titles(&index.quick_switch("!Important", 5)), ["!Important"]);
+        assert_eq!(titles(&index.quick_switch("^Draft", 5)), ["^Draft"]);
+        assert_eq!(titles(&index.quick_switch("$Cost", 5)), ["$Cost"]);
+        assert_eq!(titles(&index.quick_switch("don't", 5)), ["Don't panic"]);
     }
 
     #[test]

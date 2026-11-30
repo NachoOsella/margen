@@ -11,8 +11,9 @@
 //!
 //! Resolution is a pure function of the indexed paths and the source path, so adding or removing a
 //! competing note changes how existing links resolve without re-indexing the notes that hold them.
-//! Key generation is shared with the backlink lookup ([`path_keys`] and [`target_stem`]), which
-//! keeps both sides of `[[Report.md]]` resolving to `Report.md.md` consistent.
+//! Key generation is shared with the backlink lookup ([`path_keys`], [`note_name_keys`],
+//! [`target_name_keys`] and [`target_stem`]), which keeps both sides of `[[Report.md]]` resolving
+//! to `Report.md.md` consistent.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -160,6 +161,30 @@ fn suffix_keys(path: &VaultPath) -> Vec<String> {
 /// Folded stem of a note: the file name without the `.md` extension.
 pub(crate) fn note_stem(path: &VaultPath) -> String {
     fold(without_markdown(path.file_name()))
+}
+
+/// Reverse-index keys of a note: its folded file name and the name without one `.md`.
+///
+/// A link target's basename is grouped by the same two forms, so `[[./Report.md]]` can find a note
+/// named `Report.md.md` even though a single stem key would not.
+pub(crate) fn note_name_keys(path: &VaultPath) -> Vec<String> {
+    name_keys(&fold(path.file_name()))
+}
+
+/// Reverse-index keys of an already folded link target: its basename and the basename without one
+/// `.md`.
+pub(crate) fn target_name_keys(target: &str) -> Vec<String> {
+    let basename = target.rsplit('/').next().unwrap_or(target);
+    name_keys(basename)
+}
+
+fn name_keys(basename: &str) -> Vec<String> {
+    let stripped = without_markdown(basename);
+    if stripped == basename {
+        vec![basename.to_string()]
+    } else {
+        vec![basename.to_string(), stripped.to_string()]
+    }
 }
 
 /// Folded stem of a link target. `fold` already lowercased it, so `.md` is lowercase here.
@@ -404,6 +429,22 @@ mod tests {
         );
         assert_eq!(target_stem("report.md"), "report");
         assert_eq!(without_markdown("Report.MD"), "Report");
+    }
+
+    #[test]
+    fn reverse_index_keys_cover_both_extension_forms() {
+        assert_eq!(
+            note_name_keys(&path("Folder/Report.md.md")),
+            ["report.md.md", "report.md"]
+        );
+        assert_eq!(note_name_keys(&path("Note.md")), ["note.md", "note"]);
+        assert_eq!(note_name_keys(&path("Assets/photo.png")), ["photo.png"]);
+        assert_eq!(
+            target_name_keys("reports/report.md"),
+            ["report.md", "report"]
+        );
+        assert_eq!(target_name_keys("./report.md"), ["report.md", "report"]);
+        assert_eq!(target_name_keys("report"), ["report"]);
     }
 
     #[test]

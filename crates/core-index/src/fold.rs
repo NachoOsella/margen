@@ -1,17 +1,26 @@
 //! Case folding for matching and for stable identity keys.
 //!
 //! Two jobs need different output. Identity keys (tags, paths, link targets) only need a canonical
-//! spelling, so [`fold`] returns a full lowercase copy. Search needs to report byte ranges into the
-//! source it scanned, and lowercasing can change a character's byte length (`K` U+212A becomes
-//! `k`), so [`Folded`] keeps a sparse map from the folded text back to the source.
+//! spelling, so [`fold`] returns a lowercase copy. Search needs to report byte ranges into the
+//! source it scanned, and folding can change a character's byte length (`K` U+212A becomes `k`),
+//! so [`Folded`] keeps a sparse map from the folded text back to the source. Both use the same
+//! per-character mapping: `str::to_lowercase` applies the Greek final sigma rule to a whole string,
+//! which would fold the query differently from the character-by-character haystack.
 
 use std::ops::Range;
 
 use crate::text::{ceil_boundary, floor_boundary};
 
-/// Lowercase `text` for identity comparisons.
+/// Case fold one character. The final sigma maps to the medial one, as Unicode case folding does,
+/// so `ΟΣ`, `Ος` and `ος` all compare equal.
+fn fold_char(character: char) -> impl Iterator<Item = char> {
+    let character = if character == 'ς' { 'σ' } else { character };
+    character.to_lowercase()
+}
+
+/// Case fold `text` for identity comparisons and queries.
 pub(crate) fn fold(text: &str) -> String {
-    text.to_lowercase()
+    text.chars().flat_map(fold_char).collect()
 }
 
 /// Lowercase text plus the map needed to report offsets in the source.
@@ -31,7 +40,7 @@ impl Folded {
         let mut deltas = Vec::new();
         let mut source_len = 0;
         for character in source.chars() {
-            for lower in character.to_lowercase() {
+            for lower in fold_char(character) {
                 text.push(lower);
             }
             source_len += character.len_utf8();
@@ -82,6 +91,19 @@ mod tests {
         assert_eq!(fold("AUDIO \u{212A}"), "audio k");
         assert_eq!(fold("Árbol"), "árbol");
         assert_eq!(fold("\u{212A}"), "k");
+    }
+
+    #[test]
+    fn folds_all_sigma_variants_the_same_way() {
+        assert_eq!(fold("ΟΣ"), "οσ");
+        assert_eq!(fold("Ος"), "οσ");
+        assert_eq!(fold("ος"), "οσ");
+        assert_eq!(fold("οσ"), "οσ");
+
+        let source = "ΟΣ";
+        let folded = Folded::new(source);
+        assert_eq!(folded.text(), "οσ");
+        assert_eq!(folded.source_range(source, 0..4), 0..4);
     }
 
     #[test]

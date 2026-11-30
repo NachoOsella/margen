@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use core_vault::VaultPath;
 
 use crate::fold::fold;
-use crate::paths::{PathIndex, target_stem};
+use crate::paths::{PathIndex, target_name_keys};
 
 /// In-memory index over the notes of one vault.
 #[derive(Debug, Default)]
@@ -65,8 +65,8 @@ pub struct Index {
     pub(crate) paths: PathIndex,
     /// Folded link target -> the notes that hold that target.
     pub(crate) sources_by_target: HashMap<String, BTreeSet<VaultPath>>,
-    /// Folded file stem -> the folded targets that can resolve to it.
-    pub(crate) targets_by_stem: HashMap<String, BTreeSet<String>>,
+    /// Folded link basename, with and without one `.md` -> the folded targets it can name.
+    pub(crate) targets_by_name: HashMap<String, BTreeSet<String>>,
 }
 
 impl Index {
@@ -178,10 +178,12 @@ impl Index {
                 .entry(target.clone())
                 .or_default()
                 .insert(path.clone());
-            self.targets_by_stem
-                .entry(target_stem(&target))
-                .or_default()
-                .insert(target);
+            for key in target_name_keys(&target) {
+                self.targets_by_name
+                    .entry(key)
+                    .or_default()
+                    .insert(target.clone());
+            }
         }
     }
 
@@ -202,16 +204,17 @@ impl Index {
                 continue;
             }
             self.sources_by_target.remove(&target);
-            let stem = target_stem(&target);
-            let unused = match self.targets_by_stem.get_mut(&stem) {
-                Some(targets) => {
-                    targets.remove(&target);
-                    targets.is_empty()
+            for key in target_name_keys(&target) {
+                let unused = match self.targets_by_name.get_mut(&key) {
+                    Some(targets) => {
+                        targets.remove(&target);
+                        targets.is_empty()
+                    }
+                    None => false,
+                };
+                if unused {
+                    self.targets_by_name.remove(&key);
                 }
-                None => false,
-            };
-            if unused {
-                self.targets_by_stem.remove(&stem);
             }
         }
     }

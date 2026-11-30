@@ -571,6 +571,28 @@ mod tests {
     }
 
     #[test]
+    fn sigma_variants_match_and_ranges_slice_the_source() {
+        let mut index = Index::new();
+        index.upsert(path("Sigma.md"), "Greek ΟΣ here.\n");
+
+        for query in ["ΟΣ", "Ος", "ος", "οσ"] {
+            let hits = index.search(query, 10).unwrap();
+            assert_eq!(paths(&hits), ["Sigma.md"], "{query}");
+            let matched: Vec<&str> = hits[0]
+                .snippets
+                .iter()
+                .flat_map(|snippet| {
+                    snippet
+                        .ranges
+                        .iter()
+                        .map(|range| &snippet.text[range.clone()])
+                })
+                .collect();
+            assert_eq!(matched, ["ΟΣ"], "{query}");
+        }
+    }
+
+    #[test]
     fn rejects_empty_filter_operands() {
         let index = index();
         for query in ["tag:", "path:", "file:", "tag:#", "tag:\"\"", "path:\" \""] {
