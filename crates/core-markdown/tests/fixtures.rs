@@ -379,6 +379,59 @@ fn skill_note_code_block_stays_literal() {
     assert!(!outgoing_links(&document).is_empty());
 }
 
+#[test]
+fn every_note_in_the_sample_vault_parses_with_valid_spans() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault");
+    let mut directories = vec![root];
+    let mut notes = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).expect("sample vault directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                let source = std::fs::read_to_string(&path).expect("readable note");
+                let document = parse(&source);
+                assert!(
+                    document
+                        .frontmatter
+                        .as_ref()
+                        .is_none_or(|span| source.get(span.clone()).is_some())
+                );
+                check_spans(&document.blocks, &source);
+                let _ = document.plain_text();
+                let _ = outgoing_links(&document);
+                let _ = tags(&document);
+                let _ = headings(&document);
+                notes += 1;
+            }
+        }
+    }
+    assert!(notes > 30, "only {notes} notes were parsed");
+}
+
+/// Spans are slices into the source the caller parsed, so every one must land on char boundaries.
+fn check_spans(blocks: &[core_markdown::Block], source: &str) {
+    for block in blocks {
+        assert!(
+            source.get(block.span.clone()).is_some(),
+            "span {:?} is not a slice of the source",
+            block.span
+        );
+        match &block.kind {
+            BlockKind::List(list) => {
+                for item in &list.items {
+                    check_spans(&item.blocks, source);
+                }
+            }
+            BlockKind::Quote(inner) => check_spans(inner, source),
+            BlockKind::Callout(callout) => check_spans(&callout.blocks, source),
+            BlockKind::FootnoteDefinition(footnote) => check_spans(&footnote.blocks, source),
+            _ => {}
+        }
+    }
+}
+
 fn inlines_contain(kind: &BlockKind, wanted: &Inline) -> bool {
     match kind {
         BlockKind::Paragraph(inlines) => inlines.contains(wanted),
