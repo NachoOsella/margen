@@ -414,3 +414,22 @@ fn attachment_path_does_not_reserve_the_name() {
 
     assert_eq!(first, second);
 }
+
+#[test]
+fn insert_template_reports_a_file_changed_on_disk() {
+    let storage = MemoryStorage::new()
+        .with_file("Note.md", "Hello\n")
+        .with_file("Template.md", "{{date}}\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    storage.force_next_replace("Note.md");
+
+    let result = block_on(workspace.insert_template(
+        &path("Note.md"),
+        0,
+        &path("Template.md"),
+        Timestamp::from_unix_seconds(0),
+    ));
+
+    assert!(matches!(result, Err(WorkspaceError::ChangedOnDisk { .. })));
+    assert_eq!(storage.file("Note.md").unwrap(), "Hello\n");
+}

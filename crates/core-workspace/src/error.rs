@@ -23,6 +23,8 @@ pub enum WorkspaceError {
         target: String,
         reason: &'static str,
     },
+    /// The file changed on disk after the workspace read it, so the edit was not applied.
+    ChangedOnDisk { path: VaultPath },
 }
 
 impl fmt::Display for WorkspaceError {
@@ -41,6 +43,9 @@ impl fmt::Display for WorkspaceError {
                 f,
                 "cannot write the link target {target:?} in {path}: {reason}"
             ),
+            Self::ChangedOnDisk { path } => {
+                write!(f, "{path} changed on disk; reload it before editing")
+            }
         }
     }
 }
@@ -50,7 +55,9 @@ impl std::error::Error for WorkspaceError {
         match self {
             Self::Vault(error) => Some(error),
             Self::Config(error) => Some(error),
-            Self::NotCharBoundary { .. } | Self::UnsafeLinkTarget { .. } => None,
+            Self::NotCharBoundary { .. }
+            | Self::UnsafeLinkTarget { .. }
+            | Self::ChangedOnDisk { .. } => None,
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::io;
 
-use core_vault::{Storage, VaultError, VaultPath};
+use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::clock::Timestamp;
 use crate::error::{Result, WorkspaceError};
@@ -193,9 +193,17 @@ impl<S: Storage> Workspace<S> {
         updated.push_str(&rendered);
         updated.push_str(&source[at..]);
 
-        self.storage.write_atomic(note, updated.as_bytes()).await?;
-        self.index.upsert(note.clone(), &updated);
-        Ok(())
+        match self
+            .storage
+            .replace_if(note, source.as_bytes(), updated.as_bytes())
+            .await?
+        {
+            ReplaceOutcome::Replaced => {
+                self.index.upsert(note.clone(), &updated);
+                Ok(())
+            }
+            ReplaceOutcome::Changed => Err(WorkspaceError::ChangedOnDisk { path: note.clone() }),
+        }
     }
 
     /// The first free name for an attachment, inside the configured attachment folder.
