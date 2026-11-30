@@ -26,6 +26,14 @@ pub mod commands {
     pub const COMMAND_PALETTE: &str = "command-palette:open";
     /// Create a note.
     pub const NEW_NOTE: &str = "file-explorer:new-file";
+    /// Create a folder.
+    pub const NEW_FOLDER: &str = "file-explorer:new-folder";
+    /// Rename the focused note or folder, rewriting the links that point at it.
+    pub const RENAME: &str = "file-explorer:rename";
+    /// Move the focused note or folder to the vault's trash.
+    pub const DELETE: &str = "file-explorer:delete";
+    /// Open today's note, creating it from the configured template.
+    pub const OPEN_DAILY_NOTE: &str = "daily-notes:open-today";
     /// Toggle between editing and reading view.
     pub const TOGGLE_READING_VIEW: &str = "markdown:toggle-preview";
     /// Show or hide the right sidebar.
@@ -748,6 +756,7 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::QUICK_SWITCHER, &["Mod+O"]),
     (commands::COMMAND_PALETTE, &["Mod+P"]),
     (commands::NEW_NOTE, &["Mod+N"]),
+    (commands::RENAME, &["F2"]),
     (commands::TOGGLE_READING_VIEW, &["Mod+E"]),
     (commands::SEARCH, &["Mod+Shift+F"]),
     (commands::NEW_TAB, &["Mod+T"]),
