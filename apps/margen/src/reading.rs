@@ -145,13 +145,31 @@ fn property_value(theme: &Theme, state: &State, source: &str, value: &PropertyVa
         PropertyValue::List(items) if items.is_empty() => {
             text("Empty").font(theme::ui(400.0)).color(theme.text_faint)
         }
-        PropertyValue::List(items) => row()
+        PropertyValue::List(items) => property_list(theme, state, source, items),
+        _ => property_flow(theme, state, source, &value.text()),
+    }
+}
+
+fn property_list(theme: &Theme, state: &State, source: &str, items: &[String]) -> El {
+    let mixed = items.iter().any(|item| {
+        let item = item.trim();
+        whole_wikilink(item).is_none() && item.contains("[[")
+    });
+    if !mixed {
+        return row()
             .w_full()
             .flex_wrap()
             .gap(4.0)
-            .children(items.iter().map(|item| property_pill(theme, item))),
-        _ => property_flow(theme, state, source, &value.text()),
+            .children(items.iter().map(|item| property_pill(theme, item)));
     }
+    col().w_full().gap(4.0).children(items.iter().map(|item| {
+        let item = item.trim();
+        if whole_wikilink(item).is_some() || !item.contains("[[") {
+            property_pill(theme, item)
+        } else {
+            property_flow(theme, state, source, item)
+        }
+    }))
 }
 
 fn property_pill(theme: &Theme, value: &str) -> El {
@@ -204,6 +222,9 @@ fn property_flow(theme: &Theme, state: &State, source: &str, value: &str) -> El 
 
 fn whole_wikilink(value: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     let inner = value.strip_prefix("[[")?.strip_suffix("]]")?;
+    if inner.contains("[[") || inner.contains("]]") {
+        return None;
+    }
     Some(split_wikilink(inner))
 }
 
@@ -624,6 +645,94 @@ fn blocks_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: 
     )
 }
 
+/// What pressing a Markdown link should do: open an external URL, or open and optionally land
+/// on a heading in a vault note. Unresolved local links get no id and are not pressable.
+fn markdown_link_id(state: &State, source: &str, url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if is_external_url(url) {
+        return Some(format!("url:{url}"));
+    }
+    let (raw_path, raw_heading) = url
+        .split_once('#')
+        .map_or((url, None), |(path, heading)| (path, Some(heading)));
+    let path = percent_decode(raw_path);
+    let path = path.split('?').next().unwrap_or("");
+    let heading = raw_heading.map(percent_decode);
+    let target = if path.is_empty() {
+        String::new()
+    } else {
+        let normalized = vault_relative(source, path)?;
+        state.resolve_link(source, &normalized)?
+    };
+    if target.is_empty() && heading.is_none() {
+        return None;
+    }
+    Some(match heading {
+        Some(heading) if target.is_empty() => format!("vault:\u{1f}{heading}"),
+        Some(heading) => format!("vault:{target}\u{1f}{heading}"),
+        None => format!("vault:{target}"),
+    })
+}
+
+fn is_external_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn vault_relative(source: &str, path: &str) -> Option<String> {
+    let absolute = path.starts_with('/');
+    let mut segments: Vec<&str> = if absolute {
+        Vec::new()
+    } else {
+        source
+            .rsplit_once('/')
+            .map(|(folder, _)| folder.split('/').collect())
+            .unwrap_or_default()
+    };
+    for segment in path.trim_start_matches('/').split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            name => segments.push(name),
+        }
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
 /// A run of inline content: text, style spans, strike ranges, tag pills and pressable
 /// wikilinks, all indexed by byte offset into the generated text.
 struct Flow {
@@ -697,9 +806,8 @@ impl Flow {
                             .color(cx.theme.link)
                             .underline(cx.theme.link),
                     );
-                    if !url.trim().is_empty() {
-                        self.links
-                            .push((start..self.len(), format!("url:{}", url.trim())));
+                    if let Some(id) = markdown_link_id(cx.state, cx.source, url) {
+                        self.links.push((start..self.len(), id));
                     }
                 }
                 Inline::WikiLink {

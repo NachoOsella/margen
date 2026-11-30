@@ -183,25 +183,19 @@ impl State {
         let Some(note) = &self.open else {
             return false;
         };
-        let Ok(path) = VaultPath::new(&note.path) else {
-            return false;
-        };
-        let Some(indexed) = self.index.note(&path) else {
-            return false;
-        };
-        let id = indexed
-            .headings
-            .iter()
+        let Some(heading) = core_markdown::headings(&note.document)
+            .into_iter()
             .find(|heading| {
                 heading.id.eq_ignore_ascii_case(fragment)
-                    || heading.text.eq_ignore_ascii_case(fragment)
+                    || heading.text().eq_ignore_ascii_case(fragment)
             })
-            .map(|heading| heading.id.clone())
-            .unwrap_or_else(|| core_markdown::slugify(fragment));
-        if id.is_empty() {
+        else {
+            return false;
+        };
+        if heading.id.is_empty() {
             return false;
         }
-        tx.scroll_into_view_in("note-viewport", format!("heading-{id}"));
+        tx.scroll_into_view_in("note-viewport", format!("heading-{}", heading.id));
         true
     }
 
@@ -461,7 +455,10 @@ mod tests {
     }
 
     fn synthetic(source: &str) -> State {
-        let path = "Synthetic.md";
+        synthetic_at("Synthetic.md", source)
+    }
+
+    fn synthetic_at(path: &str, source: &str) -> State {
         let mut state = State::open(vec![sample_root()], true);
         state
             .index
@@ -981,5 +978,96 @@ mod tests {
             state.open.is_none(),
             "an async state is not opened on the UI thread by a scene"
         );
+    }
+
+    #[test]
+    fn a_missing_heading_after_paging_scrolls_the_opened_note_to_the_top() {
+        let filler = "Filler paragraph.\n\n".repeat(60);
+        let source = format!(
+            "# A\n\n[[Pitches/Local LLMs make note-taking private again#Missing]]\n\n{filler}"
+        );
+        let mut rt = runtime(synthetic(&source), (900.0, 700.0));
+        rt.update(|_, tx| tx.focus("note-viewport", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::PageDown);
+        assert!(
+            rt.presented("note-content").expect("note content").0[1] < 0.0,
+            "the first note scrolled away"
+        );
+
+        rt.update(|state, tx| {
+            state.open_wikilink(
+                "Pitches/Local LLMs make note-taking private again",
+                Some("Missing"),
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.open.as_ref().expect("pitch opened").path,
+            PITCH_NOTE
+        );
+        let top = rt.presented("note-content").expect("note content").0[1];
+        assert!(
+            (top - 92.0).abs() < 2.0,
+            "a missing heading resets the new note to the top: {top}"
+        );
+    }
+
+    #[test]
+    fn relative_markdown_links_open_vault_notes() {
+        let source = "[Relative](../Welcome.md)\n\n\
+            [Encoded](../Pitches/Local%20LLMs%20make%20note-taking%20private%20again.md)\n\n\
+            [Heading](../Welcome.md#Folders)\n\n\
+            [External](https://ollama.com)\n\n\
+            [Mail](mailto:notes@example.com)\n\n\
+            [Odd](obsidian://open?vault=Margen)";
+        let inspect = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
+        assert!(inspect.find("vault:Welcome.md").is_some());
+        assert!(
+            inspect
+                .find("vault:Pitches/Local LLMs make note-taking private again.md")
+                .is_some()
+        );
+        assert!(inspect.find("vault:Welcome.md\u{1f}Folders").is_some());
+        assert!(inspect.find("url:https://ollama.com").is_some());
+        assert!(inspect.find("url:mailto:notes@example.com").is_some());
+        assert!(inspect.find("url:obsidian://open?vault=Margen").is_none());
+
+        let open = |key: &str| {
+            let mut rt = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
+            click(&mut rt, key);
+            rt
+        };
+        let relative = open("vault:Welcome.md");
+        assert_eq!(
+            relative.state.open.as_ref().expect("relative target").path,
+            "Welcome.md"
+        );
+        let encoded = open("vault:Pitches/Local LLMs make note-taking private again.md");
+        assert_eq!(
+            encoded.state.open.as_ref().expect("encoded target").path,
+            PITCH_NOTE
+        );
+        let heading = open("vault:Welcome.md\u{1f}Folders");
+        assert_eq!(
+            heading.state.open.as_ref().expect("heading target").path,
+            "Welcome.md"
+        );
+        assert!(heading.find("heading-folders").is_some());
+    }
+
+    #[test]
+    fn list_property_items_keep_mixed_inline_links() {
+        let source =
+            "---\nrelated:\n  - \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
+        let rt = runtime(synthetic(source), (900.0, 700.0));
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("Welcome and only B"))
+        );
+        assert!(rt.find("vault:Welcome").is_some());
+        assert!(rt.find("vault:index/by-area").is_some());
     }
 }
