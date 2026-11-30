@@ -32,7 +32,7 @@ use crate::{Entry, ReplaceOutcome, Result, Storage, TRASH_DIR, VaultError, Vault
 /// On Unix a new note is created owner-only (`0600`); replacing a note keeps its mode.
 #[derive(Clone, Debug)]
 pub struct LocalFs {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl LocalFs {
@@ -67,7 +67,7 @@ impl LocalFs {
     ///
     /// Missing components end the check: nothing below them exists yet, and the operations
     /// create real folders from there down.
-    fn resolve(&self, path: &VaultPath) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self, path: &VaultPath) -> Result<PathBuf> {
         let mut current = self.root.clone();
         for segment in path.as_str().split('/') {
             current.push(segment);
@@ -85,7 +85,7 @@ impl LocalFs {
     }
 
     /// Creates a fresh folder inside `.trash/` for one deletion.
-    fn create_trash_bucket(&self) -> Result<PathBuf> {
+    fn create_trash_bucket(&self, suffix: &str) -> Result<PathBuf> {
         let trash_path = VaultPath::new(TRASH_DIR).expect("the trash name is a valid vault path");
         let trash = self.resolve(&trash_path)?;
         fs::create_dir_all(&trash).map_err(|error| VaultError::io(&trash_path, error))?;
@@ -96,7 +96,10 @@ impl LocalFs {
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0);
-            let name = format!("{TRASH_DIR}/{timestamp}-{}-{counter}", std::process::id());
+            let name = format!(
+                "{TRASH_DIR}/{timestamp}-{}-{counter}{suffix}",
+                std::process::id()
+            );
             let reserved = VaultPath::new(&name).expect("a generated trash path is valid");
             let bucket = self.resolve(&reserved)?;
             match fs::create_dir(&bucket) {
@@ -191,13 +194,19 @@ impl Storage for LocalFs {
 
         // Displace the destination instead of reading it and racing a rename over it. From here
         // on the original is either restored, in the trash, or replaced by a conflict copy.
-        let bucket = match self.create_trash_bucket() {
+        let bucket = match self.create_trash_bucket("-d") {
             Ok(bucket) => bucket,
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
                 return Err(error);
             }
         };
+        // Held until the displaced original is known to be disposable, so a crash or a failed
+        // restore leaves it with the long retention of the trash policy.
+        if let Err(error) = crate::trash::hold(&bucket) {
+            let _ = fs::remove_file(&temporary);
+            return Err(VaultError::io(path, error));
+        }
         let displaced = bucket.join(path.as_str());
         let Some(displaced_parent) = displaced.parent() else {
             let _ = fs::remove_file(&temporary);
@@ -233,7 +242,9 @@ impl Storage for LocalFs {
             run_before_restore_hook();
             // A mismatch is never written over. Restore it when the path is still free; otherwise
             // it stays in the trash and remains recoverable.
-            let _ = rename_noreplace(&displaced, &target);
+            if rename_noreplace(&displaced, &target).is_ok() {
+                crate::trash::release(&bucket);
+            }
             let _ = fs::remove_file(&temporary);
             return Ok(ReplaceOutcome::Changed);
         }
@@ -241,7 +252,8 @@ impl Storage for LocalFs {
         run_before_replace_hook();
         match rename_noreplace(&temporary, &target) {
             Ok(()) => {
-                // Keep the displaced original in the trash; cleanup can remove it later.
+                // Keep the displaced original in the trash; pruning removes it later.
+                crate::trash::release(&bucket);
                 flush_directories(&directories).map_err(|error| VaultError::io(path, error))?;
                 Ok(ReplaceOutcome::Replaced)
             }
@@ -253,7 +265,9 @@ impl Storage for LocalFs {
             }
             Err(error) => {
                 // Try to put the original back; if the name is taken it stays in the trash.
-                let _ = rename_noreplace(&displaced, &target);
+                if rename_noreplace(&displaced, &target).is_ok() {
+                    crate::trash::release(&bucket);
+                }
                 let _ = fs::remove_file(&temporary);
                 Err(VaultError::io(path, error))
             }
@@ -323,7 +337,7 @@ impl Storage for LocalFs {
             Err(error) => return Err(VaultError::io(path, error)),
         }
 
-        let bucket = self.create_trash_bucket()?;
+        let bucket = self.create_trash_bucket("")?;
         let destination = bucket.join(path.as_str());
         let parent = destination.parent().expect("a trashed path has a parent");
         fs::create_dir_all(parent).map_err(|error| VaultError::io(path, error))?;
@@ -590,7 +604,7 @@ fn flush_directories(_directories: &[PathBuf]) -> io::Result<()> {
 }
 
 /// Moves `from` to `to` atomically, failing instead of replacing an existing destination.
-fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         rename_with_noreplace(from, to)
@@ -736,6 +750,14 @@ mod tests {
             .any(|file| file.ends_with(name) && fs::read(file).is_ok_and(|bytes| bytes == contents))
     }
 
+    fn hold_markers(root: &Path) -> usize {
+        fs::read_dir(root.join(TRASH_DIR))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".hold"))
+            .count()
+    }
+
     #[test]
     fn replace_if_keeps_the_displaced_original_in_the_trash() {
         let (directory, storage) = vault();
@@ -749,6 +771,7 @@ mod tests {
 
         assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"new");
         assert!(trash_holds(directory.path(), "Note.md", b"old"));
+        assert_eq!(hold_markers(directory.path()), 0);
         assert_eq!(temporary_files(directory.path()), 0);
     }
 
@@ -804,6 +827,7 @@ mod tests {
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert_eq!(fs::read(&conflicts[0]).unwrap(), b"new");
         assert!(trash_holds(directory.path(), "Note.md", b"old"));
+        assert_eq!(hold_markers(directory.path()), 1);
         assert_eq!(temporary_files(directory.path()), 0);
     }
 

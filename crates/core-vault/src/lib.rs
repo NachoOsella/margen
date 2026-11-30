@@ -16,6 +16,8 @@ mod tree;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod local;
+#[cfg(not(target_arch = "wasm32"))]
+mod trash;
 
 pub use error::{Result, VaultError};
 pub use path::VaultPath;
@@ -24,6 +26,8 @@ pub use tree::{Node, TreeOptions, VaultTree};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::LocalFs;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trash::{PruneReport, Restored, TrashPolicy};
 
 /// Folder inside the vault that receives deleted notes. Each deletion gets its own subfolder
 /// there, and [`Storage::list`] never reports the trash.

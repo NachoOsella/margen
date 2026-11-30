@@ -164,6 +164,11 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
     let fs =
         opened.ok_or_else(|| first_error.unwrap_or_else(|| "no vault folder given".to_owned()))?;
     let root = fs.root().to_path_buf();
+    // Best effort: a failed prune only leaves the trash larger and never touches notes.
+    let _ = fs.prune_trash(
+        &core_vault::TrashPolicy::default(),
+        std::time::SystemTime::now(),
+    );
     let settings = read_settings(&fs);
     let entries = block_on(fs.list()).map_err(|error| error.to_string())?;
     let tree = VaultTree::build_with(
