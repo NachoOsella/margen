@@ -28,9 +28,9 @@ pub(crate) fn target_range(source: &str, occurrence: &LinkOccurrence) -> Option<
 /// The target text a link from `source` should carry after its destination moved.
 ///
 /// The user's style decides the shape: a plain name stays a name while the new stem resolves to
-/// the moved note from `source`, and a target written with a slash stays a path, using the
-/// shortest suffix that resolves. When neither works, the full path is used. A written `.md`
-/// suffix is kept as it was.
+/// the moved note from `source`, and a target written with a slash keeps a slash-qualified form,
+/// using the shortest suffix that resolves. When neither works, the full path is used; a note at
+/// the vault root can only be named by its file name. A written `.md` suffix is kept as it was.
 pub(crate) fn target_for(
     index: &Index,
     source: &VaultPath,

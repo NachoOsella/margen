@@ -25,7 +25,8 @@ impl<S: Storage> Workspace<S> {
     /// [`Index::inbound_occurrences`]: only the target text changes, so headings, aliases and
     /// the rest of the line stay as written. A name stays a name while it is unambiguous from
     /// the linking note; otherwise the shortest path that resolves is used. A target written with
-    /// a slash stays a path, and a written `.md` suffix is kept.
+    /// a slash keeps a slash-qualified form unless the note moves to the vault root, where only
+    /// the file name can name it. A written `.md` suffix is kept.
     ///
     /// Each note is written with [`Storage::write_atomic`]; the move is not a transaction across
     /// files. The index follows the move, so callers can query it right after.
