@@ -115,6 +115,19 @@ impl Buffer {
         len
     }
 
+    /// FNV-1a hash of the line, terminator included, without allocating.
+    pub(crate) fn line_hash(&self, line: usize) -> u64 {
+        let line = line.min(self.line_count().saturating_sub(1));
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for chunk in self.rope.line(line).chunks() {
+            for byte in chunk.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        hash
+    }
+
     /// The line content without its terminator.
     pub fn line(&self, line: usize) -> String {
         let line = line.min(self.line_count().saturating_sub(1));

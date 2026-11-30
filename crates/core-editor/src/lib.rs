@@ -1,19 +1,22 @@
-//! Markdown editing for Margen: a rope buffer, multiple selections and undoable commands.
+//! Markdown editing for Margen: a rope buffer, multiple selections, undoable commands and the
+//! line decorations the live preview needs.
 //!
 //! The crate keeps Rune out and builds for `wasm32-unknown-unknown`. It owns no files and no
 //! clock: the caller passes text in, applies [`Command`]s with a monotonic millisecond clock, and
 //! draws the result.
 //!
 //! ```
-//! use core_editor::{Command, Editor};
+//! use core_editor::{Command, Decorator, Editor};
 //!
-//! let mut editor = Editor::new("- uno");
-//! editor.set_caret(5);
-//! editor.apply(Command::Enter, 0);
-//! assert_eq!(editor.text(), "- uno\n- ");
-//! editor.apply(Command::InsertText("dos".into()), 600);
-//! editor.undo();
-//! assert_eq!(editor.text(), "- uno\n- ");
+//! let mut editor = Editor::new("# Título\n\nTexto con **énfasis**.\n");
+//! editor.set_caret(editor.buffer().len_chars());
+//! editor.apply(Command::InsertText("\n- [ ] tarea".into()), 0);
+//!
+//! let active = editor.active_lines();
+//! let mut decorator = Decorator::new();
+//! let lines = decorator.decorate(editor.buffer(), &active);
+//! assert_eq!(lines[0].spans[0].syntax, core_editor::Syntax::Heading(1));
+//! assert_eq!(lines[0].conceal, [0..2]);
 //! ```
 //!
 //! What the crate covers:
@@ -24,6 +27,8 @@
 //!   inline toggles, headings, task boxes, links, line moves and duplication.
 //! - [`Editor`]: applies commands, groups consecutive typing into one undo step and maps the
 //!   selections through every change.
+//! - [`Decorator`]: per-line style spans and Markdown marker ranges to conceal, except on the
+//!   lines that hold a caret.
 //!
 //! All positions are character offsets. Byte offsets only appear where the buffer converts.
 
@@ -31,6 +36,7 @@ mod block;
 mod buffer;
 mod change;
 mod command;
+mod decorate;
 mod editor;
 mod history;
 mod inline;
@@ -39,6 +45,7 @@ mod text;
 
 pub use buffer::Buffer;
 pub use command::Command;
+pub use decorate::{Decorator, LineDecoration, StyledSpan, Syntax};
 pub use editor::Editor;
 pub use history::TYPING_GROUP_MS;
 pub use selection::{Selection, Selections};
