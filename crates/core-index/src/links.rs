@@ -117,6 +117,9 @@ impl Index {
         occurrences.sort_by(|(left_source, left), (right_source, right)| {
             fold(left_source.as_str())
                 .cmp(&fold(right_source.as_str()))
+                // Paths that fold alike stay grouped by their exact spelling, so a view never
+                // sees `A.md` and `a.md` interleaved as one source.
+                .then_with(|| left_source.as_str().cmp(right_source.as_str()))
                 .then_with(|| left.span.start.cmp(&right.span.start))
         });
         occurrences
@@ -217,6 +220,22 @@ mod tests {
             "[[Target]]",
             "the highlight follows the window clipping"
         );
+    }
+
+    #[test]
+    fn backlinks_group_case_variant_sources_by_exact_path() {
+        let mut index = Index::new();
+        index.upsert(path("Target.md"), "Body.\n");
+        index.upsert(path("A.md"), "See [[Target]].\n");
+        index.upsert(path("a.md"), "[[Target]] again.\n");
+
+        let sources: Vec<String> = index
+            .backlinks(&path("Target.md"))
+            .into_iter()
+            .map(|backlink| backlink.source.as_str().to_owned())
+            .collect();
+        assert_eq!(sources, ["A.md", "a.md"], "exact paths break the fold tie");
+        assert_eq!(index.backlink_count(&path("Target.md")), 2);
     }
 
     #[test]
