@@ -13,6 +13,50 @@ pub static SIDEBAR: Icon = Icon {
         <path d="M3.7 4.6h1.8v6.8H3.7Z" fill="currentColor"/>"#,
 };
 
+pub static SIDEBAR_RIGHT: Icon = Icon {
+    name: "margen-sidebar-right",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="3.5" width="11" height="9" rx="1.5" stroke="currentColor"/>
+        <path d="M9.5 3.5V12.5" stroke="currentColor"/>
+        <path d="M10.5 4.6h1.8v6.8h-1.8Z" fill="currentColor"/>"#,
+};
+
+pub static COLLAPSE_RIGHT: Icon = Icon {
+    name: "margen-collapse-right",
+    view: 16.0,
+    body: r#"<path d="m3.5 4.5 3.5 3.5-3.5 3.5M8.5 4.5 12 8l-3.5 3.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static BACKLINKS: Icon = Icon {
+    name: "margen-backlinks",
+    view: 16.0,
+    body: r#"<path d="m6.7 9.3 2.6-2.6" stroke="currentColor" stroke-linecap="round"/>
+        <path d="m7.6 4.4 1.1-1.1a2.6 2.6 0 0 1 3.7 3.7l-1.1 1.1" stroke="currentColor" stroke-linecap="round"/>
+        <path d="m8.4 11.6-1.1 1.1a2.6 2.6 0 0 1-3.7-3.7l1.1-1.1" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+pub static OUTGOING: Icon = Icon {
+    name: "margen-outgoing",
+    view: 16.0,
+    body: r#"<path d="M4.5 11.5 11.5 4.5M6.2 4.5h5.3v5.3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static TAGS: Icon = Icon {
+    name: "margen-tags",
+    view: 16.0,
+    body: r#"<path d="M2.5 7.3V3.5a1 1 0 0 1 1-1h3.8a1 1 0 0 1 .7.3l5 5a1 1 0 0 1 0 1.4l-3.8 3.8a1 1 0 0 1-1.4 0l-5-5a1 1 0 0 1-.3-.7Z" stroke="currentColor" stroke-linejoin="round"/>
+        <circle cx="5.8" cy="5.8" r="0.9" fill="currentColor"/>"#,
+};
+
+pub static OUTLINE: Icon = Icon {
+    name: "margen-outline",
+    view: 16.0,
+    body: r#"<circle cx="2.6" cy="3.8" r="0.8" fill="currentColor"/>
+        <circle cx="4.8" cy="8" r="0.8" fill="currentColor"/>
+        <circle cx="7" cy="12.2" r="0.8" fill="currentColor"/>
+        <path d="M5 3.8h9M7.2 8h7M9.4 12.2h4.8" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
 pub static FILES: Icon = Icon {
     name: "margen-files",
     view: 16.0,

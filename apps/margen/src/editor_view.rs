@@ -321,6 +321,13 @@ impl EditorTab {
             .set_selection(shift(range.start), shift(range.end));
     }
 
+    /// Puts the caret at `offset` of the whole file, as the outline does. Offsets inside the
+    /// frontmatter land at the start of the body.
+    pub fn reveal_source_offset(&mut self, offset: usize) {
+        let skipped = self.prefix.len() + usize::from(self.needs_fence_newline());
+        self.text.set_caret(offset.saturating_sub(skipped));
+    }
+
     fn caret_on_heading(&mut self, needle: &str) {
         let body = self.text.text.clone();
         if let Some(at) = body.find(needle) {
@@ -991,7 +998,7 @@ fn command_for(event: &KeyEvent) -> Option<Command> {
         Key::Up if mods.alt && !primary => Some(Command::MoveLineUp),
         Key::Down if mods.alt && !primary => Some(Command::MoveLineDown),
         Key::Command(character) if primary => match character.to_ascii_lowercase() {
-            'b' => Some(Command::ToggleBold),
+            'b' if !mods.shift => Some(Command::ToggleBold),
             'i' => Some(Command::ToggleItalic),
             'k' if mods.shift => Some(Command::ToggleInlineCode),
             'k' => Some(Command::InsertLink),

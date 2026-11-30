@@ -44,6 +44,8 @@ pub struct Theme {
     pub modal_border: Color,
     /// Behind a search match: a soft yellow, shared with the backlinks panel.
     pub search_match: Color,
+    /// Card behind one backlink context line.
+    pub snippet_bg: Color,
     /// Form fields inside a sidebar, such as the search box.
     pub input_bg: Color,
     /// Invalid input, such as a search query that does not parse.
@@ -90,6 +92,7 @@ impl Theme {
             readable_line_length: config.editor.readable_line_length,
             modal_border: if dark { hex("#3f3f3f") } else { hex("#d0d0d0") },
             search_match: hex("#f0c674").alpha(0.30),
+            snippet_bg: hex("#ffffff").alpha(0.03),
             input_bg: if dark { hex("#2a2a2a") } else { hex("#f4f4f5") },
             text_error: hex("#e93147"),
             graph_node: hex("#8a8a8a"),
@@ -138,6 +141,7 @@ pub const DIVIDER_WIDTH: f32 = 1.0;
 pub const DIVIDER_GRAB: f32 = 6.0;
 /// How far one arrow key moves a divider.
 pub const RESIZE_STEP: f32 = 16.0;
+pub const RIGHT_SIDEBAR_WIDTH: f32 = 300.0;
 pub const SIDEBAR_HEADER_HEIGHT: f32 = 40.0;
 pub const SIDEBAR_TOOLBAR_HEIGHT: f32 = 30.0;
 pub const SIDEBAR_FOOTER_HEIGHT: f32 = 30.0;
@@ -312,4 +316,9 @@ pub fn settings_kbd() -> TextStyle {
 /// The nav group title and the version line.
 pub fn settings_caption() -> TextStyle {
     TextStyle::new(12.0, 500.0).lh(16.0)
+}
+
+/// Section headers inside a pane, such as "Linked mentions".
+pub fn section_header() -> TextStyle {
+    TextStyle::new(12.0, 600.0).lh(18.0).tracking(0.4)
 }

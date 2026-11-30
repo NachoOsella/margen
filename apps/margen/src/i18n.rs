@@ -79,6 +79,7 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "app:focus-explorer" => Msg::FocusExplorer,
         "app:toggle-left-sidebar" => Msg::ToggleLeftSidebar,
         "app:toggle-status-bar" => Msg::ToggleStatusBar,
+        ids::TOGGLE_RIGHT_SIDEBAR => Msg::ToggleRightSidebar,
         ids::QUICK_SWITCHER => Msg::OpenQuickSwitcher,
         ids::COMMAND_PALETTE => Msg::OpenCommandPalette,
         ids::NEW_NOTE => Msg::CreateNewNote,
@@ -321,6 +322,32 @@ catalog! {
     HotkeySearch => "Search: Search in all files", "Buscar: Buscar en todos los archivos";
     ToggleReadingView => "Toggle reading view", "Alternar la vista de lectura";
     ToggleStatusBar => "Toggle status bar", "Mostrar u ocultar la barra de estado";
+
+    // Right sidebar
+    ToggleRightSidebar => "Toggle right sidebar", "Mostrar u ocultar la barra lateral derecha";
+    OpenRightSidebar => "Open right sidebar", "Abrir la barra lateral derecha";
+    CollapseRightSidebar => "Collapse right sidebar", "Contraer la barra lateral derecha";
+    RightViews => "Sidebar views", "Vistas de la barra lateral";
+    RightBacklinks => "Backlinks", "Enlaces entrantes";
+    RightOutgoing => "Outgoing links", "Enlaces salientes";
+    RightTags => "Tags", "Etiquetas";
+    RightOutline => "Outline", "Esquema";
+    LinkedMentions => "Linked mentions", "Menciones enlazadas";
+    UnlinkedMentions => "Unlinked mentions", "Menciones sin enlazar";
+    NoBacklinks => "No backlinks found.", "No se encontraron enlaces entrantes.";
+    NoUnlinkedMentions => "No unlinked mentions found.", "No se encontraron menciones sin enlazar.";
+    MentionOne => "{} mention", "{} mención";
+    MentionMany => "{} mentions", "{} menciones";
+    ShowMore => "Show more", "Mostrar más";
+    LineNumber => "line {}", "línea {}";
+    NoNoteOpen => "No note open", "No hay ninguna nota abierta";
+    NoOutgoing => "No outgoing links found.", "No se encontraron enlaces salientes.";
+    Unresolved => "unresolved", "sin resolver";
+    NoTags => "No tags found.", "No se encontraron etiquetas.";
+    TagNotesOne => "{} note", "{} nota";
+    TagNotesMany => "{} notes", "{} notas";
+    NoHeadings => "No headings found.", "No se encontraron encabezados.";
+    UntitledHeading => "Untitled", "Sin título";
 }
 
 #[cfg(test)]

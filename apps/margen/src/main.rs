@@ -20,6 +20,7 @@ mod palette;
 mod properties;
 mod reading;
 mod ribbon;
+mod rightpanel;
 mod save;
 mod search;
 mod settings;
@@ -264,6 +265,7 @@ pub struct State {
     /// Where the device settings live and the worker that writes them, when the app has a file.
     device_path: Option<PathBuf>,
     device_saver: Option<device::Saver>,
+    pub right: rightpanel::RightSidebar,
     pub settings: settings::SettingsUi,
     /// The GitHub sync panel: connection state, pending local changes and the manual sync.
     pub sync_ui: sync::SyncUi,
@@ -329,6 +331,7 @@ impl State {
             dragging_splitter: None,
             device_path: None,
             device_saver: None,
+            right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -387,6 +390,7 @@ impl State {
             dragging_splitter: None,
             device_path: None,
             device_saver: None,
+            right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -469,6 +473,11 @@ impl State {
             .and_then(|tab| tab.note.as_ref())
     }
 
+    /// The loaded index, which the sidebars read without touching disk.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
     pub fn active_path(&self) -> Option<&str> {
         self.active_note().map(|note| note.path.as_str())
     }
@@ -477,6 +486,12 @@ impl State {
         self.panes
             .get(self.active_pane)
             .and_then(|pane| pane.tabs.get(pane.active))
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.panes
+            .get_mut(self.active_pane)
+            .and_then(|pane| pane.tabs.get_mut(pane.active))
     }
 
     pub fn pane_note(&self, pane: usize) -> Option<&LoadedNote> {
@@ -1817,6 +1832,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         shell = shell.child(ribbon::view(&theme, false));
     }
     shell = shell.child(workspace::view(&theme, state));
+    if state.right.open {
+        shell = shell
+            .child(el().w(1.0).h_full().fill(theme.border))
+            .child(rightpanel::view(&theme, state));
+    }
     if state.palette.is_open() {
         shell = shell.child(palette::view(&theme, state));
     }
@@ -1850,6 +1870,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(commands::shell_commands());
     commands.extend(sync::commands());
     commands.extend(graph::commands());
+    commands.extend(rightpanel::commands());
     commands
 }
 
@@ -2016,6 +2037,37 @@ fn scene_kitchen_sink(state: &mut State) {
         return;
     }
     let _ = state.open_sync(KITCHEN_SINK_NOTE);
+}
+
+/// Obsidian's backlinks panel on the pitch note, with the unlinked section open.
+fn scene_right_panel(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.show_right_view(rightpanel::View::Backlinks);
+    state.right.expand_all_for_scene();
+}
+
+fn scene_right_spanish(state: &mut State) {
+    scene_right_panel(state);
+    state.preview_setting(|config| config.general.language = core_config::Language::Es);
+}
+
+fn scene_right_tags(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.show_right_view(rightpanel::View::Tags);
+}
+
+fn scene_right_outline(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(KITCHEN_SINK_NOTE);
+    state.show_right_view(rightpanel::View::Outline);
 }
 
 fn scene_switcher(state: &mut State) {
@@ -2234,6 +2286,10 @@ fn main() {
             ("edit-heading", scene_edit_heading),
             ("study", scene_study),
             ("graph", scene_graph),
+            ("right-panel", scene_right_panel),
+            ("right-panel-es", scene_right_spanish),
+            ("right-tags", scene_right_tags),
+            ("right-outline", scene_right_outline),
         ],
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })

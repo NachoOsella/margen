@@ -7,6 +7,7 @@ use crate::i18n::{Msg, fill, t};
 use crate::icons;
 use crate::reading;
 use crate::splitter;
+use crate::rightpanel;
 use crate::statusbar;
 use crate::theme::{self, Theme};
 use crate::vault;
@@ -188,6 +189,16 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
                 })
                 .child(icon(&icons::CHEVRON_DOWN, 16.0).color(theme.text_faint)),
         )
+        .child(toggle_for_last_pane(theme, state, pane_index))
+}
+
+/// One right-sidebar toggle, in the last pane's tab strip as Obsidian's layout puts it.
+fn toggle_for_last_pane(theme: &Theme, state: &State, pane_index: usize) -> El {
+    if pane_index + 1 == state.panes.len() {
+        rightpanel::strip_toggle(theme, state)
+    } else {
+        el()
+    }
 }
 
 fn tab_view(
