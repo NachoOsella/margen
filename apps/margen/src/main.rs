@@ -322,6 +322,12 @@ impl State {
         let Ok(path) = VaultPath::new(path) else {
             return;
         };
+        self.index_upsert(path, source);
+    }
+
+    /// The one way to change the index: it moves the revision counters and re-runs the search
+    /// pane, so no caller can leave the window reading a stale index.
+    pub(crate) fn index_upsert(&mut self, path: VaultPath, source: &str) {
         Arc::make_mut(&mut self.index).upsert(path, source);
         self.revision += 1;
         self.index_revision += 1;

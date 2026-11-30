@@ -259,8 +259,7 @@ impl State {
             return;
         }
         if !self.index.contains(&path) {
-            self.index.upsert(path.clone(), "");
-            self.revision += 1;
+            self.index_upsert(path.clone(), "");
         }
         let pane = self.active_pane;
         self.navigate(pane, path.as_str(), None, OpenKind::Replace, tx, None);
@@ -579,9 +578,7 @@ pub fn scene(state: &mut State) {
     use crate::vault::LoadedNote;
     let notes = [(DEMO_PATH, DEMO_SOURCE)];
     for (path, source) in notes {
-        state
-            .index
-            .upsert(VaultPath::new(path).expect("valid path"), source);
+        state.index_upsert(VaultPath::new(path).expect("valid path"), source);
     }
     state.panes[0].tabs[0].note = Some(LoadedNote {
         path: DEMO_PATH.to_owned(),
