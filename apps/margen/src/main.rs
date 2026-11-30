@@ -7,7 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+mod commands;
+mod hotkeys;
 mod icons;
+mod palette;
 mod reading;
 mod ribbon;
 mod settings;
@@ -23,18 +26,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use core_config::{
-    Chord, Key as ConfigKey, Keybindings, Modifiers as ConfigModifiers, Platform, commands,
-};
-use core_index::Index;
+use core_config::{Chord, Key as BindingKey, Keybindings, Modifiers};
+use core_index::{Index, QuickMatch};
 use core_vault::{VaultPath, VaultTree};
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, el, row};
 
+use crate::commands::Command;
+use crate::hotkeys::{Hotkeys, Press};
+use crate::palette::{Entry, Mode, Palette};
 use crate::vault::{LoadMessage, LoadedNote, Loader, TreeIndex};
 
 pub const PITCH_NOTE: &str = "Pitches/Local LLMs make note-taking private again.md";
 pub const KITCHEN_SINK_NOTE: &str = "System & Maintenance/Markdown kitchen sink.md";
 pub const ACTIVE_PROJECTS_NOTE: &str = "index/active-projects.md";
+
+/// How many recently opened notes the switcher's empty query lists first.
+const RECENT_NOTES: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenKind {
@@ -129,8 +136,14 @@ pub struct State {
     pub notice: Option<String>,
     pub loading: bool,
     pub sidebar_open: bool,
-    bindings: Keybindings,
     pub settings: settings::SettingsUi,
+    pub commands: Vec<Command>,
+    pub palette: Palette,
+    hotkeys: Hotkeys,
+    /// Notes opened, most recent first, for the switcher's empty query.
+    recent: Vec<String>,
+    /// Bumped when the index or the recent list changes, so the palette knows to recompute.
+    revision: u64,
     index: Index,
     tree_index: TreeIndex,
     root: PathBuf,
@@ -168,8 +181,12 @@ impl State {
             notice: None,
             loading: true,
             sidebar_open: true,
-            bindings: Keybindings::defaults(),
             settings: settings::SettingsUi::new(),
+            commands: command_registry(),
+            palette: Palette::new(),
+            hotkeys: Hotkeys::new(Keybindings::defaults()),
+            recent: Vec::new(),
+            revision: 0,
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
@@ -206,8 +223,12 @@ impl State {
             notice: None,
             loading: false,
             sidebar_open: true,
-            bindings: Keybindings::defaults(),
             settings: settings::SettingsUi::new(),
+            commands: command_registry(),
+            palette: Palette::new(),
+            hotkeys: Hotkeys::new(Keybindings::defaults()),
+            recent: Vec::new(),
+            revision: 0,
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
@@ -386,6 +407,117 @@ impl State {
 
     pub fn show_notice(&mut self, message: String) {
         self.notice = Some(message);
+    }
+
+    /// The counter the palette's cache is keyed on: it moves when the index or the recent list
+    /// changes, and every other result input (query, mode) is part of the key too.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn command(&self, id: &str) -> Option<&Command> {
+        self.commands.iter().find(|command| command.id == id)
+    }
+
+    /// Shows the palette on `mode` and computes its rows once.
+    pub fn open_palette(&mut self, mode: Mode) {
+        self.palette.open(mode);
+        self.refresh_palette();
+    }
+
+    /// Closes the palette from its own dismissal (Escape or a press on the backdrop), dropping a
+    /// hotkey sequence the dismissal interrupted so its timeout cannot reopen the palette.
+    pub fn dismiss_palette(&mut self) {
+        self.palette.close();
+        self.hotkeys.clear();
+    }
+
+    /// Recomputes the palette's rows when the query, mode or revision moved. Views, arrow keys
+    /// and Return all read the same list; nothing indexes or reads the disk here.
+    pub fn refresh_palette(&mut self) {
+        let Some(mode) = self.palette.mode else {
+            return;
+        };
+        let query = self.palette.query.text.clone();
+        if self.palette.is_cached(mode, &query, self.revision) {
+            return;
+        }
+        let entries = match mode {
+            Mode::Switcher => self
+                .quick_switch(&query, palette::SWITCHER_LIMIT)
+                .into_iter()
+                .map(Entry::Note)
+                .collect(),
+            Mode::Commands => commands::matches(self)
+                .into_iter()
+                .map(Entry::Command)
+                .collect(),
+        };
+        self.palette.store(mode, query, self.revision, entries);
+    }
+
+    /// Sets the prompt text for a scene or a test, as typing would.
+    pub fn set_palette_query(&mut self, text: &str) {
+        self.palette.query = rune::TextEdit::new(text);
+        self.palette.selected = 0;
+        self.refresh_palette();
+    }
+
+    /// Switcher candidates: recent notes first for an empty query, then alphabetical; fuzzy
+    /// matches from the loaded index otherwise. Nothing touches disk or reindexes on the UI
+    /// thread.
+    pub fn quick_switch(&self, query: &str, limit: usize) -> Vec<QuickMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if !query.trim().is_empty() {
+            return self.index.quick_switch(query, limit);
+        }
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for path in &self.recent {
+            if entries.len() == limit {
+                break;
+            }
+            let Ok(vault_path) = VaultPath::new(path) else {
+                continue;
+            };
+            let Some(note) = self.index.note(&vault_path) else {
+                continue;
+            };
+            seen.insert(note.path.as_str().to_owned());
+            entries.push(QuickMatch {
+                path: note.path.clone(),
+                title: note.title.clone(),
+                score: 0,
+            });
+        }
+        for entry in self.index.quick_switch("", limit + self.recent.len()) {
+            if entries.len() == limit {
+                break;
+            }
+            if seen.contains(entry.path.as_str()) {
+                continue;
+            }
+            entries.push(entry);
+        }
+        entries
+    }
+
+    /// Expands every folder above `path`, so its row shows in the explorer.
+    pub fn reveal_ancestors(&mut self, path: &str) {
+        self.expand_ancestors(path);
+    }
+
+    /// Records a note as just opened and invalidates the palette's recent-first list.
+    fn note_opened(&mut self, path: &str) {
+        self.recent.retain(|seen| seen != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(RECENT_NOTES);
+        self.revision += 1;
+        if self.palette.is_open() {
+            self.refresh_palette();
+        }
     }
 
     pub fn toggle_folder(&mut self, path: &str) {
@@ -732,6 +864,7 @@ impl State {
             });
             tab.history_index = 0;
         }
+        self.note_opened(&path);
         let view = PendingView {
             heading,
             scroll: restore_scroll,
@@ -879,16 +1012,18 @@ impl State {
                 self.notice = None;
                 self.loading = false;
                 self.error = vault.note_error;
+                self.recent.clear();
                 let id = self.allocate_tab_id();
                 let mut tab = Tab::empty(id);
                 if let Some(note) = vault.note {
                     let path = note.path.clone();
                     tab.note = Some(note);
                     tab.history.push(HistoryEntry {
-                        path,
+                        path: path.clone(),
                         heading: None,
                         scroll: 0.0,
                     });
+                    self.recent.push(path);
                 }
                 self.panes = vec![Pane {
                     tabs: vec![tab],
@@ -900,9 +1035,14 @@ impl State {
                 self.more_menu = None;
                 let settings_root = self.persist.then(|| self.root.clone());
                 self.settings.adopt(vault.settings, settings_root);
-                self.bindings = self.settings.config.hotkeys.clone();
+                self.hotkeys
+                    .set_bindings(self.settings.config.hotkeys.clone());
+                self.revision += 1;
                 if let Some(path) = self.active_path().map(str::to_owned) {
                     self.expand_ancestors(&path);
+                }
+                if self.palette.is_open() {
+                    self.refresh_palette();
                 }
             }
             Err(error) => {
@@ -986,6 +1126,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         shell = shell.child(ribbon::view(&theme, false));
     }
     shell = shell.child(workspace::view(&theme, state));
+    if state.palette.is_open() {
+        shell = shell.child(palette::view(&theme, state));
+    }
     let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
     root = root.child(shell);
     if state.settings.open {
@@ -994,115 +1137,56 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     root
 }
 
-fn config_key(key: &Key) -> Option<ConfigKey> {
-    Some(match key {
-        Key::Left => ConfigKey::ArrowLeft,
-        Key::Right => ConfigKey::ArrowRight,
-        Key::Up => ConfigKey::ArrowUp,
-        Key::Down => ConfigKey::ArrowDown,
-        Key::Tab => ConfigKey::Tab,
-        Key::Enter => ConfigKey::Enter,
-        Key::Escape => ConfigKey::Escape,
-        Key::Home => ConfigKey::Home,
-        Key::End => ConfigKey::End,
-        Key::PageUp => ConfigKey::PageUp,
-        Key::PageDown => ConfigKey::PageDown,
-        Key::Backspace => ConfigKey::Backspace,
-        Key::Delete => ConfigKey::Delete,
-        Key::Command(character) => ConfigKey::character(*character),
-        Key::Text(text) => {
-            let mut characters = text.chars();
-            match (characters.next(), characters.next()) {
-                (Some(character), None) => ConfigKey::character(character),
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
-
-fn event_chord(event: &KeyEvent, shift: bool) -> Option<Chord> {
-    let platform = Platform::current();
-    let modifiers = match platform {
-        Platform::MacOs => ConfigModifiers {
-            primary: false,
-            command: event.mods.cmd,
-            control: event.mods.ctrl,
-            alt: event.mods.alt,
-            shift,
-        },
-        Platform::Other => ConfigModifiers {
-            primary: false,
-            command: false,
-            control: event.mods.ctrl || event.mods.cmd,
-            alt: event.mods.alt,
-            shift,
-        },
-    };
-    Some(Chord::new(config_key(&event.key)?, modifiers))
-}
-
-fn has_binding(bindings: &Keybindings, command: &str, chord: &Chord) -> bool {
-    let platform = Platform::current();
-    bindings.bindings_for(command).iter().any(|sequence| {
-        sequence.chords().len() == 1 && sequence.chords()[0].matches(chord, platform)
-    })
-}
-
-fn shortcut(event: &KeyEvent, character: char) -> bool {
-    if event.is_command(character) {
-        return true;
-    }
-    event.mods.ctrl
-        && !event.mods.cmd
-        && matches!(&event.key, Key::Text(text) if text.eq_ignore_ascii_case(&character.to_string()))
+/// The registry the palette lists and hotkeys dispatch to: every feature module's commands plus
+/// the shell's own. A new lane adds its `commands()` here.
+fn command_registry() -> Vec<Command> {
+    let mut commands = palette::commands();
+    commands.extend(sidebar::commands());
+    commands.extend(commands::shell_commands());
+    commands
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Escape clears a started hotkey sequence before it reaches the shell, unless a modal is
+    // open: then the modal dismisses and clears the sequence itself.
+    if event.key == Key::Escape && !state.palette.is_open() && state.hotkeys.clear() {
+        return true;
+    }
     // The settings modal owns the keyboard while it is open: Rune traps focus in it, its menus
     // handle Escape, and the shell's shortcuts stay out of the way.
     if state.settings.open {
         return false;
-    }
-    if let Some(chord) = event_chord(event, false)
-        && has_binding(&state.bindings, commands::SETTINGS, &chord)
-    {
-        state.open_settings(tx);
-        return true;
     }
     if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
         state.close_more();
         state.close_tab_menu();
         return true;
     }
-    if shortcut(event, 't') {
-        let pane = state.active_pane;
-        state.new_empty_tab(pane, tx);
-        return true;
-    }
-    if let Some(chord) = event_chord(event, event.mods.shift) {
-        if has_binding(&state.bindings, commands::CLOSE_TAB, &chord) {
-            state.close_active_tab(tx);
-            return true;
+    if let Some(chord) = binding_chord(event) {
+        // A plain key bound globally must not take keystrokes from a text field: the prompt is
+        // Margen's only one until the editor lands. Mod, Ctrl and Alt chords still fire, as a
+        // menu bar's equivalents do over a web field.
+        let modified = event.mods.cmd || event.mods.ctrl || event.mods.logo || event.mods.alt;
+        if modified || !state.palette.is_open() {
+            match state
+                .hotkeys
+                .press(chord, tx.clock(), &state.commands, tx.key_repeat())
+            {
+                Press::Run(index) => {
+                    let id = state.commands[index].id;
+                    commands::run(state, id, tx);
+                    return true;
+                }
+                Press::Pending => {
+                    if let Some(deadline) = state.hotkeys.deadline() {
+                        tx.wake_at(deadline);
+                    }
+                    return true;
+                }
+                Press::Dropped => return true,
+                Press::Ignored => {}
+            }
         }
-        if has_binding(&state.bindings, commands::BACK, &chord) {
-            let pane = state.active_pane;
-            state.go_back(pane, tx);
-            return true;
-        }
-        if has_binding(&state.bindings, commands::FORWARD, &chord) {
-            let pane = state.active_pane;
-            state.go_forward(pane, tx);
-            return true;
-        }
-    }
-    if let Some(chord) = event_chord(event, false)
-        && has_binding(&state.bindings, commands::NEXT_TAB, &chord)
-    {
-        let delta = if event.mods.shift { -1 } else { 1 };
-        let pane = state.active_pane;
-        state.cycle_tab(pane, delta, tx);
-        return true;
     }
     if event.mods != Mods::default() {
         return false;
@@ -1146,11 +1230,54 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
+/// Translates a Rune key event into the platform-independent chord `core-config` binds.
+///
+/// Rune reports the platform's primary shortcut modifier in `mods.cmd` (with `mods.ctrl` too off
+/// macOS) and Command in `mods.logo`; `core-config` resolves `Mod` itself for the host platform.
+fn binding_chord(event: &KeyEvent) -> Option<Chord> {
+    let key = match &event.key {
+        Key::Command(character) => BindingKey::character(*character),
+        Key::Text(text) if text == " " => BindingKey::Space,
+        Key::Text(text) if text.chars().count() == 1 => BindingKey::character(text.chars().next()?),
+        Key::Enter => BindingKey::Enter,
+        Key::Escape => BindingKey::Escape,
+        Key::Tab => BindingKey::Tab,
+        Key::Backspace => BindingKey::Backspace,
+        Key::Delete => BindingKey::Delete,
+        Key::Insert => BindingKey::Insert,
+        Key::Home => BindingKey::Home,
+        Key::End => BindingKey::End,
+        Key::PageUp => BindingKey::PageUp,
+        Key::PageDown => BindingKey::PageDown,
+        Key::Up => BindingKey::ArrowUp,
+        Key::Down => BindingKey::ArrowDown,
+        Key::Left => BindingKey::ArrowLeft,
+        Key::Right => BindingKey::ArrowRight,
+        Key::Function(number) => BindingKey::Function(*number),
+        _ => return None,
+    };
+    Some(Chord::new(
+        key,
+        Modifiers {
+            primary: event.mods.cmd,
+            control: event.mods.ctrl,
+            command: event.mods.logo,
+            alt: event.mods.alt,
+            shift: event.mods.shift,
+        },
+    ))
+}
+
+fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
+    }
+    if let Some(index) = state.hotkeys.tick(now) {
+        let id = state.commands[index].id;
+        commands::run(state, id, tx);
+        changed = true;
     }
     changed
 }
@@ -1167,6 +1294,21 @@ fn scene_kitchen_sink(state: &mut State) {
         return;
     }
     let _ = state.open_sync(KITCHEN_SINK_NOTE);
+}
+
+fn scene_switcher(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    state.open_palette(Mode::Switcher);
+    state.set_palette_query("llm priv");
+}
+
+fn scene_commands(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    state.open_palette(Mode::Commands);
 }
 
 fn scene_split(state: &mut State) {
@@ -1226,6 +1368,8 @@ fn main() {
             ("settings-light", scene_settings_light),
             ("settings-editor", scene_settings_editor),
             ("settings-hotkeys", scene_settings_hotkeys),
+            ("palette-switcher", scene_switcher),
+            ("palette-commands", scene_commands),
         ],
         ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
     });

@@ -60,7 +60,10 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-command", "Command palette", &icons::TERMINAL)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+            icon_button(theme, "ribbon-command", "Command palette", &icons::TERMINAL)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+                .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
+                    state.open_palette(crate::palette::Mode::Commands);
+                }),
         )
 }

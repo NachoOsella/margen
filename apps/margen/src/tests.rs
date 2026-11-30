@@ -20,6 +20,7 @@ fn shell(note: Option<&str>, size: (f32, f32)) -> Runtime<State> {
 fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {
     let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
     rt.on_key = Some(on_key);
+    rt.poll = Some(poll);
     rt.frame(0.0);
     rt
 }
@@ -171,6 +172,100 @@ fn synthetic_at(path: &str, source: &str) -> State {
 
 fn timed(source: &str) -> Runtime<State> {
     runtime(synthetic(source), (900.0, 700.0))
+}
+
+/// Presses a `Mod` shortcut the way the host reports it: Ctrl plus the primary flag off
+/// macOS, Command (with its logo flag) on macOS.
+fn shortcut(rt: &mut Runtime<State>, key: Key) {
+    let mods = if cfg!(target_os = "macos") {
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        }
+    } else {
+        Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        }
+    };
+    rt.key(KeyEvent { key, mods });
+    rt.frame(0.0);
+}
+
+fn type_text(rt: &mut Runtime<State>, text: &str) {
+    for character in text.chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(character.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+}
+
+fn platform_mods() -> Mods {
+    if cfg!(target_os = "macos") {
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        }
+    } else {
+        Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        }
+    }
+}
+
+fn bindings(pairs: &[(&str, &[&str])]) -> Keybindings {
+    let mut bindings = Keybindings::new();
+    for (id, sequences) in pairs {
+        bindings.bind(
+            *id,
+            sequences
+                .iter()
+                .map(|text| core_config::KeySequence::parse(text).expect("a valid hotkey"))
+                .collect(),
+        );
+    }
+    bindings
+}
+
+/// A temporary vault with real files, for settings and loading tests.
+struct TempVault(PathBuf);
+
+impl TempVault {
+    fn new(name: &str) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("a clock after 1970")
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("margen-{name}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("the temp vault");
+        Self(path)
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let target = self.0.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).expect("the parent folder");
+        }
+        std::fs::write(target, contents).expect("the vault file");
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for TempVault {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
@@ -852,6 +947,7 @@ fn keyboard_toggle_collapses_and_reopens_with_focus_moving_between_toggles() {
     let mut rt = shell(None, (1500.0, 844.0));
     press(&mut rt, Key::Tab);
     press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
     assert_eq!(rt.presented_focus_key(), Some("sidebar-toggle"));
     press(&mut rt, Key::Text(" ".into()));
     assert!(!rt.state.sidebar_open);
@@ -1155,4 +1251,630 @@ fn exact_markdown_paths_with_a_leading_space_open_the_exact_note() {
     assert_eq!(active_path(&rt), " Report.md");
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_quick_switcher_opens_near_the_top_and_opens_the_picked_note() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    let viewport = pane_viewport(0);
+    rt.update(|_, tx| tx.focus(viewport.clone(), true));
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('o'));
+    assert_eq!(rt.state.palette.mode, Some(Mode::Switcher));
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("palette-input"),
+        "the prompt takes focus when the modal opens"
+    );
+
+    let (backdrop, _) = rt.presented("palette-backdrop").expect("the dim layer");
+    assert_eq!(backdrop, [0.0, 0.0, 1500.0, 844.0]);
+    let (modal, _) = rt.presented("palette-modal").expect("the palette");
+    assert_eq!(modal[0], 400.0, "centered on a 1500 point window");
+    assert_eq!(modal[1], 100.0, "near the top, as Obsidian places it");
+    assert_eq!(modal[2], 700.0);
+    let pitch = "palette-note:Pitches/Local LLMs make note-taking private again.md";
+    let (row, _) = rt.presented(pitch).expect("the pitch row");
+    assert_eq!(row[3], 36.0, "Obsidian's 36 point suggestion row");
+    assert!(
+        rt.elements()
+            .iter()
+            .find(
+                |element| element.key.as_deref() == Some(&pane_key(0, "tab:0")[..])
+                    || element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("pane:0:tab:"))
+            )
+            .is_some_and(|tab| tab.inert),
+        "the shell behind the modal is inert"
+    );
+
+    type_text(&mut rt, "llm");
+    assert_eq!(rt.state.palette.query.text, "llm");
+    assert!(rt.find(pitch).is_some());
+    assert!(
+        texts(&rt).iter().any(|text| text == "Pitches"),
+        "the folder shows after the title"
+    );
+
+    press(&mut rt, Key::Enter);
+    assert_eq!(active_path(&rt), PITCH_NOTE);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(viewport.as_str()),
+        "closing hands focus back to where it was"
+    );
+}
+
+#[test]
+fn mod_enter_opens_the_picked_note_in_a_new_tab() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    type_text(&mut rt, "welcome");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: platform_mods(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+    assert_eq!(active_path(&rt), "Welcome.md");
+    assert!(!rt.state.palette.is_open());
+}
+
+#[test]
+fn escape_dismisses_the_palette_and_returns_focus_to_the_explorer() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|_, tx| tx.focus("tree:Welcome.md", true));
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('p'));
+    assert_eq!(rt.state.palette.mode, Some(Mode::Commands));
+    assert_eq!(rt.presented_focus_key(), Some("palette-input"));
+
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.presented_focus_key(), Some("tree:Welcome.md"));
+    assert!(
+        !rt.elements()
+            .iter()
+            .find(|element| element.key.as_deref() == Some("sidebar-toggle"))
+            .expect("the sidebar toggle")
+            .inert,
+        "the shell is interactive again"
+    );
+}
+
+#[test]
+fn the_command_palette_lists_hotkeys_and_runs_a_command() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    let viewport = pane_viewport(0);
+    rt.update(|_, tx| tx.focus(viewport.clone(), true));
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('p'));
+    for command in &rt.state.commands {
+        assert!(
+            rt.find(&format!("palette-command:{}", command.id))
+                .is_some(),
+            "{} is listed",
+            command.id
+        );
+    }
+    let expected = if cfg!(target_os = "macos") {
+        ["⌘", "O"]
+    } else {
+        ["Ctrl", "O"]
+    };
+    assert_eq!(
+        commands::hotkey(&rt.state, core_config::commands::QUICK_SWITCHER),
+        expected,
+        "the row shows the resolved default hotkey"
+    );
+    assert!(
+        texts(&rt)
+            .iter()
+            .filter(|text| text.as_str() == expected[0])
+            .count()
+            >= 2,
+        "the chips are drawn"
+    );
+
+    type_text(&mut rt, "toggle");
+    let toggle = "palette-command:app:toggle-left-sidebar";
+    assert!(rt.find(toggle).is_some());
+    assert!(
+        rt.find("palette-command:switcher:open").is_none(),
+        "the query filters the list"
+    );
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.sidebar_open);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.presented_focus_key(), Some(viewport.as_str()));
+    assert_eq!(rt.state.palette.recent, ["app:toggle-left-sidebar"]);
+
+    shortcut(&mut rt, Key::Command('p'));
+    let first = rt
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element.item_selected
+                && element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("palette-command:"))
+        })
+        .expect("a highlighted row");
+    assert_eq!(
+        first.key.as_deref(),
+        Some(toggle),
+        "a used command moves to the top"
+    );
+}
+
+#[test]
+fn clicking_a_command_records_it_once() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('p'));
+    type_text(&mut rt, "toggle");
+    click(&mut rt, "palette-command:app:toggle-left-sidebar");
+    assert!(!rt.state.sidebar_open);
+    assert_eq!(rt.state.palette.recent, ["app:toggle-left-sidebar"]);
+}
+
+#[test]
+fn shift_enter_asks_for_note_creation() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    type_text(&mut rt, "A new idea");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.state.notice.as_deref(), Some(commands::CREATE_NOTICE));
+    assert!(rt.find("note-notice").is_some());
+}
+
+#[test]
+fn the_switcher_lists_ten_rows_and_scrolls_to_the_rest() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    let entries = rt.state.quick_switch("", 50);
+    assert!(entries.len() > 10, "the fixture has more than ten notes");
+    let (list, _) = rt.presented("palette-results").expect("the results");
+    assert_eq!(list[3], 360.0, "ten 36 point rows");
+
+    let eleventh = format!("palette-note:{}", entries[10].path.as_str());
+    let hidden = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(eleventh.as_str()))
+        .expect("the eleventh row is built");
+    assert_eq!(hidden.visible[3], 0.0, "it waits below the viewport");
+
+    for _ in 0..10 {
+        press(&mut rt, Key::Down);
+    }
+    let shown = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(eleventh.as_str()))
+        .expect("the row is still built");
+    assert!(shown.item_selected, "Down moved the highlight to it");
+    assert!(
+        shown.visible[3] > 0.0,
+        "the list scrolled the highlighted row into view"
+    );
+}
+
+#[test]
+fn the_empty_query_lists_recent_notes_first() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.open_sync("Welcome.md").expect("the welcome note");
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.recent.first().map(String::as_str),
+        Some("Welcome.md")
+    );
+
+    shortcut(&mut rt, Key::Command('o'));
+    let entries = rt.state.palette.entries();
+    assert!(entries.len() > 10);
+    match &entries[0] {
+        Entry::Note(note) => assert_eq!(note.path.as_str(), "Welcome.md"),
+        Entry::Command(_) => panic!("the switcher lists notes"),
+    }
+    let rest: Vec<&str> = entries[1..]
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Note(note) => Some(note.path.as_str()),
+            Entry::Command(_) => None,
+        })
+        .collect();
+    assert!(
+        !rest.contains(&"Welcome.md"),
+        "the recent note is not listed twice"
+    );
+}
+
+#[test]
+fn an_empty_switcher_offers_to_create_the_query() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    type_text(&mut rt, "zzz");
+    assert!(texts(&rt).iter().any(|text| text == "No notes found."));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Enter to create \"zzz\"")
+    );
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.state.notice.as_deref(), Some(commands::CREATE_NOTICE));
+}
+
+#[test]
+fn vault_settings_rebind_the_switcher_hotkey() {
+    let vault = TempVault::new("palette-settings");
+    vault.write("Welcome.md", "# Welcome\n");
+    vault.write(
+        ".app/settings.toml",
+        "[hotkeys]\n\"switcher:open\" = \"Mod+K\"\n",
+    );
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    assert_eq!(active_path(&rt), "Welcome.md");
+
+    shortcut(&mut rt, Key::Command('o'));
+    assert!(
+        !rt.state.palette.is_open(),
+        "the vault rebound the quick switcher"
+    );
+    shortcut(&mut rt, Key::Command('k'));
+    assert_eq!(rt.state.palette.mode, Some(Mode::Switcher));
+}
+
+#[test]
+fn broken_settings_keep_the_defaults_and_report_why() {
+    let vault = TempVault::new("palette-broken-settings");
+    vault.write("Welcome.md", "# Welcome\n");
+    vault.write(".app/settings.toml", "this is not toml = [\n");
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    let notice = rt.state.settings.error.clone().expect("a settings notice");
+    assert!(notice.contains(".app/settings.toml"), "{notice}");
+    shortcut(&mut rt, Key::Command('o'));
+    assert_eq!(
+        rt.state.palette.mode,
+        Some(Mode::Switcher),
+        "the default hotkey still works"
+    );
+}
+
+#[test]
+fn hotkey_sequences_wait_for_the_next_chord() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.sidebar_open = false;
+        state.hotkeys.set_bindings(bindings(&[
+            ("app:toggle-left-sidebar", &["F1"]),
+            ("app:focus-explorer", &["F1 F2"]),
+        ]));
+    });
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Function(1));
+    assert!(rt.state.hotkeys.waiting());
+    assert!(!rt.state.sidebar_open, "the shorter binding waits");
+    press(&mut rt, Key::Function(2));
+    assert!(rt.state.sidebar_open, "Focus file explorer ran");
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("tree:index/active-projects.md")
+    );
+    assert!(!rt.state.hotkeys.waiting());
+}
+
+#[test]
+fn a_started_sequence_asks_for_a_wake_and_times_out() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.hotkeys.set_bindings(bindings(&[
+            ("app:toggle-left-sidebar", &["F1"]),
+            ("app:focus-explorer", &["F1 F2"]),
+        ]));
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Function(1));
+    assert!(rt.state.sidebar_open, "F1 alone has not run yet");
+    let deadline = rt
+        .wake_deadline()
+        .expect("the pending sequence asks the window for a wake");
+    assert!(
+        (1.4..=1.6).contains(&deadline),
+        "the wake lands at the 1.5 s timeout: {deadline}"
+    );
+    rt.frame(1.6);
+    assert!(!rt.state.sidebar_open, "the timeout ran the short binding");
+    assert!(!rt.state.hotkeys.waiting());
+}
+
+#[test]
+fn escape_dismissing_the_palette_also_clears_a_started_sequence() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        let mut hotkeys = Keybindings::defaults();
+        hotkeys.bind(
+            core_config::commands::QUICK_SWITCHER,
+            vec![
+                core_config::KeySequence::parse("Mod+K").expect("a valid hotkey"),
+                core_config::KeySequence::parse("Mod+K Mod+O").expect("a valid hotkey"),
+            ],
+        );
+        state.hotkeys.set_bindings(hotkeys);
+    });
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('p'));
+    assert!(rt.state.palette.is_open());
+    shortcut(&mut rt, Key::Command('k'));
+    assert!(rt.state.hotkeys.waiting(), "Mod+K starts the sequence");
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.palette.is_open(), "Escape dismisses the palette");
+    assert!(
+        !rt.state.hotkeys.waiting(),
+        "and drops the sequence with it"
+    );
+    rt.frame(1.6);
+    assert!(
+        !rt.state.palette.is_open(),
+        "the timeout does not reopen the switcher"
+    );
+}
+
+#[test]
+fn auto_repeat_closes_exactly_one_tab() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    command(&mut rt, 't');
+    command(&mut rt, 't');
+    assert_eq!(rt.state.panes[0].tabs.len(), 3);
+    let close = KeyEvent {
+        key: Key::Command('w'),
+        mods: platform_mods(),
+    };
+    rt.key(close.clone());
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+    for _ in 0..3 {
+        rt.repeat_key(close.clone());
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        rt.state.panes[0].tabs.len(),
+        2,
+        "holding the chord does not close more tabs"
+    );
+}
+
+#[test]
+fn auto_repeat_does_not_start_a_sequence() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.sidebar_open = false;
+        state.hotkeys.set_bindings(bindings(&[
+            ("app:toggle-left-sidebar", &["F1"]),
+            ("app:focus-explorer", &["F1 F2"]),
+        ]));
+    });
+    rt.frame(0.0);
+    rt.repeat_key(KeyEvent {
+        key: Key::Function(1),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.hotkeys.waiting(), "a repeat starts no sequence");
+    assert!(!rt.state.sidebar_open, "nor runs the shorter command");
+}
+
+#[test]
+fn only_repeatable_commands_run_on_a_repeat() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.commands.push(
+            crate::commands::Command::new("test:repeat", "Test repeat", |state, _| {
+                state.sidebar_open = !state.sidebar_open;
+            })
+            .repeatable(),
+        );
+        state
+            .hotkeys
+            .set_bindings(bindings(&[("test:repeat", &["F2"])]));
+    });
+    rt.frame(0.0);
+    let repeat = KeyEvent {
+        key: Key::Function(2),
+        mods: Mods::default(),
+    };
+    rt.repeat_key(repeat.clone());
+    rt.frame(0.0);
+    assert!(!rt.state.sidebar_open, "a repeat runs an opted-in command");
+    rt.repeat_key(repeat);
+    rt.frame(0.0);
+    assert!(rt.state.sidebar_open, "and each repeat runs it again");
+}
+
+#[test]
+fn escape_clears_a_started_sequence() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.sidebar_open = false;
+        state.hotkeys.set_bindings(bindings(&[
+            ("app:toggle-left-sidebar", &["F1"]),
+            ("app:focus-explorer", &["F1 F2"]),
+        ]));
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Function(1));
+    assert!(rt.state.hotkeys.waiting());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.hotkeys.waiting());
+    press(&mut rt, Key::Function(2));
+    assert!(!rt.state.sidebar_open, "the sequence did not complete");
+    assert_ne!(
+        rt.presented_focus_key(),
+        Some("tree:index/active-projects.md")
+    );
+}
+
+#[test]
+fn insert_and_space_are_hotkey_keys() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state
+            .hotkeys
+            .set_bindings(bindings(&[("app:toggle-left-sidebar", &["Insert"])]));
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Insert);
+    assert!(!rt.state.sidebar_open);
+
+    rt.update(|state, _| {
+        state
+            .hotkeys
+            .set_bindings(bindings(&[("app:toggle-left-sidebar", &["Space"])]));
+    });
+    rt.frame(0.0);
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.sidebar_open);
+}
+
+#[test]
+fn a_plain_binding_does_not_take_keys_from_the_prompt() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        let mut hotkeys = Keybindings::defaults();
+        hotkeys.bind(
+            "app:toggle-left-sidebar",
+            vec![core_config::KeySequence::parse("F5").expect("a valid hotkey")],
+        );
+        state.hotkeys.set_bindings(hotkeys);
+    });
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('o'));
+    press(&mut rt, Key::Function(5));
+    assert!(rt.state.sidebar_open, "the prompt keeps plain keys");
+    assert!(rt.state.palette.is_open());
+
+    press(&mut rt, Key::Escape);
+    press(&mut rt, Key::Function(5));
+    assert!(
+        !rt.state.sidebar_open,
+        "outside the prompt the binding runs"
+    );
+}
+
+#[test]
+fn palette_results_are_computed_once_per_query_and_revision() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    assert_eq!(rt.state.palette.refreshes(), 1, "opening lists once");
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.palette.refreshes(), 1, "rendering reuses the list");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.palette.refreshes(),
+        1,
+        "navigation reuses the list"
+    );
+    type_text(&mut rt, "l");
+    assert_eq!(rt.state.palette.refreshes(), 2, "a keystroke lists once");
+    press(&mut rt, Key::Backspace);
+    assert_eq!(
+        rt.state.palette.refreshes(),
+        3,
+        "deleting a character lists once"
+    );
+}
+
+#[test]
+fn focus_file_explorer_reveals_the_open_notes_folder() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.expanded.clear();
+        state.sidebar_open = false;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("tree:index/active-projects.md").is_none());
+
+    rt.update(|state, tx| commands::run(state, "app:focus-explorer", tx));
+    rt.frame(0.0);
+    assert!(rt.state.sidebar_open);
+    assert!(rt.state.expanded.contains("index"));
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("tree:index/active-projects.md")
+    );
+}
+
+#[test]
+fn the_ribbon_command_button_opens_the_palette() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    click(&mut rt, "ribbon-command");
+    assert_eq!(rt.state.palette.mode, Some(Mode::Commands));
+    assert_eq!(rt.presented_focus_key(), Some("palette-input"));
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.palette.is_open());
+    assert_eq!(rt.presented_focus_key(), Some("ribbon-command"));
+}
+
+#[test]
+fn the_command_palette_can_switch_to_the_switcher() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('p'));
+    type_text(&mut rt, "quick switcher");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.palette.mode, Some(Mode::Switcher));
+    assert_eq!(rt.state.palette.query.text, "", "the prompt starts empty");
+    assert!(rt.state.palette.is_open(), "the modal stays up");
+    assert_eq!(rt.presented_focus_key(), Some("palette-input"));
+}
+
+#[test]
+fn a_vault_binding_decides_which_chord_opens_the_switcher() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.hotkeys.set_bindings(bindings(&[(
+            core_config::commands::QUICK_SWITCHER,
+            &["Mod+K"],
+        )]));
+    });
+    rt.frame(0.0);
+    shortcut(&mut rt, Key::Command('o'));
+    assert!(
+        !rt.state.palette.is_open(),
+        "Ctrl+O no longer opens a rebound command"
+    );
+    shortcut(&mut rt, Key::Command('k'));
+    assert_eq!(rt.state.palette.mode, Some(Mode::Switcher));
+}
+
+#[test]
+fn a_mod_chord_still_runs_while_the_prompt_has_focus() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    shortcut(&mut rt, Key::Command('o'));
+    type_text(&mut rt, "welcome");
+    shortcut(&mut rt, Key::Command('p'));
+    assert_eq!(
+        rt.state.palette.mode,
+        Some(Mode::Commands),
+        "Mod chords fire from the prompt, as a menu bar's equivalents do"
+    );
+    assert_eq!(rt.state.palette.query.text, "", "the new mode starts empty");
+    assert_eq!(rt.presented_focus_key(), Some("palette-input"));
 }

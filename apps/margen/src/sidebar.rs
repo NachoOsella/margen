@@ -4,10 +4,20 @@ use core_vault::Node;
 use rune::{Color, Current, El, ScrollSpec, col, el, icon, row, spacer, text};
 
 use crate::State;
+use crate::commands::Command;
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::vault::{attachment_badge, display_name};
 use crate::widgets::{icon_button, placeholder_button};
+
+/// The sidebar's commands, listed by the command palette.
+pub fn commands() -> Vec<Command> {
+    vec![Command::new(
+        "app:toggle-left-sidebar",
+        "Toggle left sidebar",
+        |state, _| state.sidebar_open = !state.sidebar_open,
+    )]
+}
 
 pub fn view(theme: &Theme, state: &State) -> El {
     let header = row()

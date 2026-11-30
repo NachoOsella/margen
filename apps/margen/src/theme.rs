@@ -40,6 +40,8 @@ pub struct Theme {
     /// Widest a line of note text may get, and whether that limit applies.
     pub readable_width: f32,
     pub readable_line_length: bool,
+    /// The palette modal's outline, a step lighter than the pane dividers.
+    pub modal_border: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -77,6 +79,7 @@ impl Theme {
             note_line: config.editor.font_size * config.editor.line_height,
             readable_width: config.editor.line_width,
             readable_line_length: config.editor.readable_line_length,
+            modal_border: if dark { hex("#3f3f3f") } else { hex("#d0d0d0") },
         }
     }
 
@@ -151,6 +154,17 @@ pub const SLIDER_HIT_HEIGHT: f32 = 24.0;
 pub const SLIDER_BAR: f32 = 4.0;
 pub const SLIDER_KNOB: f32 = 14.0;
 
+// The quick switcher and the command palette share one modal.
+pub const PALETTE_WIDTH: f32 = 700.0;
+pub const PALETTE_TOP: f32 = 100.0;
+pub const PALETTE_RADIUS: f32 = 8.0;
+pub const PALETTE_INPUT_HEIGHT: f32 = 52.0;
+pub const PALETTE_ROW_HEIGHT: f32 = 36.0;
+pub const PALETTE_ROW_RADIUS: f32 = 6.0;
+pub const PALETTE_MAX_ROWS: usize = 10;
+pub const PALETTE_LIST_INSET: f32 = 8.0;
+pub const PALETTE_FOOTER_HEIGHT: f32 = 34.0;
+
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
 pub const H1_SIZE: f32 = 26.0;
@@ -199,6 +213,26 @@ pub fn mono(size: f32) -> TextStyle {
 }
 
 pub fn status() -> TextStyle {
+    TextStyle::new(12.0, 400.0).lh(16.0)
+}
+
+/// The palette's prompt: the largest text in the modal.
+pub fn palette_input() -> TextStyle {
+    TextStyle::new(16.0, 400.0).lh(24.0)
+}
+
+/// A quick-switcher or command-palette row.
+pub fn palette_row() -> TextStyle {
+    TextStyle::new(15.0, 400.0).lh(22.0)
+}
+
+/// The faint folder path after a note title, the hotkey chips and the empty state.
+pub fn palette_meta() -> TextStyle {
+    TextStyle::new(13.0, 400.0).lh(18.0)
+}
+
+/// The instruction line under the results.
+pub fn palette_footer() -> TextStyle {
     TextStyle::new(12.0, 400.0).lh(16.0)
 }
 

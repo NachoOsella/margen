@@ -2053,7 +2053,9 @@ dependencies = [
  "core-index",
  "core-markdown",
  "core-vault",
+ "nucleo-matcher",
  "rune",
+ "unicode-segmentation",
 ]
 
 [[package]]
