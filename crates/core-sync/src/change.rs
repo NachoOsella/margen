@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use core_vault::VaultPath;
 
-use crate::SyncState;
+use crate::{SyncState, SyncTarget};
 
 /// What happened to one path since its last synced blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,11 +42,19 @@ pub struct Change {
     pub kind: ChangeKind,
 }
 
-/// Classifies every path that appears locally, remotely, or in the sync state.
+/// Classifies every path that appears locally, remotely, or in the sync state for `target`.
 ///
 /// The result is sorted by path and includes [`ChangeKind::Unchanged`] entries, so a caller can
 /// report why a path needed no work. Entries that only exist in the state are classified too:
 /// when both sides deleted the path, it comes back as unchanged and the caller may forget it.
+///
+/// # Targets
+///
+/// A state recorded for another repository or branch, or with no target yet, is not a baseline.
+/// In that case the state's paths and blobs are ignored entirely: the comparison sees only local
+/// and remote paths, so local-only paths are additions, remote-only paths are additions on the
+/// other side, and no deletion is inferred. Paths that changed on both sides still come back as
+/// [`ChangeKind::BothModified`], because without a common ancestor the caller cannot choose.
 ///
 /// # Deletions against edits
 ///
@@ -58,23 +66,27 @@ pub struct Change {
 pub fn detect_changes(
     local: &BTreeMap<VaultPath, String>,
     state: &SyncState,
+    target: &SyncTarget,
     remote: &BTreeMap<VaultPath, String>,
 ) -> Vec<Change> {
-    let paths: BTreeSet<&VaultPath> = local
-        .keys()
-        .chain(remote.keys())
-        .chain(state.paths())
-        .collect();
+    let baseline = state.matches_target(target);
+    let mut paths: BTreeSet<&VaultPath> = local.keys().chain(remote.keys()).collect();
+    if baseline {
+        paths.extend(state.paths());
+    }
 
     paths
         .into_iter()
-        .map(|path| Change {
-            path: path.clone(),
-            kind: classify(
-                local.get(path).map(String::as_str),
-                state.blob(path),
-                remote.get(path).map(String::as_str),
-            ),
+        .map(|path| {
+            let base = if baseline { state.blob(path) } else { None };
+            Change {
+                path: path.clone(),
+                kind: classify(
+                    local.get(path).map(String::as_str),
+                    base,
+                    remote.get(path).map(String::as_str),
+                ),
+            }
         })
         .collect()
 }

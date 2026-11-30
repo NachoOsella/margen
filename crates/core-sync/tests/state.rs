@@ -1,8 +1,12 @@
-use core_sync::{SYNC_STATE_PATH, SyncError, SyncState, blob_sha};
+use core_sync::{SYNC_STATE_PATH, SyncError, SyncState, SyncTarget, blob_sha};
 use core_vault::VaultPath;
 
 fn path(name: &str) -> VaultPath {
     VaultPath::new(name).expect("valid test path")
+}
+
+fn target() -> SyncTarget {
+    SyncTarget::new("owner/vault", "main")
 }
 
 #[test]
@@ -32,6 +36,7 @@ fn hashes_git_blobs() {
 fn state_keeps_sorted_blobs() {
     let mut state = SyncState::new();
     assert!(state.is_empty());
+    assert_eq!(state.target(), None);
     assert_eq!(state.blob(&path("Notes/B.md")), None);
 
     state.set_blob(&path("Notes/B.md"), "bbb");
@@ -49,32 +54,83 @@ fn state_keeps_sorted_blobs() {
 
 #[test]
 fn state_round_trips_through_json() {
+    let target = target();
     let mut state = SyncState::new();
+    state.set_target(target.clone());
     state.set_blob(&path("Notes/B.md"), "bbb");
     state.set_blob(&path("Notes/A.md"), "aaa");
 
+    assert!(state.matches_target(&target));
     let json = state.to_json().expect("state serializes");
     assert_eq!(
         json,
-        r#"{"version":1,"files":{"Notes/A.md":"aaa","Notes/B.md":"bbb"}}"#
+        r#"{"version":1,"repository":"owner/vault","branch":"main","files":{"Notes/A.md":"aaa","Notes/B.md":"bbb"}}"#
     );
     assert_eq!(SyncState::from_json(&json).unwrap(), state);
-    assert_eq!(SYNC_STATE_PATH, ".app/sync-state.json");
+    assert_eq!(SYNC_STATE_PATH, ".app/local/sync-state.json");
 }
 
 #[test]
-fn state_accepts_a_missing_version_and_files() {
+fn a_state_without_a_target_is_not_a_baseline() {
+    let mut state = SyncState::new();
+    state.set_blob(&path("a.md"), "sha");
+
+    assert!(!state.matches_target(&target()));
+    assert_eq!(
+        state.to_json().unwrap(),
+        r#"{"version":1,"files":{"a.md":"sha"}}"#
+    );
     assert_eq!(SyncState::from_json("{}").unwrap(), SyncState::new());
     assert_eq!(
         SyncState::from_json(r#"{"version":1}"#).unwrap(),
         SyncState::new()
     );
+}
 
-    let state = SyncState::from_json(r#"{"files":{"a.md":"sha"}}"#).unwrap();
-    assert_eq!(state.blob(&path("a.md")), Some("sha"));
+#[test]
+fn retarget_forgets_the_old_baseline() {
+    let mut state = SyncState::new();
+    state.set_target(target());
+    state.set_blob(&path("a.md"), "sha");
 
-    let state = SyncState::from_json(r#"{"version":1,"files":{},"future":true}"#).unwrap();
+    state.retarget(SyncTarget::new("owner/other", "work"));
+    assert_eq!(
+        state.target(),
+        Some(&SyncTarget::new("owner/other", "work"))
+    );
     assert!(state.is_empty());
+    assert!(!state.matches_target(&target()));
+}
+
+#[test]
+fn state_accepts_a_missing_version_and_files() {
+    let state = SyncState::from_json(
+        r#"{"version":1,"repository":"owner/vault","branch":"main","files":{"a.md":"sha"}}"#,
+    )
+    .unwrap();
+    assert_eq!(state.blob(&path("a.md")), Some("sha"));
+    assert_eq!(state.target(), Some(&target()));
+
+    let state = SyncState::from_json(r#"{"version":1,"repository":"owner/vault","branch":"main"}"#)
+        .unwrap();
+    assert!(state.is_empty());
+    assert_eq!(state.target(), Some(&target()));
+
+    let state = SyncState::from_json(
+        r#"{"version":1,"repository":"owner/vault","branch":"main","files":{},"future":true}"#,
+    )
+    .unwrap();
+    assert!(state.is_empty());
+}
+
+#[test]
+fn state_rejects_a_partial_target() {
+    let error =
+        SyncState::from_json(r#"{"version":1,"repository":"owner/vault","files":{}}"#).unwrap_err();
+    assert!(matches!(error, SyncError::StateTarget), "{error}");
+
+    let error = SyncState::from_json(r#"{"version":1,"branch":"main","files":{}}"#).unwrap_err();
+    assert!(matches!(error, SyncError::StateTarget), "{error}");
 }
 
 #[test]

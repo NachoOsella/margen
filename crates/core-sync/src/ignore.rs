@@ -6,15 +6,21 @@ use crate::error::{Result, SyncError};
 /// Name of the ignore file at the vault root.
 pub const SYNCIGNORE_PATH: &str = ".syncignore";
 
-/// Paths that never sync, whatever `.syncignore` says.
+/// Device-local state that never syncs, whatever `.syncignore` says.
+const LOCAL_DIR: &str = ".app/local";
+const LOCAL_PREFIX: &str = ".app/local/";
+
+/// Rebuildable caches that never sync, whatever `.syncignore` says.
 const CACHE_DIR: &str = ".app/cache";
 const CACHE_PREFIX: &str = ".app/cache/";
 
 /// The `.syncignore` matcher for one vault.
 ///
 /// Patterns use `.gitignore` syntax: comments, negation with `!`, directory-only names ending
-/// in `/`, anchored names starting with `/`, and `**`. The built-in `.app/cache/` exclusion is
-/// checked before the patterns, so no `.syncignore` rule can re-include the cache.
+/// in `/`, anchored names starting with `/`, and `**`. As in Git, once a directory is excluded
+/// its children stay excluded; a later `!` cannot re-include a file below it. The reserved
+/// `.app/local/` and `.app/cache/` trees are checked before the patterns and are never synced in
+/// either direction.
 ///
 /// ```
 /// use core_sync::SyncIgnore;
@@ -23,7 +29,7 @@ const CACHE_PREFIX: &str = ".app/cache/";
 /// let ignore = SyncIgnore::parse("*.tmp\n!keep.tmp\n").unwrap();
 /// assert!(ignore.is_file_ignored(&VaultPath::new("draft.tmp").unwrap()));
 /// assert!(!ignore.is_file_ignored(&VaultPath::new("keep.tmp").unwrap()));
-/// assert!(ignore.is_file_ignored(&VaultPath::new(".app/cache/blob").unwrap()));
+/// assert!(ignore.is_file_ignored(&VaultPath::new(".app/local/sync-state.json").unwrap()));
 /// ```
 #[derive(Clone, Debug)]
 pub struct SyncIgnore {
@@ -31,7 +37,7 @@ pub struct SyncIgnore {
 }
 
 impl SyncIgnore {
-    /// A matcher with only the built-in rules.
+    /// A matcher with only the reserved trees.
     pub fn empty() -> Self {
         Self::build("").expect("an empty ignore file has no invalid patterns")
     }
@@ -41,22 +47,29 @@ impl SyncIgnore {
     /// # Errors
     ///
     /// Returns [`SyncError::Ignore`] naming the offending line when a pattern is not a valid
-    /// glob. The caller may show the line and fall back to [`SyncIgnore::empty`].
+    /// glob. The caller must surface the error and fail closed: stop syncing until the file is
+    /// fixed or removed. Falling back to [`SyncIgnore::empty`] would upload files the user
+    /// excluded. A missing `.syncignore` is not an error and means [`SyncIgnore::empty`].
     pub fn parse(text: &str) -> Result<Self> {
         Self::build(text)
     }
 
     /// Whether a local path syncs. `is_dir` selects the directory-only rules.
     pub fn is_ignored(&self, path: &VaultPath, is_dir: bool) -> bool {
-        // Rebuildable fetch and merge caches never leave the device. Checking them before the
-        // matcher keeps a negation such as `!.app/cache/**` from re-including them.
         let raw = path.as_str();
-        if raw == CACHE_DIR || raw.starts_with(CACHE_PREFIX) {
+        if is_reserved(raw) {
             return true;
         }
-        self.matcher
-            .matched_path_or_any_parents(raw, is_dir)
-            .is_ignore()
+
+        // Git does not descend into an excluded directory, so a whitelist below it cannot bring
+        // a file back. Check every proper ancestor as a directory before looking at the path.
+        for (index, _) in raw.match_indices('/') {
+            if self.matcher.matched(&raw[..index], true).is_ignore() {
+                return true;
+            }
+        }
+
+        self.matcher.matched(raw, is_dir).is_ignore()
     }
 
     /// Whether a file at `path` is excluded, including through an ignored parent folder.
@@ -87,4 +100,11 @@ impl Default for SyncIgnore {
     fn default() -> Self {
         Self::empty()
     }
+}
+
+fn is_reserved(path: &str) -> bool {
+    path == LOCAL_DIR
+        || path.starts_with(LOCAL_PREFIX)
+        || path == CACHE_DIR
+        || path.starts_with(CACHE_PREFIX)
 }

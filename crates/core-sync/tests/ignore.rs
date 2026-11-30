@@ -6,13 +6,16 @@ fn path(name: &str) -> VaultPath {
 }
 
 #[test]
-fn empty_rules_only_ignore_the_cache() {
+fn empty_rules_only_ignore_the_reserved_trees() {
     let ignore = SyncIgnore::empty();
 
     assert!(!ignore.is_file_ignored(&path("Notes/Today.md")));
     assert!(!ignore.is_file_ignored(&path(".app/settings.toml")));
+    assert!(ignore.is_file_ignored(&path(".app/local/sync-state.json")));
     assert!(ignore.is_file_ignored(&path(".app/cache/blob")));
     assert!(ignore.is_file_ignored(&path(".app/cache/deep/blob")));
+    assert!(ignore.is_ignored(&path(".app/local"), true));
+    assert!(ignore.is_ignored(&path(".app/cache"), true));
     assert_eq!(SYNCIGNORE_PATH, ".syncignore");
 }
 
@@ -40,11 +43,32 @@ fn reads_gitignore_patterns() {
     assert!(ignore.is_file_ignored(&path("docs/page.md")));
     assert!(ignore.is_ignored(&path("docs"), true));
     assert!(!ignore.is_ignored(&path("notes/docs"), true));
+    assert!(!ignore.is_file_ignored(&path("notes/docs/page.md")));
 }
 
 #[test]
-fn cache_cannot_be_reincluded() {
-    let ignore = SyncIgnore::parse("!.app/cache/\n!.app/cache/**\n").unwrap();
+fn an_excluded_directory_cannot_re_include_a_child() {
+    let ignore = SyncIgnore::parse("build/\n!build/keep.md\n").unwrap();
+
+    assert!(ignore.is_ignored(&path("build"), true));
+    assert!(ignore.is_file_ignored(&path("build/keep.md")));
+    assert!(ignore.is_file_ignored(&path("build/other.md")));
+}
+
+#[test]
+fn re_including_the_directory_allows_a_child() {
+    let ignore = SyncIgnore::parse("build/\n!build/\nbuild/*\n!build/keep.md\n").unwrap();
+
+    assert!(!ignore.is_ignored(&path("build"), true));
+    assert!(!ignore.is_file_ignored(&path("build/keep.md")));
+    assert!(ignore.is_file_ignored(&path("build/other.md")));
+}
+
+#[test]
+fn reserved_trees_cannot_be_reincluded() {
+    let ignore = SyncIgnore::parse("!.app/local/**\n!.app/cache/**\n").unwrap();
+
+    assert!(ignore.is_file_ignored(&path(".app/local/sync-state.json")));
     assert!(ignore.is_file_ignored(&path(".app/cache/blob")));
 }
 

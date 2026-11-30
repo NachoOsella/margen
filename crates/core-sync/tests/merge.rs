@@ -127,6 +127,58 @@ fn conflict_copy_adds_a_numeric_suffix_on_collision() {
 }
 
 #[test]
+fn conflict_copy_skips_a_case_alias() {
+    let note = path("note.md");
+    let taken = BTreeSet::from([path("NOTE (CONFLICT 2026-11-29).MD")]);
+
+    assert_eq!(
+        conflict_copy_path(&note, "2026-11-29", &taken)
+            .unwrap()
+            .as_str(),
+        "note (conflict 2026-11-29 2).md"
+    );
+}
+
+#[test]
+fn conflict_copy_skips_a_directory_that_uses_the_name() {
+    let note = path("note.md");
+    let taken = BTreeSet::from([path("note (conflict 2026-11-29).md/inside.md")]);
+
+    assert_eq!(
+        conflict_copy_path(&note, "2026-11-29", &taken)
+            .unwrap()
+            .as_str(),
+        "note (conflict 2026-11-29 2).md"
+    );
+}
+
+#[test]
+fn conflict_copy_refuses_a_parent_that_is_a_file() {
+    let note = path("notes/note.md");
+    let taken = BTreeSet::from([path("notes")]);
+
+    let error = conflict_copy_path(&note, "2026-11-29", &taken)
+        .expect_err("no name below a file can be used");
+    assert!(
+        matches!(error, SyncError::ConflictCopyUnavailable { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn conflict_copy_refuses_a_case_aliased_parent() {
+    let note = path("Notes/note.md");
+    let taken = BTreeSet::from([path("notes/other.md")]);
+
+    let error = conflict_copy_path(&note, "2026-11-29", &taken)
+        .expect_err("the parent directory is known under another spelling");
+    assert!(
+        matches!(error, SyncError::ConflictCopyUnavailable { .. }),
+        "{error}"
+    );
+}
+
+#[test]
 fn conflict_copy_rejects_a_date_with_a_forbidden_character() {
     let error = conflict_copy_path(&path("note.md"), "2026-11-29 19:50", &BTreeSet::new())
         .expect_err("a colon is not allowed in a vault path");
