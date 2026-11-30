@@ -966,7 +966,10 @@ mod tests {
             !state.tree.children().is_empty(),
             "the tree was built off-thread"
         );
-        assert!(state.index.len() > 0, "the link index was built off-thread");
+        assert!(
+            !state.index.is_empty(),
+            "the link index was built off-thread"
+        );
         assert!(woke.load(Ordering::SeqCst), "the loader wakes the window");
     }
 
