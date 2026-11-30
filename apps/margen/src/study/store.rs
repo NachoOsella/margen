@@ -221,20 +221,38 @@ fn identify(
             ids[at] = Some(known.id.clone());
         }
     }
-    for (at, block) in blocks.iter().enumerate() {
-        if ids[at].is_some() || !block.loose {
+    // Partial matches look at the whole note before anything is assigned. A card may take the id
+    // of a recorded block that kept its place and one of its two texts, but only when that is the
+    // one unmatched card that shares either text with the record. Any other overlap is ambiguous:
+    // the history stays unassigned and the cards get new ids.
+    let unmatched: Vec<usize> = (0..blocks.len()).filter(|at| ids[*at].is_none()).collect();
+    let mut partial: Vec<(usize, usize)> = Vec::new();
+    for (slot, known) in known.iter().enumerate() {
+        if owner[slot].is_some() {
             continue;
         }
-        let hit = known.iter().enumerate().find(|(slot, known)| {
-            owner[*slot].is_none()
-                && known.kind == kind_name(block.kind)
-                && known.position == at
-                && (known.question == block.question || known.answer == block.answer)
-        });
-        if let Some((slot, known)) = hit {
-            owner[slot] = Some(at);
-            ids[at] = Some(known.id.clone());
+        let same = |side: fn(&Known, &Block) -> bool| -> Vec<usize> {
+            unmatched
+                .iter()
+                .copied()
+                .filter(|at| blocks[*at].kind == kind_of(&known.kind) && side(known, &blocks[*at]))
+                .collect()
+        };
+        let by_question = same(|known, block| known.question == block.question);
+        let by_answer = same(|known, block| known.answer == block.answer);
+        let mut sharing: Vec<usize> = by_question.iter().chain(&by_answer).copied().collect();
+        sharing.sort_unstable();
+        sharing.dedup();
+        if let [at] = sharing[..]
+            && blocks[at].loose
+            && known.position == at
+        {
+            partial.push((slot, at));
         }
+    }
+    for (slot, at) in partial {
+        owner[slot] = Some(at);
+        ids[at] = Some(known[slot].id.clone());
     }
     for (at, block) in blocks.iter().enumerate() {
         let id = match ids[at].clone() {
@@ -270,6 +288,20 @@ fn identify(
         views.extend(CardView::new(&card));
     }
     views
+}
+
+/// The kind a recorded name stands for. An unknown name matches no kind.
+fn kind_of(name: &str) -> CardKind {
+    [
+        CardKind::Line,
+        CardKind::Reversed,
+        CardKind::Multiline,
+        CardKind::Cloze,
+        CardKind::Heading,
+    ]
+    .into_iter()
+    .find(|kind| kind_name(*kind) == name)
+    .unwrap_or(CardKind::Cloze)
 }
 
 fn kind_name(kind: CardKind) -> &'static str {
@@ -699,6 +731,33 @@ mod tests {
         let reset = by_answer(&vault);
         assert_eq!(reset["Second"], old["Second"]);
         assert!(!old.values().any(|key| *key == reset["Else"]));
+    }
+
+    #[test]
+    fn an_ambiguous_partial_match_never_moves_an_id_to_another_card() {
+        let vault = Temp::new("ambiguous");
+        let config = QueueConfig::default();
+        vault.write("A.md", "#flashcards\n\nQ :: A\n");
+        let by_question = |vault: &Temp| {
+            let loaded = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+            loaded
+                .cards
+                .into_iter()
+                .map(|card| (card.front, card.key))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let original = by_question(&vault)["Q"].clone();
+
+        // A card is inserted above, then the original is edited before the next scan: `New`
+        // shares the answer and the position with the old record, so the match is ambiguous.
+        vault.write("A.md", "#flashcards\n\nNew :: A\nQ :: B\n");
+        let after = by_question(&vault);
+        assert_ne!(
+            after["New"], original,
+            "the id did not move to the new card"
+        );
+        assert_ne!(after["Q"], original, "and the history stays unassigned");
+        assert_ne!(after["New"], after["Q"]);
     }
 
     #[test]

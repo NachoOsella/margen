@@ -35,7 +35,7 @@ Notes are never written by a study session. Starting one reads notes only, so an
 Each session matches the cards of a note to the recorded ones in this order, and a recorded id goes to at most one card:
 
 1. Question and answer both unchanged: the card keeps its id, wherever it moved.
-2. Otherwise, a card of the same kind at the same position whose question or answer is unchanged keeps its id. Rewording a question while the answer and place stay keeps the history, and so does rewording an answer.
+2. Otherwise, a card of the same kind at the same position whose question or answer is unchanged keeps its id, but only when it is the one unmatched card in the note that shares either text with the record. If two cards share a side with it, the match is ambiguous: none of them takes the id, they get new ids and the old history stays unassigned. Both passes run over the whole note before any id is assigned. Rewording a question while the answer and place stay keeps the history, and so does rewording an answer.
 3. Anything else is a new card with a new id. Changing both texts, or both in a card that moved, starts that card over, and the old history stays in the log.
 
 Duplicate texts do not inherit by order: with `Q :: First` and `Q :: Second`, editing the first question leaves the second card on its own id. Reversed cards and cloze lines only match when their text is unchanged. A damaged or deleted `cards.tsv` costs the lookup: cards get new ids and start over.
@@ -50,7 +50,7 @@ Duplicate texts do not inherit by order: with `Q :: First` and `Q :: Second`, ed
 
 ## Persistence
 
-Append review history to `.app/study/reviews.jsonl`. Each event records at least the card, date, rating, and device. Exams sync too. Never rewrite past reviews. A rating is appended by the study worker, never on the UI thread: the card shows as saving and the next rating waits for the write. A failed write keeps the card on screen with the error and a retry (`r`), and quit waits for a write in flight.
+Append review history to `.app/study/reviews.jsonl`. Each event records at least the card, date, rating, and device. Exams sync too. Never rewrite past reviews. A rating is appended by the study worker, never on the UI thread: the card shows as saving and the next rating waits for the write. A failed write keeps the card on screen with the error and a retry (`r`). A rating that is not in the log stays in memory after Escape: a bar with Retry and Discard stays on screen, starting a session retries it, and closing the window is held back (and completes by itself once the log holds it) until it is written or the user discards it.
 
 An append-only log does not prevent concurrent inserts from two devices. Keep both events, do not duplicate an event on retry, and give FSRS a stable order when rebuilding state. Define event identity and tie-breaking before finalizing the format.
 

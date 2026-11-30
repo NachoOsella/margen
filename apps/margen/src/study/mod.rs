@@ -5,8 +5,11 @@
 //! one worker thread, so the UI thread never waits for the disk, not even on a stalled network
 //! vault. A rating does not advance the session: the card shows as saving and takes no further
 //! rating until the worker confirms the write. A failed write keeps the card on screen with the
-//! error and a retry. Quitting waits for a write in flight. Headless runs execute the worker jobs
-//! inline so a snapshot is deterministic.
+//! error and a retry. A rating that is not in the log lives in `Study::pending`, outside the
+//! overlay: closing the overlay keeps it, the unsaved bar stays on screen, and starting a session
+//! retries it. Closing the window is held back while any rating is unsaved (the bar offers retry
+//! and discard) and completes by itself once the log holds them. Headless runs execute the worker
+//! jobs inline so a snapshot is deterministic.
 //!
 //! The review log is private data. Nothing here logs card text, ratings or the log's contents.
 
@@ -24,7 +27,7 @@ use time::OffsetDateTime;
 use crate::State;
 use crate::commands::Command;
 pub use store::{CardView, Loaded, Scope};
-pub use view::view;
+pub use view::{unsaved_bar, view};
 
 /// The ratings in key order: `1` through `4`.
 const RATINGS: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
@@ -44,7 +47,6 @@ enum Job {
     Append {
         root: PathBuf,
         record: Record,
-        generation: u64,
     },
 }
 
@@ -69,7 +71,8 @@ enum Message {
         result: Result<Vec<CardView>, String>,
     },
     Saved {
-        generation: u64,
+        /// The review id of the record that was written.
+        review: String,
         result: Result<(), String>,
     },
 }
@@ -114,12 +117,8 @@ fn run(job: Job) -> Message {
             result: store::refresh_note(&root, &note),
             note,
         },
-        Job::Append {
-            root,
-            record,
-            generation,
-        } => Message::Saved {
-            generation,
+        Job::Append { root, record } => Message::Saved {
+            review: review_id(&record),
             result: store::append_review(&root, record),
         },
     }
@@ -146,8 +145,6 @@ pub struct Session {
     /// Whether the current card was read from its note after the session reached it. A card is
     /// not rateable before that, so a rating never lands on a card that was just deleted.
     confirmed: bool,
-    /// The rating being written, or the one that failed and waits for a retry.
-    pub saving: Option<Saving>,
     /// Clock reading when the current card appeared, in seconds.
     shown_at: f64,
     pub rated: [usize; 4],
@@ -156,12 +153,19 @@ pub struct Session {
     pub skipped: usize,
 }
 
-/// A rating on its way to the log.
-pub struct Saving {
+/// A rating that is not in the log yet. It lives in `Study::pending`, not in the session, so
+/// closing the overlay neither drops it nor hides a failure.
+pub struct Pending {
     record: Record,
     rating: Rating,
-    /// Why the write failed. `None` while the worker is still writing.
+    /// The session generation that rated it. Only that session advances when it is written.
+    generation: u64,
+    /// Why the last write failed. `None` while the worker is still writing.
     pub failed: Option<String>,
+}
+
+fn review_id(record: &Record) -> String {
+    record.review_id().unwrap_or_default().to_owned()
 }
 
 impl Session {
@@ -194,8 +198,13 @@ impl Summary {
 #[derive(Default)]
 pub struct Study {
     pub overlay: Option<Overlay>,
-    /// A review could not be written. The session keeps going, and the overlay says so.
+    /// The last write error, shown on the card.
     pub save_error: Option<String>,
+    /// Ratings not yet in the log, oldest first. Cleared only by a successful write or by
+    /// `discard_unsaved`.
+    pending: Vec<Pending>,
+    /// A close or quit is waiting for `pending` to empty.
+    close_when_saved: bool,
     inbox: Arc<Mutex<Inbox>>,
     jobs: Option<mpsc::Sender<Job>>,
     /// Bumped when a session starts or closes, so a late result for an old one is ignored.
@@ -223,6 +232,21 @@ impl Study {
 
     pub fn is_open(&self) -> bool {
         self.overlay.is_some()
+    }
+
+    /// How many ratings are not in the log, and whether the worker is still writing any.
+    pub fn unsaved(&self) -> (usize, bool) {
+        (
+            self.pending.len(),
+            self.pending.iter().any(|pending| pending.failed.is_none()),
+        )
+    }
+
+    /// The unsaved rating of the session on screen.
+    fn current_pending(&self) -> Option<&Pending> {
+        self.pending
+            .iter()
+            .find(|pending| pending.generation == self.generation)
     }
 
     fn submit(&mut self, job: Job) {
@@ -277,6 +301,7 @@ impl State {
     pub fn start_study(&mut self, scope: Scope) {
         self.study.generation += 1;
         self.study.save_error = None;
+        self.retry_unsaved();
         self.study.overlay = Some(Overlay::Loading(scope.clone()));
         let job = Job::Load {
             root: self.root.clone(),
@@ -298,29 +323,52 @@ impl State {
         self.study.submit(job);
     }
 
-    /// Waits for the writes in flight and tries a failed rating once more, for quit and close.
-    /// A rating that still cannot be written is reported on stderr without its contents.
-    pub fn flush_study_blocking(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while self.study.in_flight > 0 && std::time::Instant::now() < deadline {
-            self.drain_study(0.0);
-            if self.study.in_flight > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+    /// Whether the window may close now. A rating that is not in the log blocks it: the failed
+    /// ones are written again on the worker, the bar says what is waiting, and the window closes
+    /// by itself once the log holds them all. "Discard" in the bar gives them up.
+    pub fn may_close(&mut self) -> bool {
+        self.drain_study(0.0);
+        if self.study.pending.is_empty() {
+            return true;
+        }
+        self.study.close_when_saved = true;
+        self.retry_unsaved();
+        false
+    }
+
+    /// Whether a close the user asked for was held back and every rating is now in the log.
+    pub fn study_close_ready(&mut self) -> bool {
+        let ready = self.study.close_when_saved && self.study.pending.is_empty();
+        if ready {
+            self.study.close_when_saved = false;
+        }
+        ready
+    }
+
+    /// Asks the worker to write every failed rating again.
+    pub fn retry_unsaved(&mut self) {
+        let mut jobs = Vec::new();
+        for pending in &mut self.study.pending {
+            if pending.failed.take().is_some() {
+                jobs.push(Job::Append {
+                    root: self.root.clone(),
+                    record: pending.record.clone(),
+                });
             }
         }
-        self.drain_study(0.0);
-        if let Some(Overlay::Card(session)) = &self.study.overlay
-            && let Some(saving) = &session.saving
-            && saving.failed.is_some()
-            && store::append_review(&self.root, saving.record.clone()).is_ok()
-        {
-            return;
+        if !jobs.is_empty() {
+            self.study.save_error = None;
         }
-        let unsaved = self.study.in_flight > 0
-            || matches!(&self.study.overlay, Some(Overlay::Card(session)) if session.saving.is_some());
-        if unsaved {
-            eprintln!("margen: the last study rating could not be saved");
+        for job in jobs {
+            self.study.submit(job);
         }
+    }
+
+    /// Gives up the ratings that are not in the log. Only the user does this.
+    pub fn discard_unsaved(&mut self) {
+        self.study.pending.clear();
+        self.study.save_error = None;
+        self.study.close_when_saved = false;
     }
 
     pub fn close_study(&mut self) {
@@ -337,19 +385,15 @@ impl State {
 
     /// Rates the current card: the record goes to the worker and the card shows as saving. The
     /// session advances when the worker confirms (see `drain_study`). A rating before the answer
-    /// is shown, before the card is confirmed, or while another one is saving is ignored.
+    /// is shown, before the card is confirmed, or while one of this session is unsaved is ignored.
     pub fn rate_card(&mut self, rating: Rating, clock: f64) {
+        if self.study.current_pending().is_some() {
+            return;
+        }
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
         };
         if !session.revealed || !session.confirmed {
-            return;
-        }
-        if session
-            .saving
-            .as_ref()
-            .is_some_and(|saving| saving.failed.is_none())
-        {
             return;
         }
         let Some(card) = session.current() else {
@@ -358,55 +402,37 @@ impl State {
         let elapsed_ms = ((clock - session.shown_at).max(0.0) * 1000.0) as u64;
         match store::record(&card.key, rating, now(), elapsed_ms) {
             Ok(record) => {
-                session.saving = Some(Saving {
-                    record,
+                self.study.save_error = None;
+                self.study.pending.push(Pending {
+                    record: record.clone(),
                     rating,
+                    generation: self.study.generation,
                     failed: None,
                 });
-                self.study.save_error = None;
-                self.submit_saving();
+                let job = Job::Append {
+                    root: self.root.clone(),
+                    record,
+                };
+                self.study.submit(job);
             }
             Err(error) => self.study.save_error = Some(error),
         }
     }
 
-    /// Writes the record of the failed rating again.
+    /// Writes the failed ratings again, on the worker.
     pub fn retry_save(&mut self) {
-        let Some(Overlay::Card(session)) = &mut self.study.overlay else {
-            return;
-        };
-        if let Some(saving) = &mut session.saving
-            && saving.failed.take().is_some()
-        {
-            self.study.save_error = None;
-            self.submit_saving();
-        }
-    }
-
-    fn submit_saving(&mut self) {
-        let Some(Overlay::Card(session)) = &self.study.overlay else {
-            return;
-        };
-        let Some(saving) = &session.saving else {
-            return;
-        };
-        let job = Job::Append {
-            root: self.root.clone(),
-            record: saving.record.clone(),
-            generation: self.study.generation,
-        };
-        self.study.submit(job);
+        self.retry_unsaved();
     }
 
     /// A rating the worker has written: count it and show the next card.
-    fn rating_saved(&mut self, clock: f64) {
+    fn rating_saved(&mut self, saved: Pending, clock: f64) {
+        if saved.generation != self.study.generation {
+            return;
+        }
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
         };
-        let Some(saving) = session.saving.take() else {
-            return;
-        };
-        if let Some(slot) = RATINGS.iter().position(|known| *known == saving.rating) {
+        if let Some(slot) = RATINGS.iter().position(|known| *known == saved.rating) {
             session.rated[slot] += 1;
         }
         session.index += 1;
@@ -441,25 +467,24 @@ impl State {
         let changed = !messages.is_empty();
         for message in messages {
             match message {
-                Message::Saved { generation, result } => {
+                Message::Saved { review, result } => {
                     self.study.in_flight = self.study.in_flight.saturating_sub(1);
-                    if generation != self.study.generation {
-                        // The session is gone, so there is no card to keep: say it once.
-                        if let Err(error) = result {
+                    let at = self
+                        .study
+                        .pending
+                        .iter()
+                        .position(|pending| review_id(&pending.record) == review);
+                    match (result, at) {
+                        (Ok(()), Some(at)) => {
+                            let saved = self.study.pending.remove(at);
+                            self.rating_saved(saved, clock);
+                        }
+                        (Err(error), Some(at)) => {
+                            self.study.pending[at].failed = Some(error.clone());
                             self.study.save_error = Some(error);
                         }
-                    } else {
-                        match result {
-                            Ok(()) => self.rating_saved(clock),
-                            Err(error) => {
-                                if let Some(Overlay::Card(session)) = &mut self.study.overlay
-                                    && let Some(saving) = &mut session.saving
-                                {
-                                    saving.failed = Some(error.clone());
-                                }
-                                self.study.save_error = Some(error);
-                            }
-                        }
+                        // Discarded while the worker was writing.
+                        (_, None) => {}
                     }
                 }
                 Message::Loaded {
@@ -494,7 +519,6 @@ impl State {
                                 index: 0,
                                 revealed: false,
                                 confirmed: false,
-                                saving: None,
                                 shown_at: clock,
                                 rated: [0; 4],
                                 dropped: 0,
@@ -587,7 +611,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(text) if plain => match text.as_str() {
             " " => state.reveal_card(),
             "o" => state.open_card_note(tx),
-            "r" => state.retry_save(),
+            "r" => state.retry_unsaved(),
             digit => {
                 let rating = digit.parse::<u8>().ok().and_then(Rating::from_level);
                 if let Some(rating) = rating {
@@ -621,6 +645,14 @@ pub fn commands() -> Vec<Command> {
         Command::new("study:due", "Study: Show due card count", |state, _| {
             state.count_due_cards();
         }),
+        Command::new("study:retry", "Study: Retry unsaved ratings", |state, _| {
+            state.retry_unsaved()
+        }),
+        Command::new(
+            "study:discard",
+            "Study: Discard unsaved ratings",
+            |state, _| state.discard_unsaved(),
+        ),
     ]
 }
 

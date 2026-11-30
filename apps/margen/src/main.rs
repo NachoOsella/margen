@@ -7,11 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-mod graph;
 mod commands;
 mod device;
 mod editor_view;
 mod embeds;
+mod graph;
 mod hotkeys;
 mod i18n;
 mod icons;
@@ -1935,6 +1935,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.study.is_open() {
         root = root.child(study::view(&theme, state));
     }
+    if let Some(bar) = study::unsaved_bar(&theme, state) {
+        root = root.child(bar);
+    }
     if state.settings.open {
         root = root.child(settings::view(&theme, state));
     }
@@ -2104,6 +2107,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
+    if state.study_close_ready() {
+        tx.close_window();
+    }
     changed |= state.poll_sync();
     changed |= state.poll_notes(tx);
     let messages = state.loader.take();
@@ -2423,14 +2429,19 @@ fn main() {
         ],
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })
+    .on_close_request(|state: &mut State, _: &mut Tx| {
+        if state.may_close() {
+            rune::CloseResponse::Close
+        } else {
+            rune::CloseResponse::Defer
+        }
+    })
     .on_close(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
-        state.flush_study_blocking();
         state.flush_device();
     })
     .on_quit(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
-        state.flush_study_blocking();
         state.flush_device();
     })
     .run();

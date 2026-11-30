@@ -3,7 +3,7 @@
 use core_review::Rating;
 use rune::{Color, El, Tx, col, el, row, spacer, text};
 
-use super::{Overlay, RATINGS, Scope, Session, Summary};
+use super::{Overlay, Pending, RATINGS, Scope, Session, Summary};
 use crate::State;
 use crate::theme::Theme;
 
@@ -19,7 +19,12 @@ pub fn view(theme: &Theme, state: &State) -> El {
             skipped,
         }) => empty(theme, scope, *later, *skipped),
         Some(Overlay::Error(error)) => message(theme, "Could not start the session", error),
-        Some(Overlay::Card(session)) => card(theme, session, state.study.save_error.as_deref()),
+        Some(Overlay::Card(session)) => card(
+            theme,
+            session,
+            state.study.current_pending(),
+            state.study.save_error.as_deref(),
+        ),
         Some(Overlay::Summary(summary)) => summary_view(theme, summary, state),
         None => el(),
     };
@@ -109,7 +114,12 @@ fn progress(theme: &Theme, session: &Session) -> El {
         )
 }
 
-fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
+fn card(
+    theme: &Theme,
+    session: &Session,
+    pending: Option<&Pending>,
+    save_error: Option<&str>,
+) -> El {
     let Some(current) = session.current() else {
         return message(theme, "No card", "");
     };
@@ -144,8 +154,8 @@ fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
                     .w_full()
                     .wrap(),
             )
-            .child(match &session.saving {
-                Some(saving) if saving.failed.is_none() => text("Saving")
+            .child(match pending {
+                Some(pending) if pending.failed.is_none() => text("Saving")
                     .key("study:saving")
                     .font(theme.ui(500.0))
                     .color(theme.text_faint),
@@ -194,11 +204,7 @@ fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
                 .wrap(),
         );
     }
-    if session
-        .saving
-        .as_ref()
-        .is_some_and(|saving| saving.failed.is_some())
-    {
+    if pending.is_some_and(|pending| pending.failed.is_some()) {
         body = body.child(
             el().key("study:retry")
                 .role("button")
@@ -210,7 +216,7 @@ fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
                 .center()
                 .fill(theme.item_hover)
                 .hover_fill(theme.item_active)
-                .on_press(|state: &mut State| state.retry_save())
+                .on_press(|state: &mut State| state.retry_unsaved())
                 .child(
                     text("Retry save   r")
                         .font(theme.ui(500.0))
@@ -329,4 +335,55 @@ fn close_button(theme: &Theme, label: &str) -> El {
         .hover_fill(theme.item_active)
         .on_press(|state: &mut State| state.close_study())
         .child(text(label).font(theme.ui(500.0)).color(theme.text_normal))
+}
+
+/// The bar shown while a rating is not in the log, whether or not the overlay is open. It stays
+/// until the worker writes the rating or the user discards it.
+pub fn unsaved_bar(theme: &Theme, state: &State) -> Option<El> {
+    let (count, writing) = state.study.unsaved();
+    if count == 0 {
+        return None;
+    }
+    let label = if writing {
+        format!("Saving {count} study ratings")
+    } else if state.study.close_when_saved {
+        format!("{count} study ratings are not saved. The window closes when they are.")
+    } else {
+        format!("{count} study ratings are not saved")
+    };
+    let button = |key: &'static str, label: &'static str, press: fn(&mut State)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .px(10.0)
+            .h(26.0)
+            .radius(5.0)
+            .center()
+            .fill(theme.item_hover)
+            .hover_fill(theme.item_active)
+            .on_press(press)
+            .child(text(label).font(theme.ui(500.0)).color(theme.text_normal))
+    };
+    Some(
+        row()
+            .key("study:unsaved")
+            .role("status")
+            .label("Unsaved study ratings")
+            .pin(Some(12.0), None, None, Some(12.0))
+            .px(12.0)
+            .py(8.0)
+            .gap(10.0)
+            .items_center()
+            .radius(8.0)
+            .fill(theme.bg_secondary)
+            .border(1.0, theme.warning)
+            .child(text(label).font(theme.ui(500.0)).color(theme.warning))
+            .child(button("study:unsaved-retry", "Retry", |state| {
+                state.retry_unsaved()
+            }))
+            .child(button("study:unsaved-discard", "Discard", |state| {
+                state.discard_unsaved()
+            })),
+    )
 }
