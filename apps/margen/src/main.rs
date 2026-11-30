@@ -153,6 +153,17 @@ impl State {
             .map(|path| path.as_str().to_owned())
     }
 
+    /// Whether `path` names an indexed note exactly. Markdown links use this after normalizing
+    /// the destination; wiki links keep the more permissive `resolve_link`.
+    pub fn exact_note(&self, path: &str) -> Option<String> {
+        let path = VaultPath::new(path).ok()?;
+        self.index.contains(&path).then(|| path.as_str().to_owned())
+    }
+
+    pub fn show_notice(&mut self, message: String) {
+        self.notice = Some(message);
+    }
+
     pub fn toggle_folder(&mut self, path: &str) {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_owned());
@@ -1055,6 +1066,31 @@ mod tests {
             "Welcome.md"
         );
         assert!(heading.find("heading-folders").is_some());
+    }
+
+    #[test]
+    fn standard_markdown_links_use_exact_vault_paths_and_raw_delimiters() {
+        let source = "[Local](./Folder/Local.md)\n\n[Encoded](./A%3FB.md)";
+        let mut state = synthetic_at("Source.md", source);
+        state
+            .index
+            .upsert(VaultPath::new("Archive/Folder/Local.md").unwrap(), "");
+        state.index.upsert(VaultPath::new("A?B.md").unwrap(), "");
+        let mut rt = runtime(state, (900.0, 700.0));
+
+        assert!(rt.find("vault:Archive/Folder/Local.md").is_none());
+        assert!(rt.find("vault:Folder/Local.md").is_none());
+        assert!(rt.find("vault:A?B.md").is_some());
+
+        let missing = "missing:./Folder/Local.md";
+        assert!(rt.find(missing).is_some());
+        click(&mut rt, missing);
+        assert_eq!(
+            rt.state.open.as_ref().expect("current note kept").path,
+            "Source.md"
+        );
+        assert!(rt.state.notice.is_some());
+        assert!(rt.find("note-notice").is_some());
     }
 
     #[test]

@@ -645,36 +645,47 @@ fn blocks_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: 
     )
 }
 
-/// What pressing a Markdown link should do: open an external URL, or open and optionally land
-/// on a heading in a vault note. Unresolved local links get no id and are not pressable.
-fn markdown_link_id(state: &State, source: &str, url: &str) -> Option<String> {
-    let url = url.trim();
-    if url.is_empty() {
+/// What pressing a Markdown link should do: open an external URL, open a vault note at its
+/// exact normalized path, or report an unresolved local destination.
+enum MarkdownDestination {
+    External(String),
+    Vault {
+        target: String,
+        heading: Option<String>,
+    },
+    Missing(String),
+}
+
+fn markdown_destination(state: &State, source: &str, url: &str) -> Option<MarkdownDestination> {
+    let raw = url.trim();
+    if raw.is_empty() {
         return None;
     }
-    if is_external_url(url) {
-        return Some(format!("url:{url}"));
+    if is_external_url(raw) {
+        return Some(MarkdownDestination::External(raw.to_owned()));
     }
-    let (raw_path, raw_heading) = url
+    // Split the raw destination first so an encoded `?` or `#` stays in the file name.
+    let (before_fragment, raw_heading) = raw
         .split_once('#')
-        .map_or((url, None), |(path, heading)| (path, Some(heading)));
+        .map_or((raw, None), |(path, heading)| (path, Some(heading)));
+    let raw_path = before_fragment
+        .split_once('?')
+        .map_or(before_fragment, |(path, _)| path);
     let path = percent_decode(raw_path);
-    let path = path.split('?').next().unwrap_or("");
     let heading = raw_heading.map(percent_decode);
-    let target = if path.is_empty() {
-        String::new()
-    } else {
-        let normalized = vault_relative(source, path)?;
-        state.resolve_link(source, &normalized)?
-    };
-    if target.is_empty() && heading.is_none() {
-        return None;
+    if path.is_empty() {
+        return heading.map(|heading| MarkdownDestination::Vault {
+            target: String::new(),
+            heading: Some(heading),
+        });
     }
-    Some(match heading {
-        Some(heading) if target.is_empty() => format!("vault:\u{1f}{heading}"),
-        Some(heading) => format!("vault:{target}\u{1f}{heading}"),
-        None => format!("vault:{target}"),
-    })
+    let Some(normalized) = vault_relative(source, &path) else {
+        return Some(MarkdownDestination::Missing(raw.to_owned()));
+    };
+    match state.exact_note(&normalized) {
+        Some(target) => Some(MarkdownDestination::Vault { target, heading }),
+        None => Some(MarkdownDestination::Missing(raw.to_owned())),
+    }
 }
 
 fn is_external_url(url: &str) -> bool {
@@ -801,13 +812,29 @@ impl Flow {
                     } else {
                         self.push_inlines(cx, children, code_size);
                     }
-                    self.spans.push(
-                        Span::new(start, self.len())
-                            .color(cx.theme.link)
-                            .underline(cx.theme.link),
-                    );
-                    if let Some(id) = markdown_link_id(cx.state, cx.source, url) {
-                        self.links.push((start..self.len(), id));
+                    let end = self.len();
+                    let destination = markdown_destination(cx.state, cx.source, url);
+                    let missing = matches!(destination, Some(MarkdownDestination::Missing(_)));
+                    let color = if missing {
+                        cx.theme.text_muted
+                    } else {
+                        cx.theme.link
+                    };
+                    self.spans
+                        .push(Span::new(start, end).color(color).underline(color));
+                    if let Some(destination) = destination {
+                        let id = match destination {
+                            MarkdownDestination::External(url) => format!("url:{url}"),
+                            MarkdownDestination::Missing(url) => format!("missing:{url}"),
+                            MarkdownDestination::Vault { target, heading } => match heading {
+                                Some(heading) if target.is_empty() => {
+                                    format!("vault:\u{1f}{heading}")
+                                }
+                                Some(heading) => format!("vault:{target}\u{1f}{heading}"),
+                                None => format!("vault:{target}"),
+                            },
+                        };
+                        self.links.push((start..end, id));
                     }
                 }
                 Inline::WikiLink {
@@ -965,6 +992,8 @@ impl Flow {
             element = element.on_link(|state: &mut State, id: &str, tx: &mut Tx| {
                 if let Some(url) = id.strip_prefix("url:") {
                     let _ = tx.open_url(url);
+                } else if let Some(target) = id.strip_prefix("missing:") {
+                    state.show_notice(format!("Could not open {target}"));
                 } else if let Some(rest) = id.strip_prefix("vault:") {
                     let (target, heading) = rest
                         .split_once('\u{1f}')
