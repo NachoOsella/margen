@@ -141,7 +141,7 @@ fn append_nodes(parent: &mut El, theme: &Theme, state: &State, nodes: &[Node], d
 
 fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     let path = node.path.as_str().to_owned();
-    let selected = state.open.as_ref().is_some_and(|note| note.path == path);
+    let selected = state.active_path() == Some(path.as_str());
     let open = node.is_dir && state.expanded.contains(&path);
     let indent = depth as f32 * theme::TREE_INDENT;
 
@@ -209,8 +209,12 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     } else if node.path.is_markdown() {
         let target = path.clone();
         row = row.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
-            s.request_open(&target);
-            s.apply_open_requests(tx);
+            let new_tab = tx.mods().cmd || tx.mods().ctrl;
+            s.open_path(&target, new_tab, tx);
+        });
+        let middle = path.clone();
+        row = row.on_middle_press(move |s: &mut State, tx: &mut rune::Tx| {
+            s.open_path(&middle, true, tx);
         });
     }
 

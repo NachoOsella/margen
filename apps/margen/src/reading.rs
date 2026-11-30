@@ -8,95 +8,66 @@ use core_markdown::{
 };
 use rune::{Align, Color, El, Link, Span, SpanBox, Tx, col, el, icon, rich, row, text};
 
-use crate::State;
 use crate::icons;
 use crate::table;
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
+use crate::{State, pane_key};
 
-pub fn content(theme: &Theme, state: &State) -> El {
+pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let mut content = col()
-        .key("note-content")
+        .key(pane_key(pane, "note-content"))
         .w_full()
         .max_w(theme::READABLE_WIDTH)
         .pb(96.0)
-        .gap(12.0);
-
-    if let Some(note) = &state.open {
-        content = content.child(title(theme, note));
-        if !note.document.properties.is_empty() {
-            content = content.child(properties(theme, state, note));
-        }
-        for (index, block) in note.document.blocks.iter().enumerate() {
-            content = content.child(block_view(
-                theme,
-                state,
-                &note.path,
-                block,
-                &format!("block-{index}"),
-            ));
-        }
-    } else {
-        let message = if state.loading {
-            "Loading vault..."
-        } else {
-            "Select a note"
-        };
-        content = content.child(
-            text(message)
-                .font(theme::ui(400.0))
-                .color(theme.text_faint)
-                .mt(8.0),
-        );
+        .gap(12.0)
+        .child(title(theme, pane, note));
+    if !note.document.properties.is_empty() {
+        content = content.child(properties(theme, state, pane, note));
     }
-
-    if let Some(error) = &state.error {
-        content = content.child(error_block(theme, error));
+    for (index, block) in note.document.blocks.iter().enumerate() {
+        content = content.child(block_view(
+            theme,
+            state,
+            pane,
+            &note.path,
+            block,
+            &format!("pane:{pane}:block-{index}"),
+        ));
     }
-
     content
 }
 
-fn title(theme: &Theme, note: &LoadedNote) -> El {
+fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
     text(vault::note_title(&note.path))
-        .key("note-title")
+        .key(pane_key(pane, "note-title"))
         .font(theme::inline_title())
         .color(theme.text_normal)
         .w_full()
+        .wrap()
         .mb(8.0)
 }
 
-fn error_block(theme: &Theme, error: &str) -> El {
-    el().key("vault-error")
-        .w_full()
-        .border_sides([0.0, 0.0, 0.0, 2.0], theme.text_faint)
-        .pl(12.0)
-        .py(4.0)
-        .child(
-            text(error)
-                .font(theme::ui(400.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        )
-}
-
-fn properties(theme: &Theme, state: &State, note: &LoadedNote) -> El {
+fn properties(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     if note.document.properties.is_empty() {
         return col();
     }
 
-    let mut block = col().key("properties").w_full().mb(20.0).child(
-        text("Properties")
-            .font(theme::property_heading())
-            .color(theme.text_normal)
-            .mb(4.0),
-    );
+    let mut block = col()
+        .key(pane_key(pane, "properties"))
+        .w_full()
+        .mb(20.0)
+        .child(
+            text("Properties")
+                .font(theme::property_heading())
+                .color(theme.text_normal)
+                .mb(4.0),
+        );
 
     for (index, (name, value)) in note.document.properties.iter().enumerate() {
         block = block.child(
             row()
-                .key(format!("property-{index}"))
+                .key(format!("pane:{pane}:property-{index}"))
                 .w_full()
                 .items_start()
                 .gap(8.0)
@@ -116,7 +87,7 @@ fn properties(theme: &Theme, state: &State, note: &LoadedNote) -> El {
                 .child(
                     el().grow(1.0)
                         .min_w(0.0)
-                        .child(property_value(theme, state, &note.path, value)),
+                        .child(property_value(theme, state, pane, &note.path, value)),
                 ),
         );
     }
@@ -139,18 +110,24 @@ fn property_icon(value: &PropertyValue) -> &'static rune::Icon {
     }
 }
 
-fn property_value(theme: &Theme, state: &State, source: &str, value: &PropertyValue) -> El {
+fn property_value(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    source: &str,
+    value: &PropertyValue,
+) -> El {
     match value {
         PropertyValue::Empty => text("Empty").font(theme::ui(400.0)).color(theme.text_faint),
         PropertyValue::List(items) if items.is_empty() => {
             text("Empty").font(theme::ui(400.0)).color(theme.text_faint)
         }
-        PropertyValue::List(items) => property_list(theme, state, source, items),
-        _ => property_flow(theme, state, source, &value.text()),
+        PropertyValue::List(items) => property_list(theme, state, pane, source, items),
+        _ => property_flow(theme, state, pane, source, &value.text()),
     }
 }
 
-fn property_list(theme: &Theme, state: &State, source: &str, items: &[String]) -> El {
+fn property_list(theme: &Theme, state: &State, pane: usize, source: &str, items: &[String]) -> El {
     let mixed = items.iter().any(|item| {
         let item = item.trim();
         whole_wikilink(item).is_none() && item.contains("[[")
@@ -167,7 +144,7 @@ fn property_list(theme: &Theme, state: &State, source: &str, items: &[String]) -
         if whole_wikilink(item).is_some() || !item.contains("[[") {
             property_pill(theme, item)
         } else {
-            property_flow(theme, state, source, item)
+            property_flow(theme, state, pane, source, item)
         }
     }))
 }
@@ -194,8 +171,8 @@ fn property_pill(theme: &Theme, value: &str) -> El {
         )
 }
 
-fn property_flow(theme: &Theme, state: &State, source: &str, value: &str) -> El {
-    let mut flow = Flow::new();
+fn property_flow(theme: &Theme, state: &State, pane: usize, source: &str, value: &str) -> El {
+    let mut flow = Flow::new(pane);
     let mut rest = value;
     while let Some(start) = rest.find("[[") {
         flow.text.push_str(&rest[..start]);
@@ -242,19 +219,31 @@ fn split_wikilink(inner: &str) -> (&str, Option<&str>, Option<&str>) {
     (target, heading, alias)
 }
 
-fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str) -> El {
+fn block_view(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    block: &Block,
+    key: &str,
+) -> El {
     match &block.kind {
-        BlockKind::Heading(heading) => heading_view(theme, state, path, heading),
-        BlockKind::Paragraph(inlines) => paragraph(theme, state, path, inlines, block.span.start),
-        BlockKind::List(list) => list_view(theme, state, path, list, block.span.start),
-        BlockKind::Quote(blocks) => quote_view(theme, state, path, blocks, key),
+        BlockKind::Heading(heading) => heading_view(theme, state, pane, path, heading),
+        BlockKind::Paragraph(inlines) => {
+            paragraph(theme, state, pane, path, inlines, block.span.start)
+        }
+        BlockKind::List(list) => list_view(theme, state, pane, path, list, block.span.start),
+        BlockKind::Quote(blocks) => quote_view(theme, state, pane, path, blocks, key),
         BlockKind::Callout(callout) => {
-            callout_view(theme, state, path, callout, block.span.start, key)
+            callout_view(theme, state, pane, path, callout, block.span.start, key)
         }
-        BlockKind::CodeBlock(code) => {
-            code_block(theme, code.text.trim_end_matches('\n'), block.span.start)
-        }
-        BlockKind::Table(table) => table_block(theme, state, path, table, block.span.start),
+        BlockKind::CodeBlock(code) => code_block(
+            theme,
+            pane,
+            code.text.trim_end_matches('\n'),
+            block.span.start,
+        ),
+        BlockKind::Table(table) => table_block(theme, state, pane, path, table, block.span.start),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
         BlockKind::Html(html) => text(html.clone())
             .font(theme::mono(13.0))
@@ -274,6 +263,7 @@ fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str
             .child(blocks_view(
                 theme,
                 state,
+                pane,
                 path,
                 &footnote.blocks,
                 &format!("{key}-body"),
@@ -281,7 +271,7 @@ fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str
     }
 }
 
-fn heading_view(theme: &Theme, state: &State, path: &str, heading: &Heading) -> El {
+fn heading_view(theme: &Theme, state: &State, pane: usize, path: &str, heading: &Heading) -> El {
     let (font, margin) = match heading.level {
         1 => (theme::h1(), 2.0),
         2 => (theme::h2(), 16.0),
@@ -291,15 +281,22 @@ fn heading_view(theme: &Theme, state: &State, path: &str, heading: &Heading) -> 
         _ => (theme::h6(), 8.0),
     };
     let size = font.size;
-    flow(theme, state, path, &heading.inlines, size * 0.85)
+    flow(theme, state, path, pane, &heading.inlines, size * 0.85)
         .into_el(theme, font, theme.text_normal)
-        .key(format!("heading-{}", heading.id))
+        .key(pane_key(pane, &format!("heading-{}", heading.id)))
         .w_full()
         .mt(margin)
         .mb(2.0)
 }
 
-fn paragraph(theme: &Theme, state: &State, path: &str, inlines: &[Inline], start: usize) -> El {
+fn paragraph(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    inlines: &[Inline],
+    start: usize,
+) -> El {
     if let [
         Inline::Math {
             text,
@@ -307,7 +304,7 @@ fn paragraph(theme: &Theme, state: &State, path: &str, inlines: &[Inline], start
         },
     ] = inlines
     {
-        return math_block(theme, text, start);
+        return math_block(theme, pane, text, start);
     }
     if let [inline] = inlines {
         match inline {
@@ -315,20 +312,27 @@ fn paragraph(theme: &Theme, state: &State, path: &str, inlines: &[Inline], start
                 target,
                 embed: true,
                 ..
-            } if !target.is_empty() => return embed(theme, target),
+            } if !target.is_empty() => return embed(theme, pane, target),
             Inline::Image { src, alt } => {
-                return embed(theme, if alt.is_empty() { src } else { alt });
+                return embed(theme, pane, if alt.is_empty() { src } else { alt });
             }
             _ => {}
         }
     }
-    flow(theme, state, path, inlines, 14.0)
+    flow(theme, state, path, pane, inlines, 14.0)
         .into_el(theme, theme::note(400.0), theme.text_normal)
         .w_full()
-        .key(format!("paragraph-{start}"))
+        .key(format!("pane:{pane}:paragraph-{start}"))
 }
 
-fn quote_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: &str) -> El {
+fn quote_view(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    blocks: &[Block],
+    key: &str,
+) -> El {
     row()
         .key(key)
         .w_full()
@@ -338,6 +342,7 @@ fn quote_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: &
         .child(blocks_view(
             theme,
             state,
+            pane,
             path,
             blocks,
             &format!("{key}-quote"),
@@ -347,6 +352,7 @@ fn quote_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: &
 fn callout_view(
     theme: &Theme,
     state: &State,
+    pane: usize,
     path: &str,
     callout: &Callout,
     start: usize,
@@ -359,7 +365,7 @@ fn callout_view(
     let title = callout.title_text();
 
     let mut header = row()
-        .key(format!("callout-header-{start}"))
+        .key(format!("pane:{pane}:callout-header-{start}"))
         .w_full()
         .items_center()
         .gap(8.0)
@@ -373,7 +379,7 @@ fn callout_view(
             .hover_fill(tint.alpha(0.06))
             .on_press(move |s: &mut State| s.toggle_callout(fold_key.clone()));
     }
-    let title_view = flow(theme, state, path, &callout.title, 13.0).into_el(
+    let title_view = flow(theme, state, path, pane, &callout.title, 13.0).into_el(
         theme,
         theme::h4(),
         theme.text_normal,
@@ -404,7 +410,14 @@ fn callout_view(
         .child(header);
     if !folded {
         container = container.child(col().w_full().px(12.0).pt(2.0).pb(10.0).gap(6.0).child(
-            blocks_view(theme, state, path, &callout.blocks, &format!("{key}-body")),
+            blocks_view(
+                theme,
+                state,
+                pane,
+                path,
+                &callout.blocks,
+                &format!("{key}-body"),
+            ),
         ));
     }
     container
@@ -429,11 +442,21 @@ fn tone(value: &str) -> Color {
     rune::color::hex(value).expect("callout tones are valid sRGB hex")
 }
 
-fn list_view(theme: &Theme, state: &State, path: &str, list: &List, start: usize) -> El {
-    let mut block = col().key(format!("list-{start}")).w_full().gap(4.0);
+fn list_view(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    list: &List,
+    start: usize,
+) -> El {
+    let mut block = col()
+        .key(format!("pane:{pane}:list-{start}"))
+        .w_full()
+        .gap(4.0);
     for (index, item) in list.items.iter().enumerate() {
         let marker = match item.task {
-            Some(task) => task_marker(theme, task, format!("task-{start}-{index}")),
+            Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
             None if list.ordered => text(format!("{}.", list.start + index as u64))
                 .font(theme::note(400.0))
                 .color(theme.text_muted)
@@ -448,9 +471,10 @@ fn list_view(theme: &Theme, state: &State, path: &str, list: &List, start: usize
                 block_view(
                     theme,
                     state,
+                    pane,
                     path,
                     block,
-                    &format!("item-{start}-{index}-{block_index}"),
+                    &format!("pane:{pane}:item-{start}-{index}-{block_index}"),
                 )
             }),
         );
@@ -496,8 +520,8 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         })
 }
 
-fn code_block(theme: &Theme, source: &str, start: usize) -> El {
-    el().key(format!("code-{start}"))
+fn code_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
+    el().key(format!("pane:{pane}:code-{start}"))
         .w_full()
         .fill(theme.bg_secondary)
         .radius(4.0)
@@ -512,9 +536,9 @@ fn code_block(theme: &Theme, source: &str, start: usize) -> El {
         )
 }
 
-fn math_block(theme: &Theme, source: &str, start: usize) -> El {
+fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
     row()
-        .key(format!("math-{start}"))
+        .key(format!("pane:{pane}:math-{start}"))
         .w_full()
         .fill(theme.bg_secondary)
         .radius(4.0)
@@ -529,8 +553,8 @@ fn math_block(theme: &Theme, source: &str, start: usize) -> El {
         )
 }
 
-fn embed(theme: &Theme, target: &str) -> El {
-    el().key(format!("embed-{target}"))
+fn embed(theme: &Theme, pane: usize, target: &str) -> El {
+    el().key(format!("pane:{pane}:embed-{target}"))
         .w_full()
         .h(110.0)
         .fill(theme.bg_secondary)
@@ -544,7 +568,14 @@ fn embed(theme: &Theme, target: &str) -> El {
         )
 }
 
-fn table_block(theme: &Theme, state: &State, path: &str, table: &Table, start: usize) -> El {
+fn table_block(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    table: &Table,
+    start: usize,
+) -> El {
     let columns = table.header.len();
     let weights = table_weights(table);
     let mut headers = Vec::with_capacity(columns);
@@ -554,6 +585,7 @@ fn table_block(theme: &Theme, state: &State, path: &str, table: &Table, start: u
                 theme,
                 state,
                 path,
+                pane,
                 cell,
                 theme::table(500.0),
                 theme.text_muted,
@@ -571,24 +603,31 @@ fn table_block(theme: &Theme, state: &State, path: &str, table: &Table, start: u
                 theme.text_muted
             };
             cells.push(
-                cell_text(theme, state, path, cell, theme::table(400.0), color)
+                cell_text(theme, state, path, pane, cell, theme::table(400.0), color)
                     .align(alignment(table.alignments.get(index).copied())),
             );
         }
         rows.push(cells);
     }
-    table::view(theme, format!("table-{start}"), headers, rows, &weights)
+    table::view(
+        theme,
+        format!("pane:{pane}:table-{start}"),
+        headers,
+        rows,
+        &weights,
+    )
 }
 
 fn cell_text(
     theme: &Theme,
     state: &State,
     path: &str,
+    pane: usize,
     inlines: &[Inline],
     font: rune::TextStyle,
     color: Color,
 ) -> El {
-    flow(theme, state, path, inlines, 11.5)
+    flow(theme, state, path, pane, inlines, 11.5)
         .into_el(theme, font, color)
         .w_full()
         .wrap()
@@ -636,13 +675,21 @@ fn table_weights(table: &Table) -> Vec<f32> {
         .collect()
 }
 
-fn blocks_view(theme: &Theme, state: &State, path: &str, blocks: &[Block], key: &str) -> El {
-    col().key(key).w_full().gap(8.0).children(
-        blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| block_view(theme, state, path, block, &format!("{key}-{index}"))),
-    )
+fn blocks_view(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    blocks: &[Block],
+    key: &str,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .children(blocks.iter().enumerate().map(|(index, block)| {
+            block_view(theme, state, pane, path, block, &format!("{key}-{index}"))
+        }))
 }
 
 /// What pressing a Markdown link should do: open an external URL, open a vault note at its
@@ -747,6 +794,7 @@ fn vault_relative(source: &str, path: &str) -> Option<String> {
 /// A run of inline content: text, style spans, strike ranges, tag pills and pressable
 /// wikilinks, all indexed by byte offset into the generated text.
 struct Flow {
+    pane: usize,
     text: String,
     spans: Vec<Span>,
     links: Vec<(Range<usize>, String)>,
@@ -761,8 +809,9 @@ struct InlineCtx<'a> {
 }
 
 impl Flow {
-    fn new() -> Self {
+    fn new(pane: usize) -> Self {
         Self {
+            pane,
             text: String::new(),
             spans: Vec::new(),
             links: Vec::new(),
@@ -959,6 +1008,7 @@ impl Flow {
 
     fn into_el(self, theme: &Theme, font: rune::TextStyle, color: Color) -> El {
         let Flow {
+            pane,
             text: value,
             spans,
             links,
@@ -989,7 +1039,7 @@ impl Flow {
                 };
                 element = element.link(link);
             }
-            element = element.on_link(|state: &mut State, id: &str, tx: &mut Tx| {
+            element = element.on_link(move |state: &mut State, id: &str, tx: &mut Tx| {
                 if let Some(url) = id.strip_prefix("url:") {
                     let _ = tx.open_url(url);
                 } else if let Some(target) = id.strip_prefix("missing:") {
@@ -998,7 +1048,7 @@ impl Flow {
                     let (target, heading) = rest
                         .split_once('\u{1f}')
                         .map_or((rest, None), |(target, heading)| (target, Some(heading)));
-                    state.open_wikilink(target, heading, tx);
+                    state.open_wikilink(pane, target, heading, tx, tx.mods().cmd || tx.mods().ctrl);
                 }
             });
         }
@@ -1006,8 +1056,15 @@ impl Flow {
     }
 }
 
-fn flow(theme: &Theme, state: &State, source: &str, inlines: &[Inline], code_size: f32) -> Flow {
-    let mut flow = Flow::new();
+fn flow(
+    theme: &Theme,
+    state: &State,
+    source: &str,
+    pane: usize,
+    inlines: &[Inline],
+    code_size: f32,
+) -> Flow {
+    let mut flow = Flow::new(pane);
     let cx = InlineCtx {
         theme,
         state,

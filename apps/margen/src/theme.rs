@@ -71,7 +71,8 @@ pub const TREE_ICON: f32 = 12.0;
 pub const TREE_INDENT: f32 = 16.0;
 pub const TAB_STRIP_HEIGHT: f32 = 40.0;
 pub const VIEW_HEADER_HEIGHT: f32 = 40.0;
-pub const TAB_WIDTH: f32 = 160.0;
+pub const TAB_WIDTH: f32 = 200.0;
+pub const TAB_MIN_WIDTH: f32 = 130.0;
 pub const TAB_RADIUS: f32 = 6.0;
 pub const STATUS_HEIGHT: f32 = 24.0;
 pub const STATUS_RADIUS: f32 = 6.0;
@@ -97,7 +98,7 @@ pub fn note(weight: f32) -> TextStyle {
 
 /// The inline note title above the document.
 pub fn inline_title() -> TextStyle {
-    TextStyle::new(28.0, 600.0).lh(34.0)
+    TextStyle::new(26.0, 600.0).lh(33.0)
 }
 
 /// Headings use Inter SemiBold, the heaviest face Rune bundles.
