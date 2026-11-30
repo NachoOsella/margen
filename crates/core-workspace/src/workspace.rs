@@ -24,6 +24,10 @@ pub struct Workspace<S: Storage> {
     pub(crate) index: Index,
     /// Every known file and folder, with `true` for folders.
     pub(crate) entries: BTreeMap<VaultPath, bool>,
+    /// Bumped when `apply` removes or moves a path, so pending rewrite plans can expire.
+    generation: u64,
+    /// Latest generation at which a path, or an entry below it, was removed or moved.
+    invalidated: BTreeMap<VaultPath, u64>,
 }
 
 impl<S: Storage> Workspace<S> {
@@ -68,6 +72,8 @@ impl<S: Storage> Workspace<S> {
             settings,
             index,
             entries,
+            generation: 0,
+            invalidated: BTreeMap::new(),
         })
     }
 
@@ -120,10 +126,58 @@ impl<S: Storage> Workspace<S> {
                 // Attachment contents are never indexed, so a modified attachment needs no work.
                 Change::Modified(path) if path.is_markdown() => self.reload(path).await?,
                 Change::Modified(_) => {}
-                Change::Deleted(path) => self.forget(path),
-                Change::Renamed { from, to } => self.relocate(from, to).await?,
+                Change::Deleted(path) => {
+                    self.forget(path);
+                    self.invalidate(path);
+                }
+                Change::Renamed { from, to } => {
+                    self.relocate(from, to).await?;
+                    self.invalidate(from);
+                    self.invalidate(to);
+                }
                 Change::Rescan => self.rescan().await?,
             }
+        }
+        Ok(())
+    }
+
+    /// Lists the vault and reconciles the cached path set and the index's note set.
+    ///
+    /// New Markdown notes are read into the index, notes that vanished or stopped being Markdown
+    /// leave it, and the entry cache is replaced. Existing notes keep their indexed source: this
+    /// is a path-set reconciliation, not a content reload. Rename and plan retries call it because
+    /// the watcher may still have pending events; it runs off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot list the vault or read a new note.
+    pub(crate) async fn reconcile_paths(&mut self) -> Result<()> {
+        let listed: BTreeMap<VaultPath, bool> = self
+            .storage
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.path, entry.is_dir))
+            .collect();
+
+        let stale: Vec<VaultPath> = self
+            .index
+            .paths()
+            .filter(|path| listed.get(*path) != Some(&false) || !path.is_markdown())
+            .cloned()
+            .collect();
+        for path in stale {
+            self.index.remove(&path);
+        }
+
+        let new_notes: Vec<VaultPath> = listed
+            .iter()
+            .filter(|(path, is_dir)| !**is_dir && path.is_markdown() && !self.index.contains(path))
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.entries = listed;
+        for path in new_notes {
+            self.reload(&path).await?;
         }
         Ok(())
     }
@@ -138,34 +192,7 @@ impl<S: Storage> Workspace<S> {
     ///
     /// Fails when the storage cannot list the vault or read a note.
     pub async fn rescan(&mut self) -> Result<()> {
-        let entries: BTreeMap<VaultPath, bool> = self
-            .storage
-            .list()
-            .await?
-            .into_iter()
-            .map(|entry| (entry.path, entry.is_dir))
-            .collect();
-        let gone: Vec<VaultPath> = self
-            .index
-            .paths()
-            .filter(|path| !entries.contains_key(*path))
-            .cloned()
-            .collect();
-        for path in gone {
-            self.index.remove(&path);
-        }
-        self.entries = entries;
-
-        let stale: Vec<VaultPath> = self
-            .index
-            .paths()
-            .filter(|path| !path.is_markdown() || self.entries.get(*path) != Some(&false))
-            .cloned()
-            .collect();
-        for path in stale {
-            self.index.remove(&path);
-        }
-
+        self.reconcile_paths().await?;
         let notes: Vec<VaultPath> = self
             .entries
             .iter()
@@ -176,6 +203,29 @@ impl<S: Storage> Workspace<S> {
             self.reload(&path).await?;
         }
         Ok(())
+    }
+
+    /// The current invalidation generation, recorded by rewrite plans.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether `path` or one of its ancestors was removed or moved after `plan_generation`.
+    pub(crate) fn destination_invalidated(&self, path: &VaultPath, plan_generation: u64) -> bool {
+        self.invalidated.iter().any(|(root, generation)| {
+            *generation > plan_generation
+                && (path == root
+                    || path
+                        .as_str()
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')))
+        })
+    }
+
+    /// Records that `path` and its descendants may no longer be the notes a plan intended.
+    fn invalidate(&mut self, path: &VaultPath) {
+        self.generation += 1;
+        self.invalidated.insert(path.clone(), self.generation);
     }
 
     /// Rejects a parent that exists and is not a folder.

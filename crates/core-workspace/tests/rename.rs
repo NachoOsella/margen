@@ -577,9 +577,8 @@ fn apply_rewrites_replans_a_link_stolen_before_the_retry() {
     assert_eq!(report.retry.len(), 1);
     assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
 
-    // A root note takes the [[New]] name before the retry.
+    // A root note takes the [[New]] name before the watcher reports it.
     storage.write("New.md", "Root new.\n");
-    block_on(workspace.apply(&[Change::Created(path("New.md"))])).unwrap();
 
     let retry = std::mem::take(&mut report.retry);
     let applied = block_on(workspace.apply_rewrites(retry));
@@ -589,4 +588,91 @@ fn apply_rewrites_replans_a_link_stolen_before_the_retry() {
     assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 1);
     assert_eq!(workspace.index().backlink_count(&path("New.md")), 0);
     assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn rename_reconciles_paths_created_before_the_move() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Daily/One.md", "[[Old]]\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    // The watcher has not applied this new note yet.
+    storage.write("New.md", "Root new.\n");
+
+    let report = block_on(workspace.rename(&path("Old.md"), &path("B/New.md"))).unwrap();
+
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[B/New]]\n");
+    assert!(report.rewritten.contains(&path("Daily/One.md")));
+    assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("New.md")), 0);
+    assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn retry_drops_a_destination_replaced_after_a_rename() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Daily/One.md", "[[Old]]\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    storage.fail_next_write("Daily/One.md");
+    let mut report = block_on(workspace.rename(&path("Old.md"), &path("B/New.md"))).unwrap();
+    assert_eq!(report.retry.len(), 1);
+
+    // The destination moves away and a replacement with the same bytes takes its path.
+    storage.rename_external("B/New.md", "B/Actual.md");
+    block_on(workspace.apply(&[Change::Renamed {
+        from: path("B/New.md"),
+        to: path("B/Actual.md"),
+    }]))
+    .unwrap();
+    storage.write("B/New.md", "Body.\n");
+    block_on(workspace.apply(&[Change::Created(path("B/New.md"))])).unwrap();
+
+    let retry = std::mem::take(&mut report.retry);
+    let applied = block_on(workspace.apply_rewrites(retry));
+
+    assert_eq!(applied.conflicts, vec![path("Daily/One.md")]);
+    assert!(applied.rewritten.is_empty());
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
+    assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 0);
+    assert_eq!(workspace.index().backlink_count(&path("B/Actual.md")), 0);
+}
+
+#[test]
+fn retry_drops_a_destination_whose_contents_changed() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Daily/One.md", "[[Old]]\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    storage.fail_next_write("Daily/One.md");
+    let mut report = block_on(workspace.rename(&path("Old.md"), &path("B/New.md"))).unwrap();
+
+    // An editor replaces the destination; no watcher event has been applied yet.
+    storage.write("B/New.md", "Different.\n");
+    let retry = std::mem::take(&mut report.retry);
+    let applied = block_on(workspace.apply_rewrites(retry));
+
+    assert_eq!(applied.conflicts, vec![path("Daily/One.md")]);
+    assert!(applied.rewritten.is_empty());
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
+    assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 0);
+}
+
+#[test]
+fn retry_drops_a_destination_that_vanished() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Daily/One.md", "[[Old]]\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    storage.fail_next_write("Daily/One.md");
+    let mut report = block_on(workspace.rename(&path("Old.md"), &path("B/New.md"))).unwrap();
+
+    storage.remove("B/New.md");
+    let retry = std::mem::take(&mut report.retry);
+    let applied = block_on(workspace.apply_rewrites(retry));
+
+    assert_eq!(applied.conflicts, vec![path("Daily/One.md")]);
+    assert!(applied.rewritten.is_empty());
+    assert_eq!(storage.file("Daily/One.md").unwrap(), "[[Old]]\n");
+    assert_eq!(workspace.index().backlink_count(&path("B/New.md")), 0);
 }

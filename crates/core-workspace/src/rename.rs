@@ -28,12 +28,14 @@ pub struct RenameReport {
 
 /// Rewrites that were planned but not applied yet.
 ///
-/// Entries carry the exact source they were prepared from and the note each link resolved to, so
-/// applying a plan never replaces a file that changed and can replan a link whose target was taken
-/// by another note in the meantime.
+/// Entries carry the exact source they were prepared from, the note each link resolved to with its
+/// content hash, and the workspace generation they were made in, so applying a plan never replaces
+/// a file that changed and can replan a link whose target was taken by another note.
 #[derive(Clone, Debug, Default)]
 pub struct RewritePlan {
     rewrites: Vec<PendingRewrite>,
+    /// Invalidation generation of the workspace when the plan was made.
+    generation: u64,
 }
 
 impl RewritePlan {
@@ -58,9 +60,30 @@ struct PendingRewrite {
     path: VaultPath,
     expected: String,
     contents: String,
-    /// The note each link in `contents` resolved to when the plan was made. `None` links were
-    /// unresolved and stay untouched.
-    destinations: Vec<Option<VaultPath>>,
+    /// The note each link in `contents` resolved to when the plan was made, with the contents the
+    /// index held for it. `None` links were unresolved and stay untouched.
+    destinations: Vec<Option<PlannedDestination>>,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedDestination {
+    path: VaultPath,
+    hash: ContentHash,
+}
+
+/// Non-cryptographic FNV-1a hash of a note's bytes, used to detect a replaced destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentHash(u64);
+
+impl ContentHash {
+    fn of(bytes: &[u8]) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self(hash)
+    }
 }
 
 /// What [`Workspace::apply_rewrites`] did.
@@ -82,7 +105,7 @@ fn verify_links(
     source: &VaultPath,
     before: &str,
     after: &str,
-    destinations: &[Option<VaultPath>],
+    destinations: &[Option<PlannedDestination>],
     index: &Index,
 ) -> std::result::Result<(), (String, &'static str)> {
     let before_document = core_markdown::parse(before);
@@ -117,7 +140,7 @@ fn verify_links(
             ));
         }
         if let Some(destination) = destination
-            && index.resolve(source, &after_link.target) != Some(destination)
+            && index.resolve(source, &after_link.target) != Some(&destination.path)
         {
             return Err((
                 after_link.target.clone(),
@@ -141,8 +164,10 @@ impl<S: Storage> Workspace<S> {
     /// Link targets are compared before and after the move. Links that keep pointing at the same
     /// note are left untouched, links in moved notes are rewritten when their target would
     /// resolve elsewhere, and a link is never allowed to switch to a renamed note that now shares
-    /// its name. Every replacement is checked against the index and the rewritten note is parsed
-    /// again; if a link no longer parses to the intended target, the rename is refused.
+    /// its name. The vault's path set is listed and reconciled before planning, so a watcher event
+    /// that has not been applied yet cannot hide a competing note. Every replacement is checked
+    /// against the index and the rewritten note is parsed again; if a link no longer parses to
+    /// the intended target, the rename is refused.
     ///
     /// Before the move, every note that may need rewriting is read from the storage and compared
     /// with the source the index holds. Notes that changed or disappeared are reported in
@@ -162,6 +187,8 @@ impl<S: Storage> Workspace<S> {
         if from == to {
             return Ok(RenameReport::default());
         }
+        // The watcher may still have pending path events; plan against the storage, not a cache.
+        self.reconcile_paths().await?;
         let kind = self.entries.get(from).copied();
         if kind.is_none() && !self.index.contains(from) {
             return Err(VaultError::NotFound { path: from.clone() }.into());
@@ -272,7 +299,10 @@ impl<S: Storage> Workspace<S> {
         // refused target or a failed storage move rolls the index back.
         self.index_move(&moved);
 
-        let mut plan = RewritePlan::default();
+        let mut plan = RewritePlan {
+            generation: self.generation(),
+            rewrites: Vec::new(),
+        };
         let mut unsafe_target = None;
         for (source_old, text) in &verified {
             let Some(records) = links.get(source_old) else {
@@ -282,12 +312,25 @@ impl<S: Storage> Workspace<S> {
                 .get(source_old)
                 .cloned()
                 .unwrap_or_else(|| source_old.clone());
-            let destinations: Vec<Option<VaultPath>> = records
+            let mut hashes: BTreeMap<VaultPath, ContentHash> = BTreeMap::new();
+            let destinations: Vec<Option<PlannedDestination>> = records
                 .iter()
                 .map(|(_, destination)| {
-                    destination
-                        .as_ref()
-                        .map(|old| mapping.get(old).cloned().unwrap_or_else(|| old.clone()))
+                    destination.as_ref().map(|old| {
+                        let path = mapping.get(old).cloned().unwrap_or_else(|| old.clone());
+                        let hash = match hashes.get(&path) {
+                            Some(hash) => *hash,
+                            None => {
+                                let hash =
+                                    self.index.note(&path).map_or(ContentHash::of(b""), |note| {
+                                        ContentHash::of(note.source().as_bytes())
+                                    });
+                                hashes.insert(path.clone(), hash);
+                                hash
+                            }
+                        };
+                        PlannedDestination { path, hash }
+                    })
                 })
                 .collect();
             let mut edits = Vec::new();
@@ -420,16 +463,67 @@ impl<S: Storage> Workspace<S> {
 
     /// Applies a plan produced by [`Workspace::rename`], skipping files that changed since.
     ///
-    /// Every note is compared with the source the plan was built from through
-    /// [`Storage::replace_if`]. Before writing, each link's intended destination is resolved
-    /// against the current index: a link that another note now shadows is replanned to keep
-    /// pointing at the intended note, or reported as a conflict when that is impossible. A note
-    /// that is gone or differs is reported in [`RewriteReport::conflicts`] and left untouched; a
-    /// note the storage refuses to write is reported in [`RewriteReport::failed`] and kept in
+    /// The vault's path set is reconciled before anything is checked. Every link's intended
+    /// destination is then resolved against the current index and its contents are compared with
+    /// the hash stored in the plan; a destination that was moved, deleted, replaced or rewritten
+    /// by a change reported through [`Workspace::apply`](crate::Workspace::apply) drops that
+    /// rewrite as a conflict. Rewrites whose destination still matches are replanned when another
+    /// note now shadows a link, verified again, and written with [`Storage::replace_if`]. A note
+    /// the storage refuses to read or write is reported in [`RewriteReport::failed`] and kept in
     /// [`RewriteReport::retry`].
     pub async fn apply_rewrites(&mut self, plan: RewritePlan) -> RewriteReport {
         let mut report = RewriteReport::default();
-        for mut rewrite in plan.rewrites {
+        let plan_generation = plan.generation;
+        report.retry.generation = plan_generation;
+
+        // The watcher may lag behind the filesystem, so the index's path set is not trusted here.
+        if self.reconcile_paths().await.is_err() {
+            report.conflicts = plan
+                .rewrites
+                .iter()
+                .map(|rewrite| rewrite.path.clone())
+                .collect();
+            report.retry.rewrites = plan.rewrites;
+            report.conflicts.sort();
+            return report;
+        }
+
+        // Check all destinations before writing anything. A destination that this plan also
+        // rewrites still holds its pre-plan contents here, so every hash is comparable.
+        let mut valid = Vec::new();
+        for rewrite in plan.rewrites {
+            let mut conflict = false;
+            let mut check_error = None;
+            for destination in rewrite.destinations.iter().flatten() {
+                if self.destination_invalidated(&destination.path, plan_generation) {
+                    conflict = true;
+                    break;
+                }
+                match self.storage.read(&destination.path).await {
+                    Ok(bytes) if ContentHash::of(&bytes) == destination.hash => {}
+                    Ok(_) | Err(VaultError::NotFound { .. }) => {
+                        conflict = true;
+                        break;
+                    }
+                    Err(error) => {
+                        check_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            if conflict {
+                report.conflicts.push(rewrite.path);
+                continue;
+            }
+            if let Some(error) = check_error {
+                report.failed.push((rewrite.path.clone(), error.into()));
+                report.retry.rewrites.push(rewrite);
+                continue;
+            }
+            valid.push(rewrite);
+        }
+
+        for mut rewrite in valid {
             match self.storage.read(&rewrite.path).await {
                 Ok(bytes) if bytes == rewrite.expected.as_bytes() => {}
                 Ok(_) | Err(VaultError::NotFound { .. }) => {
@@ -456,13 +550,19 @@ impl<S: Storage> Workspace<S> {
                 let Some(destination) = destination else {
                     continue;
                 };
-                if self.index.resolve(&rewrite.path, &occurrence.target) == Some(destination) {
+                if self.index.resolve(&rewrite.path, &occurrence.target) == Some(&destination.path)
+                {
                     continue;
                 }
 
-                let raw = target_for(&self.index, &rewrite.path, destination, &occurrence.target);
+                let raw = target_for(
+                    &self.index,
+                    &rewrite.path,
+                    &destination.path,
+                    &occurrence.target,
+                );
                 if unsafe_wikilink_reason(&raw).is_some()
-                    || self.index.resolve(&rewrite.path, &raw) != Some(destination)
+                    || self.index.resolve(&rewrite.path, &raw) != Some(&destination.path)
                 {
                     conflict = true;
                     break;
