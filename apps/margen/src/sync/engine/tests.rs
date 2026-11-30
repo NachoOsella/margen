@@ -246,6 +246,40 @@ fn a_public_repository_is_refused_until_this_vault_confirms_it() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The branch deletes a note, then restores it before the local copy is moved to the trash.
+#[test]
+fn a_remote_that_changed_after_the_tree_read_stops_a_pull_only_deletion() {
+    let root = temp_vault("restore");
+    write(&root, "Gone.md", "keep me\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.remove_remote("Gone.md");
+    fake.move_on_next_read();
+    let refused = run_sync(&fake, &root).expect_err("a moved branch stops the deletion");
+    assert!(matches!(refused, SyncFailure::Refused(_)), "{refused:?}");
+    assert_eq!(read(&root, "Gone.md").as_deref(), Some("keep me\n"));
+    assert!(trash(&root).is_empty());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A note edited after the vault was scanned is not trashed by a remote deletion.
+#[test]
+fn a_note_edited_after_the_scan_survives_a_remote_deletion() {
+    let root = temp_vault("edit-after-scan");
+    write(&root, "Gone.md", "old\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.remove_remote("Gone.md");
+    fake.create_on_guard(root.join("Gone.md"));
+    let summary = run_sync(&fake, &root).expect("the sync succeeds");
+    assert_eq!(summary.deleted_locally, 0, "{summary:?}");
+    assert_eq!(read(&root, "Gone.md").as_deref(), Some("occupied\n"));
+    assert!(trash(&root).is_empty(), "the edited note is not trashed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn a_note_both_sides_edited_differently_is_merged_when_the_lines_do_not_overlap() {
     let root = temp_vault("merge");

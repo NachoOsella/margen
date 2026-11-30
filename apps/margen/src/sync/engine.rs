@@ -561,7 +561,17 @@ pub async fn sync<H: HttpClient>(
 
     // 1. The plan is only safe while the branch still points at the commit it read. Ask again:
     //    the first answer is a few requests old and another device may have pushed since.
-    if plan.needs_commit {
+    //    Pull-only work is checked too: a local deletion or overwrite planned from a stale remote
+    //    would destroy a note the branch has since restored or changed.
+    let destructive = plan
+        .deletions
+        .iter()
+        .any(|deletion| deletion.side == Side::Local)
+        || plan
+            .downloads
+            .iter()
+            .any(|download| download.expected_local_blob.is_some());
+    if plan.needs_commit || destructive {
         let current = client.get_ref(&run.repo, &run.branch, None).await?;
         let current_head = current
             .git_ref
@@ -812,7 +822,12 @@ fn apply_local_deletions(
         // The plan only deletes when the file still holds the blob it compared. A file edited
         // since then keeps its place locally and the path keeps its old baseline.
         let expected = deletion.expected_local_blob.as_deref().unwrap_or_default();
-        if !snapshot.matches(&deletion.path, expected) {
+        // Read the file again right before the move: the snapshot is as old as the remote
+        // requests, and a note edited or replaced since then must stay where it is.
+        let current = block_on(fs.read(&deletion.path)).ok();
+        if !snapshot.matches(&deletion.path, expected)
+            || current.is_none_or(|bytes| blob_sha(&bytes) != expected)
+        {
             blocked.state_paths.insert(deletion.path.clone());
             note_skip(
                 summary,
