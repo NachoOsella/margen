@@ -1,0 +1,6 @@
+[package]
+name = "core-vault"
+description = "Vault discovery, paths, file operations and atomic saves for Margen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true

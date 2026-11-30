@@ -1,0 +1,6 @@
+[package]
+name = "core-config"
+description = "Vault and device TOML configuration and theme tokens for Margen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
