@@ -31,6 +31,8 @@ pub struct Backlink {
     pub line: usize,
     /// The line, trimmed and clipped around the link.
     pub context: String,
+    /// Byte range of the link inside `context`, for highlighting the mention.
+    pub highlight: std::ops::Range<usize>,
 }
 
 /// A link whose target does not exist in the index.
@@ -54,11 +56,12 @@ impl Index {
             .into_iter()
             .filter_map(|(source, occurrence)| {
                 let note = self.notes.get(&source)?;
-                let (line, context) = position(note, &occurrence.span);
+                let (line, context, highlight) = position(note, &occurrence.span);
                 Some(Backlink {
                     source,
                     line,
                     context,
+                    highlight,
                 })
             })
             .collect()
@@ -146,13 +149,20 @@ impl Index {
     }
 }
 
-/// 1-based line and clipped line text around an occurrence's span.
-fn position(note: &Note, span: &Range<usize>) -> (usize, String) {
+/// 1-based line, clipped line text around an occurrence's span and the link's range in it.
+fn position(note: &Note, span: &Range<usize>) -> (usize, String, Range<usize>) {
     let line = line_of(&note.line_starts, span.start);
     let bounds = line_span(&note.source, &note.line_starts, line);
     let text = note.source.get(bounds.clone()).unwrap_or_default();
     let focus = span.start.saturating_sub(bounds.start)..span.end.saturating_sub(bounds.start);
-    (line, clip(text, focus, CONTEXT_BYTES).text)
+    let window = clip(text, focus.clone(), CONTEXT_BYTES);
+    // A window is always trimmed around the link, so `map` covers its start; clamp defensively
+    // for the clipped tail of a range that runs past the window.
+    let highlight = window
+        .map(focus)
+        .map(|range| range.start.min(window.text.len())..range.end.min(window.text.len()))
+        .unwrap_or(0..0);
+    (line, window.text, highlight)
 }
 
 #[cfg(test)]
@@ -179,8 +189,34 @@ mod tests {
         assert_eq!(backlinks[1].line, 1);
         assert_eq!(backlinks[2].line, 3);
         assert!(backlinks[0].context.contains("[[Target]]"));
+        assert_eq!(
+            &backlinks[0].context[backlinks[0].highlight.clone()],
+            "[[Target]]",
+            "the highlight covers the mention inside the context"
+        );
+        assert_eq!(
+            &backlinks[2].context[backlinks[2].highlight.clone()],
+            "[[target|alias]]"
+        );
         assert_eq!(index.backlink_count(&path("Target.md")), 3);
         assert_eq!(index.backlink_count(&path("Missing.md")), 0);
+    }
+
+    #[test]
+    fn highlights_the_link_inside_a_clipped_context() {
+        let mut index = Index::new();
+        index.upsert(path("Target.md"), "Body.\n");
+        let line = format!("{} [[Target]] {}", "a".repeat(300), "b".repeat(300));
+        index.upsert(path("Long.md"), &line);
+
+        let backlinks = index.backlinks(&path("Target.md"));
+        assert_eq!(backlinks.len(), 1);
+        assert!(backlinks[0].context.starts_with("..."));
+        assert_eq!(
+            &backlinks[0].context[backlinks[0].highlight.clone()],
+            "[[Target]]",
+            "the highlight follows the window clipping"
+        );
     }
 
     #[test]
