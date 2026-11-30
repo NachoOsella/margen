@@ -21,9 +21,12 @@ pub fn word_count(text: &str) -> usize {
     count
 }
 
-/// Characters in the text, spaces and line breaks included.
+/// Characters as Obsidian's word-count plugin counts them: the JavaScript `length` of the note
+/// text after the frontmatter, so UTF-16 code units (an emoji counts 2), with spaces, every line
+/// break and the trailing newline included, and Markdown syntax left in. Line breaks count as
+/// stored: a CRLF file reports one more per line than the same note with LF endings.
 pub fn char_count(text: &str) -> usize {
-    text.chars().count()
+    text.encode_utf16().count()
 }
 
 fn is_cjk(character: char) -> bool {

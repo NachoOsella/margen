@@ -27,16 +27,21 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .min_w(0.0)
         .fill(theme.bg_primary)
         .child(panes);
-    if let Some(note) = state.active_note() {
+    if let (true, Some(note)) = (state.status_bar_open, state.active_note()) {
+        let backlinks = state.backlink_count(&note.path);
         let counts = match state.active_editor() {
             Some(editor) if state.active_mode() == editor_view::Mode::Live => Some(editor.counts()),
             _ => None,
         };
         workspace = workspace.child(match counts {
-            Some((words, characters)) => {
-                statusbar::view_counts(theme, note.document.properties.len(), words, characters)
-            }
-            None => statusbar::view(theme, note),
+            Some((words, characters)) => statusbar::view_counts(
+                theme,
+                backlinks,
+                note.document.properties.len(),
+                words,
+                characters,
+            ),
+            None => statusbar::view(theme, note, backlinks),
         });
     }
     if let Some(notice) = &state.notice {

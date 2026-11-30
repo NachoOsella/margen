@@ -2,12 +2,23 @@
 
 use rune::{El, row, text};
 
+use crate::commands::Command;
 use crate::theme::{self, Theme};
 use crate::vault::LoadedNote;
 
-pub fn view(theme: &Theme, note: &LoadedNote) -> El {
+/// The status bar's commands. Obsidian binds no default hotkey, so users add one in settings.
+pub fn commands() -> Vec<Command> {
+    vec![Command::new(
+        "app:toggle-status-bar",
+        "Toggle status bar",
+        |state, _| state.status_bar_open = !state.status_bar_open,
+    )]
+}
+
+pub fn view(theme: &Theme, note: &LoadedNote, backlinks: usize) -> El {
     view_counts(
         theme,
+        backlinks,
         note.document.properties.len(),
         note.document.word_count(&note.source),
         note.document.char_count(&note.source),
@@ -15,7 +26,13 @@ pub fn view(theme: &Theme, note: &LoadedNote) -> El {
 }
 
 /// The same box for an editor whose counts come from the live buffer.
-pub fn view_counts(theme: &Theme, properties: usize, words: usize, characters: usize) -> El {
+pub fn view_counts(
+    theme: &Theme,
+    backlinks: usize,
+    properties: usize,
+    words: usize,
+    characters: usize,
+) -> El {
     row()
         .key("status-bar")
         .role("status")
@@ -29,6 +46,7 @@ pub fn view_counts(theme: &Theme, properties: usize, words: usize, characters: u
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
+        .child(item(theme, &counted(backlinks, "backlink", "backlinks")))
         .child(item(theme, &counted(properties, "property", "properties")))
         .child(item(theme, &counted(words, "word", "words")))
         .child(item(theme, &counted(characters, "character", "characters")))
@@ -56,4 +74,27 @@ fn grouped(value: usize) -> String {
         out.push(character);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use core_markdown::parse;
+
+    const PITCH: &str = include_str!(
+        "../../../fixtures/sample-vault/Pitches/Local LLMs make note-taking private again.md"
+    );
+
+    #[test]
+    fn counts_match_obsidian_on_the_pitch_note() {
+        let document = parse(PITCH);
+        assert_eq!(document.properties.len(), 6);
+        assert_eq!(document.word_count(PITCH), 297);
+        assert_eq!(document.char_count(PITCH), 1710);
+
+        // The reference screenshot shows 1,726: its copy of the note has CRLF line endings, and
+        // Obsidian counts the stored text, so each of the body's 16 line breaks adds one.
+        let crlf = PITCH.replace('\n', "\r\n");
+        assert_eq!(parse(&crlf).char_count(&crlf), 1726);
+        assert_eq!(parse(&crlf).word_count(&crlf), 297);
+    }
 }

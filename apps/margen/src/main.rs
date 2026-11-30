@@ -141,6 +141,7 @@ pub struct State {
     pub notice: Option<String>,
     pub loading: bool,
     pub sidebar_open: bool,
+    pub status_bar_open: bool,
     pub settings: settings::SettingsUi,
     pub commands: Vec<Command>,
     pub palette: Palette,
@@ -189,6 +190,7 @@ impl State {
             notice: None,
             loading: true,
             sidebar_open: true,
+            status_bar_open: true,
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
@@ -234,6 +236,7 @@ impl State {
             notice: None,
             loading: false,
             sidebar_open: true,
+            status_bar_open: true,
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
@@ -423,6 +426,11 @@ impl State {
             return;
         };
         self.navigate(pane, &path, heading, kind, tx, None);
+    }
+
+    /// Notes that link to `path`, for the status bar.
+    pub fn backlink_count(&self, path: &str) -> usize {
+        VaultPath::new(path).map_or(0, |path| self.index.backlink_count(&path))
     }
 
     pub fn resolve_link(&self, source: &str, target: &str) -> Option<String> {
@@ -1184,6 +1192,7 @@ fn command_registry() -> Vec<Command> {
     let mut commands = palette::commands();
     commands.extend(sidebar::commands());
     commands.extend(editor_view::commands());
+    commands.extend(statusbar::commands());
     commands.extend(commands::shell_commands());
     commands
 }
