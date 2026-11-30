@@ -205,8 +205,19 @@ impl Storage for LocalFs {
             return Err(VaultError::io(path, error));
         }
 
-        // Displace the destination instead of reading it and racing a rename over it. From here
-        // on the original is either restored, in the trash, or replaced by a conflict copy.
+        // Ordering. The destination path must hold a complete file at every instant, so nothing
+        // is ever moved away from it:
+        //   1. hard-link the current file into a fresh bucket (a link, not a move) and check its
+        //      bytes against `expected`. A mismatch stops here with nothing changed.
+        //   2. atomically exchange the temporary file with the destination. The path now holds the
+        //      new contents, and the file that was there sits at the temporary name.
+        //   3. confirm the file swapped out is the very inode linked and verified in step 1. If a
+        //      writer replaced it in between, exchange back and leave the new contents as a
+        //      conflict copy; the swapped-out bytes are never deleted.
+        //   4. only then drop the temporary name (a second name of the bucket's copy) and mark
+        //      the bucket released, once the replacement is durable.
+        // A crash at any step leaves the original or the replacement at the path, and the
+        // original linked in an unreleased bucket, which pruning never touches.
         let bucket = match self.create_trash_bucket(BucketKind::Displaced, path.as_str()) {
             Ok(bucket) => bucket,
             Err(error) => {
@@ -214,8 +225,6 @@ impl Storage for LocalFs {
                 return Err(error);
             }
         };
-        // The bucket is unresolved (no release marker) until the replacement is durable or the
-        // original is back, so a crash or failed restore never lets pruning touch it.
         let displaced = bucket.join(path.as_str());
         let Some(displaced_parent) = displaced.parent() else {
             let _ = fs::remove_file(&temporary);
@@ -229,14 +238,9 @@ impl Storage for LocalFs {
             return Err(VaultError::io(path, error));
         }
 
-        match rename_noreplace(&target, &displaced) {
+        match fs::hard_link(&target, &displaced) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&temporary);
-                remove_empty_bucket(&bucket, displaced_parent);
-                return Ok(ReplaceOutcome::Changed);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&temporary);
                 remove_empty_bucket(&bucket, displaced_parent);
                 return Ok(ReplaceOutcome::Changed);
@@ -247,44 +251,59 @@ impl Storage for LocalFs {
                 return Err(VaultError::io(path, error));
             }
         }
-        // Keep the displaced original durable before deciding whether to restore it.
         let _ = flush_directories(&[displaced_parent.to_path_buf()]);
+        run_step_hook("linked");
 
-        let matches = fs::read(&displaced).is_ok_and(|current| current == expected);
-        if !matches {
-            run_before_restore_hook();
-            // A mismatch is never written over. Restore it when the path is still free; otherwise
-            // it stays in the trash and remains recoverable.
-            if rename_noreplace(&displaced, &target).is_ok() {
-                remove_empty_bucket(&bucket, displaced_parent);
-            }
+        if !fs::read(&displaced).is_ok_and(|current| current == expected) {
+            // The file is not what the caller saw. Nothing was changed at the path.
             let _ = fs::remove_file(&temporary);
+            remove_linked_bucket(&bucket, &displaced, displaced_parent);
             return Ok(ReplaceOutcome::Changed);
         }
 
-        run_before_replace_hook();
-        match rename_noreplace(&temporary, &target) {
-            Ok(()) => {
-                // Durable replacement first; only then is the displaced original redundant.
-                flush_directories(&directories).map_err(|error| VaultError::io(path, error))?;
-                crate::trash::release(&bucket);
-                Ok(ReplaceOutcome::Replaced)
+        let swapped = exchange_files(&self.root, path, &temporary, &target);
+        match swapped {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // The destination vanished. The linked copy stays held; it may be the only one.
+                let _ = fs::remove_file(&temporary);
+                return Ok(ReplaceOutcome::Changed);
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // Another file took the name while it was free. Do not restore over it: leave the
-                // new contents beside it as a conflict copy and keep the original in the trash.
-                let _ = leave_conflict_copy(&temporary, &target);
-                Ok(ReplaceOutcome::Changed)
+            Err(error) if exchange_unsupported(&error) => {
+                return replace_without_exchange(
+                    path,
+                    &temporary,
+                    &target,
+                    &bucket,
+                    &displaced,
+                    &directories,
+                );
             }
             Err(error) => {
-                // Try to put the original back; if the name is taken it stays in the trash.
-                if rename_noreplace(&displaced, &target).is_ok() {
-                    remove_empty_bucket(&bucket, displaced_parent);
-                }
                 let _ = fs::remove_file(&temporary);
-                Err(VaultError::io(path, error))
+                remove_linked_bucket(&bucket, &displaced, displaced_parent);
+                return Err(VaultError::io(path, error));
             }
         }
+        run_step_hook("exchanged");
+
+        if same_file(&temporary, &displaced) {
+            // The swapped-out file is the verified original, now redundant: drop its extra name.
+            let flushed = flush_directories(&directories);
+            let _ = fs::remove_file(&temporary);
+            flushed.map_err(|error| VaultError::io(path, error))?;
+            crate::trash::release(&bucket);
+            run_step_hook("released");
+            return Ok(ReplaceOutcome::Replaced);
+        }
+
+        // Someone else replaced the file between the link and the exchange. Put their file back;
+        // the new contents become a conflict copy and nothing is deleted.
+        // If the swap back fails the path still holds a whole file; the other file stays at the
+        // temporary name's copy below, so nothing is lost either way.
+        let _ = exchange_files(&self.root, path, &temporary, &target);
+        let _ = leave_conflict_copy(&temporary, &target);
+        Ok(ReplaceOutcome::Changed)
     }
 
     async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
@@ -450,6 +469,96 @@ fn create_temporary(target: &Path) -> io::Result<(File, PathBuf)> {
     ))
 }
 
+/// Atomically swaps two files in the same folder, opening the folder through the vault root
+/// without following symlinks.
+fn exchange_files(
+    root: &Path,
+    path: &VaultPath,
+    temporary: &Path,
+    target: &Path,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let parent = path
+            .as_str()
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent);
+        let directory = crate::dirhandle::Dir::open_root(root)?.open_path(parent)?;
+        let from = temporary.file_name().and_then(|name| name.to_str());
+        let to = target.file_name().and_then(|name| name.to_str());
+        match (from, to) {
+            (Some(from), Some(to)) => directory.exchange(from, to),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (root, path, temporary, target);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn exchange_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
+}
+
+/// Same file on disk (device and inode); without inodes, equal bytes.
+fn same_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
+            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::read(left), fs::read(right)), (Ok(left), Ok(right)) if left == right)
+    }
+}
+
+/// For filesystems without an exchange: the file at the path was linked and verified, so rename
+/// the temporary file over it (which replaces atomically; the path is never empty) after
+/// checking it is still the verified file. The check is not atomic with the rename, so a writer
+/// landing in that instant is the one case this cannot catch; the bucket stays held then.
+fn replace_without_exchange(
+    path: &VaultPath,
+    temporary: &Path,
+    target: &Path,
+    bucket: &Path,
+    displaced: &Path,
+    directories: &[PathBuf],
+) -> Result<ReplaceOutcome> {
+    if !same_file(target, displaced) {
+        let _ = fs::remove_file(temporary);
+        return Ok(ReplaceOutcome::Changed);
+    }
+    run_step_hook("exchanged");
+    match fs::rename(temporary, target) {
+        Ok(()) => {
+            flush_directories(directories).map_err(|error| VaultError::io(path, error))?;
+            crate::trash::release(bucket);
+            Ok(ReplaceOutcome::Replaced)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(temporary);
+            Err(VaultError::io(path, error))
+        }
+    }
+}
+
+/// Removes a linked copy that turned out to be redundant (the path was never touched), then the
+/// bucket. Only the extra name goes; the file at the path is untouched.
+fn remove_linked_bucket(bucket: &Path, displaced: &Path, deepest: &Path) {
+    if fs::remove_file(displaced).is_ok() {
+        remove_empty_bucket(bucket, deepest);
+    }
+}
+
 /// Leaves the new contents beside `target` as `<stem> (conflict <date>)<extension>`.
 fn leave_conflict_copy(temporary: &Path, target: &Path) -> io::Result<()> {
     let name = target
@@ -514,49 +623,38 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-// Test-only hooks that run between the protocol steps. A unit test can make another file appear
-// at the destination at the exact point the production code is about to rename into it.
+// Test-only hook that runs between the protocol steps ("linked", "exchanged", "released"). A
+// unit test can race another writer, poll the path or simulate a crash at the exact point.
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(&str)>;
+
 #[cfg(test)]
 thread_local! {
-    static BEFORE_REPLACE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-    static BEFORE_RESTORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static STEP_HOOK: std::cell::RefCell<Option<StepHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn set_before_replace_hook(hook: impl FnOnce() + 'static) {
-    BEFORE_REPLACE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+fn set_step_hook(hook: impl FnMut(&str) + 'static) {
+    STEP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 #[cfg(test)]
-fn run_before_replace_hook() {
-    BEFORE_REPLACE.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook();
-        }
-    });
+fn run_step_hook(step: &str) {
+    // Taken out while it runs so the hook may call back into the storage.
+    let hook = STEP_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(step);
+        STEP_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = Some(hook);
+            }
+        });
+    }
 }
 
 #[cfg(not(test))]
-fn run_before_replace_hook() {}
-
-#[cfg(test)]
-fn set_before_restore_hook(hook: impl FnOnce() + 'static) {
-    BEFORE_RESTORE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-#[cfg(test)]
-fn run_before_restore_hook() {
-    BEFORE_RESTORE.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook();
-        }
-    });
-}
-
-#[cfg(not(test))]
-fn run_before_restore_hook() {}
+fn run_step_hook(_step: &str) {}
 
 /// Writes a brand-new file through a temporary sibling and links it into place without replacing.
 fn create_new_file(
@@ -833,8 +931,13 @@ mod tests {
         let note = path("Note.md");
         block_on(storage.write_atomic(&note, b"old")).unwrap();
         let target = directory.path().join("Note.md");
-        set_before_replace_hook(move || {
-            fs::write(&target, b"racer").unwrap();
+        // A different file takes the name after the original was linked and verified.
+        set_step_hook(move |step| {
+            if step == "linked" {
+                let other = target.with_file_name("racer.tmp");
+                fs::write(&other, b"racer").unwrap();
+                fs::rename(&other, &target).unwrap();
+            }
         });
 
         assert_eq!(
@@ -865,13 +968,14 @@ mod tests {
     }
 
     #[test]
-    fn replace_if_keeps_the_original_in_the_trash_when_restore_fails() {
+    fn replace_if_never_moves_a_mismatched_file_away() {
         let (directory, storage) = vault();
         let note = path("Note.md");
         block_on(storage.write_atomic(&note, b"old")).unwrap();
         let target = directory.path().join("Note.md");
-        set_before_restore_hook(move || {
-            fs::write(&target, b"racer").unwrap();
+        set_step_hook(move |step| {
+            // The mismatch is detected before any exchange, with the file still in place.
+            assert_eq!(fs::read(&target).unwrap(), b"old", "at {step}");
         });
 
         assert_eq!(
@@ -879,12 +983,117 @@ mod tests {
             ReplaceOutcome::Changed
         );
 
-        assert_eq!(
-            fs::read(directory.path().join("Note.md")).unwrap(),
-            b"racer"
-        );
-        assert!(trash_holds(directory.path(), "Note.md", b"old"));
+        assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"old");
         assert_eq!(temporary_files(directory.path()), 0);
+    }
+
+    /// Runs one `replace_if` and calls `check` with the path contents at every step.
+    fn replace_checking(
+        directory: &Path,
+        storage: &LocalFs,
+        expected: &[u8],
+        next: &[u8],
+        check: impl Fn(&str, io::Result<Vec<u8>>) + 'static,
+    ) -> ReplaceOutcome {
+        let target = directory.join("Note.md");
+        set_step_hook(move |step| check(step, fs::read(&target)));
+        block_on(storage.replace_if(&path("Note.md"), expected, next)).unwrap()
+    }
+
+    #[test]
+    fn the_path_is_never_missing_while_replace_if_runs() {
+        let (directory, storage) = vault();
+        block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+
+        let outcome = replace_checking(
+            directory.path(),
+            &storage,
+            b"old",
+            b"new",
+            move |step, read| {
+                let bytes = read.expect("the path is never missing");
+                log.borrow_mut().push((step.to_owned(), bytes));
+            },
+        );
+
+        assert_eq!(outcome, ReplaceOutcome::Replaced);
+        let seen = seen.borrow();
+        assert!(seen.len() >= 3, "{seen:?}");
+        for (step, bytes) in seen.iter() {
+            let whole = bytes == b"old" || bytes == b"new";
+            assert!(whole, "{step}: {bytes:?}");
+        }
+        // Before the exchange the original is still there; after it the replacement is.
+        assert_eq!(seen[0].1, b"old");
+        assert_eq!(seen[1].1, b"new");
+    }
+
+    #[test]
+    fn a_crash_after_each_step_leaves_a_whole_file_and_the_original_held() {
+        for stop in ["linked", "exchanged"] {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            let target = directory.path().join("Note.md");
+            // A panic stands in for a crash: nothing after the step runs.
+            set_step_hook(move |step| {
+                if step == stop {
+                    panic!("crash");
+                }
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new"))
+            }));
+            assert!(crashed.is_err());
+
+            let now = fs::read(&target).expect("the path is never missing");
+            assert!(now == b"old" || now == b"new", "{stop}: {now:?}");
+            assert!(trash_holds(directory.path(), "Note.md", b"old"), "{stop}");
+            // Unreleased: pruning and emptying must leave the original alone.
+            assert_eq!(released_markers(directory.path()), 0, "{stop}");
+            storage.empty_trash().unwrap();
+            assert!(trash_holds(directory.path(), "Note.md", b"old"), "{stop}");
+        }
+    }
+
+    #[test]
+    fn two_writers_appending_through_replace_if_never_lose_a_line() {
+        let (directory, storage) = vault();
+        let note = path("Note.md");
+        block_on(storage.write_atomic(&note, b"first\n")).unwrap();
+        let target = directory.path().join("Note.md");
+        let other = LocalFs::open(directory.path()).unwrap();
+        let other_note = note.clone();
+        // Writer B reads and appends in the middle of writer A's replace.
+        let mut fired = false;
+        set_step_hook(move |step| {
+            if step == "linked" && !std::mem::replace(&mut fired, true) {
+                let current = fs::read(&target).expect("B finds the file");
+                let mut next = current.clone();
+                next.extend_from_slice(b"from B\n");
+                let outcome = block_on(other.replace_if(&other_note, &current, &next)).unwrap();
+                assert_eq!(outcome, ReplaceOutcome::Replaced);
+            }
+        });
+
+        // A based its append on the first version, so B's write makes A's result Changed.
+        let outcome = block_on(storage.replace_if(&note, b"first\n", b"first\nfrom A\n")).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Changed);
+        let live = fs::read_to_string(directory.path().join("Note.md")).unwrap();
+        assert_eq!(live, "first\nfrom B\n");
+
+        // A retries on what is there now, as the callers do, and keeps both lines.
+        let retry =
+            block_on(storage.replace_if(&note, live.as_bytes(), b"first\nfrom B\nfrom A\n"))
+                .unwrap();
+        assert_eq!(retry, ReplaceOutcome::Replaced);
+        assert_eq!(
+            fs::read_to_string(directory.path().join("Note.md")).unwrap(),
+            "first\nfrom B\nfrom A\n"
+        );
+        // A's first attempt left its contents as a conflict copy instead of dropping them.
+        assert!(trash_holds(directory.path(), "Note.md", b"first\n"));
     }
 
     #[test]

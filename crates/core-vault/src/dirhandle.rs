@@ -161,6 +161,17 @@ mod unix {
             )?)
         }
 
+        /// Atomically swaps two children of this folder. Both must exist.
+        pub(crate) fn exchange(&self, first: &str, second: &str) -> io::Result<()> {
+            Ok(renameat_with(
+                &self.fd,
+                first,
+                &self.fd,
+                second,
+                RenameFlags::EXCHANGE,
+            )?)
+        }
+
         /// Removes a child file, or a child folder with everything in it. Symlinks are unlinked,
         /// never followed.
         pub(crate) fn remove_tree(&self, name: &str) -> io::Result<()> {
