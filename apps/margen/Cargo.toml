@@ -1,0 +1,9 @@
+[package]
+name = "margen"
+description = "Margen: a Rune notes app with GitHub sync and study mode."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune = { workspace = true }
