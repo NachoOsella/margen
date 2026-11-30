@@ -46,6 +46,8 @@ pub mod commands {
     pub const SPLIT_RIGHT: &str = "workspace:split-vertical";
     /// Open the settings.
     pub const SETTINGS: &str = "app:open-settings";
+    /// Open the GitHub sync panel. Obsidian has no default hotkey for it.
+    pub const SYNC: &str = "sync:open";
 }
 
 /// Which platform's primary modifier `Mod` means.

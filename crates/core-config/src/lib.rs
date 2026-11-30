@@ -96,6 +96,7 @@
 //! `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are configurable
 //! from files as the PRD requires.
 
+mod credentials;
 mod device;
 pub mod edit;
 mod error;
@@ -105,6 +106,7 @@ mod settings;
 mod theme;
 mod warn;
 
+pub use credentials::{GITHUB_CREDENTIAL_PATH, GithubCredential};
 pub use device::{DeviceSettings, Sidebar, Window};
 pub use edit::SettingValue;
 pub use error::{ConfigError, Result};
