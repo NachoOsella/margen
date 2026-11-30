@@ -30,10 +30,14 @@ pub mod commands {
     pub const TOGGLE_READING_VIEW: &str = "markdown:toggle-preview";
     /// Search the vault.
     pub const SEARCH: &str = "global-search:open";
+    /// Open a new tab.
+    pub const NEW_TAB: &str = "workspace:new-tab";
     /// Close the active tab.
     pub const CLOSE_TAB: &str = "workspace:close";
     /// Move to the next tab.
     pub const NEXT_TAB: &str = "workspace:next-tab";
+    /// Move to the previous tab.
+    pub const PREVIOUS_TAB: &str = "workspace:previous-tab";
     /// Go back to the previous note.
     pub const BACK: &str = "app:go-back";
     /// Go forward to the next note.
@@ -740,8 +744,10 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::NEW_NOTE, &["Mod+N"]),
     (commands::TOGGLE_READING_VIEW, &["Mod+E"]),
     (commands::SEARCH, &["Mod+Shift+F"]),
+    (commands::NEW_TAB, &["Mod+T"]),
     (commands::CLOSE_TAB, &["Mod+W"]),
     (commands::NEXT_TAB, &["Ctrl+Tab"]),
+    (commands::PREVIOUS_TAB, &["Ctrl+Shift+Tab"]),
     (commands::BACK, &["Mod+Alt+Left"]),
     (commands::FORWARD, &["Mod+Alt+Right"]),
     (commands::SETTINGS, &["Mod+,"]),
