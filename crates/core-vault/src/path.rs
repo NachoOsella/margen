@@ -1,7 +1,7 @@
 use std::fmt;
 
 use crate::error::invalid_path;
-use crate::{Result, TRASH_DIR, VaultError};
+use crate::{Result, VaultError};
 
 /// A normalized path relative to the vault root.
 ///
@@ -91,11 +91,6 @@ impl VaultPath {
     pub fn join(&self, relative: &str) -> Result<Self> {
         let relative = Self::new(relative)?;
         Self::new(&format!("{self}/{relative}"))
-    }
-
-    /// The path this entry takes inside the vault's trash folder.
-    pub fn in_trash(&self) -> Self {
-        Self(format!("{TRASH_DIR}/{self}"))
     }
 }
 
@@ -202,11 +197,5 @@ mod tests {
         );
         assert!(folder.join("../Draft.md").is_err());
         assert!(folder.join("/Draft.md").is_err());
-    }
-
-    #[test]
-    fn trash_paths_stay_inside_the_trash_folder() {
-        let path = VaultPath::new("Notes/old.md").unwrap();
-        assert_eq!(path.in_trash().as_str(), ".trash/Notes/old.md");
     }
 }

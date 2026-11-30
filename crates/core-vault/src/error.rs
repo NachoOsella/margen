@@ -17,6 +17,8 @@ pub enum VaultError {
     AlreadyExists { path: VaultPath },
     /// A note read as text is not valid UTF-8.
     NotUtf8 { path: VaultPath },
+    /// The path contains a symlink, which storage operations refuse to follow.
+    Symlink { path: VaultPath },
     /// The platform refused the filesystem operation.
     Io(io::Error),
 }
@@ -49,6 +51,7 @@ impl fmt::Display for VaultError {
             Self::NotFound { path } => write!(f, "the vault has no {path}"),
             Self::AlreadyExists { path } => write!(f, "{path} already exists"),
             Self::NotUtf8 { path } => write!(f, "{path} is not valid UTF-8"),
+            Self::Symlink { path } => write!(f, "refusing to follow the symlink at {path}"),
             Self::Io(error) => write!(f, "storage error: {error}"),
         }
     }

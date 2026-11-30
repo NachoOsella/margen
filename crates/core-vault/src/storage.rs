@@ -54,9 +54,11 @@ impl Entry {
 ///   entries (dot-prefixed names such as `.app/`, `.trash/`, `.git/` and `.obsidian/`) are
 ///   internal state and never reported.
 /// - `write_atomic` either leaves the previous contents or the complete new contents; a crash
-///   never leaves a partially written note under the note's path.
-/// - `delete` moves the entry into the vault's `.trash/` folder instead of destroying it.
-/// - `rename` refuses to overwrite an existing entry.
+///   never leaves a partially written note under the note's path. Existing permissions are
+///   preserved.
+/// - `delete` moves the entry into a uniquely named folder inside the vault's `.trash/` folder
+///   instead of destroying it, with the original path preserved inside that folder.
+/// - `rename` refuses to overwrite an existing entry, including a dangling symlink.
 ///
 /// The futures are not declared `Send`, so a caller that spawns them on a multithreaded
 /// runtime adds its own bounds or runs the storage on a dedicated thread. Implementations do
@@ -71,7 +73,7 @@ pub trait Storage {
 
     /// Replaces a file's contents so readers never see a partial write.
     ///
-    /// Missing parent folders are created.
+    /// Missing parent folders are created and existing permissions are preserved.
     async fn write_atomic(&self, path: &VaultPath, contents: &[u8]) -> Result<()>;
 
     /// Creates a folder and any missing parents. Succeeds when it already exists.

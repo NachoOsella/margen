@@ -25,5 +25,6 @@ pub use tree::{Node, TreeOptions, VaultTree};
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::LocalFs;
 
-/// Folder inside the vault that receives deleted notes. [`Storage::list`] never reports it.
+/// Folder inside the vault that receives deleted notes. Each deletion gets its own subfolder
+/// there, and [`Storage::list`] never reports the trash.
 pub const TRASH_DIR: &str = ".trash";

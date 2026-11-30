@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::task::{Context, Poll, Waker};
 
 use core_vault::{LocalFs, Storage, VaultError, VaultPath};
@@ -29,6 +30,30 @@ fn path(path: &str) -> VaultPath {
     VaultPath::new(path).expect("a valid test path")
 }
 
+fn trash_buckets(root: &Path) -> Vec<PathBuf> {
+    let mut buckets: Vec<PathBuf> = fs::read_dir(root.join(".trash"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    buckets.sort();
+    buckets
+}
+
+fn temporary_files(directory: &Path) -> usize {
+    fs::read_dir(directory)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .count()
+}
+
 #[test]
 fn write_atomic_replaces_contents_without_leaving_temporary_files() {
     let (directory, storage) = open_vault();
@@ -46,6 +71,27 @@ fn write_atomic_replaces_contents_without_leaving_temporary_files() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(saved, ["hello.md"]);
+}
+
+#[test]
+fn write_atomic_does_not_truncate_or_remove_existing_temporary_files() {
+    let (directory, storage) = open_vault();
+    let notes = directory.path().join("Notes");
+    fs::create_dir_all(&notes).unwrap();
+    let pid = std::process::id();
+    for counter in 0..128 {
+        fs::write(notes.join(format!(".margen-{pid}-{counter}.tmp")), "keep").unwrap();
+    }
+
+    // The destination is a folder, so the rename fails after the temporary file is written.
+    fs::create_dir_all(notes.join("blocked.md")).unwrap();
+    assert!(block_on(storage.write_atomic(&path("Notes/blocked.md"), b"new")).is_err());
+
+    for counter in 0..128 {
+        let sentinel = notes.join(format!(".margen-{pid}-{counter}.tmp"));
+        assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+    }
+    assert_eq!(temporary_files(&notes), 128);
 }
 
 #[test]
@@ -84,8 +130,82 @@ fn rename_moves_a_note_and_refuses_to_overwrite() {
     assert_eq!(block_on(storage.read_to_string(&to)).unwrap(), "text");
 }
 
+#[cfg(unix)]
 #[test]
-fn delete_moves_a_note_to_trash_and_keeps_collisions() {
+fn rename_refuses_a_dangling_symlink_destination() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, storage) = open_vault();
+    let note = path("a.md");
+    block_on(storage.write_atomic(&note, b"a")).unwrap();
+    symlink("missing.md", directory.path().join("b.md")).unwrap();
+
+    assert!(matches!(
+        block_on(storage.rename(&note, &path("b.md"))),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(
+        fs::symlink_metadata(directory.path().join("b.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(block_on(storage.read_to_string(&note)).unwrap(), "a");
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_operations_refuse_symlinked_components() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, storage) = open_vault();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join("secret.md"), "secret").unwrap();
+    fs::create_dir_all(directory.path().join("Notes")).unwrap();
+    symlink(outside.path(), directory.path().join("Notes/link")).unwrap();
+    symlink(
+        outside.path().join("secret.md"),
+        directory.path().join("Notes/secret.md"),
+    )
+    .unwrap();
+
+    let through_folder = path("Notes/link/secret.md");
+    assert!(matches!(
+        block_on(storage.read(&through_folder)),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(matches!(
+        block_on(storage.write_atomic(&through_folder, b"changed")),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(matches!(
+        block_on(storage.create_dir(&through_folder)),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(matches!(
+        block_on(storage.rename(&through_folder, &path("Notes/out.md"))),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(matches!(
+        block_on(storage.delete(&through_folder)),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(matches!(
+        block_on(storage.read(&path("Notes/secret.md"))),
+        Err(VaultError::Symlink { .. })
+    ));
+
+    let entries = block_on(storage.list()).unwrap();
+    let listed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(listed, ["Notes"]);
+    assert_eq!(
+        fs::read_to_string(outside.path().join("secret.md")).unwrap(),
+        "secret"
+    );
+}
+
+#[test]
+fn delete_moves_a_note_into_its_own_trash_bucket() {
     let (directory, storage) = open_vault();
     let note = path("Notes/old.md");
 
@@ -95,24 +215,24 @@ fn delete_moves_a_note_to_trash_and_keeps_collisions() {
         block_on(storage.read(&note)),
         Err(VaultError::NotFound { .. })
     ));
+    let first = trash_buckets(directory.path());
+    assert_eq!(first.len(), 1);
     assert_eq!(
-        block_on(storage.read_to_string(&path(".trash/Notes/old.md"))).unwrap(),
+        fs::read_to_string(first[0].join("Notes/old.md")).unwrap(),
         "first"
     );
 
-    for (version, trashed) in [
-        (b"second".as_slice(), ".trash/Notes/old (1).md"),
-        (b"third".as_slice(), ".trash/Notes/old (2).md"),
-    ] {
-        block_on(storage.write_atomic(&note, version)).unwrap();
-        block_on(storage.delete(&note)).unwrap();
-        assert_eq!(
-            block_on(storage.read_to_string(&path(trashed))).unwrap(),
-            std::str::from_utf8(version).unwrap()
-        );
-    }
-
-    assert!(directory.path().join(".trash/Notes/old.md").is_file());
+    // The same path deleted again keeps both versions instead of colliding.
+    block_on(storage.write_atomic(&note, b"second")).unwrap();
+    block_on(storage.delete(&note)).unwrap();
+    let buckets = trash_buckets(directory.path());
+    assert_eq!(buckets.len(), 2);
+    let contents: Vec<String> = buckets
+        .iter()
+        .map(|bucket| fs::read_to_string(bucket.join("Notes/old.md")).unwrap())
+        .collect();
+    assert!(contents.contains(&"first".to_owned()));
+    assert!(contents.contains(&"second".to_owned()));
 }
 
 #[test]
@@ -127,12 +247,71 @@ fn delete_moves_a_folder_with_its_contents() {
         block_on(storage.read(&path("Notes/Old/a.md"))),
         Err(VaultError::NotFound { .. })
     ));
+    let buckets = trash_buckets(directory.path());
+    assert_eq!(buckets.len(), 1);
     assert_eq!(
-        block_on(storage.read_to_string(&path(".trash/Notes/Old/a.md"))).unwrap(),
+        fs::read_to_string(buckets[0].join("Notes/Old/a.md")).unwrap(),
         "a"
     );
     assert!(directory.path().join("Notes").is_dir());
-    assert!(directory.path().join(".trash/Notes/Old").is_dir());
+}
+
+#[test]
+fn trash_handles_a_previous_entry_with_the_same_name() {
+    let (directory, storage) = open_vault();
+
+    // Trash a top-level file named Notes: the bucket holds a file at its root.
+    block_on(storage.write_atomic(&path("Notes"), b"a file")).unwrap();
+    block_on(storage.delete(&path("Notes"))).unwrap();
+
+    // A real Notes folder can still be trashed even though the bucket already has a file there.
+    block_on(storage.write_atomic(&path("Notes/a.md"), b"a folder")).unwrap();
+    block_on(storage.delete(&path("Notes"))).unwrap();
+
+    let buckets = trash_buckets(directory.path());
+    assert_eq!(buckets.len(), 2);
+    assert!(buckets.iter().any(|bucket| bucket.join("Notes").is_file()));
+    assert!(
+        buckets
+            .iter()
+            .any(|bucket| bucket.join("Notes/a.md").is_file())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_refuses_a_symlinked_trash_folder() {
+    use std::os::unix::fs::symlink;
+
+    let (directory, storage) = open_vault();
+    let outside = TempDir::new().unwrap();
+    symlink(outside.path(), directory.path().join(".trash")).unwrap();
+    block_on(storage.write_atomic(&path("a.md"), b"a")).unwrap();
+
+    assert!(matches!(
+        block_on(storage.delete(&path("a.md"))),
+        Err(VaultError::Symlink { .. })
+    ));
+    assert!(directory.path().join("a.md").is_file());
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_preserves_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, storage) = open_vault();
+    let note = path("Notes/private.md");
+    block_on(storage.write_atomic(&note, b"old")).unwrap();
+    let file = directory.path().join("Notes/private.md");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    block_on(storage.write_atomic(&note, b"new")).unwrap();
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+    let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
 }
 
 #[test]
