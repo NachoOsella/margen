@@ -11,6 +11,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use core_config::{Platform, Settings, WarningKind};
 use core_index::Index;
 use core_markdown::{Document, parse};
 use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultPath, VaultTree};
@@ -30,6 +31,19 @@ pub struct LoadedVault {
     pub index: Index,
     pub note: Option<LoadedNote>,
     pub note_error: Option<String>,
+    pub settings: LoadedSettings,
+}
+
+/// The vault's `[settings]` file, read on the loader thread.
+///
+/// `config` is always usable: a missing file means the defaults. `writable` is false when the
+/// file exists but could not be read or parsed, so the settings screen never replaces content it
+/// could not parse.
+pub struct LoadedSettings {
+    pub config: Settings,
+    pub writable: bool,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 pub struct NodeMeta {
@@ -150,6 +164,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
     let fs =
         opened.ok_or_else(|| first_error.unwrap_or_else(|| "no vault folder given".to_owned()))?;
     let root = fs.root().to_path_buf();
+    let settings = read_settings(&fs);
     let entries = block_on(fs.list()).map_err(|error| error.to_string())?;
     let tree = VaultTree::build_with(
         &entries,
@@ -194,7 +209,54 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
         index,
         note,
         note_error,
+        settings,
     })
+}
+
+/// Reads `.app/settings.toml`. A missing file is not an error: the defaults apply and the first
+/// edit creates the file.
+fn read_settings(fs: &LocalFs) -> LoadedSettings {
+    let defaults = || LoadedSettings {
+        config: Settings::default(),
+        writable: true,
+        error: None,
+        warnings: Vec::new(),
+    };
+    let path =
+        VaultPath::new(core_config::VAULT_SETTINGS_PATH).expect("the settings path is valid");
+    let source = match block_on(fs.read_to_string(&path)) {
+        Ok(source) => source,
+        Err(core_vault::VaultError::NotFound { .. }) => return defaults(),
+        Err(error) => {
+            return LoadedSettings {
+                error: Some(format!("Could not read {}: {error}", path.as_str())),
+                writable: false,
+                ..defaults()
+            };
+        }
+    };
+    match Settings::parse(&source, Platform::current()) {
+        Ok(loaded) => LoadedSettings {
+            // Conflicts have their own section on the hotkeys page.
+            warnings: loaded
+                .warnings
+                .into_iter()
+                .filter(|warning| warning.kind != WarningKind::Conflict)
+                .map(|warning| warning.to_string())
+                .collect(),
+            config: loaded.value,
+            writable: true,
+            error: None,
+        },
+        Err(error) => LoadedSettings {
+            error: Some(format!(
+                "{} is not valid TOML, so its values are ignored: {error}",
+                path.as_str()
+            )),
+            writable: false,
+            ..defaults()
+        },
+    }
 }
 
 pub fn load_note(root: &Path, path: &str) -> Result<LoadedNote, String> {

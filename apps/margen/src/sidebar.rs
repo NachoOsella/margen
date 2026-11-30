@@ -98,7 +98,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         )
         .child(
             text("my vault")
-                .font(theme::ui(400.0).tracking(0.4))
+                .font(theme.ui(400.0).tracking(0.4))
                 .color(theme.text_muted),
         )
         .child(spacer())
@@ -107,8 +107,9 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
         )
         .child(
-            placeholder_button(theme, "settings", "Settings", &icons::SETTINGS)
-                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
+            icon_button(theme, "settings", "Settings", &icons::SETTINGS)
+                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
+                .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.open_settings(tx)),
         );
 
     col()
@@ -161,7 +162,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     });
     content = content.child(
         text(display_name(&path, node.is_dir))
-            .font(theme::ui(400.0))
+            .font(theme.ui(400.0))
             .color(if selected {
                 theme.text_normal
             } else {

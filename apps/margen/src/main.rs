@@ -10,6 +10,7 @@
 mod icons;
 mod reading;
 mod ribbon;
+mod settings;
 mod sidebar;
 mod statusbar;
 mod table;
@@ -27,7 +28,7 @@ use core_config::{
 };
 use core_index::Index;
 use core_vault::{VaultPath, VaultTree};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, el, row};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, el, row};
 
 use crate::vault::{LoadMessage, LoadedNote, Loader, TreeIndex};
 
@@ -129,10 +130,13 @@ pub struct State {
     pub loading: bool,
     pub sidebar_open: bool,
     bindings: Keybindings,
+    pub settings: settings::SettingsUi,
     index: Index,
     tree_index: TreeIndex,
     root: PathBuf,
     sync: bool,
+    /// Whether the vault's settings may be written. Headless runs never write.
+    persist: bool,
     next_tab_id: u64,
     next_request: u64,
     loader: Loader,
@@ -140,6 +144,12 @@ pub struct State {
 
 impl State {
     pub fn open(candidates: Vec<PathBuf>, sync: bool) -> Self {
+        // A headless run renders the vault without writing to it.
+        Self::open_with(candidates, sync, !sync)
+    }
+
+    /// `persist` is false for headless runs and tests: settings changes apply but are not saved.
+    pub(crate) fn open_with(candidates: Vec<PathBuf>, sync: bool, persist: bool) -> Self {
         let loader = Loader::default();
         let mut state = Self {
             panes: vec![Pane {
@@ -159,10 +169,12 @@ impl State {
             loading: true,
             sidebar_open: true,
             bindings: Keybindings::defaults(),
+            settings: settings::SettingsUi::new(),
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync,
+            persist,
             next_tab_id: 0,
             next_request: 0,
             loader,
@@ -195,10 +207,12 @@ impl State {
             loading: false,
             sidebar_open: true,
             bindings: Keybindings::defaults(),
+            settings: settings::SettingsUi::new(),
             index: Index::new(),
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync: true,
+            persist: false,
             next_tab_id: 0,
             next_request: 0,
             loader: Loader::default(),
@@ -884,6 +898,9 @@ impl State {
                 }];
                 self.active_pane = 0;
                 self.more_menu = None;
+                let settings_root = self.persist.then(|| self.root.clone());
+                self.settings.adopt(vault.settings, settings_root);
+                self.bindings = self.settings.config.hotkeys.clone();
                 if let Some(path) = self.active_path().map(str::to_owned) {
                     self.expand_ancestors(&path);
                 }
@@ -957,7 +974,7 @@ fn init() -> State {
 }
 
 fn view(state: &State, cx: &mut Cx<State>) -> El {
-    let theme = theme::Theme::obsidian_dark();
+    let theme = state.theme(cx.system_dark());
     cx.focus_ring(2.0, 2.0, theme.accent);
     let mut shell = row().w_full().h_full().fill(theme.bg_primary);
     if state.sidebar_open {
@@ -968,7 +985,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         shell = shell.child(ribbon::view(&theme, false));
     }
-    shell.child(workspace::view(&theme, state))
+    shell = shell.child(workspace::view(&theme, state));
+    let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
+    root = root.child(shell);
+    if state.settings.open {
+        root = root.child(settings::view(&theme, state));
+    }
+    root
 }
 
 fn config_key(key: &Key) -> Option<ConfigKey> {
@@ -1036,6 +1059,17 @@ fn shortcut(event: &KeyEvent, character: char) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // The settings modal owns the keyboard while it is open: Rune traps focus in it, its menus
+    // handle Escape, and the shell's shortcuts stay out of the way.
+    if state.settings.open {
+        return false;
+    }
+    if let Some(chord) = event_chord(event, false)
+        && has_binding(&state.bindings, commands::SETTINGS, &chord)
+    {
+        state.open_settings(tx);
+        return true;
+    }
     if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
         state.close_more();
         state.close_tab_menu();
@@ -1113,8 +1147,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
+    let mut changed = state.settings.drain();
     let messages = state.loader.take();
-    let mut changed = false;
     for message in messages {
         changed |= state.apply_message(message, tx);
     }
@@ -1143,6 +1177,41 @@ fn scene_split(state: &mut State) {
     let _ = state.split_with_note(PITCH_NOTE);
 }
 
+fn scene_settings(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.open = true;
+}
+
+fn scene_settings_light(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.preview_setting(|config| config.appearance.mode = core_config::ThemeMode::Light);
+    state.settings.open = true;
+}
+
+fn scene_settings_editor(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.page = settings::Page::Editor;
+    state.settings.open = true;
+}
+
+fn scene_settings_hotkeys(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.page = settings::Page::Hotkeys;
+    state.settings.open = true;
+}
+
 fn main() {
     rune::run(AppSpec {
         min_size: Some((900.0, 600.0)),
@@ -1153,6 +1222,10 @@ fn main() {
             ("pitches", scene_pitches),
             ("kitchen-sink", scene_kitchen_sink),
             ("split", scene_split),
+            ("settings", scene_settings),
+            ("settings-light", scene_settings_light),
+            ("settings-editor", scene_settings_editor),
+            ("settings-hotkeys", scene_settings_hotkeys),
         ],
         ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
     });

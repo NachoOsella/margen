@@ -1,9 +1,12 @@
-//! Margen's visual tokens: Obsidian's default dark theme, in sRGB hex.
+//! Margen's visual tokens: Obsidian's default dark and light themes, in sRGB hex.
 //!
 //! Rune works in linear light, so every token is decoded through `rune::color::hex`. Views take a
 //! [`Theme`] rather than reading the constants, which keeps a light theme or a user theme later a
-//! matter of building another value.
+//! matter of building another value. The palette itself comes from `core-config`: the vault's
+//! `[appearance]` chooses between the built-in palettes and the mode, and the `[editor]` metrics
+//! travel with the notes, so changing a setting applies to the next frame without a restart.
 
+use core_config::Settings;
 use rune::{Color, Family, TextStyle};
 
 /// Everything the shell paints, named as Obsidian names it.
@@ -25,6 +28,18 @@ pub struct Theme {
     pub tab_active: Color,
     /// Inline code behind slightly smaller monospace text.
     pub code_bg: Color,
+    /// A conflict or an invalid value in the settings.
+    pub warning: Color,
+    /// Whether the palette is the dark one, for the few colors Obsidian does not token.
+    pub dark: bool,
+    /// UI text size in points, from `[appearance]`.
+    pub ui_size: f32,
+    /// Note text size and line height in points, from `[editor]`.
+    pub note_size: f32,
+    pub note_line: f32,
+    /// Widest a line of note text may get, and whether that limit applies.
+    pub readable_width: f32,
+    pub readable_line_length: bool,
 }
 
 fn hex(value: &str) -> Color {
@@ -32,26 +47,58 @@ fn hex(value: &str) -> Color {
 }
 
 impl Theme {
+    /// Obsidian's default dark theme, the values Margen's shell was built against.
     pub fn obsidian_dark() -> Self {
+        Self::from_config(&Settings::default(), true)
+    }
+
+    /// The tokens for a vault's settings. `system_dark` is the operating system's preference,
+    /// used when the vault asks the palette to follow it.
+    pub fn from_config(config: &Settings, system_dark: bool) -> Self {
+        let palette = config.appearance.builtin_theme(system_dark);
+        let dark = config.appearance.is_dark(system_dark);
         Self {
-            bg_primary: hex("#1e1e1e"),
-            bg_secondary: hex("#262626"),
-            border: hex("#363636"),
-            text_normal: hex("#dadada"),
-            text_muted: hex("#b3b3b3"),
-            text_faint: hex("#666666"),
-            accent: hex("#a88bfa"),
-            link: hex("#a88bfa"),
-            item_active: hex("#363636"),
-            item_hover: hex("#2a2a2a"),
-            tab_active: hex("#1e1e1e"),
-            code_bg: hex("#2a2a2a"),
+            bg_primary: convert(palette.bg_primary),
+            bg_secondary: convert(palette.bg_secondary),
+            border: convert(palette.border),
+            text_normal: convert(palette.text_normal),
+            text_muted: convert(palette.text_muted),
+            text_faint: convert(palette.text_faint),
+            accent: convert(palette.accent),
+            link: convert(palette.link),
+            item_active: convert(palette.item_active),
+            item_hover: convert(palette.item_hover),
+            tab_active: convert(palette.tab_active),
+            code_bg: convert(palette.code_bg),
+            warning: if dark { hex("#e0b252") } else { hex("#8f6400") },
+            dark,
+            ui_size: config.appearance.ui_font_size,
+            note_size: config.editor.font_size,
+            note_line: config.editor.font_size * config.editor.line_height,
+            readable_width: config.editor.line_width,
+            readable_line_length: config.editor.readable_line_length,
         }
+    }
+
+    /// UI text: tabs, tree rows, breadcrumbs and buttons.
+    pub fn ui(&self, weight: f32) -> TextStyle {
+        TextStyle::new(self.ui_size, weight).lh(self.ui_size * UI_LINE / UI_SIZE)
+    }
+
+    /// Note body text.
+    pub fn note(&self, weight: f32) -> TextStyle {
+        TextStyle::new(self.note_size, weight).lh(self.note_line)
+    }
+
+    /// The scroll-away scrim under a modal.
+    pub fn scrim(&self) -> Color {
+        Color::BLACK.alpha(if self.dark { 0.6 } else { 0.32 })
     }
 }
 
-/// Obsidian's readable line width, with the note centered inside wider panes.
-pub const READABLE_WIDTH: f32 = 700.0;
+fn convert(value: core_config::Rgba) -> Color {
+    hex(&value.to_hex())
+}
 
 /// Layout dimensions shared by the shell views. Keeping them here keeps the ribbon, explorer,
 /// tabs and status box in one scale when they change.
@@ -78,24 +125,38 @@ pub const TAB_RADIUS: f32 = 6.0;
 pub const STATUS_HEIGHT: f32 = 24.0;
 pub const STATUS_RADIUS: f32 = 6.0;
 
+/// Settings modal: Obsidian sizes it to the window and caps it, with a fixed nav rail.
+pub const SETTINGS_WIDTH_FRACTION: f32 = 0.8;
+pub const SETTINGS_MAX_WIDTH: f32 = 1000.0;
+pub const SETTINGS_HEIGHT_FRACTION: f32 = 0.85;
+pub const SETTINGS_MAX_HEIGHT: f32 = 1000.0;
+pub const SETTINGS_NAV_WIDTH: f32 = 200.0;
+pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 30.0;
+pub const SETTINGS_NAV_PAD: f32 = 14.0;
+pub const SETTINGS_PAD: f32 = 28.0;
+pub const SETTINGS_ROW_PAD: f32 = 12.0;
+pub const SETTINGS_RADIUS: f32 = 8.0;
+pub const SETTINGS_TITLE_SIZE: f32 = 20.0;
+pub const SETTINGS_NAME_SIZE: f32 = 15.0;
+pub const SETTINGS_DESCRIPTION_SIZE: f32 = 13.0;
+/// The Obsidian toggle: a 36 by 20 pill with a 16-point knob.
+pub const TOGGLE_WIDTH: f32 = 36.0;
+pub const TOGGLE_HEIGHT: f32 = 20.0;
+pub const TOGGLE_KNOB: f32 = 16.0;
+/// Text fields, dropdown triggers and sliders in a settings row.
+pub const CONTROL_HEIGHT: f32 = 30.0;
+pub const CONTROL_RADIUS: f32 = 4.0;
+pub const SLIDER_WIDTH: f32 = 180.0;
+pub const SLIDER_HIT_HEIGHT: f32 = 24.0;
+pub const SLIDER_BAR: f32 = 4.0;
+pub const SLIDER_KNOB: f32 = 14.0;
+
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
-pub const NOTE_SIZE: f32 = 16.0;
-pub const NOTE_LINE: f32 = 24.0;
 pub const H1_SIZE: f32 = 26.0;
 pub const H2_SIZE: f32 = 22.0;
 pub const TABLE_SIZE: f32 = 13.0;
 pub const TABLE_LINE: f32 = 18.0;
-
-/// UI text: tabs, tree rows, breadcrumbs and buttons.
-pub fn ui(weight: f32) -> TextStyle {
-    TextStyle::new(UI_SIZE, weight).lh(UI_LINE)
-}
-
-/// Note body text.
-pub fn note(weight: f32) -> TextStyle {
-    TextStyle::new(NOTE_SIZE, weight).lh(NOTE_LINE)
-}
 
 /// The inline note title above the document.
 pub fn inline_title() -> TextStyle {
@@ -143,4 +204,29 @@ pub fn status() -> TextStyle {
 
 pub fn property_heading() -> TextStyle {
     TextStyle::new(15.0, 600.0).lh(22.0)
+}
+
+/// A settings page title.
+pub fn settings_title() -> TextStyle {
+    TextStyle::new(SETTINGS_TITLE_SIZE, 600.0).lh(26.0)
+}
+
+/// A setting's name.
+pub fn settings_name() -> TextStyle {
+    TextStyle::new(SETTINGS_NAME_SIZE, 400.0).lh(20.0)
+}
+
+/// The description under a setting's name.
+pub fn settings_description() -> TextStyle {
+    TextStyle::new(SETTINGS_DESCRIPTION_SIZE, 400.0).lh(18.0)
+}
+
+/// A hotkey chip.
+pub fn settings_kbd() -> TextStyle {
+    mono(11.0)
+}
+
+/// The nav group title and the version line.
+pub fn settings_caption() -> TextStyle {
+    TextStyle::new(12.0, 500.0).lh(16.0)
 }

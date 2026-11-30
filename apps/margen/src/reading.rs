@@ -23,10 +23,12 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
     let mut content = col()
         .key(pane_key(pane, "note-content"))
         .w_full()
-        .max_w(theme::READABLE_WIDTH)
         .pb(96.0)
-        .gap(12.0)
-        .child(title(theme, pane, note));
+        .gap(12.0);
+    if theme.readable_line_length {
+        content = content.max_w(theme.readable_width);
+    }
+    content = content.child(title(theme, pane, note));
     if !note.document.properties.is_empty() {
         content = content.child(properties(theme, state, pane, note, &links));
     }
@@ -85,7 +87,7 @@ fn properties(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, link
                 )
                 .child(
                     text(name)
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(theme.text_muted)
                         .w(150.0)
                         .truncate(),
@@ -99,7 +101,7 @@ fn properties(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, link
     }
     block.child(
         text("+ Add property")
-            .font(theme::ui(400.0))
+            .font(theme.ui(400.0))
             .color(theme.text_faint)
             .py(6.0),
     )
@@ -125,9 +127,9 @@ fn property_value(
     links: &LinkSeq,
 ) -> El {
     match value {
-        PropertyValue::Empty => text("Empty").font(theme::ui(400.0)).color(theme.text_faint),
+        PropertyValue::Empty => text("Empty").font(theme.ui(400.0)).color(theme.text_faint),
         PropertyValue::List(items) if items.is_empty() => {
-            text("Empty").font(theme::ui(400.0)).color(theme.text_faint)
+            text("Empty").font(theme.ui(400.0)).color(theme.text_faint)
         }
         PropertyValue::List(items) => property_list(theme, state, pane, source, items, links),
         _ => property_flow(theme, state, pane, source, &value.text(), links),
@@ -175,7 +177,7 @@ fn property_pill(theme: &Theme, value: &str) -> El {
         .py(1.0)
         .child(
             text(label)
-                .font(theme::ui(400.0))
+                .font(theme.ui(400.0))
                 .color(if is_link {
                     theme.link
                 } else {
@@ -214,7 +216,7 @@ fn property_flow(
         rest = &after[end + 2..];
     }
     flow.text.push_str(rest);
-    flow.into_el(theme, theme::ui(400.0), theme.text_normal)
+    flow.into_el(theme, theme.ui(400.0), theme.text_normal)
         .wrap()
 }
 
@@ -281,7 +283,7 @@ fn block_view(
             .mt(4.0)
             .child(
                 text(format!("[{}]", footnote.label))
-                    .font(theme::ui(400.0))
+                    .font(theme.ui(400.0))
                     .color(theme.text_faint),
             )
             .child(blocks_view(
@@ -361,7 +363,7 @@ fn paragraph(
         }
     }
     flow(theme, state, path, pane, inlines, 14.0, links)
-        .into_el(theme, theme::note(400.0), theme.text_normal)
+        .into_el(theme, theme.note(400.0), theme.text_normal)
         .w_full()
         .key(format!("pane:{pane}:paragraph-{start}"))
 }
@@ -504,11 +506,11 @@ fn list_view(
         let marker = match item.task {
             Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
             None if list.ordered => text(format!("{}.", list.start + index as u64))
-                .font(theme::note(400.0))
+                .font(theme.note(400.0))
                 .color(theme.text_muted)
                 .nowrap(),
             None => text("•")
-                .font(theme::note(400.0))
+                .font(theme.note(400.0))
                 .color(theme.text_muted)
                 .nowrap(),
         };

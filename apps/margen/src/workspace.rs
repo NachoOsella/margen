@@ -43,7 +43,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .radius(6.0)
                 .child(
                     text(notice)
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(theme.text_muted)
                         .w_full()
                         .wrap(),
@@ -200,7 +200,7 @@ fn tab_view(
                 })
                 .child(
                     text(title.clone())
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(if active {
                             theme.text_normal
                         } else {
@@ -242,13 +242,13 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
             if index > 0 {
                 crumbs = crumbs.child(
                     text("/")
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(theme.text_faint)
                         .nowrap(),
                 );
             }
             let crumb = text(part.clone())
-                .font(theme::ui(400.0))
+                .font(theme.ui(400.0))
                 .color(theme.text_muted)
                 .nowrap();
             crumbs = crumbs.child(if index == last {
@@ -397,7 +397,7 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
     if let Some(error) = &state.error {
         return col().w_full().h_full().center().px(32.0).child(
             text(error)
-                .font(theme::ui(400.0))
+                .font(theme.ui(400.0))
                 .color(theme.text_muted)
                 .wrap(),
         );
@@ -405,7 +405,7 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
     if state.loading {
         return col().w_full().h_full().center().child(
             text("Loading vault...")
-                .font(theme::ui(400.0))
+                .font(theme.ui(400.0))
                 .color(theme.text_faint),
         );
     }
@@ -457,7 +457,7 @@ fn empty_action(
         .px(10.0)
         .py(4.0)
         .radius(4.0)
-        .child(text(label).font(theme::ui(400.0)).color(if enabled {
+        .child(text(label).font(theme.ui(400.0)).color(if enabled {
             theme.text_muted
         } else {
             theme.text_faint
@@ -507,7 +507,7 @@ fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El 
                 })
                 .child(
                     text(title)
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(if active {
                             theme.text_normal
                         } else {
@@ -546,7 +546,7 @@ fn more_menu(theme: &Theme, pane: usize) -> El {
                 })
                 .child(
                     text("Split right")
-                        .font(theme::ui(400.0))
+                        .font(theme.ui(400.0))
                         .color(theme.text_normal),
                 ),
         )
