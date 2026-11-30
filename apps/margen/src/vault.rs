@@ -177,23 +177,23 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
     let mut notes = Vec::new();
     collect_notes(tree.children(), &mut notes);
     let chosen = default_note(&notes);
-    let mut index = Index::new();
     let mut note = None;
     let mut note_error = None;
+    let mut sources = Vec::with_capacity(notes.len());
     for path in &notes {
         let Ok(vault_path) = VaultPath::new(path) else {
             continue;
         };
         match read_source(&fs, &vault_path) {
             Ok(source) => {
-                index.upsert(vault_path, &source);
                 if chosen.as_deref() == Some(path.as_str()) {
                     note = Some(LoadedNote {
                         path: path.clone(),
                         document: parse(&source),
-                        source,
+                        source: source.clone(),
                     });
                 }
+                sources.push((vault_path, source));
             }
             Err(error) if chosen.as_deref() == Some(path.as_str()) => {
                 note_error = Some(error);
@@ -201,6 +201,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
             Err(_) => {}
         }
     }
+    let index = Index::from_sources(sources);
 
     Ok(LoadedVault {
         root,

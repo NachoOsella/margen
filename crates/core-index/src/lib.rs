@@ -58,6 +58,42 @@ use core_vault::VaultPath;
 use crate::fold::fold;
 use crate::paths::{PathIndex, target_name_keys};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads < 2 || items.len() < 64 {
+        return items
+            .into_iter()
+            .map(|(path, source)| Note::build(path, &source))
+            .collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|(path, source)| Note::build(path.clone(), source))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a note build does not panic"))
+            .collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
+    items
+        .into_iter()
+        .map(|(path, source)| Note::build(path, &source))
+        .collect()
+}
+
 /// In-memory index over the notes of one vault.
 #[derive(Debug, Default)]
 pub struct Index {
@@ -119,7 +155,22 @@ impl Index {
     ///
     /// `source` is the whole Markdown file, frontmatter included.
     pub fn upsert(&mut self, path: VaultPath, source: &str) {
-        let note = Note::build(path.clone(), source);
+        let note = Note::build(path, source);
+        self.insert_note(note);
+    }
+
+    /// Index many notes at once. The result equals calling [`Index::upsert`] for each item in
+    /// order, but parsing runs on several threads where the target has them.
+    pub fn from_sources(items: Vec<(VaultPath, String)>) -> Self {
+        let mut index = Self::new();
+        for note in build_notes(items) {
+            index.insert_note(note);
+        }
+        index
+    }
+
+    fn insert_note(&mut self, note: Note) {
+        let path = note.path.clone();
         if let Some(previous) = self.notes.remove(&path) {
             self.paths.remove(&path);
             self.detach_links(&path, &previous);
@@ -317,5 +368,42 @@ mod tests {
         assert_eq!(index.len(), 1);
         assert_eq!(index.note(&path("Two.md")).unwrap().source(), "one\n");
         assert!(!index.rename(&path("Missing.md"), path("Three.md")));
+    }
+}
+
+#[cfg(test)]
+mod from_sources_tests {
+    use super::*;
+
+    #[test]
+    fn matches_sequential_upserts() {
+        let items: Vec<(VaultPath, String)> = (0..200)
+            .map(|n| {
+                (
+                    VaultPath::new(&format!("Dir{}/Note{n}.md", n % 7)).unwrap(),
+                    format!(
+                        "# Note {n}\n\nSee [[Note{}]] #tag{}\n",
+                        (n + 1) % 200,
+                        n % 5
+                    ),
+                )
+            })
+            .collect();
+        let mut sequential = Index::new();
+        for (path, source) in &items {
+            sequential.upsert(path.clone(), source);
+        }
+        let batched = Index::from_sources(items);
+        assert_eq!(batched.len(), sequential.len());
+        assert!(batched.paths().eq(sequential.paths()));
+        let source = VaultPath::new("Dir0/Note0.md").unwrap();
+        assert_eq!(
+            batched.resolve(&source, "Note1"),
+            sequential.resolve(&source, "Note1")
+        );
+        assert_eq!(
+            batched.note(&source).map(|n| n.tags.clone()),
+            sequential.note(&source).map(|n| n.tags.clone())
+        );
     }
 }

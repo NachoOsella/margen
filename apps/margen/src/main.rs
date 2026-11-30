@@ -1444,4 +1444,6 @@ fn main() {
 }
 
 #[cfg(test)]
+mod perf;
+#[cfg(test)]
 mod tests;
