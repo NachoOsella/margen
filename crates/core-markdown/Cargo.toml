@@ -1,6 +1,6 @@
 [package]
 name = "core-markdown"
-description = "Markdown parsing with wikilinks, tags, callouts and cloze syntax for Margen."
+description = "Markdown parsing with frontmatter, wikilinks, tags and callouts for Margen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
