@@ -20,6 +20,7 @@ mod save;
 mod settings;
 mod sidebar;
 mod statusbar;
+mod tab_menu;
 mod table;
 mod theme;
 mod vault;
@@ -625,6 +626,14 @@ impl State {
         tx.focus(pane_viewport(pane), true);
     }
 
+    /// Appends and activates an empty tab in the active pane, for headless scenes.
+    pub fn add_empty_tab_for_scene(&mut self) {
+        let id = self.allocate_tab_id();
+        let pane = &mut self.panes[self.active_pane];
+        pane.tabs.push(Tab::empty(id));
+        pane.active = pane.tabs.len() - 1;
+    }
+
     pub fn new_empty_tab(&mut self, pane: usize, tx: &mut Tx) {
         if pane >= self.panes.len() {
             return;
@@ -1225,8 +1234,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
-        state.close_more();
-        state.close_tab_menu();
+        tab_menu::dismiss_open_menu(state, tx);
         return true;
     }
     if let Some(chord) = binding_chord(event) {
@@ -1467,6 +1475,7 @@ fn main() {
                 wikilinks::scene(state);
                 state.wikilinks.create = Some("Ghost note".to_owned());
             }),
+            ("tabs-many", tab_menu::scene_many_tabs),
             ("settings", scene_settings),
             ("settings-light", scene_settings_light),
             ("settings-es", scene_settings_spanish),

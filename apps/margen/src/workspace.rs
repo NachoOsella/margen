@@ -88,10 +88,10 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
         .child(view_header(theme, state, index, pane))
         .child(note(theme, state, index, pane));
     if state.more_menu == Some(index) {
-        view = view.child(crate::motion::popover(more_menu(theme, index)));
+        view = view.child(crate::motion::popover(crate::tab_menu::more_menu(theme, index)));
     }
     if state.tab_menu == Some(index) {
-        view = view.child(crate::motion::popover(tab_menu(theme, state, index, pane)));
+        view = view.child(crate::motion::popover(crate::tab_menu::tab_menu(theme, index, pane)));
     }
     view
 }
@@ -496,81 +496,3 @@ fn empty_action(
     action
 }
 
-fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
-    let mut menu = el()
-        .key(pane_key(pane_index, "tab-menu"))
-        .role("menu")
-        .label(t(Msg::OpenTabs))
-        .pin(None, Some(44.0), Some(8.0), None)
-        .w(240.0)
-        .py(4.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .radius(6.0);
-    for (index, tab) in pane.tabs.iter().enumerate() {
-        let active = index == pane.active;
-        let title = tab.title();
-        menu = menu.child(
-            el().key(format!("pane:{pane_index}:tab-menu:{}", tab.id))
-                .role("menuitem")
-                .label(title.clone())
-                .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .fill(if active {
-                    theme.item_active
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(theme.item_hover)
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                    state.activate_tab(pane_index, index, tx);
-                    state.close_tab_menu();
-                })
-                .child(
-                    text(title)
-                        .font(theme.ui(400.0))
-                        .color(if active {
-                            theme.text_normal
-                        } else {
-                            theme.text_muted
-                        })
-                        .w_full()
-                        .truncate(),
-                ),
-        );
-    }
-    let _ = state;
-    menu
-}
-
-fn more_menu(theme: &Theme, pane: usize) -> El {
-    el().key(pane_key(pane, "more-menu"))
-        .role("menu")
-        .label(t(Msg::PaneOptions))
-        .pin(None, Some(84.0), Some(8.0), None)
-        .w(180.0)
-        .py(4.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .radius(6.0)
-        .child(
-            el().key(pane_key(pane, "split-right"))
-                .role("menuitem")
-                .label(t(Msg::SplitRight))
-                .focusable(true)
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .hover_fill(theme.item_hover)
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                    state.split_right(pane, tx);
-                })
-                .child(
-                    text(t(Msg::SplitRight))
-                        .font(theme.ui(400.0))
-                        .color(theme.text_normal),
-                ),
-        )
-}

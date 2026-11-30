@@ -2088,3 +2088,117 @@ fn content_swaps_leave_only_the_hover_fade() {
         "collapsing the sidebar"
     );
 }
+
+const EIGHT_NOTES: [&str; 8] = [
+    "Welcome.md",
+    "index/active-projects.md",
+    "index/by-area.md",
+    "index/config.md",
+    "index/orphans.md",
+    "index/stalled.md",
+    "index/this-week.md",
+    "Daily/2026-08-10.md",
+];
+
+fn assert_active_tab_in_view(rt: &Runtime<State>, what: &str) {
+    let tablist = rt.presented(&pane_key(0, "tab-list")).expect("tab list").0;
+    let rect = rt
+        .presented(&active_tab_key(&rt.state, 0))
+        .expect("active tab")
+        .0;
+    assert!(
+        rect[0] >= tablist[0] - 0.5 && rect[0] + rect[2] <= tablist[0] + tablist[2] + 0.5,
+        "{what}: the active tab is in view: {rect:?} in {tablist:?}"
+    );
+}
+
+#[test]
+fn the_active_tab_stays_visible_while_opening_cycling_and_closing_many_tabs() {
+    let mut rt = shell(None, (900.0, 600.0));
+    for path in EIGHT_NOTES {
+        rt.update(|state, tx| state.open_path(path, true, tx));
+        settle(&mut rt);
+        assert_active_tab_in_view(&rt, "after opening");
+    }
+    assert!(rt.state.panes[0].tabs.len() >= 8);
+    for _ in 0..10 {
+        ctrl_tab(&mut rt, false);
+        settle(&mut rt);
+        assert_active_tab_in_view(&rt, "after Ctrl+Tab");
+    }
+    ctrl_tab(&mut rt, true);
+    settle(&mut rt);
+    assert_active_tab_in_view(&rt, "after Ctrl+Shift+Tab");
+    while rt.state.panes[0].tabs.len() > 2 {
+        let before = rt.state.panes[0].tabs.len();
+        let active = rt.state.panes[0].active;
+        rt.update(|state, tx| state.close_tab(0, active, tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.panes[0].tabs.len(), before - 1);
+        assert_active_tab_in_view(&rt, "after closing");
+    }
+}
+
+#[test]
+fn the_tab_menu_closes_on_escape_and_an_outside_click_and_returns_focus() {
+    let mut rt = shell(None, (900.0, 600.0));
+    for _ in 0..3 {
+        command(&mut rt, 't');
+    }
+    let menu = pane_key(0, "tab-menu");
+    let chevron = pane_key(0, "tab-list-menu");
+
+    click(&mut rt, &chevron);
+    assert!(rt.find(&menu).is_some());
+    press(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(rt.find(&menu).is_none(), "Escape closes the tab menu");
+    assert_eq!(rt.presented_focus_key(), Some(chevron.as_str()));
+
+    click(&mut rt, &chevron);
+    assert!(rt.find(&menu).is_some());
+    rt.pointer_down(450.0, 400.0);
+    rt.pointer_up(450.0, 400.0);
+    settle(&mut rt);
+    assert!(rt.find(&menu).is_none(), "an outside click closes it");
+    assert_eq!(rt.presented_focus_key(), Some(chevron.as_str()));
+
+    click(&mut rt, &chevron);
+    let item = format!("pane:0:tab-menu:{}", rt.state.panes[0].tabs[1].id);
+    click(&mut rt, &item);
+    settle(&mut rt);
+    assert_eq!(rt.state.panes[0].active, 1);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(active_tab_key(&rt.state, 0).as_str()),
+        "picking an item focuses the active tab"
+    );
+}
+
+#[test]
+fn history_hotkeys_do_nothing_without_history_and_step_once_with_it() {
+    let mut rt = shell(Some(ACTIVE_PROJECTS_NOTE), (1500.0, 844.0));
+    alt_arrow(&mut rt, Key::Left);
+    alt_arrow(&mut rt, Key::Right);
+    assert_eq!(active_path(&rt), ACTIVE_PROJECTS_NOTE);
+    assert!(!rt.state.can_back(0) && !rt.state.can_forward(0));
+    rt.update(|state, tx| state.open_path("Welcome.md", false, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.panes[0].active_tab().history_index, 1);
+    alt_arrow(&mut rt, Key::Left);
+    assert_eq!(
+        rt.state.panes[0].active_tab().history_index,
+        0,
+        "one press steps one entry"
+    );
+    alt_arrow(&mut rt, Key::Left);
+    assert_eq!(rt.state.panes[0].active_tab().history_index, 0);
+    assert_eq!(active_path(&rt), ACTIVE_PROJECTS_NOTE);
+    let id = ids_back();
+    rt.update(|state, tx| commands::run(state, id, tx));
+    assert_eq!(rt.state.panes[0].active_tab().history_index, 0);
+}
+
+fn ids_back() -> &'static str {
+    core_config::commands::BACK
+}

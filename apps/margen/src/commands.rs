@@ -21,6 +21,8 @@ pub struct Command {
     /// Whether a held hotkey may run it again on auto-repeat.
     pub repeatable: bool,
     run: fn(&mut State, &mut Tx),
+    /// Whether the action can run now; a disabled command does nothing from any entry point.
+    enabled: fn(&State) -> bool,
 }
 
 impl Command {
@@ -30,6 +32,7 @@ impl Command {
             name,
             repeatable: false,
             run,
+            enabled: |_| true,
         }
     }
 
@@ -37,6 +40,12 @@ impl Command {
     /// close-tab or new-tab chord acts once.
     pub const fn repeatable(mut self) -> Self {
         self.repeatable = true;
+        self
+    }
+
+    /// Limits the command to states where `enabled` holds, such as history that can step.
+    pub const fn when(mut self, enabled: fn(&State) -> bool) -> Self {
+        self.enabled = enabled;
         self
     }
 
@@ -79,11 +88,13 @@ pub fn shell_commands() -> Vec<Command> {
         Command::new(ids::BACK, "Navigate back", |state, tx| {
             let pane = state.active_pane;
             state.go_back(pane, tx);
-        }),
+        })
+        .when(|state| state.can_back(state.active_pane)),
         Command::new(ids::FORWARD, "Navigate forward", |state, tx| {
             let pane = state.active_pane;
             state.go_forward(pane, tx);
-        }),
+        })
+        .when(|state| state.can_forward(state.active_pane)),
         Command::new(ids::SPLIT_RIGHT, "Split right", |state, tx| {
             let pane = state.active_pane;
             state.split_right(pane, tx);
@@ -99,11 +110,13 @@ pub fn run(state: &mut State, id: &str, tx: &mut Tx) {
         .commands
         .iter()
         .find(|command| command.id == id)
-        .map(|command| command.run as fn(&mut State, &mut Tx))
+        .map(|command| (command.run as fn(&mut State, &mut Tx), command.enabled))
     else {
         return;
     };
-    action(state, tx);
+    if action.1(state) {
+        action.0(state, tx);
+    }
 }
 
 /// Runs a command picked in the palette and moves it to the front of the recent order.
