@@ -36,6 +36,7 @@ impl HttpClient for ReqwestHttp {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
             Method::Patch => reqwest::Method::PATCH,
         };
         let mut builder = self.client.request(method, &request.url);

@@ -9,13 +9,14 @@ use serde::de::DeserializeOwned;
 use crate::account::{RepoInfo, User};
 use crate::error::{GithubError, Result, from_response};
 use crate::git::{
-    Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, CreatedObject, GitRef, NewCommit, NewTree,
-    NewTreeEntry, RefUpdate, Tree,
+    Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, CreatedObject, GitObject, GitRef,
+    InitialCommit, NewCommit, NewTree, NewTreeEntry, Tree,
 };
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use crate::rate_limit::RateLimit;
 use crate::repo::{Repo, validate_ref_part};
 use crate::token::Token;
+use crate::url::encode_path;
 
 const API_URL: &str = "https://api.github.com";
 const USER_AGENT: &str = "margen";
@@ -116,7 +117,7 @@ impl<H: HttpClient> GithubClient<H> {
         etag: Option<&str>,
     ) -> Result<RefResponse> {
         let branch = validate_ref_part(branch)?;
-        let url = self.repo_url(repo, &format!("git/ref/heads/{branch}"));
+        let url = self.repo_url(repo, &format!("git/ref/heads/{}", encode_path(branch)));
         let mut request = self.api_request(Method::Get, url, None);
         if let Some(etag) = etag {
             request
@@ -124,20 +125,20 @@ impl<H: HttpClient> GithubClient<H> {
                 .push(("If-None-Match".to_owned(), etag.to_owned()));
         }
         let response = self.send(request).await?;
-        let etag = response
-            .header("etag")
-            .map(str::to_owned)
-            .or_else(|| etag.map(str::to_owned));
+        let response_etag = response.header("etag").map(str::to_owned);
         if response.status == 304 {
             return Ok(RefResponse {
                 git_ref: None,
-                etag,
+                // A 304 usually repeats the tag, but the request's tag still names this version
+                // when it does not.
+                etag: response_etag.or_else(|| etag.map(str::to_owned)),
             });
         }
         let git_ref = parse_success(&response)?;
         Ok(RefResponse {
             git_ref: Some(git_ref),
-            etag,
+            // A 200 without an ETag means the next poll must send none.
+            etag: response_etag,
         })
     }
 
@@ -154,14 +155,27 @@ impl<H: HttpClient> GithubClient<H> {
 
     /// Reads a tree recursively.
     ///
-    /// GitHub caps a large listing and sets [`Tree::truncated`]; the caller then walks the
-    /// subtrees it needs.
+    /// GitHub caps a large listing and sets [`Tree::truncated`]. Walk the subtrees with
+    /// [`GithubClient::get_tree_shallow`] when that happens.
     pub async fn get_tree(&self, repo: &Repo, sha: &str) -> Result<Tree> {
-        let request = self.api_request(
-            Method::Get,
-            self.repo_url(repo, &format!("git/trees/{sha}?recursive=1")),
-            None,
-        );
+        self.read_tree(repo, sha, true).await
+    }
+
+    /// Reads one tree's direct entries, without descending into subtrees.
+    ///
+    /// This is how a caller walks a truncated recursive listing: the entries typed `tree` carry
+    /// the SHA to pass back here.
+    pub async fn get_tree_shallow(&self, repo: &Repo, sha: &str) -> Result<Tree> {
+        self.read_tree(repo, sha, false).await
+    }
+
+    async fn read_tree(&self, repo: &Repo, sha: &str, recursive: bool) -> Result<Tree> {
+        let path = if recursive {
+            format!("git/trees/{sha}?recursive=1")
+        } else {
+            format!("git/trees/{sha}")
+        };
+        let request = self.api_request(Method::Get, self.repo_url(repo, &path), None);
         let response = self.send(request).await?;
         parse_success(&response)
     }
@@ -242,46 +256,67 @@ impl<H: HttpClient> GithubClient<H> {
         .map_err(GithubError::Json)?;
         let request = self.api_request(
             Method::Patch,
-            self.repo_url(repo, &format!("git/refs/heads/{branch}")),
+            self.repo_url(repo, &format!("git/refs/heads/{}", encode_path(branch))),
             Some(body),
         );
         let response = self.send(request).await?;
         parse_success(&response)
     }
 
-    /// Creates a branch ref, for the first commit of an empty repository.
-    pub async fn create_ref(&self, repo: &Repo, branch: &str, commit: &str) -> Result<GitRef> {
+    /// Seeds an empty repository through the Contents API.
+    ///
+    /// GitHub refuses to create a ref in a repository without commits. Writing one file with
+    /// `PUT /repos/{owner}/{repo}/contents/{path}` creates the first commit on the repository's
+    /// default branch, and that branch then accepts batch commits like any other.
+    ///
+    /// `path` is the file to create, such as `.app/.keep`; its content is empty and `message` is
+    /// the commit message. The response's commit SHA is the parent of the first batch.
+    pub async fn initialize_empty_repo(
+        &self,
+        repo: &Repo,
+        path: &str,
+        message: &str,
+    ) -> Result<InitialCommit> {
         #[derive(Serialize)]
         struct Body<'a> {
-            #[serde(rename = "ref")]
-            name: String,
-            sha: &'a str,
+            message: &'a str,
+            content: String,
         }
 
-        let branch = validate_ref_part(branch)?;
+        #[derive(serde::Deserialize)]
+        struct Created {
+            commit: CreatedCommit,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct CreatedCommit {
+            sha: String,
+            tree: GitObject,
+        }
+
         let body = serde_json::to_vec(&Body {
-            name: format!("refs/heads/{branch}"),
-            sha: commit,
+            message,
+            content: STANDARD.encode(b""),
         })
         .map_err(GithubError::Json)?;
-        let request = self.api_request(Method::Post, self.repo_url(repo, "git/refs"), Some(body));
+        let url = self.repo_url(repo, &format!("contents/{}", encode_path(path)));
+        let request = self.api_request(Method::Put, url, Some(body));
         let response = self.send(request).await?;
-        parse_success(&response)
+        let created: Created = parse_success(&response)?;
+        Ok(InitialCommit {
+            commit: created.commit.sha,
+            tree: created.commit.tree.sha,
+        })
     }
 
     /// Commits a batch of changes in one commit: blobs, tree, commit, then the ref.
     ///
-    /// With a parent, the parent commit's tree becomes `base_tree`, deletions arrive as
-    /// `sha: null` entries, and the branch moves with a non-forced update. Without a parent, the
-    /// tree starts empty, the commit has no parents, and the branch ref is created.
-    ///
-    /// The batch is only accepted once the ref call succeeds; [`BatchOutcome::ref_update`] is the
-    /// proof of that, and [`BatchOutcome::blobs`] feeds the sync state.
+    /// The parent commit's tree becomes `base_tree`, deletions arrive as `sha: null` entries, and
+    /// the branch moves with a non-forced update. The batch is only accepted once the ref call
+    /// succeeds; [`BatchOutcome::git_ref`] is the proof of that, and [`BatchOutcome::blobs`]
+    /// feeds the sync state.
     pub async fn commit_batch(&self, repo: &Repo, batch: &Batch) -> Result<BatchOutcome> {
-        let base_tree = match &batch.parent {
-            Some(parent) => Some(self.get_commit(repo, parent).await?.tree.sha),
-            None => None,
-        };
+        let base_tree = self.get_commit(repo, &batch.parent).await?.tree.sha;
 
         let mut entries = Vec::with_capacity(batch.changes.len());
         let mut blobs = Vec::new();
@@ -305,7 +340,7 @@ impl<H: HttpClient> GithubClient<H> {
             .create_tree(
                 repo,
                 &NewTree {
-                    base_tree,
+                    base_tree: Some(base_tree),
                     tree: entries,
                 },
             )
@@ -316,20 +351,17 @@ impl<H: HttpClient> GithubClient<H> {
                 &NewCommit {
                     message: batch.message.clone(),
                     tree: tree.clone(),
-                    parents: batch.parent.iter().cloned().collect(),
+                    parents: vec![batch.parent.clone()],
                 },
             )
             .await?;
-        let ref_update = match batch.parent {
-            Some(_) => RefUpdate::Updated(self.update_ref(repo, &batch.branch, &commit).await?),
-            None => RefUpdate::Created(self.create_ref(repo, &batch.branch, &commit).await?),
-        };
+        let git_ref = self.update_ref(repo, &batch.branch, &commit).await?;
 
         Ok(BatchOutcome {
             commit,
             tree,
             blobs,
-            ref_update,
+            git_ref,
         })
     }
 
@@ -342,10 +374,12 @@ impl<H: HttpClient> GithubClient<H> {
     }
 
     fn repo_url(&self, repo: &Repo, path: &str) -> String {
+        let owner = encode_path(repo.owner());
+        let name = encode_path(repo.name());
         if path.is_empty() {
-            self.root_url(&format!("repos/{repo}"))
+            self.root_url(&format!("repos/{owner}/{name}"))
         } else {
-            self.root_url(&format!("repos/{repo}/{path}"))
+            self.root_url(&format!("repos/{owner}/{name}/{path}"))
         }
     }
 

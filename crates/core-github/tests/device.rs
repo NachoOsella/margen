@@ -2,7 +2,7 @@ mod support;
 
 use core_github::{DeviceCode, DeviceFlow, DeviceFlowError, GithubError, Method, TokenPoll};
 use serde_json::json;
-use support::{MockHttp, header, json};
+use support::{MockHttp, header, json, text};
 
 const BASE: &str = "https://github.test";
 const CLIENT_ID: &str = "client-abc";
@@ -133,19 +133,77 @@ fn device_code_failures_github_will_not_resolve_are_errors() {
 }
 
 #[test]
-fn an_unknown_oauth_error_keeps_the_code() {
+fn an_unknown_oauth_error_keeps_the_code_and_drops_the_remote_text() {
     let http = MockHttp::new();
     http.push(json(
         200,
-        json!({ "error": "invalid_client", "error_description": "The client id is wrong" }),
+        json!({ "error": "invalid_client", "error_description": "remote detail that may leak" }),
     ));
     let error = pollster::block_on(flow(&http).request_code(&["repo"]))
         .expect_err("an unknown client fails");
-    let GithubError::DeviceFlow(DeviceFlowError::Other { code, description }) = error else {
+    let GithubError::DeviceFlow(DeviceFlowError::Other { code }) = &error else {
         panic!("the error keeps the code");
     };
     assert_eq!(code, "invalid_client");
-    assert_eq!(description, "The client id is wrong");
+    assert!(
+        !error.to_string().contains("remote detail"),
+        "the description is remote text and never reaches the error"
+    );
+    assert!(!format!("{error:?}").contains("remote detail"));
+}
+
+#[test]
+fn a_non_json_oauth_failure_never_echoes_the_body() {
+    let http = MockHttp::new();
+    http.push(text(500, "upstream said: gho_leaked_token\n"));
+    let error =
+        pollster::block_on(flow(&http).request_code(&["repo"])).expect_err("the endpoint fails");
+
+    assert_eq!(error.status(), Some(500));
+    assert!(!error.to_string().contains("gho_leaked_token"));
+    assert!(!error.to_string().contains("upstream said"));
+    assert!(!format!("{error:?}").contains("gho_leaked_token"));
+}
+
+#[test]
+fn debug_output_hides_device_codes_and_tokens() {
+    let code = device_code();
+    let debug = format!("{code:?}");
+    assert!(!debug.contains("device-123"), "the polling code is secret");
+    assert!(
+        debug.contains("ABCD-1234"),
+        "the person still needs the code"
+    );
+    assert!(debug.contains("login/device"));
+    assert!(debug.contains("<redacted>"));
+
+    let http = MockHttp::new();
+    http.push(json(
+        200,
+        json!({ "access_token": "gho_secret", "token_type": "bearer", "scope": "repo" }),
+    ));
+    let poll = pollster::block_on(flow(&http).poll(&code)).expect("authorized");
+    let debug = format!("{poll:?}");
+    assert!(!debug.contains("gho_secret"));
+    assert!(debug.contains("<redacted>"));
+}
+
+#[test]
+fn a_non_json_status_answer_is_not_kept_as_a_body() {
+    let http = MockHttp::new();
+    http.push(json(200, json!({ "device_code": "device-123" })));
+    assert!(matches!(
+        pollster::block_on(flow(&http).request_code(&["repo"])),
+        Err(GithubError::MissingField("user_code"))
+    ));
+
+    let http = MockHttp::new();
+    http.push(text(502, "<html>proxy error</html>"));
+    let error =
+        pollster::block_on(flow(&http).request_code(&["repo"])).expect_err("the endpoint fails");
+    assert_eq!(error.status(), Some(502));
+    assert!(error.message().is_some());
+    assert!(!format!("{error:?}").contains("proxy error"));
 }
 
 #[test]

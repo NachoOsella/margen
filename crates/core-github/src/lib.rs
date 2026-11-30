@@ -3,8 +3,9 @@
 //! The crate does one job: turn Margen's vault operations into GitHub API calls and typed
 //! answers. It sends requests through [`HttpClient`], an async trait the caller implements, so
 //! the same sync code runs against `reqwest` on desktop and the browser's `fetch` on Margen Web.
-//! Nothing here logs, prints or embeds a token: [`Token`]'s `Debug` and `Display` print
-//! `<redacted>`, and request bodies are never formatted into errors.
+//! Nothing here logs, prints or embeds a credential: [`Token`]'s `Debug` and `Display`, the
+//! request's `Debug` and [`DeviceCode`]'s `Debug` redact what must stay secret, and request
+//! bodies and remote error text are never formatted into errors.
 //!
 //! ```
 //! use core_github::{Repo, Token};
@@ -19,9 +20,20 @@
 //! [`GithubClient::commit_batch`] performs the sequence the sync guide describes: create a blob
 //! per written file, create the tree against the parent's tree (deletions are `sha: null`
 //! entries), create the commit, then move the branch with a **non-forced** ref update. The batch
-//! is accepted only when the ref call succeeds, which is what [`BatchOutcome::ref_update`]
-//! reports. A branch that moved in the meantime gets [`GithubError::NotFastForward`]: re-read the
-//! ref, reconcile, and build a new batch on the fetched head.
+//! is accepted only when the ref call succeeds, which is what [`BatchOutcome::git_ref`] reports.
+//! A branch that moved in the meantime gets [`GithubError::NotFastForward`]: re-read the ref,
+//! reconcile, and build a new batch on the fetched head.
+//!
+//! A repository with no commits has no branch to move, and GitHub refuses to create one through
+//! the Git Data API. [`GithubClient::initialize_empty_repo`] writes `.app/.keep` through the
+//! Contents API instead, which creates the first commit on the default branch. Git Data calls on
+//! an uninitialized repository answer [`GithubError::EmptyRepository`].
+//!
+//! # Walking trees
+//!
+//! [`GithubClient::get_tree`] lists a tree recursively. GitHub caps a large listing and sets
+//! [`Tree::truncated`]; [`GithubClient::get_tree_shallow`] reads one level so the caller can walk
+//! the subtrees it still needs.
 //!
 //! # Polling a branch
 //!
@@ -52,6 +64,7 @@ mod http;
 mod rate_limit;
 mod repo;
 mod token;
+mod url;
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 mod reqwest_http;
@@ -61,8 +74,8 @@ pub use client::{GithubClient, RefResponse};
 pub use device::{DeviceCode, DeviceFlow, TokenPoll};
 pub use error::{DeviceFlowError, GithubError, Result, TransportError};
 pub use git::{
-    Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, FileChange, GitObject, GitRef, NewCommit,
-    NewTree, NewTreeEntry, RefUpdate, Tree, TreeEntry,
+    Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, FileChange, GitObject, GitRef, InitialCommit,
+    NewCommit, NewTree, NewTreeEntry, Tree, TreeEntry,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, Method};
 pub use rate_limit::RateLimit;

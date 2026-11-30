@@ -14,7 +14,11 @@ pub struct User {
     pub name: Option<String>,
 }
 
-/// The permissions the token has on a repository.
+/// The permissions the token has on a repository, as GitHub reports them.
+///
+/// This is account metadata for the setup wizard. It is not a guarantee about a later call: the
+/// token can be revoked or narrowed, and a missing object means GitHub did not report
+/// permissions, not that every action fails.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub struct Permissions {
     /// Whether the token can change repository settings.
@@ -36,17 +40,7 @@ pub struct RepoInfo {
     pub private: bool,
     /// The default branch.
     pub default_branch: String,
-    /// The token's permissions, when GitHub reports them.
+    /// The token's permissions; `None` when GitHub did not report them.
     #[serde(default)]
     pub permissions: Option<Permissions>,
-}
-
-impl RepoInfo {
-    /// Whether the token can write to the repository, so a batch commit is worth attempting.
-    ///
-    /// A missing permissions object means GitHub did not report one, not that the token cannot
-    /// push; the caller learns the truth from the first ref update.
-    pub fn can_push(&self) -> bool {
-        self.permissions.is_none_or(|permissions| permissions.push)
-    }
 }

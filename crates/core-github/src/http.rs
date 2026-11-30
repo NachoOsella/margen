@@ -9,6 +9,8 @@ pub enum Method {
     Get,
     /// Creates a resource.
     Post,
+    /// Creates or replaces a resource.
+    Put,
     /// Changes a resource.
     Patch,
 }
@@ -19,6 +21,7 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
             Self::Patch => "PATCH",
         }
     }
@@ -48,33 +51,38 @@ pub struct HttpRequest {
 
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Headers<'a>(&'a [(String, String)]);
-
-        impl fmt::Debug for Headers<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let mut map = f.debug_map();
-                for (name, value) in self.0 {
-                    if name.eq_ignore_ascii_case("authorization") {
-                        map.entry(name, &"<redacted>");
-                    } else {
-                        map.entry(name, value);
-                    }
-                }
-                map.finish()
-            }
-        }
-
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
             .field("url", &self.url)
-            .field("headers", &Headers(&self.headers))
+            .field("headers", &RedactedHeaders(&self.headers))
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .finish()
     }
 }
 
+/// Header pairs as `Debug` sees them: the credential header is redacted, everything else is
+/// printed as reported.
+struct RedactedHeaders<'a>(&'a [(String, String)]);
+
+impl fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            if name.eq_ignore_ascii_case("authorization") {
+                map.entry(name, &"<redacted>");
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
+    }
+}
+
 /// One transport-agnostic response.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// [`Debug`] prints the body length instead of its contents: a response body can carry a token
+/// or a note.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// The HTTP status code.
     pub status: u16,
@@ -82,6 +90,16 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// The raw body.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpResponse {

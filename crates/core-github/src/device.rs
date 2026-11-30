@@ -36,7 +36,7 @@ use std::fmt::Write as _;
 
 use serde::Deserialize;
 
-use crate::error::{DeviceFlowError, GithubError, Result, from_response};
+use crate::error::{DeviceFlowError, GithubError, Result};
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use crate::token::Token;
 
@@ -46,7 +46,9 @@ const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const SLOW_DOWN_STEP: u64 = 5;
 
 /// The code a person types at `verification_uri`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` redacts `device_code`, the value the app polls with, and shows the instructions.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceCode {
     /// The secret code the app polls with; never logged.
     pub device_code: String,
@@ -58,6 +60,18 @@ pub struct DeviceCode {
     pub expires_in: u64,
     /// Minimum seconds between polls.
     pub interval: u64,
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 /// The answer to one poll.
@@ -147,7 +161,7 @@ impl<H: HttpClient> DeviceFlow<H> {
         }
         let body = self.post("login/device/code", &form).await?;
         if let Some(code) = body.error.as_deref() {
-            return Err(flow_error(code, body.error_description));
+            return Err(flow_error(code));
         }
         Ok(DeviceCode {
             device_code: body
@@ -184,7 +198,7 @@ impl<H: HttpClient> DeviceFlow<H> {
             }),
             Some("expired_token") => Ok(TokenPoll::Expired),
             Some("access_denied") => Ok(TokenPoll::Denied),
-            Some(code) => Err(flow_error(code, body.error_description)),
+            Some(code) => Err(flow_error(code)),
             None => {
                 let token = body
                     .access_token
@@ -223,7 +237,11 @@ impl<H: HttpClient> DeviceFlow<H> {
 
 /// One shape for the device code, token and error responses; GitHub answers the OAuth endpoints
 /// with 200 and an `error` field for the expected failures.
-#[derive(Debug, Default, Deserialize)]
+///
+/// The OAuth endpoints send the device code and the access token in this body; the manual
+/// `Debug` keeps both out of logs. `error_description` is deliberately not parsed: it is remote
+/// text that may echo request content, so no error carries it.
+#[derive(Default, Deserialize)]
 struct OAuthBody {
     #[serde(default)]
     device_code: Option<String>,
@@ -243,8 +261,22 @@ struct OAuthBody {
     scope: Option<String>,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
+}
+
+impl fmt::Debug for OAuthBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthBody")
+            .field(
+                "device_code",
+                &self.device_code.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
 }
 
 fn parse_oauth(response: &HttpResponse) -> Result<OAuthBody> {
@@ -253,23 +285,30 @@ fn parse_oauth(response: &HttpResponse) -> Result<OAuthBody> {
         // A 200 with an error field is a normal answer the caller interprets; a non-2xx with one
         // is still a flow failure, but the code describes it better than the status does.
         Ok(body) if success || body.error.is_some() => Ok(body),
-        Ok(_) => Err(from_response(response)),
+        Ok(_) => Err(status_error(response.status)),
         Err(error) if success => Err(GithubError::Json(error)),
-        Err(_) => Err(from_response(response)),
+        Err(_) => Err(status_error(response.status)),
     }
 }
 
-fn flow_error(code: &str, description: Option<String>) -> GithubError {
-    let description = description.unwrap_or_default();
+fn flow_error(code: &str) -> GithubError {
     let error = match code {
         "incorrect_device_code" => DeviceFlowError::IncorrectDeviceCode,
         "unsupported_grant_type" => DeviceFlowError::UnsupportedGrantType,
         other => DeviceFlowError::Other {
             code: other.to_owned(),
-            description,
         },
     };
     GithubError::DeviceFlow(error)
+}
+
+/// The OAuth endpoints answer with error JSON, so a body that does not parse says nothing the
+/// client can trust. Report the status only; the raw response never reaches an error.
+fn status_error(status: u16) -> GithubError {
+    GithubError::Api {
+        status,
+        message: "the OAuth endpoint failed without an error code".to_owned(),
+    }
 }
 
 /// Percent-encodes an `application/x-www-form-urlencoded` body. The crate has no other form use,

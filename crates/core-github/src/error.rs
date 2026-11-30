@@ -35,6 +35,9 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// A device flow failure GitHub will not resolve by polling again.
+///
+/// Only the error code is kept. GitHub's `error_description` is remote text and may echo request
+/// content, so it never reaches an error or a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceFlowError {
     /// The device code was not issued by GitHub, or the client id does not match it.
@@ -42,7 +45,7 @@ pub enum DeviceFlowError {
     /// The client is not allowed to use the device flow grant.
     UnsupportedGrantType,
     /// Any other error code the OAuth endpoint reports.
-    Other { code: String, description: String },
+    Other { code: String },
 }
 
 impl fmt::Display for DeviceFlowError {
@@ -54,13 +57,7 @@ impl fmt::Display for DeviceFlowError {
             Self::UnsupportedGrantType => {
                 f.write_str("GitHub does not accept the device flow grant for this client")
             }
-            Self::Other { code, description } => {
-                write!(f, "GitHub reported {code}")?;
-                if !description.is_empty() {
-                    write!(f, ": {description}")?;
-                }
-                Ok(())
-            }
+            Self::Other { code } => write!(f, "GitHub reported {code}"),
         }
     }
 }
@@ -82,8 +79,13 @@ pub enum GithubError {
     /// The repository, ref, commit, tree or blob does not exist, or the token cannot see it
     /// (`404`).
     NotFound { message: String },
-    /// GitHub refused the operation for the repository's current state (`409`), such as an
-    /// empty repository.
+    /// The repository has no commits yet (`409`).
+    ///
+    /// The Git Data API cannot create a ref here. Seed the default branch with
+    /// [`GithubClient::initialize_empty_repo`](crate::GithubClient::initialize_empty_repo), then
+    /// build batches on the commit it returns.
+    EmptyRepository { message: String },
+    /// GitHub refused the operation for another reason (`409`).
     Conflict { message: String },
     /// The branch moved and the non-forced ref update would lose commits (`422`).
     ///
@@ -112,7 +114,7 @@ impl GithubError {
             Self::Unauthorized { .. } => Some(401),
             Self::Forbidden { .. } => Some(403),
             Self::NotFound { .. } => Some(404),
-            Self::Conflict { .. } => Some(409),
+            Self::EmptyRepository { .. } | Self::Conflict { .. } => Some(409),
             Self::NotFastForward { .. } | Self::Unprocessable { .. } => Some(422),
             Self::Api { status, .. } => Some(*status),
             _ => None,
@@ -125,6 +127,7 @@ impl GithubError {
             Self::Unauthorized { message }
             | Self::Forbidden { message }
             | Self::NotFound { message }
+            | Self::EmptyRepository { message }
             | Self::Conflict { message }
             | Self::NotFastForward { message }
             | Self::Unprocessable { message }
@@ -146,6 +149,9 @@ impl fmt::Display for GithubError {
             }
             Self::Forbidden { message } => write!(f, "GitHub denied access: {message}"),
             Self::NotFound { message } => write!(f, "GitHub found nothing: {message}"),
+            Self::EmptyRepository { message } => {
+                write!(f, "the repository has no commits yet: {message}")
+            }
             Self::Conflict { message } => write!(f, "GitHub refused the operation: {message}"),
             Self::NotFastForward { message } => {
                 write!(f, "the branch moved while pushing: {message}")
@@ -198,11 +204,17 @@ pub(crate) fn from_response(response: &crate::HttpResponse) -> GithubError {
         401 => GithubError::Unauthorized { message },
         403 => GithubError::Forbidden { message },
         404 => GithubError::NotFound { message },
+        409 if is_empty_repository(&message) => GithubError::EmptyRepository { message },
         409 => GithubError::Conflict { message },
         422 if is_not_fast_forward(&message) => GithubError::NotFastForward { message },
         422 => GithubError::Unprocessable { message },
         status => GithubError::Api { status, message },
     }
+}
+
+/// GitHub answers Git Data calls in an empty repository with `Git Repository is empty.`
+fn is_empty_repository(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("empty")
 }
 
 /// GitHub answers ref updates with `Update is not a fast forward`.
@@ -275,6 +287,28 @@ mod tests {
         assert!(matches!(
             from_response(&other),
             GithubError::Unprocessable { .. }
+        ));
+    }
+
+    #[test]
+    fn an_empty_repository_conflict_is_typed() {
+        let response = crate::HttpResponse {
+            status: 409,
+            headers: Vec::new(),
+            body: br#"{"message":"Git Repository is empty."}"#.to_vec(),
+        };
+        let error = from_response(&response);
+        assert!(matches!(error, GithubError::EmptyRepository { .. }));
+        assert_eq!(error.status(), Some(409));
+
+        let other = crate::HttpResponse {
+            status: 409,
+            headers: Vec::new(),
+            body: br#"{"message":"The repository is locked"}"#.to_vec(),
+        };
+        assert!(matches!(
+            from_response(&other),
+            GithubError::Conflict { .. }
         ));
     }
 }

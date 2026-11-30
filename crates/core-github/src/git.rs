@@ -233,13 +233,15 @@ pub struct BlobWrite {
 /// One batch of file changes to commit to a branch.
 ///
 /// The caller groups changes that belong in one commit; the client turns them into the blob,
-/// tree, commit and ref calls the [sync guide](docs/sync.md) describes.
+/// tree, commit and ref calls the [sync guide](docs/sync.md) describes. An empty repository has
+/// no branch to build on: initialize it first with
+/// [`GithubClient::initialize_empty_repo`](crate::GithubClient::initialize_empty_repo).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {
     /// The branch to move, with or without the `refs/heads/` prefix.
     pub branch: String,
-    /// The commit the batch builds on. `None` creates the first commit of an empty repository.
-    pub parent: Option<String>,
+    /// The commit the batch builds on.
+    pub parent: String,
     /// The commit message.
     pub message: String,
     /// The changes, applied in order.
@@ -250,38 +252,15 @@ impl Batch {
     /// A batch on an existing commit.
     pub fn new(
         branch: impl Into<String>,
+        parent: impl Into<String>,
         message: impl Into<String>,
         changes: Vec<FileChange>,
     ) -> Self {
         Self {
             branch: branch.into(),
-            parent: None,
+            parent: parent.into(),
             message: message.into(),
             changes,
-        }
-    }
-
-    /// Sets the parent commit.
-    pub fn with_parent(mut self, sha: impl Into<String>) -> Self {
-        self.parent = Some(sha.into());
-        self
-    }
-}
-
-/// How the branch ref moved for a batch commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RefUpdate {
-    /// The branch existed and moved forward.
-    Updated(GitRef),
-    /// The branch had no ref and was created with its first commit.
-    Created(GitRef),
-}
-
-impl RefUpdate {
-    /// The ref after the update.
-    pub fn git_ref(&self) -> &GitRef {
-        match self {
-            Self::Updated(git_ref) | Self::Created(git_ref) => git_ref,
         }
     }
 }
@@ -295,6 +274,18 @@ pub struct BatchOutcome {
     pub tree: String,
     /// The blob created for each written path, in change order. Deleted paths have no blob.
     pub blobs: Vec<BlobWrite>,
-    /// The ref move, which is the point at which GitHub accepted the batch.
-    pub ref_update: RefUpdate,
+    /// The ref after the update, which is the point at which GitHub accepted the batch.
+    pub git_ref: GitRef,
+}
+
+/// The first commit of an empty repository, created through the Contents API.
+///
+/// The repository's default branch now exists and points at this commit; subsequent batches
+/// build on it like any other commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialCommit {
+    /// The commit SHA that seeds the branch.
+    pub commit: String,
+    /// The root tree SHA of that commit.
+    pub tree: String,
 }

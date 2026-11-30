@@ -3,8 +3,8 @@ mod support;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use core_github::{
-    Batch, BlobWrite, FileChange, GithubClient, GithubError, Method, RateLimit, RefUpdate, Repo,
-    Token, User,
+    Batch, BlobWrite, FileChange, GithubClient, GithubError, InitialCommit, Method, Permissions,
+    RateLimit, Repo, Token, User,
 };
 use serde_json::json;
 use support::{MockHttp, body, header, json, json_with_headers, text};
@@ -47,14 +47,14 @@ fn a_batch_commit_writes_blobs_a_tree_a_commit_and_the_ref() {
 
     let batch = Batch::new(
         "main",
+        "parent-sha",
         "sync: 2 notes",
         vec![
             FileChange::write("Notes/One.md", "# One\n".as_bytes().to_vec()),
             FileChange::delete("Notes/Old.md"),
             FileChange::write("Notes/Two.md", "Nota: ñ\n".as_bytes().to_vec()),
         ],
-    )
-    .with_parent("parent-sha");
+    );
 
     let outcome =
         pollster::block_on(client(&http).commit_batch(&repo(), &batch)).expect("the batch commits");
@@ -74,11 +74,8 @@ fn a_batch_commit_writes_blobs_a_tree_a_commit_and_the_ref() {
             },
         ]
     );
-    let RefUpdate::Updated(git_ref) = &outcome.ref_update else {
-        panic!("a parent commit means the branch already existed");
-    };
-    assert_eq!(git_ref.name, "refs/heads/main");
-    assert_eq!(git_ref.commit_sha(), "commit-new");
+    assert_eq!(outcome.git_ref.name, "refs/heads/main");
+    assert_eq!(outcome.git_ref.commit_sha(), "commit-new");
 
     let calls = http.calls();
     assert_eq!(calls.len(), 6);
@@ -146,44 +143,103 @@ fn a_batch_commit_writes_blobs_a_tree_a_commit_and_the_ref() {
 }
 
 #[test]
-fn the_first_commit_creates_the_branch_ref() {
+fn an_empty_repository_is_initialized_through_the_contents_api() {
     let http = MockHttp::new();
-    http.push(json(201, json!({ "sha": "blob-one" })));
-    http.push(json(201, json!({ "sha": "tree-new" })));
-    http.push(json(201, json!({ "sha": "commit-new" })));
-    http.push(json(201, ref_answer("commit-new")));
+    http.push(json(
+        201,
+        json!({
+            "content": { "name": ".keep", "path": ".app/.keep", "sha": "file-sha", "size": 0 },
+            "commit": {
+                "sha": "seed-commit",
+                "message": "sync: initialize vault",
+                "tree": { "sha": "seed-tree", "type": "tree" },
+                "parents": [],
+            },
+        }),
+    ));
+
+    let initial = pollster::block_on(client(&http).initialize_empty_repo(
+        &repo(),
+        ".app/.keep",
+        "sync: initialize vault",
+    ))
+    .expect("the file seeds the default branch");
+    assert_eq!(
+        initial,
+        InitialCommit {
+            commit: "seed-commit".to_owned(),
+            tree: "seed-tree".to_owned(),
+        }
+    );
+
+    let calls = http.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].method, Method::Put);
+    assert_eq!(
+        calls[0].url,
+        format!("{BASE}/repos/margen/vault/contents/.app/.keep")
+    );
+    assert_eq!(
+        body(&calls[0]),
+        json!({ "message": "sync: initialize vault", "content": "" }),
+        "no branch field: GitHub writes the first commit on the default branch"
+    );
+}
+
+#[test]
+fn a_batch_on_an_empty_repository_reports_the_state() {
+    let http = MockHttp::new();
+    http.push(json(409, json!({ "message": "Git Repository is empty." })));
 
     let batch = Batch::new(
         "main",
-        "sync: first commit",
+        "parent-sha",
+        "sync: first batch",
         vec![FileChange::write(
             "Notes/One.md",
             "# One\n".as_bytes().to_vec(),
         )],
     );
-    let outcome = pollster::block_on(client(&http).commit_batch(&repo(), &batch))
-        .expect("the first commit lands");
+    let error = pollster::block_on(client(&http).commit_batch(&repo(), &batch))
+        .expect_err("an empty repository has no commit to build on");
+    assert!(matches!(error, GithubError::EmptyRepository { .. }));
+    assert_eq!(error.status(), Some(409));
+    assert_eq!(http.len(), 1, "the batch stops at the parent read");
+}
 
-    let RefUpdate::Created(git_ref) = &outcome.ref_update else {
-        panic!("an empty repository has no ref to update");
-    };
-    assert_eq!(git_ref.commit_sha(), "commit-new");
+#[test]
+fn reserved_characters_in_branch_and_contents_paths_are_encoded() {
+    let http = MockHttp::new();
+    http.push(json(200, ref_answer("head-sha")));
+    http.push(json(200, ref_answer("moved-sha")));
+    http.push(json(
+        201,
+        json!({ "commit": { "sha": "seed-commit", "tree": { "sha": "seed-tree" } } }),
+    ));
+    let client = client(&http);
+
+    pollster::block_on(client.get_ref(&repo(), "notes#draft", None)).expect("the ref reads");
+    pollster::block_on(client.update_ref(&repo(), "notes#draft", "moved-sha"))
+        .expect("the ref moves");
+    pollster::block_on(client.initialize_empty_repo(&repo(), ".app/keep#1", "seed"))
+        .expect("the file seeds the branch");
 
     let calls = http.calls();
-    assert_eq!(calls.len(), 4, "no parent commit means no commit read");
-    let tree = body(&calls[1]);
-    assert!(
-        tree.get("base_tree").is_none(),
-        "an empty repository starts from an empty tree"
-    );
-    let commit = body(&calls[2]);
-    assert_eq!(commit["parents"], json!([]));
-    assert_eq!(calls[3].method, Method::Post);
-    assert_eq!(calls[3].url, format!("{BASE}/repos/margen/vault/git/refs"));
     assert_eq!(
-        body(&calls[3]),
-        json!({ "ref": "refs/heads/main", "sha": "commit-new" })
+        calls[0].url,
+        format!("{BASE}/repos/margen/vault/git/ref/heads/notes%23draft"),
+        "a raw # would poll the branch notes instead"
     );
+    assert_eq!(
+        calls[1].url,
+        format!("{BASE}/repos/margen/vault/git/refs/heads/notes%23draft"),
+        "a raw # would move the branch notes instead"
+    );
+    assert_eq!(
+        calls[2].url,
+        format!("{BASE}/repos/margen/vault/contents/.app/keep%231")
+    );
+    assert_eq!(body(&calls[1])["sha"], "moved-sha");
 }
 
 #[test]
@@ -227,6 +283,32 @@ fn a_poll_with_an_etag_returns_not_modified_and_keeps_the_new_tag() {
         }
     );
     assert!(!rate_limit.exhausted());
+}
+
+#[test]
+fn a_200_without_an_etag_clears_the_previous_one() {
+    let http = MockHttp::new();
+    http.push(json(200, ref_answer("head-sha")));
+    let poll = pollster::block_on(client(&http).get_ref(&repo(), "main", Some("W/\"old\"")))
+        .expect("the ref reads");
+
+    assert!(poll.git_ref.is_some());
+    assert_eq!(
+        poll.etag, None,
+        "a 200 without a tag means the next poll sends none"
+    );
+    assert_eq!(header(&http.calls()[0], "if-none-match"), Some("W/\"old\""));
+}
+
+#[test]
+fn a_304_without_an_etag_keeps_the_tag_that_was_sent() {
+    let http = MockHttp::new();
+    http.push(json(304, json!(null)));
+    let poll = pollster::block_on(client(&http).get_ref(&repo(), "main", Some("W/\"old\"")))
+        .expect("a 304 is an answer, not an error");
+
+    assert!(poll.not_modified());
+    assert_eq!(poll.etag.as_deref(), Some("W/\"old\""));
 }
 
 #[test]
@@ -344,6 +426,29 @@ fn a_recursive_tree_lists_entries_and_the_truncation_flag() {
 }
 
 #[test]
+fn a_shallow_tree_read_has_no_recursive_parameter() {
+    let http = MockHttp::new();
+    http.push(json(
+        200,
+        json!({
+            "sha": "tree-sha",
+            "tree": [
+                { "path": "Notes", "mode": "040000", "type": "tree", "sha": "sub-tree" },
+            ],
+        }),
+    ));
+    let tree = pollster::block_on(client(&http).get_tree_shallow(&repo(), "tree-sha"))
+        .expect("the tree lists");
+
+    assert_eq!(tree.entries.len(), 1);
+    assert!(!tree.truncated);
+    assert_eq!(
+        http.calls()[0].url,
+        format!("{BASE}/repos/margen/vault/git/trees/tree-sha")
+    );
+}
+
+#[test]
 fn the_authenticated_user_and_the_repository_permissions_are_typed() {
     let http = MockHttp::new();
     http.push(json(
@@ -384,12 +489,19 @@ fn the_authenticated_user_and_the_repository_permissions_are_typed() {
     let info = pollster::block_on(client.repo(&repo())).expect("the repository reads");
     assert!(info.private);
     assert_eq!(info.default_branch, "main");
-    assert!(info.can_push());
+    assert_eq!(
+        info.permissions,
+        Some(Permissions {
+            admin: false,
+            push: true,
+            pull: true,
+        })
+    );
 
     let no_permissions = pollster::block_on(client.repo(&repo())).expect("the repository reads");
-    assert!(
-        no_permissions.can_push(),
-        "an unreported permission means the first push decides"
+    assert_eq!(
+        no_permissions.permissions, None,
+        "missing permissions are unknown, not a guarantee"
     );
 
     let calls = http.calls();

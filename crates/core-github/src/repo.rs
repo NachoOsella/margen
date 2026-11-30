@@ -70,8 +70,9 @@ fn validate_part(part: &str, slug: &str) -> Result<()> {
     }
 }
 
-/// A request URL path segment is only built from validated parts; this keeps the client free of
-/// a general-purpose URL builder.
+/// Checks a branch name before it becomes a URL path. `url::encode_path` escapes the
+/// characters that are legal in a ref but reserved in a URL, such as `#`; the checks here reject
+/// names Git itself does not allow.
 pub(crate) fn validate_ref_part(branch: &str) -> crate::error::Result<&str> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let valid = !branch.is_empty()
