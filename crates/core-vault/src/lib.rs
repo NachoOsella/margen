@@ -15,6 +15,8 @@ mod storage;
 mod tree;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod dirhandle;
+#[cfg(not(target_arch = "wasm32"))]
 mod local;
 #[cfg(not(target_arch = "wasm32"))]
 mod trash;

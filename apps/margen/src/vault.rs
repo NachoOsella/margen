@@ -32,6 +32,8 @@ pub struct LoadedVault {
     pub note: Option<LoadedNote>,
     pub note_error: Option<String>,
     pub settings: LoadedSettings,
+    /// Trash entries from an older build were left in place; true only the first time.
+    pub legacy_trash: bool,
 }
 
 /// The vault's `[settings]` file, read on the loader thread.
@@ -165,10 +167,12 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
         opened.ok_or_else(|| first_error.unwrap_or_else(|| "no vault folder given".to_owned()))?;
     let root = fs.root().to_path_buf();
     // Best effort: a failed prune only leaves the trash larger and never touches notes.
-    let _ = fs.prune_trash(
-        &core_vault::TrashPolicy::default(),
-        std::time::SystemTime::now(),
-    );
+    let legacy_trash = fs
+        .prune_trash(
+            &core_vault::TrashPolicy::default(),
+            std::time::SystemTime::now(),
+        )
+        .is_ok_and(|report| report.legacy_unreported);
     let settings = read_settings(&fs);
     let entries = block_on(fs.list()).map_err(|error| error.to_string())?;
     let tree = VaultTree::build_with(
@@ -216,6 +220,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
         note,
         note_error,
         settings,
+        legacy_trash,
     })
 }
 

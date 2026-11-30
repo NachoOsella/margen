@@ -208,6 +208,8 @@ catalog! {
     CreateNotice => "Creating notes lands with core-workspace",
         "Crear notas llegará con core-workspace";
 
+    LegacyTrashKept => "Older trash entries were left in place and are never deleted automatically.",
+        "Las entradas antiguas de la papelera se dejaron en su sitio y no se borran automáticamente.";
     SaveConflict => "{} changed on disk. Margen kept your version and did not overwrite it.",
         "{} cambió en el disco. Margen conservó tu versión y no la sobrescribió.";
     CouldNotSave => "Could not save {}", "No se pudo guardar {}";

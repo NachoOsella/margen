@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::trash::BucketKind;
 use crate::{Entry, ReplaceOutcome, Result, Storage, TRASH_DIR, VaultError, VaultPath};
 
 /// A vault stored in a folder on disk.
@@ -84,8 +85,9 @@ impl LocalFs {
         Ok(self.root.join(path.as_str()))
     }
 
-    /// Creates a fresh folder inside `.trash/` for one deletion.
-    fn create_trash_bucket(&self, suffix: &str) -> Result<PathBuf> {
+    /// Creates a fresh folder inside `.trash/`. Its manifest is written before the folder exists,
+    /// so a folder we made never lacks one.
+    fn create_trash_bucket(&self, kind: BucketKind, original: &str) -> Result<PathBuf> {
         let trash_path = VaultPath::new(TRASH_DIR).expect("the trash name is a valid vault path");
         let trash = self.resolve(&trash_path)?;
         fs::create_dir_all(&trash).map_err(|error| VaultError::io(&trash_path, error))?;
@@ -97,15 +99,26 @@ impl LocalFs {
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or(0);
             let name = format!(
-                "{TRASH_DIR}/{timestamp}-{}-{counter}{suffix}",
-                std::process::id()
+                "{TRASH_DIR}/{timestamp}-{}-{counter}{}",
+                std::process::id(),
+                kind.suffix()
             );
             let reserved = VaultPath::new(&name).expect("a generated trash path is valid");
             let bucket = self.resolve(&reserved)?;
-            match fs::create_dir(&bucket) {
-                Ok(()) => return Ok(bucket),
+            match crate::trash::reserve(&bucket, kind, original) {
+                Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(VaultError::io(&reserved, error)),
+            }
+            match fs::create_dir(&bucket) {
+                Ok(()) => return Ok(bucket),
+                Err(error) => {
+                    crate::trash::abandon(&bucket);
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return Err(VaultError::io(&reserved, error));
+                }
             }
         }
 
@@ -194,19 +207,15 @@ impl Storage for LocalFs {
 
         // Displace the destination instead of reading it and racing a rename over it. From here
         // on the original is either restored, in the trash, or replaced by a conflict copy.
-        let bucket = match self.create_trash_bucket("-d") {
+        let bucket = match self.create_trash_bucket(BucketKind::Displaced, path.as_str()) {
             Ok(bucket) => bucket,
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
                 return Err(error);
             }
         };
-        // Held until the displaced original is known to be disposable, so a crash or a failed
-        // restore leaves it with the long retention of the trash policy.
-        if let Err(error) = crate::trash::hold(&bucket) {
-            let _ = fs::remove_file(&temporary);
-            return Err(VaultError::io(path, error));
-        }
+        // The bucket is unresolved (no release marker) until the replacement is durable or the
+        // original is back, so a crash or failed restore never lets pruning touch it.
         let displaced = bucket.join(path.as_str());
         let Some(displaced_parent) = displaced.parent() else {
             let _ = fs::remove_file(&temporary);
@@ -216,6 +225,7 @@ impl Storage for LocalFs {
         };
         if let Err(error) = fs::create_dir_all(displaced_parent) {
             let _ = fs::remove_file(&temporary);
+            crate::trash::abandon(&bucket);
             return Err(VaultError::io(path, error));
         }
 
@@ -223,14 +233,17 @@ impl Storage for LocalFs {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_file(&temporary);
+                remove_empty_bucket(&bucket, displaced_parent);
                 return Ok(ReplaceOutcome::Changed);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&temporary);
+                remove_empty_bucket(&bucket, displaced_parent);
                 return Ok(ReplaceOutcome::Changed);
             }
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
+                remove_empty_bucket(&bucket, displaced_parent);
                 return Err(VaultError::io(path, error));
             }
         }
@@ -243,7 +256,7 @@ impl Storage for LocalFs {
             // A mismatch is never written over. Restore it when the path is still free; otherwise
             // it stays in the trash and remains recoverable.
             if rename_noreplace(&displaced, &target).is_ok() {
-                crate::trash::release(&bucket);
+                remove_empty_bucket(&bucket, displaced_parent);
             }
             let _ = fs::remove_file(&temporary);
             return Ok(ReplaceOutcome::Changed);
@@ -252,9 +265,9 @@ impl Storage for LocalFs {
         run_before_replace_hook();
         match rename_noreplace(&temporary, &target) {
             Ok(()) => {
-                // Keep the displaced original in the trash; pruning removes it later.
-                crate::trash::release(&bucket);
+                // Durable replacement first; only then is the displaced original redundant.
                 flush_directories(&directories).map_err(|error| VaultError::io(path, error))?;
+                crate::trash::release(&bucket);
                 Ok(ReplaceOutcome::Replaced)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -266,7 +279,7 @@ impl Storage for LocalFs {
             Err(error) => {
                 // Try to put the original back; if the name is taken it stays in the trash.
                 if rename_noreplace(&displaced, &target).is_ok() {
-                    crate::trash::release(&bucket);
+                    remove_empty_bucket(&bucket, displaced_parent);
                 }
                 let _ = fs::remove_file(&temporary);
                 Err(VaultError::io(path, error))
@@ -337,19 +350,39 @@ impl Storage for LocalFs {
             Err(error) => return Err(VaultError::io(path, error)),
         }
 
-        let bucket = self.create_trash_bucket("")?;
+        let bucket = self.create_trash_bucket(BucketKind::Delete, path.as_str())?;
         let destination = bucket.join(path.as_str());
         let parent = destination.parent().expect("a trashed path has a parent");
-        fs::create_dir_all(parent).map_err(|error| VaultError::io(path, error))?;
+        if let Err(error) = fs::create_dir_all(parent) {
+            crate::trash::abandon(&bucket);
+            return Err(VaultError::io(path, error));
+        }
 
         match rename_noreplace(&source, &destination) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(VaultError::AlreadyExists { path: path.clone() })
+            Err(error) => {
+                remove_empty_bucket(&bucket, parent);
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    Err(VaultError::AlreadyExists { path: path.clone() })
+                } else {
+                    Err(VaultError::io(path, error))
+                }
             }
-            Err(error) => Err(VaultError::io(path, error)),
         }
     }
+}
+
+/// Removes the empty folders `create_dir_all` made inside a bucket that received nothing, then
+/// the bucket and its manifest. Folders that hold anything stay.
+fn remove_empty_bucket(bucket: &Path, deepest: &Path) {
+    let mut current = deepest;
+    while current != bucket && fs::remove_dir(current).is_ok() {
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => return,
+        }
+    }
+    crate::trash::abandon(bucket);
 }
 
 fn walk(directory: &Path, prefix: &str, entries: &mut Vec<Entry>) -> io::Result<()> {
@@ -750,11 +783,11 @@ mod tests {
             .any(|file| file.ends_with(name) && fs::read(file).is_ok_and(|bytes| bytes == contents))
     }
 
-    fn hold_markers(root: &Path) -> usize {
+    fn released_markers(root: &Path) -> usize {
         fs::read_dir(root.join(TRASH_DIR))
             .unwrap()
             .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".hold"))
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".released"))
             .count()
     }
 
@@ -771,7 +804,7 @@ mod tests {
 
         assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"new");
         assert!(trash_holds(directory.path(), "Note.md", b"old"));
-        assert_eq!(hold_markers(directory.path()), 0);
+        assert_eq!(released_markers(directory.path()), 1);
         assert_eq!(temporary_files(directory.path()), 0);
     }
 
@@ -827,7 +860,7 @@ mod tests {
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert_eq!(fs::read(&conflicts[0]).unwrap(), b"new");
         assert!(trash_holds(directory.path(), "Note.md", b"old"));
-        assert_eq!(hold_markers(directory.path()), 1);
+        assert_eq!(released_markers(directory.path()), 0);
         assert_eq!(temporary_files(directory.path()), 0);
     }
 

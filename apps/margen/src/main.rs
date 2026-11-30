@@ -1437,7 +1437,9 @@ impl State {
                 self.install_index(vault.index);
                 self.expanded.clear();
                 self.toggled_callouts.clear();
-                self.notice = None;
+                self.notice = vault
+                    .legacy_trash
+                    .then(|| crate::i18n::t(crate::i18n::Msg::LegacyTrashKept).to_owned());
                 self.loading = false;
                 self.error = vault.note_error;
                 self.recent.clear();

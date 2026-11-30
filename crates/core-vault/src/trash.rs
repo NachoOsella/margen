@@ -1,43 +1,61 @@
 //! Lifetime of the files under `.trash/`: pruning, restoring the last deletion, emptying.
 //!
+//! Ownership is explicit, never guessed from a name. Pruning only touches folders that carry our
+//! manifest; everything else under `.trash/` (a folder named `2026-course`, a `manual.pruning`
+//! folder, anything a user or another app put there) is left alone forever.
+//!
 //! Layout under `.trash/`:
 //!
-//! - `<nanos>-<pid>-<n>` holds one `delete`. `<nanos>-<pid>-<n>-d` holds an original displaced by
-//!   `replace_if`. `nanos` is the creation time, which is the age used for retention.
-//! - `<bucket>.hold` is a marker written before an original is displaced and removed once the
-//!   displaced bytes are known to be redundant. A bucket with a marker may be the only copy of
-//!   external bytes (conflict, failed restore, crash), so it gets the longer retention, is not
-//!   removed by the size cap and survives [`LocalFs::empty_trash`].
-//! - `<bucket>.pruning` is a bucket that pruning already chose to remove. Renaming into it is
-//!   atomic, so a crash leaves either a whole bucket or a `.pruning` folder that the next prune
-//!   finishes. Restoring never reads a `.pruning` folder.
+//! - `<bucket>` is `<nanos>-<pid>-<n>` for one `delete` and `<nanos>-<pid>-<n>-d` for an original
+//!   displaced by `replace_if`. `nanos` is the creation time, which is the age used for retention.
+//! - `<bucket>.manifest` is written (to a temporary name, then renamed) before the folder exists.
+//!   It records the kind and the original path. A bucket without one is never pruned or emptied.
+//! - `<bucket>.released` is written, durably, only after a displaced original is known to be
+//!   redundant (the replacement is on disk, or the original was put back). A displaced bucket
+//!   without it is unresolved: it may be the only copy of external bytes (conflict, failed
+//!   restore, crash). A missing or lost marker never counts as proof the bytes are disposable.
+//!   Unresolved buckets never expire, are never trimmed for size and survive
+//!   [`LocalFs::empty_trash`].
+//! - A bucket named like ours but without a manifest comes from an older build, whose
+//!   `replace_if` buckets were indistinguishable from deletes. It is held for good: never pruned,
+//!   never emptied, and still restorable. The first run that sees one reports it once.
+//! - `<bucket>.pruning` is a bucket with a manifest that pruning already chose to remove.
+//!   Renaming into it is atomic, so a crash leaves either a whole bucket or a `.pruning` folder
+//!   that the next prune finishes; the manifest goes last. Restoring never reads it.
 //!
-//! Pruning only touches `.trash/`, never a vault note, so a failed prune cannot delete a newer
-//! file. All of it is blocking `std::fs` work: run it on a worker thread.
+//! Every operation works through the directory handles opened at the start (never re-resolving a
+//! path), so swapping `.trash` or a parent for a symlink midway cannot redirect it. Pruning only
+//! touches `.trash/`, never a vault note. All of it is blocking work: run it on a worker thread.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::local::rename_noreplace;
+use crate::dirhandle::{Dir, Kind};
 use crate::{LocalFs, Result, TRASH_DIR, VaultError, VaultPath};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-const HOLD_SUFFIX: &str = ".hold";
+const RELEASED_SUFFIX: &str = ".released";
+const MANIFEST_SUFFIX: &str = ".manifest";
+const MANIFEST_TEMP_SUFFIX: &str = ".manifest.tmp";
 const PRUNING_SUFFIX: &str = ".pruning";
 const DISPLACED_SUFFIX: &str = "-d";
+const MANIFEST_MAGIC: &str = "margen-trash-bucket v1";
+/// Written once the legacy-bucket notice was reported, so it is shown a single time.
+const LEGACY_NOTED: &str = ".legacy-noted";
 
 /// Limits applied by [`LocalFs::prune_trash`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrashPolicy {
-    /// Age after which a bucket is removed.
+    /// Age after which a resolved bucket is removed. Unresolved originals never expire.
     pub retention: Duration,
-    /// Age after which a held bucket (possible only copy of external bytes) is removed.
-    pub held_retention: Duration,
-    /// Total size the unheld buckets are trimmed to, oldest first.
+    /// Total size the redundant buckets (released originals displaced by a save) are trimmed to,
+    /// oldest first. Ordinary deletions, unresolved originals and legacy buckets do not count and
+    /// are never evicted for size.
     pub max_bytes: u64,
-    /// Buckets younger than this are never evicted for size, so an operation in flight is safe.
+    /// Buckets younger than this are never evicted for size and no leftover of an operation in
+    /// flight is cleaned, so a save in progress is safe.
     pub eviction_grace: Duration,
 }
 
@@ -45,7 +63,6 @@ impl Default for TrashPolicy {
     fn default() -> Self {
         Self {
             retention: 30 * DAY,
-            held_retention: 90 * DAY,
             max_bytes: 256 * 1024 * 1024,
             eviction_grace: Duration::from_secs(60 * 60),
         }
@@ -61,8 +78,12 @@ pub struct PruneReport {
     pub freed_bytes: u64,
     /// Buckets that could not be removed; the next prune retries them.
     pub failed: usize,
-    /// Held buckets that were kept by [`LocalFs::empty_trash`].
+    /// Unresolved buckets that were kept by [`LocalFs::empty_trash`].
     pub held: usize,
+    /// Buckets from an older build that were left in place. Counted every run.
+    pub legacy: usize,
+    /// True the first time legacy buckets are seen in this vault, so the app can say so once.
+    pub legacy_unreported: bool,
 }
 
 /// What [`LocalFs::restore_last_deleted`] did.
@@ -70,73 +91,110 @@ pub struct PruneReport {
 pub struct Restored {
     /// Files put back at their original path.
     pub restored: Vec<VaultPath>,
-    /// Files left in the trash because something else now has their path.
+    /// Files and folders left in the trash because something else now has their path.
     pub skipped: Vec<VaultPath>,
+}
+
+/// What a bucket holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BucketKind {
+    /// One `delete`.
+    Delete,
+    /// An original displaced by `replace_if`.
+    Displaced,
+}
+
+impl BucketKind {
+    pub(crate) fn suffix(self) -> &'static str {
+        match self {
+            Self::Delete => "",
+            Self::Displaced => DISPLACED_SUFFIX,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Displaced => "displaced",
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Bucket {
-    path: PathBuf,
     name: String,
     created: SystemTime,
     displaced: bool,
+    /// Has a manifest. An unmanaged bucket comes from an older build and is never removed.
+    managed: bool,
+    /// Unresolved: may be the only copy of the bytes.
     held: bool,
     size: u64,
+    /// Contains no file, only (possibly nested) empty folders.
+    empty: bool,
 }
 
 #[derive(Debug, Default)]
 struct Scan {
     buckets: Vec<Bucket>,
-    interrupted: Vec<PathBuf>,
-    stale_markers: Vec<PathBuf>,
+    interrupted: Vec<String>,
+    /// Leftover manifests, releases and temporary manifests of buckets that no longer exist.
+    stale: Vec<(String, SystemTime)>,
 }
 
 impl LocalFs {
-    /// Removes trash that outlived `policy`, then trims the rest to `policy.max_bytes`.
+    /// Removes trash that outlived `policy`, then trims redundant copies to `policy.max_bytes`.
     ///
-    /// Idempotent and safe to repeat after a crash. Expired buckets go first, then the oldest
-    /// unheld buckets until the total fits; held buckets only expire by age. `now` is a parameter
-    /// so callers and tests choose the clock.
+    /// Idempotent and safe to repeat after a crash. Only buckets with our manifest are touched.
+    /// Resolved buckets expire after `policy.retention`; the size cap then trims released
+    /// displaced originals, oldest first. Unresolved originals and legacy buckets are never
+    /// removed. `now` is a parameter so callers and tests choose the clock.
     ///
     /// # Errors
     ///
     /// Fails when `.trash` is a symlink or cannot be listed. A bucket that cannot be removed is
     /// counted in [`PruneReport::failed`] and nothing else is touched.
     pub fn prune_trash(&self, policy: &TrashPolicy, now: SystemTime) -> Result<PruneReport> {
-        let Some(trash) = self.trash_dir()? else {
+        let Some((_, trash)) = self.handles()? else {
             return Ok(PruneReport::default());
         };
         let scan = scan(&trash)?;
         let mut report = PruneReport::default();
 
         for folder in &scan.interrupted {
-            remove_pruning(folder, &mut report);
+            remove_pruning(&trash, folder, &mut report);
         }
-        for marker in &scan.stale_markers {
-            let _ = fs::remove_file(marker);
+        // A fresh leftover may belong to an operation between its manifest and its folder.
+        for (stale, created) in &scan.stale {
+            if age(now, *created) >= policy.eviction_grace {
+                let _ = trash.remove_file(stale);
+            }
         }
+        note_legacy(&trash, &scan.buckets, &mut report);
 
-        let mut kept = Vec::new();
-        for bucket in scan.buckets {
-            let limit = if bucket.held {
-                policy.held_retention
-            } else {
-                policy.retention
-            };
-            if age(now, bucket.created) >= limit {
-                discard(&trash, &bucket, &mut report);
-            } else {
-                kept.push(bucket);
+        let mut redundant = Vec::new();
+        for bucket in scan.buckets.iter().filter(|bucket| bucket.managed) {
+            let old = age(now, bucket.created);
+            if bucket.held {
+                // A crash between creating the folder and displacing leaves it empty; once it
+                // is past any live operation there is nothing in it to protect.
+                if bucket.empty && old >= policy.eviction_grace {
+                    discard(&trash, bucket, &mut report);
+                }
+            } else if old >= policy.retention {
+                discard(&trash, bucket, &mut report);
+            } else if bucket.displaced {
+                redundant.push(bucket);
             }
         }
 
-        let mut total: u64 = kept.iter().map(|bucket| bucket.size).sum();
-        kept.sort_by_key(|bucket| bucket.created);
-        for bucket in &kept {
+        redundant.sort_by_key(|bucket| bucket.created);
+        let mut total: u64 = redundant.iter().map(|bucket| bucket.size).sum();
+        for bucket in redundant {
             if total <= policy.max_bytes {
                 break;
             }
-            if bucket.held || age(now, bucket.created) < policy.eviction_grace {
+            if age(now, bucket.created) < policy.eviction_grace {
                 continue;
             }
             if discard(&trash, bucket, &mut report) {
@@ -146,24 +204,23 @@ impl LocalFs {
         Ok(report)
     }
 
-    /// Removes every trash bucket except held ones, which may be the only copy of external bytes.
+    /// Removes every resolved bucket of ours. Unresolved originals (which may be the only copy of
+    /// external bytes) and buckets from an older build stay.
     ///
     /// # Errors
     ///
     /// Same as [`LocalFs::prune_trash`].
     pub fn empty_trash(&self) -> Result<PruneReport> {
-        let Some(trash) = self.trash_dir()? else {
+        let Some((_, trash)) = self.handles()? else {
             return Ok(PruneReport::default());
         };
         let scan = scan(&trash)?;
         let mut report = PruneReport::default();
         for folder in &scan.interrupted {
-            remove_pruning(folder, &mut report);
+            remove_pruning(&trash, folder, &mut report);
         }
-        for marker in &scan.stale_markers {
-            let _ = fs::remove_file(marker);
-        }
-        for bucket in &scan.buckets {
+        note_legacy(&trash, &scan.buckets, &mut report);
+        for bucket in scan.buckets.iter().filter(|bucket| bucket.managed) {
             if bucket.held {
                 report.held += 1;
             } else {
@@ -175,94 +232,155 @@ impl LocalFs {
 
     /// Puts the most recently deleted entry back at its original path.
     ///
-    /// Only buckets created by `delete` count; originals displaced by a save are not offered. A
-    /// file whose path is taken again stays in the trash and is listed in
-    /// [`Restored::skipped`]. Returns `None` when there is nothing to restore.
+    /// Only buckets created by `delete` count, plus buckets from an older build, which cannot be
+    /// told apart; originals displaced by a save are not offered. A file or folder whose path is
+    /// taken again stays in the trash and is listed in [`Restored::skipped`]. Returns `None` when
+    /// there is nothing to restore. An interrupted restore is finished by calling it again.
     ///
     /// # Errors
     ///
     /// Fails when `.trash` is a symlink or cannot be listed.
     pub fn restore_last_deleted(&self) -> Result<Option<Restored>> {
-        let Some(trash) = self.trash_dir()? else {
+        let Some((root, trash)) = self.handles()? else {
             return Ok(None);
         };
         let mut buckets = scan(&trash)?.buckets;
-        buckets.retain(|bucket| !bucket.displaced && !bucket.held);
+        buckets.retain(|bucket| !bucket.displaced);
         buckets.sort_by_key(|bucket| std::cmp::Reverse(bucket.created));
 
         for bucket in buckets {
+            let Ok(source) = trash.open_dir(&bucket.name) else {
+                continue;
+            };
             let mut files = Vec::new();
             let mut folders = Vec::new();
-            collect(&bucket.path, "", &mut files, &mut folders).map_err(VaultError::Io)?;
+            collect(&source, "", &mut files, &mut folders).map_err(VaultError::Io)?;
             if files.is_empty() && folders.is_empty() {
                 continue;
             }
             let mut result = Restored::default();
+            let mut blocked = false;
             for folder in &folders {
-                if let Ok(path) = VaultPath::new(folder)
-                    && let Ok(target) = self.resolve(&path)
-                {
-                    let _ = fs::create_dir_all(target);
+                let Ok(path) = VaultPath::new(folder) else {
+                    continue;
+                };
+                if root.create_dir_all(folder).is_err() {
+                    blocked = true;
+                    result.skipped.push(path);
                 }
             }
             for file in &files {
                 let Ok(path) = VaultPath::new(file) else {
                     continue;
                 };
-                if self.restore_file(&bucket.path, &path) {
+                if restore_file(&root, &source, file) {
                     result.restored.push(path);
                 } else {
+                    blocked = true;
                     result.skipped.push(path);
                 }
             }
-            // Only empty folders go; anything skipped keeps its bucket.
-            remove_empty_tree(&bucket.path);
+            // Only empty folders go, and only when nothing was left behind.
+            if !blocked {
+                trash.remove_empty_tree(&bucket.name);
+            }
             return Ok(Some(result));
         }
         Ok(None)
     }
 
-    fn restore_file(&self, bucket: &Path, path: &VaultPath) -> bool {
-        let Ok(target) = self.resolve(path) else {
-            return false;
-        };
-        if let Some(parent) = target.parent()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return false;
-        }
-        rename_noreplace(&bucket.join(path.as_str()), &target).is_ok()
-    }
-
-    /// The `.trash` folder, or `None` when the vault has none yet.
-    fn trash_dir(&self) -> Result<Option<PathBuf>> {
+    /// Handles to the vault root and its `.trash`, or `None` when there is no trash yet.
+    fn handles(&self) -> Result<Option<(Dir, Dir)>> {
         let path = VaultPath::new(TRASH_DIR).expect("the trash name is a valid vault path");
-        let trash = self.resolve(&path)?;
-        match fs::symlink_metadata(&trash) {
-            Ok(metadata) if metadata.is_dir() => Ok(Some(trash)),
-            Ok(_) => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(VaultError::io(&path, error)),
+        let root = Dir::open_root(&self.root).map_err(VaultError::Io)?;
+        match root.kind(TRASH_DIR) {
+            Ok(Kind::Dir) => {}
+            Ok(Kind::Other) => return Err(VaultError::Symlink { path }),
+            Ok(Kind::File) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(VaultError::io(&path, error)),
         }
+        let trash = root
+            .open_dir(TRASH_DIR)
+            .map_err(|error| VaultError::io(&path, error))?;
+        Ok(Some((root, trash)))
     }
 }
 
-/// Writes the hold marker for `bucket`. Call before displacing anything into it.
-pub(crate) fn hold(bucket: &Path) -> io::Result<()> {
-    let marker = sibling(bucket, HOLD_SUFFIX);
-    fs::write(&marker, b"")?;
-    if let Some(parent) = marker.parent()
+/// Moves one trashed file back, creating its parents through the validated root handle.
+fn restore_file(root: &Dir, bucket: &Dir, relative: &str) -> bool {
+    let (parent, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let Ok(target) = root.create_dir_all(parent) else {
+        return false;
+    };
+    let Ok(source) = bucket.open_path(parent) else {
+        return false;
+    };
+    source.rename_noreplace(name, &target, name).is_ok()
+}
+
+/// Writes the manifest for `bucket`. Call before creating the folder, so a folder we made
+/// always has one. Fails with `AlreadyExists` when the name is taken. The manifest is renamed
+/// into place, so a crash never leaves a partial one.
+pub(crate) fn reserve(bucket: &Path, kind: BucketKind, original: &str) -> io::Result<()> {
+    if fs::symlink_metadata(bucket).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let manifest = sibling(bucket, MANIFEST_SUFFIX);
+    let temporary = temporary_manifest(bucket);
+    let body = format!(
+        "{MANIFEST_MAGIC}\nkind={}\noriginal={original}\n",
+        kind.label()
+    );
+    let written = fs::File::create(&temporary).and_then(|mut file| {
+        io::Write::write_all(&mut file, body.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| crate::local::rename_noreplace(&temporary, &manifest))
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    sync_parent(&manifest);
+    Ok(())
+}
+
+fn temporary_manifest(bucket: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(bucket.file_name().unwrap_or_default());
+    name.push(MANIFEST_TEMP_SUFFIX);
+    bucket.with_file_name(name)
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent()
         && let Ok(directory) = fs::File::open(parent)
     {
         let _ = directory.sync_all();
     }
-    Ok(())
 }
 
-/// Removes the hold marker once the displaced bytes are redundant. A failure only keeps the
-/// bucket longer.
+/// Removes the leftovers of a bucket that was never filled or is gone.
+pub(crate) fn forget(bucket: &Path) {
+    let _ = fs::remove_file(sibling(bucket, RELEASED_SUFFIX));
+    let _ = fs::remove_file(sibling(bucket, MANIFEST_SUFFIX));
+}
+
+/// Drops a bucket that received nothing: the folder (only if empty) and its manifest.
+pub(crate) fn abandon(bucket: &Path) {
+    if fs::remove_dir(bucket).is_ok() {
+        forget(bucket);
+    }
+}
+
+/// Marks the displaced original as redundant. Call only once the replacement is durable. A
+/// failure leaves the bucket unresolved, which only keeps it longer.
 pub(crate) fn release(bucket: &Path) {
-    let _ = fs::remove_file(sibling(bucket, HOLD_SUFFIX));
+    let marker = sibling(bucket, RELEASED_SUFFIX);
+    let written = fs::File::create(&marker).and_then(|file| file.sync_all());
+    if written.is_ok() {
+        sync_parent(&marker);
+    }
 }
 
 fn sibling(bucket: &Path, suffix: &str) -> PathBuf {
@@ -275,79 +393,139 @@ fn age(now: SystemTime, created: SystemTime) -> Duration {
     now.duration_since(created).unwrap_or_default()
 }
 
-fn scan(trash: &Path) -> Result<Scan> {
+fn scan(trash: &Dir) -> Result<Scan> {
     let mut scan = Scan::default();
-    let mut markers = Vec::new();
-    let mut names = Vec::new();
-    for entry in fs::read_dir(trash).map_err(VaultError::Io)? {
-        let entry = entry.map_err(VaultError::Io)?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() && name.ends_with(PRUNING_SUFFIX) {
-            scan.interrupted.push(path);
-        } else if file_type.is_file() && name.ends_with(HOLD_SUFFIX) {
-            markers.push((name, path));
-        } else if file_type.is_dir() {
-            names.push((name, path));
-        }
-    }
-    for (name, path) in names {
-        // Anything that is not a bucket this module names is left alone.
-        let Some(created) = parse_created(&name) else {
-            continue;
-        };
-        let held = markers
+    let entries = trash.entries().map_err(VaultError::Io)?;
+    let has_file = |wanted: &str| {
+        entries
             .iter()
-            .any(|(marker, _)| marker.strip_suffix(HOLD_SUFFIX) == Some(name.as_str()));
-        let size = tree_size(&path);
+            .any(|(name, kind)| name == wanted && *kind == Kind::File)
+    };
+    let has_folder = |wanted: &str| {
+        entries
+            .iter()
+            .any(|(name, kind)| name == wanted && *kind == Kind::Dir)
+    };
+
+    for (name, kind) in &entries {
+        if *kind != Kind::Dir {
+            continue;
+        }
+        if let Some(base) = name.strip_suffix(PRUNING_SUFFIX) {
+            // Only a folder our manifest vouches for is ours to finish removing.
+            if read_manifest(trash, base).is_some() {
+                scan.interrupted.push(name.clone());
+            }
+            continue;
+        }
+        let manifest = read_manifest(trash, name);
+        let managed = manifest.is_some();
+        // Only the exact name shape we generate counts, so `2026-course` is never a bucket.
+        let Some(created) = parse_created(name) else {
+            continue;
+        };
+        let displaced = match manifest {
+            Some(kind) => kind == BucketKind::Displaced,
+            None => name.ends_with(DISPLACED_SUFFIX),
+        };
+        let held = !managed || (displaced && !has_file(&format!("{name}{RELEASED_SUFFIX}")));
+        let (size, empty) = trash
+            .open_dir(name)
+            .map_or((0, false), |dir| (dir.size(), !has_files(&dir)));
         scan.buckets.push(Bucket {
-            displaced: name.ends_with(DISPLACED_SUFFIX),
-            path,
-            name,
+            name: name.clone(),
             created,
+            displaced,
+            managed,
             held,
             size,
+            empty,
         });
     }
-    for (marker, path) in markers {
-        let owner = marker.strip_suffix(HOLD_SUFFIX).unwrap_or_default();
-        if !scan.buckets.iter().any(|bucket| bucket.name == owner) {
-            scan.stale_markers.push(path);
+    for (name, kind) in &entries {
+        if *kind != Kind::File {
+            continue;
+        }
+        let owner = if let Some(owner) = name.strip_suffix(MANIFEST_SUFFIX) {
+            owner
+        } else if let Some(owner) = name.strip_suffix(RELEASED_SUFFIX) {
+            // A release is ours only when a manifest sits beside it.
+            if !has_file(&format!("{owner}{MANIFEST_SUFFIX}")) {
+                continue;
+            }
+            owner
+        } else if let Some(owner) = name
+            .strip_prefix('.')
+            .and_then(|rest| rest.strip_suffix(MANIFEST_TEMP_SUFFIX))
+        {
+            owner
+        } else {
+            continue;
+        };
+        if has_folder(owner) || has_folder(&format!("{owner}{PRUNING_SUFFIX}")) {
+            continue;
+        }
+        if let Some(created) = parse_created(owner) {
+            scan.stale.push((name.clone(), created));
         }
     }
     Ok(scan)
 }
 
-fn parse_created(name: &str) -> Option<SystemTime> {
-    let nanos: u128 = name.split('-').next()?.parse().ok()?;
-    let nanos = u64::try_from(nanos).ok()?;
-    UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
+fn has_files(dir: &Dir) -> bool {
+    dir.entries()
+        .unwrap_or_default()
+        .iter()
+        .any(|(name, kind)| match kind {
+            Kind::Dir => dir.open_dir(name).is_ok_and(|child| has_files(&child)),
+            _ => true,
+        })
 }
 
-fn tree_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => tree_size(&entry.path()),
-            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |metadata| metadata.len()),
-            _ => 0,
-        })
-        .sum()
+/// The kind recorded in the manifest of `bucket`, or `None` when it is missing or not ours.
+fn read_manifest(trash: &Dir, bucket: &str) -> Option<BucketKind> {
+    let text = trash
+        .read_to_string(&format!("{bucket}{MANIFEST_SUFFIX}"))
+        .ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != MANIFEST_MAGIC {
+        return None;
+    }
+    match lines.next()?.strip_prefix("kind=")? {
+        "delete" => Some(BucketKind::Delete),
+        "displaced" => Some(BucketKind::Displaced),
+        _ => None,
+    }
+}
+
+/// Counts older-build buckets and reports them once per vault.
+fn note_legacy(trash: &Dir, buckets: &[Bucket], report: &mut PruneReport) {
+    report.legacy = buckets.iter().filter(|bucket| !bucket.managed).count();
+    // Exclusive creation: only the first run that gets here reports.
+    if report.legacy > 0 && trash.create_new(LEGACY_NOTED, b"").is_ok() {
+        report.legacy_unreported = true;
+    }
+}
+
+/// Creation time from `<nanos>-<pid>-<n>[-d]`; anything else is not a bucket name.
+fn parse_created(name: &str) -> Option<SystemTime> {
+    let mut parts = name.split('-');
+    let nanos: u64 = parts.next()?.parse().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    parts.next()?.parse::<u64>().ok()?;
+    match parts.next() {
+        None => {}
+        Some("d") if parts.next().is_none() => {}
+        Some(_) => return None,
+    }
+    UNIX_EPOCH.checked_add(Duration::from_nanos(nanos))
 }
 
 /// Moves the bucket to `<bucket>.pruning`, which is atomic, then deletes it. A crash after the
 /// rename leaves a folder the next prune finishes; a crash before it leaves the whole bucket.
-fn discard(trash: &Path, bucket: &Bucket, report: &mut PruneReport) -> bool {
-    let doomed = trash.join(format!("{}{PRUNING_SUFFIX}", bucket.name));
-    match rename_noreplace(&bucket.path, &doomed) {
+fn discard(trash: &Dir, bucket: &Bucket, report: &mut PruneReport) -> bool {
+    let doomed = format!("{}{PRUNING_SUFFIX}", bucket.name);
+    match trash.rename_noreplace(&bucket.name, trash, &doomed) {
         Ok(()) => {}
         // Another prune got there first or the name is taken; the scan will see it next time.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
@@ -356,59 +534,51 @@ fn discard(trash: &Path, bucket: &Bucket, report: &mut PruneReport) -> bool {
             return false;
         }
     }
-    release(&bucket.path);
-    remove_pruning(&doomed, report);
+    remove_pruning(trash, &doomed, report);
     true
 }
 
-fn remove_pruning(folder: &Path, report: &mut PruneReport) {
-    let size = tree_size(folder);
-    match fs::remove_dir_all(folder) {
+fn remove_pruning(trash: &Dir, folder: &str, report: &mut PruneReport) {
+    let size = trash.open_dir(folder).map_or(0, |dir| dir.size());
+    let base = folder.strip_suffix(PRUNING_SUFFIX).unwrap_or(folder);
+    // The manifest outlives the folder, so an interrupted removal is still recognised as ours.
+    let forget = || {
+        let _ = trash.remove_file(&format!("{base}{RELEASED_SUFFIX}"));
+        let _ = trash.remove_file(&format!("{base}{MANIFEST_SUFFIX}"));
+    };
+    match trash.remove_tree(folder) {
         Ok(()) => {
             report.removed += 1;
             report.freed_bytes += size;
+            forget();
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => forget(),
         Err(_) => report.failed += 1,
     }
 }
 
 fn collect(
-    directory: &Path,
+    directory: &Dir,
     prefix: &str,
     files: &mut Vec<String>,
     folders: &mut Vec<String>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+    for (name, kind) in directory.entries()? {
         let relative = if prefix.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{prefix}/{name}")
         };
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            folders.push(relative.clone());
-            collect(&entry.path(), &relative, files, folders)?;
-        } else if kind.is_file() {
-            files.push(relative);
+        match kind {
+            Kind::Dir => {
+                folders.push(relative.clone());
+                collect(&directory.open_dir(&name)?, &relative, files, folders)?;
+            }
+            Kind::File => files.push(relative),
+            Kind::Other => {}
         }
     }
     Ok(())
-}
-
-fn remove_empty_tree(directory: &Path) {
-    if let Ok(entries) = fs::read_dir(directory) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                remove_empty_tree(&entry.path());
-            }
-        }
-    }
-    let _ = fs::remove_dir(directory);
 }
 
 #[cfg(test)]
@@ -443,20 +613,47 @@ mod tests {
         UNIX_EPOCH + DAY * u32::try_from(days).unwrap()
     }
 
-    /// A bucket named for creation day `day`, holding `bytes` bytes at `Note.md`.
-    fn bucket(root: &Path, day: u64, suffix: &str, bytes: usize) -> PathBuf {
-        let name = format!(
+    fn trash(root: &Path) -> PathBuf {
+        root.join(TRASH_DIR)
+    }
+
+    fn name(day: u64, suffix: &str) -> String {
+        format!(
             "{}-1-0{suffix}",
             at(day).duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        );
-        let folder = root.join(TRASH_DIR).join(name);
+        )
+    }
+
+    /// A bucket of ours created `day` days after the epoch. A displaced one is unresolved until
+    /// `release` is called.
+    fn bucket(root: &Path, day: u64, suffix: &str, bytes: usize) -> PathBuf {
+        let folder = trash(root).join(name(day, suffix));
+        fs::create_dir_all(trash(root)).unwrap();
+        let kind = if suffix.is_empty() {
+            BucketKind::Delete
+        } else {
+            BucketKind::Displaced
+        };
+        reserve(&folder, kind, "Note.md").unwrap();
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("Note.md"), vec![b'x'; bytes]).unwrap();
         folder
     }
 
+    /// A bucket as an older build left it: a bare folder, no manifest.
+    fn legacy(root: &Path, day: u64, suffix: &str, bytes: usize) -> PathBuf {
+        let folder = trash(root).join(name(day, suffix));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Note.md"), vec![b'x'; bytes]).unwrap();
+        folder
+    }
+
+    fn big() -> SystemTime {
+        at(100_000)
+    }
+
     #[test]
-    fn prunes_after_the_retention_window_only() {
+    fn prunes_resolved_buckets_after_the_retention_window_only() {
         let (directory, storage) = vault();
         let old = bucket(directory.path(), 1, "", 10);
         let recent = bucket(directory.path(), 20, "", 10);
@@ -466,9 +663,9 @@ mod tests {
             .unwrap();
 
         assert!(!old.exists());
+        assert!(!sibling(&old, MANIFEST_SUFFIX).exists());
         assert!(recent.exists());
         assert_eq!((report.removed, report.freed_bytes), (1, 10));
-        // A second run has nothing to do.
         let again = storage
             .prune_trash(&TrashPolicy::default(), at(40))
             .unwrap();
@@ -476,11 +673,17 @@ mod tests {
     }
 
     #[test]
-    fn trims_to_the_size_cap_oldest_first() {
+    fn the_size_cap_trims_only_released_displaced_originals_oldest_first() {
         let (directory, storage) = vault();
-        let first = bucket(directory.path(), 10, "", 100);
-        let second = bucket(directory.path(), 11, "", 100);
-        let third = bucket(directory.path(), 12, "", 100);
+        let first = bucket(directory.path(), 10, "-d", 100);
+        release(&first);
+        let second = bucket(directory.path(), 11, "-d", 100);
+        release(&second);
+        let third = bucket(directory.path(), 12, "-d", 100);
+        release(&third);
+        // Neither an ordinary deletion nor an unresolved original is evicted for size.
+        let deleted = bucket(directory.path(), 9, "", 1000);
+        let unresolved = bucket(directory.path(), 8, "-d", 1000);
         let policy = TrashPolicy {
             max_bytes: 150,
             ..TrashPolicy::default()
@@ -491,14 +694,15 @@ mod tests {
         assert!(!first.exists());
         assert!(!second.exists());
         assert!(third.exists());
+        assert!(deleted.exists());
+        assert!(unresolved.exists());
     }
 
     #[test]
-    fn size_cap_spares_recent_buckets_and_held_ones() {
+    fn the_size_cap_spares_recent_buckets() {
         let (directory, storage) = vault();
-        let held = bucket(directory.path(), 10, "-d", 100);
-        hold(&held).unwrap();
-        let fresh = bucket(directory.path(), 13, "", 100);
+        let fresh = bucket(directory.path(), 13, "-d", 100);
+        release(&fresh);
         let policy = TrashPolicy {
             max_bytes: 1,
             eviction_grace: 2 * DAY,
@@ -507,43 +711,138 @@ mod tests {
 
         storage.prune_trash(&policy, at(14)).unwrap();
 
-        assert!(held.exists());
         assert!(fresh.exists());
     }
 
     #[test]
-    fn held_buckets_keep_the_longer_retention() {
+    fn an_unresolved_original_never_expires_and_survives_empty_trash() {
         let (directory, storage) = vault();
-        let held = bucket(directory.path(), 1, "-d", 10);
-        hold(&held).unwrap();
-        let plain = bucket(directory.path(), 1, "", 10);
+        let unresolved = bucket(directory.path(), 1, "-d", 10);
+
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let report = storage.empty_trash().unwrap();
+
+        assert!(unresolved.join("Note.md").exists());
+        assert_eq!(report.held, 1);
+        assert_eq!(report.removed, 0);
+    }
+
+    #[test]
+    fn a_released_displaced_original_expires_with_the_ordinary_retention() {
+        let (directory, storage) = vault();
+        let released = bucket(directory.path(), 1, "-d", 10);
+        release(&released);
 
         storage
             .prune_trash(&TrashPolicy::default(), at(40))
             .unwrap();
-        assert!(held.exists());
-        assert!(!plain.exists());
 
-        storage
-            .prune_trash(&TrashPolicy::default(), at(100))
-            .unwrap();
-        assert!(!held.exists());
-        assert!(!sibling(&held, HOLD_SUFFIX).exists());
+        assert!(!released.exists());
+        assert!(!sibling(&released, RELEASED_SUFFIX).exists());
     }
 
     #[test]
-    fn a_conflict_in_replace_if_leaves_a_held_bucket() {
+    fn a_live_save_between_manifest_and_displace_is_not_emptied() {
         let (directory, storage) = vault();
-        let note = path("Note.md");
-        block_on(storage.write_atomic(&note, b"current")).unwrap();
-        // A mismatch restores the original and drops the hold.
-        block_on(storage.replace_if(&note, b"other", b"new")).unwrap();
-        // A success also drops it.
-        block_on(storage.replace_if(&note, b"current", b"new")).unwrap();
+        // The writer has its manifest and folder but has not displaced anything yet.
+        let folder = trash(directory.path()).join(name(5, "-d"));
+        fs::create_dir_all(trash(directory.path())).unwrap();
+        reserve(&folder, BucketKind::Displaced, "Note.md").unwrap();
+        fs::create_dir(&folder).unwrap();
 
-        let scan = scan(&directory.path().join(TRASH_DIR)).unwrap();
-        assert!(scan.buckets.iter().all(|bucket| !bucket.held));
-        assert!(scan.stale_markers.is_empty());
+        storage.empty_trash().unwrap();
+        storage.prune_trash(&TrashPolicy::default(), at(5)).unwrap();
+        assert!(folder.exists());
+
+        // The writer now displaces a mismatching original and is still unresolved.
+        fs::write(folder.join("Note.md"), b"external").unwrap();
+        storage.empty_trash().unwrap();
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        assert_eq!(fs::read(folder.join("Note.md")).unwrap(), b"external");
+    }
+
+    #[test]
+    fn a_manifest_without_a_folder_is_swept_only_after_the_grace_period() {
+        let (directory, storage) = vault();
+        fs::create_dir_all(trash(directory.path())).unwrap();
+        let folder = trash(directory.path()).join(name(5, "-d"));
+        reserve(&folder, BucketKind::Displaced, "Note.md").unwrap();
+        // A crash while writing the manifest leaves the temporary name.
+        let temporary = temporary_manifest(&trash(directory.path()).join(name(5, "")));
+        fs::write(&temporary, b"partial").unwrap();
+
+        storage.prune_trash(&TrashPolicy::default(), at(5)).unwrap();
+        assert!(sibling(&folder, MANIFEST_SUFFIX).exists());
+        assert!(temporary.exists());
+
+        storage.prune_trash(&TrashPolicy::default(), at(6)).unwrap();
+        assert!(!sibling(&folder, MANIFEST_SUFFIX).exists());
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn a_legacy_replace_if_bucket_survives_prune_and_empty() {
+        let (directory, storage) = vault();
+        let old = legacy(directory.path(), 1, "", 10);
+        let old_displaced = legacy(directory.path(), 1, "-d", 10);
+        // Bare holds written by 8a87e56 do not make anything ours either.
+        fs::write(sibling(&old_displaced, ".hold"), b"").unwrap();
+
+        let pruned = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let emptied = storage.empty_trash().unwrap();
+
+        assert!(old.join("Note.md").exists());
+        assert!(old_displaced.join("Note.md").exists());
+        assert_eq!((pruned.removed, pruned.legacy), (0, 2));
+        assert_eq!((emptied.removed, emptied.legacy), (0, 2));
+    }
+
+    #[test]
+    fn the_legacy_notice_is_reported_once() {
+        let (directory, storage) = vault();
+        legacy(directory.path(), 1, "", 10);
+
+        let first = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let second = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+
+        assert!(first.legacy_unreported);
+        assert!(!second.legacy_unreported);
+        assert_eq!(second.legacy, 1);
+    }
+
+    #[test]
+    fn a_legacy_bucket_can_still_be_restored() {
+        let (directory, storage) = vault();
+        let old = legacy(directory.path(), 1, "", 10);
+
+        let restored = storage.restore_last_deleted().unwrap().unwrap();
+
+        assert_eq!(restored.restored, vec![path("Note.md")]);
+        assert!(directory.path().join("Note.md").exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn foreign_folders_survive_whatever_their_name() {
+        let (directory, storage) = vault();
+        let course = trash(directory.path()).join("2026-course");
+        let shaped = trash(directory.path()).join("5-6-7");
+        let pruning = trash(directory.path()).join("manual.pruning");
+        let named = trash(directory.path()).join(format!("{}.pruning", name(1, "")));
+        for folder in [&course, &shaped, &pruning, &named] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("Note.md"), b"theirs").unwrap();
+        }
+
+        let pruned = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let emptied = storage.empty_trash().unwrap();
+
+        for folder in [&course, &pruning, &named] {
+            assert_eq!(fs::read(folder.join("Note.md")).unwrap(), b"theirs");
+        }
+        // A folder shaped like a legacy bucket is held, never removed.
+        assert_eq!(fs::read(shaped.join("Note.md")).unwrap(), b"theirs");
+        assert_eq!((pruned.removed, emptied.removed), (0, 0));
     }
 
     #[test]
@@ -552,30 +851,31 @@ mod tests {
         let doomed = bucket(directory.path(), 1, "", 10);
         let halfway = sibling(&doomed, PRUNING_SUFFIX);
         fs::rename(&doomed, &halfway).unwrap();
-        let stale = directory.path().join(TRASH_DIR).join("1-1-0-d.hold");
-        fs::write(&stale, b"").unwrap();
 
         // Restore does not read the half-pruned folder.
         assert_eq!(storage.restore_last_deleted().unwrap(), None);
         let report = storage.prune_trash(&TrashPolicy::default(), at(2)).unwrap();
 
         assert!(!halfway.exists());
-        assert!(!stale.exists());
+        assert!(!sibling(&doomed, MANIFEST_SUFFIX).exists());
         assert_eq!(report.removed, 1);
     }
 
     #[test]
-    fn a_crash_before_the_rename_loses_nothing() {
+    fn a_save_leaves_a_released_bucket_and_a_mismatch_leaves_nothing() {
         let (directory, storage) = vault();
-        let kept = bucket(directory.path(), 1, "", 10);
-        // An unreadable name is not a bucket and is left alone.
-        let foreign = directory.path().join(TRASH_DIR).join("notes");
-        fs::create_dir_all(&foreign).unwrap();
+        let note = path("Note.md");
+        block_on(storage.write_atomic(&note, b"current")).unwrap();
+        block_on(storage.replace_if(&note, b"other", b"new")).unwrap();
+        assert!(
+            scan(&Dir::open_root(&trash(directory.path())).unwrap())
+                .map_or(true, |scan| { scan.buckets.is_empty() })
+        );
 
-        storage.prune_trash(&TrashPolicy::default(), at(5)).unwrap();
-
-        assert!(kept.join("Note.md").exists());
-        assert!(foreign.exists());
+        block_on(storage.replace_if(&note, b"current", b"new")).unwrap();
+        let found = scan(&Dir::open_root(&trash(directory.path())).unwrap()).unwrap();
+        assert_eq!(found.buckets.len(), 1);
+        assert!(found.buckets.iter().all(|bucket| !bucket.held));
     }
 
     #[test]
@@ -601,13 +901,8 @@ mod tests {
             fs::read(directory.path().join("Notes/a.md")).unwrap(),
             b"second"
         );
-        assert_eq!(
-            scan(&directory.path().join(TRASH_DIR))
-                .unwrap()
-                .buckets
-                .len(),
-            1
-        );
+        let found = scan(&Dir::open_root(&trash(directory.path())).unwrap()).unwrap();
+        assert_eq!(found.buckets.len(), 1);
     }
 
     #[test]
@@ -621,17 +916,78 @@ mod tests {
     }
 
     #[test]
-    fn empty_trash_keeps_held_buckets() {
+    fn a_blocked_empty_folder_is_skipped_and_its_bucket_kept() {
         let (directory, storage) = vault();
-        let plain = bucket(directory.path(), 1, "", 10);
-        let held = bucket(directory.path(), 2, "-d", 10);
-        hold(&held).unwrap();
+        let folder = path("Notes");
+        fs::create_dir(directory.path().join("Notes")).unwrap();
+        block_on(storage.delete(&folder)).unwrap();
+        fs::write(directory.path().join("Notes"), b"a file now").unwrap();
 
-        let report = storage.empty_trash().unwrap();
+        let result = storage.restore_last_deleted().unwrap().unwrap();
 
-        assert!(!plain.exists());
-        assert!(held.exists());
-        assert_eq!((report.removed, report.held), (1, 1));
+        assert_eq!(result.skipped, vec![folder]);
+        assert!(
+            scan(&Dir::open_root(&trash(directory.path())).unwrap())
+                .unwrap()
+                .buckets
+                .iter()
+                .any(|bucket| !bucket.empty || bucket.size == 0)
+        );
+        assert_eq!(
+            fs::read(directory.path().join("Notes")).unwrap(),
+            b"a file now"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_trash_is_refused() {
+        let (directory, storage) = vault();
+        let outside = TempDir::new().unwrap();
+        fs::create_dir(outside.path().join("2026")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), trash(directory.path())).unwrap();
+
+        assert!(storage.prune_trash(&TrashPolicy::default(), big()).is_err());
+        assert!(storage.empty_trash().is_err());
+        assert!(outside.path().join("2026").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_never_follows_a_symlinked_parent() {
+        let (directory, storage) = vault();
+        let note = path("Notes/a.md");
+        block_on(storage.write_atomic(&note, b"x")).unwrap();
+        block_on(storage.delete(&note)).unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::remove_dir_all(directory.path().join("Notes")).ok();
+        std::os::unix::fs::symlink(outside.path(), directory.path().join("Notes")).unwrap();
+
+        let result = storage.restore_last_deleted().unwrap().unwrap();
+
+        assert!(result.skipped.contains(&note));
+        assert!(result.restored.is_empty());
+        assert!(!outside.path().join("a.md").exists());
+    }
+
+    #[test]
+    fn a_vault_with_a_pre_8a87e56_trash_loses_nothing_on_open() {
+        let (directory, storage) = vault();
+        // The layout the old build wrote: unsuffixed delete buckets, replace_if buckets with the
+        // same names (holding a mismatched original), and an old foreign folder.
+        let delete = legacy(directory.path(), 1, "", 10);
+        let conflict = legacy(directory.path(), 2, "", 20);
+        let foreign = trash(directory.path()).join("2026-course");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("Note.md"), b"theirs").unwrap();
+
+        let report = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+
+        assert_eq!((report.removed, report.failed), (0, 0));
+        assert!(report.legacy_unreported);
+        for folder in [&delete, &conflict, &foreign] {
+            assert!(folder.join("Note.md").exists());
+        }
     }
 
     #[test]
