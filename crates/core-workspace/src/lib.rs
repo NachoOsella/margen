@@ -27,9 +27,11 @@
 //! # Changes and renames
 //!
 //! [`Workspace::apply`] folds [`Change`]s reported by the watcher or another window into the cache
-//! and the index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
-//! the source spans in [`core_index::Index::inbound_occurrences`], so headings and aliases stay
-//! untouched and only the target text changes.
+//! and the index; a [`Change::Rescan`] relists the vault after lost events. [`Workspace::rename`]
+//! moves a note or folder and rewrites links only when their resolution changes, using the source
+//! spans from [`core_index`], so headings and aliases stay untouched. A rename verifies every note
+//! it may rewrite against the storage first and can return a [`RewritePlan`] for
+//! [`Workspace::apply_rewrites`] when a later write fails.
 //!
 //! # Clock
 //!
@@ -52,6 +54,6 @@ pub use change::Change;
 pub use clock::Timestamp;
 pub use error::{Result, WorkspaceError};
 pub use ops::DailyNote;
-pub use rename::RenameReport;
+pub use rename::{RenameReport, RewritePlan, RewriteReport};
 pub use template::render_template;
 pub use workspace::Workspace;

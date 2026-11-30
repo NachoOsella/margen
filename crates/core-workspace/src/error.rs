@@ -17,6 +17,12 @@ pub enum WorkspaceError {
     Config(ConfigError),
     /// A template insertion offset does not land between two characters.
     NotCharBoundary { path: VaultPath, offset: usize },
+    /// A rewritten link target cannot be written safely in its wikilink or YAML scalar syntax.
+    UnsafeLinkTarget {
+        path: VaultPath,
+        target: String,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for WorkspaceError {
@@ -27,6 +33,14 @@ impl fmt::Display for WorkspaceError {
             Self::NotCharBoundary { path, offset } => {
                 write!(f, "byte {offset} is not a character boundary in {path}")
             }
+            Self::UnsafeLinkTarget {
+                path,
+                target,
+                reason,
+            } => write!(
+                f,
+                "cannot write the link target {target:?} in {path}: {reason}"
+            ),
         }
     }
 }
@@ -36,7 +50,7 @@ impl std::error::Error for WorkspaceError {
         match self {
             Self::Vault(error) => Some(error),
             Self::Config(error) => Some(error),
-            Self::NotCharBoundary { .. } => None,
+            Self::NotCharBoundary { .. } | Self::UnsafeLinkTarget { .. } => None,
         }
     }
 }

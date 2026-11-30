@@ -812,6 +812,7 @@ version = "0.0.1"
 dependencies = [
  "core-config",
  "core-index",
+ "core-markdown",
  "core-vault",
  "tempfile",
 ]

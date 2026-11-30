@@ -316,10 +316,13 @@ impl<S: Storage> Workspace<S> {
         }
     }
 
-    /// Applies a computed move to the cache and the index.
-    pub(crate) fn apply_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
-        self.index_move(moved);
-        self.entry_move(moved);
+    /// Restores the index paths a refused rename changed.
+    pub(crate) fn index_rollback(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
+        for (from, to, is_dir) in moved.iter().rev() {
+            if !is_dir {
+                self.index.rename(to, from.clone());
+            }
+        }
     }
 
     /// Moves the cached entries of a successful move.
