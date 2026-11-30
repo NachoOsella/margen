@@ -387,7 +387,8 @@ fn frontmatter_range(buffer: &Buffer) -> Option<Range<usize>> {
             return Some(0..line + 1);
         }
     }
-    Some(0..buffer.line_count())
+    // An unterminated block is body text, as in core-markdown.
+    None
 }
 
 fn decorate_line(

@@ -262,32 +262,29 @@ fn span_of(buffer: &Buffer, transaction: &Transaction, inverted: bool) -> EditSp
 
 /// Span for an undo or redo group.
 ///
-/// For a single transaction the span is exact. For a group, the anchor transaction's changes are
-/// in the final buffer's coordinates (the first for undo, the last for redo), and widening to the
-/// end of the buffer covers every other transaction in the group.
+/// A single transaction has an exact span. A typing group can touch lines far from its first or
+/// last transaction (inserting several lines and then typing elsewhere moves every line index),
+/// so the whole cache is invalidated for multi-transaction groups.
 fn span_of_lines(
     buffer: &Buffer,
     group: &[Transaction],
     inverted: bool,
     line_delta: isize,
 ) -> EditSpan {
-    let anchor = if inverted {
-        group.first()
-    } else {
-        group.last()
-    };
-    let Some(anchor) = anchor else {
+    if group.len() != 1 {
+        return EditSpan {
+            first_line: 0,
+            last_line: buffer.line_count().saturating_sub(1),
+            line_delta,
+        };
+    }
+    let Some(anchor) = group.first() else {
         return EditSpan::whole(buffer.line_count());
     };
-    let first_line = span_of(buffer, anchor, inverted).first_line;
-    let last_line = if group.len() == 1 {
-        span_of(buffer, anchor, inverted).last_line
-    } else {
-        buffer.line_count().saturating_sub(1)
-    };
+    let span = span_of(buffer, anchor, inverted);
     EditSpan {
-        first_line,
-        last_line,
+        first_line: span.first_line,
+        last_line: span.last_line,
         line_delta,
     }
 }

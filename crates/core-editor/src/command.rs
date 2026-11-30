@@ -98,13 +98,28 @@ pub(crate) fn finish(
         return None;
     }
     let mapping = changes.apply(buffer);
-    let items = plans
-        .iter()
-        .map(|(anchor, head)| Selection::new(anchor.resolve(&mapping), head.resolve(&mapping)))
-        .collect();
+    let surviving = mapping.surviving(plans.len());
+    let mut items = Vec::with_capacity(plans.len());
+    let mut new_primary = None;
+    for (index, (anchor, head)) in plans.iter().enumerate() {
+        if !surviving.get(index).copied().unwrap_or(true) {
+            continue;
+        }
+        if index == primary {
+            new_primary = Some(items.len());
+        }
+        items.push(Selection::new(
+            anchor.resolve(&mapping),
+            head.resolve(&mapping),
+        ));
+    }
+    if items.is_empty() {
+        items.push(Selection::caret(0));
+        new_primary = Some(0);
+    }
     Some(Outcome {
         changes: mapping.into_changes(),
-        after: Selections::with_primary(items, primary),
+        after: Selections::with_primary(items, new_primary.unwrap_or(0)),
     })
 }
 
@@ -115,8 +130,8 @@ fn insert_text(buffer: &mut Buffer, selections: &Selections, text: &str) -> Opti
     let len = text.len();
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
-    for selection in selections.iter() {
-        changes.replace(selection.range(), text);
+    for (owner, selection) in selections.iter().enumerate() {
+        changes.replace_for(owner, selection.range(), text);
         let caret = Plan::Inside(selection.start(), len);
         plans.push((caret, caret));
     }
@@ -134,7 +149,7 @@ enum Delete {
 fn delete(buffer: &mut Buffer, selections: &Selections, kind: Delete) -> Option<Outcome> {
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
-    for selection in selections.iter() {
+    for (owner, selection) in selections.iter().enumerate() {
         let range = if !selection.is_empty() {
             selection.range()
         } else {
@@ -150,7 +165,7 @@ fn delete(buffer: &mut Buffer, selections: &Selections, kind: Delete) -> Option<
             }
         };
         if !range.is_empty() {
-            changes.replace(range.clone(), "");
+            changes.replace_for(owner, range.clone(), "");
         }
         let caret = Plan::At(range.start, Bias::Start);
         plans.push((caret, caret));

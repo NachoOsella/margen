@@ -275,7 +275,10 @@ pub(crate) fn parse_line_start(text: &str) -> LineStart {
             while at + digits < len && bytes[at + digits].is_ascii_digit() {
                 digits += 1;
             }
-            if digits > 0 && at + digits < len && matches!(bytes[at + digits], b'.' | b')') {
+            if (1..=9).contains(&digits)
+                && at + digits < len
+                && matches!(bytes[at + digits], b'.' | b')')
+            {
                 let after = at + digits + 1;
                 if after < len && is_space_byte(bytes[after]) {
                     number = text[at..at + digits].parse().ok();

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use core_editor::{Command, Editor, Selection, Selections};
 
@@ -803,4 +804,116 @@ fn edit_spans_describe_typing_newlines_and_undo() {
         (0, 0, 0)
     );
     assert_eq!(editor.text(), "abc\n\ndef");
+}
+
+#[test]
+fn dropped_conflicting_edits_do_not_keep_their_carets() {
+    let mut editor = Editor::new("- ");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(0),
+        Selection::new(1, 2),
+    ]));
+    assert!(editor.apply(Command::Enter, 0));
+    assert_eq!(editor.text(), "");
+    assert_eq!(editor.selections().to_vec(), [Selection::caret(0)]);
+}
+
+#[test]
+fn a_caret_with_nothing_to_delete_still_survives() {
+    let mut editor = Editor::new("hello");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(0),
+        Selection::caret(4),
+    ]));
+    assert!(editor.apply(Command::DeleteBackward, 0));
+    assert_eq!(editor.text(), "helo");
+    assert_eq!(
+        editor.selections().to_vec(),
+        [Selection::caret(0), Selection::caret(3)]
+    );
+}
+
+#[test]
+fn multi_caret_indent_keeps_every_caret() {
+    let mut editor = Editor::new("- a\n- b");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(2),
+        Selection::caret(6),
+    ]));
+    assert!(editor.apply(Command::Indent, 0));
+    assert_eq!(editor.text(), "  - a\n  - b");
+    assert_eq!(editor.selections().len(), 2);
+}
+
+#[test]
+fn move_keeps_a_selection_ending_at_the_next_line_start() {
+    let (text, selection) = run_selected("abc\ndef\nghi", 4, 8, Command::MoveLineUp);
+    assert_eq!(text, "def\nabc\nghi");
+    assert_eq!(selection, Selection::new(0, 4));
+
+    let (text, selection) = run_selected("abc\ndef\nghi", 0, 4, Command::MoveLineDown);
+    assert_eq!(text, "def\nabc\nghi");
+    assert_eq!(selection, Selection::new(4, 8));
+
+    let (text, selection) = run_selected("abc\ndef\nghi", 8, 4, Command::MoveLineUp);
+    assert_eq!(text, "def\nabc\nghi");
+    assert_eq!(selection, Selection::new(4, 0));
+}
+
+#[test]
+fn duplicate_keeps_a_selection_ending_at_the_next_line_start() {
+    let (text, selection) = run_selected("abc\ndef\nghi", 4, 8, Command::DuplicateLine);
+    assert_eq!(text, "abc\ndef\ndef\nghi");
+    assert_eq!(selection, Selection::new(8, 12));
+}
+
+#[test]
+fn enter_at_two_ordered_items_renumbers_once_per_list() {
+    let mut editor = Editor::new("1. first\n2. second\n3. third");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(8),
+        Selection::caret(18),
+    ]));
+    assert!(editor.apply(Command::Enter, 0));
+    assert_eq!(editor.text(), "1. first\n2. \n3. second\n4. \n5. third");
+}
+
+#[test]
+fn enter_keeps_the_first_number_of_an_ordered_list() {
+    let (text, _) = run("5. a\n6. b", 4, Command::Enter);
+    assert_eq!(text, "5. a\n6. \n7. b");
+}
+
+#[test]
+fn ordered_markers_stop_at_nine_digits() {
+    let (text, _) = run("123456789. nine", 15, Command::Enter);
+    assert_eq!(text, "123456789. nine\n123456790. ");
+}
+
+#[test]
+fn ten_digit_ordered_markers_are_not_lists() {
+    let (text, _) = run("1234567890. not a list", 22, Command::Enter);
+    assert_eq!(text, "1234567890. not a list\n");
+}
+
+#[test]
+#[ignore = "benchmark: Enter at the tail of a 12.5k-line list"]
+fn enter_at_the_tail_of_a_long_list() {
+    let mut source = String::with_capacity(12_500 * 12);
+    for index in 0..12_500 {
+        source.push_str(&format!("- item {index}\n"));
+    }
+    let mut editor = Editor::new(&source);
+    let last = editor.buffer().last_content_line();
+    editor.set_caret(editor.buffer().line_end(last));
+    let start = Instant::now();
+    assert!(editor.apply(Command::Enter, 0));
+    let elapsed = start.elapsed();
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(1)
+    };
+    eprintln!("Enter at the tail of 12.5k lines: {elapsed:?}");
+    assert!(elapsed < limit, "Enter took {elapsed:?}");
 }

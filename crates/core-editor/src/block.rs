@@ -4,7 +4,7 @@ use crate::Buffer;
 use crate::change::{Bias, ChangeSet, Plan};
 use crate::command::{Outcome, finish};
 use crate::selection::{Selection, Selections};
-use crate::text::{Fence, LineStart, classify_fence, parse_line_start};
+use crate::text::{Fence, LineStart, ListMarker, classify_fence, parse_line_start};
 
 /// Indent added by [`crate::Command::Indent`] and removed by [`crate::Command::Outdent`].
 const INDENT: &str = "  ";
@@ -31,13 +31,59 @@ fn touched_set(buffer: &Buffer, selections: &Selections) -> BTreeSet<usize> {
 fn fence_mask(buffer: &Buffer) -> Vec<bool> {
     let mut mask = Vec::with_capacity(buffer.line_count());
     let mut state = Fence::default();
-    for line in 0..buffer.line_count() {
-        let text = buffer.line(line);
+    for slice in buffer.line_slices() {
+        if !fence_candidate(slice) {
+            mask.push(state.is_inside());
+            continue;
+        }
+        let text = slice.to_string();
         let (fence, next) = classify_fence(&text, state);
-        mask.push(fence.in_code);
+        mask.push(state.is_inside() || fence.in_code);
         state = next;
     }
     mask
+}
+
+/// A cheap pre-check before decoding a line for a fence.
+///
+/// Most lines are list items or paragraphs and fail after one character lookup. It walks a rope
+/// slice directly, so a fence scan over a long note does not allocate or resolve a byte offset
+/// per line.
+fn fence_candidate(slice: ropey::RopeSlice<'_>) -> bool {
+    let chars = slice.len_chars();
+    if chars == 0 {
+        return false;
+    }
+    let first = slice
+        .chunks()
+        .next()
+        .and_then(|chunk| chunk.as_bytes().first())
+        .copied();
+    match first {
+        Some(b' ' | b'\t' | b'>' | b'`' | b'~') => {}
+        _ => return false,
+    }
+    let mut at = 0;
+    loop {
+        let mut spaces = 0;
+        while at < chars && spaces < 4 && slice.char(at) == ' ' {
+            at += 1;
+            spaces += 1;
+        }
+        if spaces > 3 || at >= chars || slice.char(at) != '>' {
+            break;
+        }
+        at += 1;
+        if at < chars && matches!(slice.char(at), ' ' | '\t') {
+            at += 1;
+        }
+    }
+    let mut spaces = 0;
+    while at < chars && spaces < 4 && slice.char(at) == ' ' {
+        at += 1;
+        spaces += 1;
+    }
+    at < chars && matches!(slice.char(at), '`' | '~')
 }
 
 /// The newline to use when adding a line at `line`: the file's own style.
@@ -56,8 +102,10 @@ fn line_ending(buffer: &Buffer, line: usize) -> &'static str {
 pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outcome> {
     let fences = fence_mask(buffer);
     let mut changes = ChangeSet::default();
-    let mut plans = Vec::with_capacity(selections.len());
-    for selection in selections.iter() {
+    let mut plans: Vec<Option<(Plan, Plan)>> = vec![None; selections.len()];
+    let mut ordered: Vec<PendingSplit> = Vec::new();
+
+    for (owner, selection) in selections.iter().enumerate() {
         let line = buffer.byte_to_line(selection.start());
         let line_start = buffer.line_start(line);
         let line_end = buffer.line_end(line);
@@ -73,9 +121,9 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
                 ""
             };
             let inserted = format!("{newline}{prefix}");
-            changes.replace(selection.range(), &inserted);
+            changes.replace_for(owner, selection.range(), &inserted);
             let caret = Plan::Inside(selection.start(), inserted.len());
-            plans.push((caret, caret));
+            plans[owner] = Some((caret, caret));
             continue;
         }
 
@@ -89,47 +137,88 @@ pub(crate) fn enter(buffer: &mut Buffer, selections: &Selections) -> Option<Outc
                 Some(list) => list.start,
                 None => start.last_quote_start,
             };
-            changes.replace(line_start + marker..line_end, "");
+            changes.replace_for(owner, line_start + marker..line_end, "");
             let caret = Plan::At(line_start + marker, Bias::Start);
-            plans.push((caret, caret));
+            plans[owner] = Some((caret, caret));
             continue;
         }
 
-        let continuation = continuation_text(&text, &start);
+        if start
+            .list
+            .as_ref()
+            .is_some_and(|list| list.number.is_some())
+        {
+            ordered.push(PendingSplit {
+                owner,
+                line,
+                range: selection.range(),
+                at: selection.start(),
+                text,
+                start,
+                newline,
+            });
+            continue;
+        }
+
+        let continuation = continuation_text(&text, &start, None);
         let inserted = match continuation.is_empty() {
             true => newline.to_string(),
             false => format!("{newline}{continuation}"),
         };
-        let len = inserted.len();
-        changes.replace(selection.range(), &inserted);
-        if let Some(list) = &start.list
-            && let Some(number) = list.number
-        {
-            renumber_siblings(buffer, &mut changes, line, &start, number);
-        }
-        let caret = Plan::Inside(selection.start(), len);
-        plans.push((caret, caret));
+        changes.replace_for(owner, selection.range(), &inserted);
+        let caret = Plan::Inside(selection.start(), inserted.len());
+        plans[owner] = Some((caret, caret));
     }
+
+    process_ordered_splits(buffer, &mut changes, &mut plans, &ordered);
+
+    let plans: Vec<(Plan, Plan)> = plans
+        .into_iter()
+        .enumerate()
+        .map(|(index, plan)| {
+            plan.unwrap_or_else(|| {
+                let caret = Plan::At(
+                    selections
+                        .get(index)
+                        .map_or(0, |selection| selection.start()),
+                    Bias::Start,
+                );
+                (caret, caret)
+            })
+        })
+        .collect();
     finish(buffer, changes, &plans, selections.primary_index())
 }
 
-/// Prefix for the new line: indentation, quote markers, the next list marker and an unchecked box.
-fn continuation_text(text: &str, start: &LineStart) -> String {
+/// One ordered-list item that Enter splits. Its new sibling is numbered after all splits are known.
+struct PendingSplit {
+    owner: usize,
+    line: usize,
+    range: std::ops::Range<usize>,
+    at: usize,
+    text: String,
+    start: LineStart,
+    newline: &'static str,
+}
+
+/// Prefix for the new line: indentation, quote markers, the new list marker and an unchecked box.
+///
+/// `number` is the already-resolved ordered marker; `None` keeps the original number plus one.
+fn continuation_text(text: &str, start: &LineStart, number: Option<u64>) -> String {
     let mut out = String::new();
     out.push_str(&text[..start.quote_end]);
     if let Some(list) = &start.list {
         out.push_str(&text[start.quote_end..list.start]);
-        match (list.number, list.bullet) {
-            (Some(number), _) => {
-                out.push_str(&(number + 1).to_string());
+        if list.number.is_some() {
+            let resolved = number.or_else(|| list.number.and_then(|number| number.checked_add(1)));
+            if let Some(resolved) = resolved {
+                out.push_str(&resolved.to_string());
                 out.push(list.delimiter);
                 out.push(' ');
             }
-            (None, Some(bullet)) => {
-                out.push(bullet);
-                out.push(' ');
-            }
-            (None, None) => {}
+        } else if let Some(bullet) = list.bullet {
+            out.push(bullet);
+            out.push(' ');
         }
         if list.task.is_some() {
             out.push_str("[ ] ");
@@ -138,40 +227,108 @@ fn continuation_text(text: &str, start: &LineStart) -> String {
     out
 }
 
-/// Renumbers the ordered siblings after `line`, so splitting an item does not leave two `2.`s.
-fn renumber_siblings(
+/// Renumbers once per list after every split, so caret 1 and 2 of a list end up `1..5`, not `1,2,3,3,4`.
+///
+/// Splits are processed from the first affected item to the end of that list; items before the
+/// caret keep their numbers. Nothing scans backward, so splitting the last item of a long list
+/// stays proportional to the tail.
+fn process_ordered_splits(
     buffer: &Buffer,
     changes: &mut ChangeSet,
-    line: usize,
-    start: &LineStart,
-    number: u64,
+    plans: &mut [Option<(Plan, Plan)>],
+    splits: &[PendingSplit],
 ) {
-    let Some(list) = &start.list else {
+    if splits.is_empty() {
         return;
-    };
-    let mut next = number + 2;
-    let mut at = line + 1;
-    while at < buffer.line_count() {
-        let text = buffer.line(at);
-        let sibling = parse_line_start(&text);
-        let Some(sibling_list) = &sibling.list else {
-            break;
+    }
+    let mut order: Vec<usize> = (0..splits.len()).collect();
+    order.sort_by_key(|&index| (splits[index].line, splits[index].at));
+    let mut used = vec![false; splits.len()];
+
+    for &first_index in &order {
+        if used[first_index] {
+            continue;
+        }
+        let first_line = splits[first_index].line;
+        let prototype = &splits[first_index].start;
+        let Some(prototype_list) = &prototype.list else {
+            continue;
         };
-        let sibling_item = sibling_list.number.is_some()
-            && sibling.quotes == start.quotes
-            && sibling_list.start == list.start
-            && sibling_list.delimiter == list.delimiter
-            && !text[sibling.rest_start..].trim().is_empty();
-        if !sibling_item {
+        let run_end = ordered_run_end(buffer, first_line, prototype, prototype_list);
+        let mut group: Vec<usize> = Vec::new();
+        for &index in &order {
+            if used[index] || splits[index].line < first_line || splits[index].line > run_end {
+                continue;
+            }
+            used[index] = true;
+            group.push(index);
+        }
+        renumber_run(buffer, changes, plans, splits, first_line, run_end, &group);
+    }
+}
+
+/// Last line of the contiguous ordered list run that starts at `line`.
+fn ordered_run_end(buffer: &Buffer, line: usize, start: &LineStart, list: &ListMarker) -> usize {
+    let mut last = line;
+    while last + 1 < buffer.line_count() {
+        let text = buffer.line(last + 1);
+        let sibling = parse_line_start(&text);
+        let is_sibling = sibling.list.as_ref().is_some_and(|sibling_list| {
+            sibling.quotes == start.quotes
+                && sibling_list.start == list.start
+                && sibling_list.delimiter == list.delimiter
+                && sibling_list.number.is_some()
+        });
+        if !is_sibling {
             break;
         }
-        let line_start = buffer.line_start(at);
-        changes.replace(
-            line_start + sibling_list.start..line_start + sibling_list.token_end,
-            &format!("{next}{}", sibling_list.delimiter),
-        );
-        next += 1;
-        at += 1;
+        last += 1;
+    }
+    last
+}
+
+fn renumber_run(
+    buffer: &Buffer,
+    changes: &mut ChangeSet,
+    plans: &mut [Option<(Plan, Plan)>],
+    splits: &[PendingSplit],
+    first_line: usize,
+    run_end: usize,
+    group: &[usize],
+) {
+    let first_text = buffer.line(first_line);
+    let first_start = parse_line_start(&first_text);
+    let Some(mut next) = first_start.list.as_ref().and_then(|list| list.number) else {
+        return;
+    };
+    let mut split_position = 0;
+    for line in first_line..=run_end {
+        let text = buffer.line(line);
+        let start = parse_line_start(&text);
+        let Some(list) = &start.list else {
+            continue;
+        };
+        if list.number.is_none() {
+            continue;
+        }
+        let line_start = buffer.line_start(line);
+        if list.number != Some(next) {
+            changes.replace(
+                line_start + list.start..line_start + list.token_end,
+                &format!("{next}{}", list.delimiter),
+            );
+        }
+        next = next.checked_add(1).unwrap_or(next);
+        while split_position < group.len() && splits[group[split_position]].line == line {
+            let split = &splits[group[split_position]];
+            let continuation = continuation_text(&split.text, &split.start, Some(next));
+            let inserted = format!("{}{continuation}", split.newline);
+            changes.replace_for(split.owner, split.range.clone(), &inserted);
+            let caret = Plan::Inside(split.at, inserted.len());
+            plans[split.owner] = Some((caret, caret));
+            next = next.checked_add(1).unwrap_or(next);
+            split_position += 1;
+        }
     }
 }
 
@@ -362,10 +519,44 @@ fn join_lines(buffer: &Buffer, order: &[usize], newline: &str, tail: bool) -> St
     out
 }
 
-/// Puts a byte column back on a line after the buffer changed.
-fn remap(buffer: &Buffer, line: usize, col: usize, line_index: &HashMap<usize, usize>) -> usize {
-    let line = line_index.get(&line).copied().unwrap_or(line);
-    buffer.line_start(line) + col.min(buffer.line_len(line))
+/// A position captured before a line move, keeping whether it sat just past a line terminator.
+#[derive(Clone, Copy)]
+struct Captured {
+    line: usize,
+    col: usize,
+    past_end: bool,
+}
+
+/// Decodes a position before mutating. A selection end at the start of the next line belongs to
+/// the end of the previous line, terminator included, so moving that line keeps the selection on
+/// the moved block.
+fn capture(buffer: &Buffer, pos: usize, selection_end: bool) -> Captured {
+    let (line, col) = buffer.byte_to_line_col(pos);
+    if selection_end && col == 0 && line > 0 {
+        let previous = line - 1;
+        Captured {
+            line: previous,
+            col: buffer.line_len(previous),
+            past_end: true,
+        }
+    } else {
+        Captured {
+            line,
+            col,
+            past_end: false,
+        }
+    }
+}
+
+/// Puts a captured position back on its line after the buffer changed.
+fn remap_captured(buffer: &Buffer, captured: Captured, line_for: impl Fn(usize) -> usize) -> usize {
+    let line = line_for(captured.line);
+    if captured.past_end {
+        let end = buffer.line_end(line);
+        end + region_end(buffer, line).saturating_sub(end)
+    } else {
+        buffer.line_start(line) + captured.col.min(buffer.line_len(line))
+    }
 }
 
 pub(crate) fn move_lines(
@@ -414,21 +605,23 @@ pub(crate) fn move_lines(
         return None;
     }
     // Decode the old positions before the buffer changes; line lengths in the block may differ.
-    let positions: Vec<(usize, usize, usize, usize)> = selections
+    let positions: Vec<(Captured, Captured, bool)> = selections
         .iter()
         .map(|selection| {
-            let (anchor_line, anchor_col) = buffer.byte_to_line_col(selection.anchor);
-            let (head_line, head_col) = buffer.byte_to_line_col(selection.head);
-            (anchor_line, anchor_col, head_line, head_col)
+            let start = capture(buffer, selection.start(), false);
+            let end = capture(buffer, selection.end(), selection.end() > selection.start());
+            (start, end, selection.reversed())
         })
         .collect();
     let mapping = changes.apply(buffer);
     let items = positions
         .into_iter()
-        .map(|(anchor_line, anchor_col, head_line, head_col)| {
+        .map(|(start, end, reversed)| {
+            let (anchor, head) = if reversed { (end, start) } else { (start, end) };
+            let line_for = |line: usize| permutation.get(&line).copied().unwrap_or(line);
             Selection::new(
-                remap(buffer, anchor_line, anchor_col, &permutation),
-                remap(buffer, head_line, head_col, &permutation),
+                remap_captured(buffer, anchor, line_for),
+                remap_captured(buffer, head, line_for),
             )
         })
         .collect();
@@ -506,13 +699,13 @@ mod tests {
     fn continuation_keeps_nested_prefixes() {
         let text = "> 1. item";
         let start = parse_line_start(text);
-        assert_eq!(super::continuation_text(text, &start), "> 2. ");
+        assert_eq!(super::continuation_text(text, &start, None), "> 2. ");
     }
 
     #[test]
     fn continuation_of_a_task_is_unchecked() {
         let text = "  * [x] hecho";
         let start = parse_line_start(text);
-        assert_eq!(super::continuation_text(text, &start), "  * [ ] ");
+        assert_eq!(super::continuation_text(text, &start, None), "  * [ ] ");
     }
 }

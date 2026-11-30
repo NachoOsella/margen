@@ -42,6 +42,11 @@ impl Buffer {
         self.rope.len_lines()
     }
 
+    /// Lines as rope slices, terminator included, for scans that must not allocate per line.
+    pub(crate) fn line_slices(&self) -> impl Iterator<Item = ropey::RopeSlice<'_>> {
+        self.rope.lines()
+    }
+
     /// The text in `range`, clamped to character boundaries inside the buffer.
     pub fn slice(&self, range: Range<usize>) -> String {
         let start = self.clamp_boundary(range.start);

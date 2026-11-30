@@ -30,6 +30,8 @@ pub(crate) struct Change {
     pub range: Range<usize>,
     pub removed: String,
     pub inserted: String,
+    /// Selections whose edits this change belongs to. Empty means every selection depends on it.
+    pub owners: Vec<usize>,
 }
 
 impl Change {
@@ -76,11 +78,28 @@ pub(crate) struct ChangeSet {
 }
 
 impl ChangeSet {
+    /// An edit shared by every selection, such as a line-level renumber or indent.
     pub fn insert(&mut self, at: usize, text: &str) {
         self.replace(at..at, text);
     }
 
+    /// An edit shared by every selection, such as a line-level renumber or indent.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.push(range, text, Vec::new());
+    }
+
+    /// An edit produced for one selection. If conflict resolution drops it, its caret plan is
+    /// dropped too instead of mapping through an unrelated edit.
+    pub fn insert_for(&mut self, owner: usize, at: usize, text: &str) {
+        self.replace_for(owner, at..at, text);
+    }
+
+    /// An edit produced for one selection.
+    pub fn replace_for(&mut self, owner: usize, range: Range<usize>, text: &str) {
+        self.push(range, text, vec![owner]);
+    }
+
+    fn push(&mut self, range: Range<usize>, text: &str, owners: Vec<usize>) {
         if range.is_empty() && text.is_empty() {
             return;
         }
@@ -88,6 +107,7 @@ impl ChangeSet {
             range,
             removed: String::new(),
             inserted: text.to_string(),
+            owners,
         });
     }
 
@@ -99,7 +119,15 @@ impl ChangeSet {
     pub fn apply(mut self, buffer: &mut Buffer) -> Mapping {
         self.changes
             .sort_by_key(|change| (change.range.start, change.range.end));
+        let mut seen = Vec::new();
+        for change in &self.changes {
+            mark_owners(&mut seen, &change.owners);
+        }
         self.changes = resolve(std::mem::take(&mut self.changes));
+        let mut survived = Vec::new();
+        for change in &self.changes {
+            mark_owners(&mut survived, &change.owners);
+        }
         debug_assert!(
             self.changes
                 .windows(2)
@@ -108,13 +136,15 @@ impl ChangeSet {
             self.changes
         );
         if self.changes.len() > BULK_THRESHOLD {
-            return self.apply_bulk(buffer);
+            return self.apply_bulk(buffer, seen, survived);
         }
         for change in self.changes.iter_mut().rev() {
             change.removed = buffer.replace(change.range.clone(), &change.inserted);
         }
         Mapping {
             changes: self.changes,
+            seen,
+            survived,
         }
     }
 
@@ -122,7 +152,7 @@ impl ChangeSet {
     ///
     /// Per-change rope edits dominate the runtime at that size; one pass over the text is linear
     /// and still fills every change's removed text so undo stays exact.
-    fn apply_bulk(mut self, buffer: &mut Buffer) -> Mapping {
+    fn apply_bulk(mut self, buffer: &mut Buffer, seen: Vec<bool>, survived: Vec<bool>) -> Mapping {
         let old = buffer.text();
         let mut new_text = String::with_capacity(old.len());
         let mut cursor = 0;
@@ -136,6 +166,8 @@ impl ChangeSet {
         buffer.replace(0..old.len(), &new_text);
         Mapping {
             changes: self.changes,
+            seen,
+            survived,
         }
     }
 }
@@ -154,15 +186,17 @@ fn resolve(changes: Vec<Change>) -> Vec<Change> {
             continue;
         };
         if last.range == change.range {
-            if last.inserted.is_empty() && change.inserted.is_empty() {
-                continue;
+            if last.inserted == change.inserted {
+                merge_owners(last, &change);
             }
-            // Two edits replace the same text; keep the first and drop the conflicting one.
+            // Otherwise two edits replace the same text differently: keep the first and drop the
+            // conflicting one, so its owners do not count as surviving.
             continue;
         }
         if change.range.start < last.range.end {
             if last.inserted.is_empty() && change.inserted.is_empty() {
                 last.range.end = last.range.end.max(change.range.end);
+                merge_owners(last, &change);
             }
             continue;
         }
@@ -171,13 +205,46 @@ fn resolve(changes: Vec<Change>) -> Vec<Change> {
     resolved
 }
 
+fn merge_owners(last: &mut Change, change: &Change) {
+    for &owner in &change.owners {
+        if !last.owners.contains(&owner) {
+            last.owners.push(owner);
+        }
+    }
+}
+
+fn mark_owners(flags: &mut Vec<bool>, owners: &[usize]) {
+    for &owner in owners {
+        if flags.len() <= owner {
+            flags.resize(owner + 1, false);
+        }
+        flags[owner] = true;
+    }
+}
+
 /// The changes of an applied transaction, with their removed text filled in.
 #[derive(Clone, Debug)]
 pub(crate) struct Mapping {
     changes: Vec<Change>,
+    seen: Vec<bool>,
+    survived: Vec<bool>,
 }
 
 impl Mapping {
+    /// Which selection's caret plans still make sense after conflict resolution.
+    ///
+    /// A selection with no edit (for example one caret with nothing to delete) keeps its plan. A
+    /// selection whose only edits were dropped by a conflict loses it.
+    pub fn surviving(&self, count: usize) -> Vec<bool> {
+        (0..count)
+            .map(|index| {
+                let seen = self.seen.get(index).copied().unwrap_or(false);
+                let survived = self.survived.get(index).copied().unwrap_or(false);
+                !seen || survived
+            })
+            .collect()
+    }
+
     pub fn map(&self, pos: usize, bias: Bias) -> usize {
         let mut shift: isize = 0;
         for change in &self.changes {

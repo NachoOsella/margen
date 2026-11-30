@@ -501,3 +501,48 @@ fn escaped_multibyte_text_keeps_the_scan_on_boundaries() {
     assert_eq!(line.spans, [span(6..7, Syntax::Bold)]);
     assert_eq!(line.conceal, [4..6, 7..9]);
 }
+
+#[test]
+fn grouped_undo_and_redo_invalidate_the_decoration_cache() {
+    let mut editor = core_editor::Editor::new("a\n**old**\nc\nd\n");
+    let mut decorator = Decorator::new();
+    let first = decorator
+        .decorate(editor.buffer(), &BTreeSet::new())
+        .to_vec();
+    assert_eq!(first[1].spans, [span(2..5, Syntax::Bold)]);
+    assert_eq!(first[1].conceal, [0..2, 5..7]);
+
+    editor.set_caret(1);
+    assert!(editor.apply(core_editor::Command::InsertText("one\nplain\n".into()), 0,));
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+
+    assert!(editor.apply(core_editor::Command::InsertText("x".into()), 100));
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    assert_eq!(editor.text(), "aone\nplain\nx\n**old**\nc\nd\n");
+
+    assert!(editor.undo());
+    assert!(!editor.can_undo(), "both inserts must undo as one group");
+    let edit = editor.take_edit().unwrap();
+    let lines = decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    assert_eq!(editor.text(), "a\n**old**\nc\nd\n");
+    assert_eq!(lines[1].spans, [span(2..5, Syntax::Bold)]);
+    assert_eq!(lines[1].conceal, [0..2, 5..7]);
+
+    assert!(editor.redo());
+    let edit = editor.take_edit().unwrap();
+    let lines = decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    assert!(lines[1].spans.is_empty(), "plain must not keep bold spans");
+    assert!(lines[1].conceal.is_empty(), "plain must not keep conceal");
+    assert_eq!(lines[3].spans, [span(2..5, Syntax::Bold)]);
+    assert_eq!(lines[3].conceal, [0..2, 5..7]);
+}
+
+#[test]
+fn an_unclosed_frontmatter_marker_is_body_text() {
+    let lines = decorate("---\n**x**\n");
+    assert!(!lines[0].in_frontmatter);
+    assert!(!lines[1].in_frontmatter);
+    assert_eq!(lines[1].spans, [span(2..3, Syntax::Bold)]);
+}

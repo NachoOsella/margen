@@ -54,7 +54,7 @@ pub(crate) fn toggle(
 ) -> Option<Outcome> {
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
-    for selection in selections.iter() {
+    for (owner, selection) in selections.iter().enumerate() {
         let collapsed = selection.is_empty();
         let reversed = selection.reversed();
         let range = if collapsed {
@@ -81,16 +81,16 @@ pub(crate) fn toggle(
 
         match find_wrap(buffer, &range, style) {
             Some(Wrap::Inside { remove }) => {
-                changes.replace(range.start..range.start + remove, "");
-                changes.replace(range.end - remove..range.end, "");
+                changes.replace_for(owner, range.start..range.start + remove, "");
+                changes.replace_for(owner, range.end - remove..range.end, "");
                 plans.push(caret(
                     Plan::At(range.start, Bias::After),
                     Plan::At(range.end, Bias::Start),
                 ));
             }
             Some(Wrap::Outside { remove }) => {
-                changes.replace(range.start - remove..range.start, "");
-                changes.replace(range.end..range.end + remove, "");
+                changes.replace_for(owner, range.start - remove..range.start, "");
+                changes.replace_for(owner, range.end..range.end + remove, "");
                 plans.push(caret(
                     Plan::At(range.start, Bias::After),
                     Plan::At(range.end, Bias::Start),
@@ -99,12 +99,12 @@ pub(crate) fn toggle(
             None => {
                 let (marker, len) = wrapping_marker(buffer, &range, style);
                 if range.is_empty() {
-                    changes.insert(range.start, &format!("{marker}{marker}"));
+                    changes.insert_for(owner, range.start, &format!("{marker}{marker}"));
                     let between = Plan::Inside(range.start, len);
                     plans.push((between, between));
                 } else {
-                    changes.insert(range.start, &marker);
-                    changes.insert(range.end, &marker);
+                    changes.insert_for(owner, range.start, &marker);
+                    changes.insert_for(owner, range.end, &marker);
                     if collapsed {
                         plans.push(caret(
                             Plan::At(range.start, Bias::After),
@@ -282,15 +282,15 @@ fn wrapped_outside(
 pub(crate) fn insert_link(buffer: &mut Buffer, selections: &Selections) -> Option<Outcome> {
     let mut changes = ChangeSet::default();
     let mut plans = Vec::with_capacity(selections.len());
-    for selection in selections.iter() {
+    for (owner, selection) in selections.iter().enumerate() {
         let reversed = selection.reversed();
         if selection.is_empty() {
-            changes.insert(selection.head, "[[]]");
+            changes.insert_for(owner, selection.head, "[[]]");
             let caret = Plan::Inside(selection.head, 2);
             plans.push((caret, caret));
         } else {
-            changes.insert(selection.start(), "[[");
-            changes.insert(selection.end(), "]]");
+            changes.insert_for(owner, selection.start(), "[[");
+            changes.insert_for(owner, selection.end(), "]]");
             let anchor = Plan::Inside(selection.start(), 2);
             let head = Plan::At(selection.end(), Bias::Start);
             if reversed {
