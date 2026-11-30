@@ -25,6 +25,8 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 pub struct Panels {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
+    pub right_sidebar_width: f32,
+    pub right_sidebar_collapsed: bool,
     pub split_ratio: f32,
     /// The window size in points, once a layout has reported it.
     pub window: Option<(f32, f32)>,
@@ -35,6 +37,8 @@ impl Default for Panels {
         Self {
             sidebar_width: theme::SIDEBAR_WIDTH,
             sidebar_collapsed: false,
+            right_sidebar_width: theme::RIGHT_SIDEBAR_WIDTH,
+            right_sidebar_collapsed: true,
             split_ratio: 0.5,
             window: None,
         }
@@ -156,6 +160,18 @@ pub fn write(path: &Path, panels: Panels) -> Result<(), String> {
         panels.sidebar_collapsed,
     )
     .map_err(|error| error.to_string())?;
+    text = edit::set(
+        &text,
+        &["right_sidebar", "width"],
+        f64::from(panels.right_sidebar_width),
+    )
+    .map_err(|error| error.to_string())?;
+    text = edit::set(
+        &text,
+        &["right_sidebar", "collapsed"],
+        panels.right_sidebar_collapsed,
+    )
+    .map_err(|error| error.to_string())?;
     text = edit::set(&text, &["split_ratio"], f64::from(panels.split_ratio))
         .map_err(|error| error.to_string())?;
 
@@ -268,6 +284,8 @@ mod tests {
         let panels = Panels {
             sidebar_width: 320.0,
             sidebar_collapsed: true,
+            right_sidebar_width: 310.0,
+            right_sidebar_collapsed: false,
             split_ratio: 0.4,
             window: Some((1400.0, 900.0)),
         };
@@ -277,6 +295,8 @@ mod tests {
         assert!(text.contains("# mine"), "{text}");
         assert!(text.contains("width = 320.0 # kept"), "{text}");
         let loaded = DeviceSettings::parse(&text).expect("parses");
+        assert_eq!(loaded.value.right_sidebar.width, 310.0);
+        assert!(!loaded.value.right_sidebar.collapsed);
         assert_eq!(loaded.value.left_sidebar.width, 320.0);
         assert!(loaded.value.left_sidebar.collapsed);
         assert_eq!(loaded.value.split_ratio, 0.4);

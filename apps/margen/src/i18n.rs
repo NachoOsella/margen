@@ -327,6 +327,7 @@ catalog! {
     ToggleRightSidebar => "Toggle right sidebar", "Mostrar u ocultar la barra lateral derecha";
     OpenRightSidebar => "Open right sidebar", "Abrir la barra lateral derecha";
     CollapseRightSidebar => "Collapse right sidebar", "Contraer la barra lateral derecha";
+    ResizeRightSidebar => "Resize right sidebar", "Cambiar el tamaño de la barra lateral derecha";
     RightViews => "Sidebar views", "Vistas de la barra lateral";
     RightBacklinks => "Backlinks", "Enlaces entrantes";
     RightOutgoing => "Outgoing links", "Enlaces salientes";

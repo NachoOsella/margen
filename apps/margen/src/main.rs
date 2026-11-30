@@ -593,6 +593,10 @@ impl State {
             .sidebar_width
             .clamp(theme::SIDEBAR_MIN_WIDTH, self.sidebar_max_width());
         self.sidebar_open = !settings.left_sidebar.collapsed;
+        if settings.right_sidebar.width > 0.0 {
+            self.right.width = settings.right_sidebar.width;
+        }
+        self.right.open = !settings.right_sidebar.collapsed;
         if settings.split_ratio.is_finite() {
             self.split_ratio = settings
                 .split_ratio
@@ -605,6 +609,8 @@ impl State {
         device::Panels {
             sidebar_width: self.sidebar_visible_width(),
             sidebar_collapsed: !self.sidebar_open,
+            right_sidebar_width: self.right_visible_width(),
+            right_sidebar_collapsed: !self.right.open,
             split_ratio: self.split_ratio,
             window: (self.window_height > 0.0).then_some((self.window_width, self.window_height)),
         }
@@ -1834,7 +1840,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     shell = shell.child(workspace::view(&theme, state));
     if state.right.open {
         shell = shell
-            .child(el().w(1.0).h_full().fill(theme.border))
+            .child(rightpanel::divider(&theme, state))
             .child(rightpanel::view(&theme, state));
     }
     if state.palette.is_open() {

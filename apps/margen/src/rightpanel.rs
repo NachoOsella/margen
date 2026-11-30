@@ -20,6 +20,7 @@ use crate::commands;
 use crate::editor_view::Mode;
 use crate::i18n::{Msg, fill, t};
 use crate::reading;
+use crate::splitter;
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
 use crate::{State, pane_key, pane_viewport};
@@ -88,6 +89,8 @@ impl View {
 /// The panel's open state, the reader's expansions and the cached view models.
 #[derive(Default)]
 pub struct RightSidebar {
+    /// The width the reader dragged it to; zero until then, which means the default.
+    pub width: f32,
     /// Whether the panel is shown. Closed by default, as Obsidian opens a new vault.
     pub open: bool,
     /// The view the header shows.
@@ -161,6 +164,7 @@ impl State {
             return;
         }
         self.right.open = open;
+        self.panels_changed();
         let ring = tx.focus_visible();
         if open {
             tx.focus_when_shown(self.right.view.key(), ring);
@@ -169,11 +173,49 @@ impl State {
         }
     }
 
+    /// The width the panel draws at, bounded by the current window.
+    pub fn right_visible_width(&self) -> f32 {
+        let width = if self.right.width > 0.0 {
+            self.right.width
+        } else {
+            theme::RIGHT_SIDEBAR_WIDTH
+        };
+        width.clamp(theme::SIDEBAR_MIN_WIDTH, self.sidebar_max_width())
+    }
+
+    fn set_right_width(&mut self, width: f32) {
+        self.right.width = width;
+        self.panels_changed();
+    }
+
     /// Show the right sidebar on `view` without taking focus, as the status bar item does.
     pub fn show_right_view(&mut self, view: View) {
         self.right.view = view;
-        self.right.open = true;
+        if !self.right.open {
+            self.right.open = true;
+            self.panels_changed();
+        }
     }
+}
+
+/// The draggable rule between the workspace and the panel. Its value runs negative so a drag to
+/// the left, which widens the panel, moves the value the way the splitter expects.
+pub fn divider(theme: &Theme, state: &State) -> El {
+    splitter::vertical(
+        theme,
+        state,
+        splitter::Splitter {
+            key: "right-sidebar-divider".to_owned(),
+            label: t(Msg::ResizeRightSidebar).to_owned(),
+            value: -state.right_visible_width(),
+            min: -state.sidebar_max_width(),
+            floor: -state.sidebar_max_width(),
+            max: -theme::SIDEBAR_MIN_WIDTH,
+            default: -theme::RIGHT_SIDEBAR_WIDTH,
+            step: theme::RESIZE_STEP,
+        },
+        |state: &mut State, value| state.set_right_width(-value),
+    )
 }
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -181,7 +223,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
     let model = state.right.model(state, note);
     col()
         .key("right-sidebar")
-        .w(theme::RIGHT_SIDEBAR_WIDTH)
+        .w(state.right_visible_width())
         .h_full()
         .min_w(0.0)
         .fill(theme.bg_secondary)
@@ -486,7 +528,13 @@ fn mention_tree(
     let wanted: usize = model
         .groups
         .iter()
-        .map(|group| 1 + if opened.contains(&group.source) { group.mentions.len() } else { 0 })
+        .map(|group| {
+            1 + if opened.contains(&group.source) {
+                group.mentions.len()
+            } else {
+                0
+            }
+        })
         .sum();
     let mut tree = col()
         .key(format!("{}-list", kind.tag()))
@@ -538,7 +586,10 @@ fn mention_tree(
     }
     tree = tree
         .on_key(move |state: &mut State, event: &KeyEvent, tx: &mut Tx| nav.key(state, event, tx));
-    let mut wrapper = col().key(format!("{}-section", kind.tag())).w_full().child(tree);
+    let mut wrapper = col()
+        .key(format!("{}-section", kind.tag()))
+        .w_full()
+        .child(tree);
     if rendered < wanted {
         wrapper = wrapper.child(show_more(theme, kind.page()));
     }
@@ -848,18 +899,10 @@ fn outgoing_view(theme: &Theme, state: &State, note: Option<&LoadedNote>) -> El 
         return list.child(empty(theme, "right-outgoing-empty", t(Msg::NoNoteOpen)));
     };
     let Ok(path) = VaultPath::new(&note.path) else {
-        return list.child(empty(
-            theme,
-            "right-outgoing-empty",
-            t(Msg::NoOutgoing),
-        ));
+        return list.child(empty(theme, "right-outgoing-empty", t(Msg::NoOutgoing)));
     };
     let Some(record) = state.index.note(&path) else {
-        return list.child(empty(
-            theme,
-            "right-outgoing-empty",
-            t(Msg::NoOutgoing),
-        ));
+        return list.child(empty(theme, "right-outgoing-empty", t(Msg::NoOutgoing)));
     };
     let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
     let mut rows: Vec<&LinkOccurrence> = Vec::new();
@@ -869,11 +912,7 @@ fn outgoing_view(theme: &Theme, state: &State, note: Option<&LoadedNote>) -> El 
         }
     }
     if rows.is_empty() {
-        return list.child(empty(
-            theme,
-            "right-outgoing-empty",
-            t(Msg::NoOutgoing),
-        ));
+        return list.child(empty(theme, "right-outgoing-empty", t(Msg::NoOutgoing)));
     }
     let mut rendering = col()
         .key("right-outgoing-list")
@@ -1118,7 +1157,11 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
             "{}, {}",
             node.full,
             fill(
-                if node.count == 1 { Msg::TagNotesOne } else { Msg::TagNotesMany },
+                if node.count == 1 {
+                    Msg::TagNotesOne
+                } else {
+                    Msg::TagNotesMany
+                },
                 &node.count.to_string()
             )
         ))
@@ -1417,7 +1460,8 @@ impl Cache {
     fn refresh(&mut self, state: &State, note: Option<&LoadedNote>, view: View, unlinked: bool) {
         let index = state.index();
         let editor = state.active_editor().filter(|editor| {
-            editor.mode == crate::editor_view::Mode::Live && note.is_some_and(|n| n.path == editor.path)
+            editor.mode == crate::editor_view::Mode::Live
+                && note.is_some_and(|n| n.path == editor.path)
         });
         let stamp = Stamp {
             index: (state.index_revision, index.revision()),
@@ -1674,7 +1718,21 @@ mod tests {
             rt.find("right-unlinked-header").is_some(),
             "Obsidian's second section is present"
         );
-        assert!(!element(&rt, "right-unlinked-header").focusable);
+        assert!(element(&rt, "right-unlinked-header").focusable);
+        assert_eq!(
+            count_keys(&rt, "right-unlinked"),
+            1,
+            "closed: only the header"
+        );
+
+        click(&mut rt, "right-unlinked-header");
+        settle(&mut rt);
+        assert!(
+            count_keys(&rt, "right-unlinked-group:") + count_keys(&rt, "right-unlinked-empty") > 0,
+            "opening the section scans the vault and shows groups or the empty message"
+        );
+        click(&mut rt, "right-unlinked-header");
+        settle(&mut rt);
 
         click(&mut rt, "right-backlink-group:index/by-area.md");
         settle(&mut rt);
@@ -1912,6 +1970,11 @@ mod tests {
         let filler = "Filler paragraph.\n\n".repeat(60);
         let source = format!("# Start\n\n{filler}## !!!\n\nMore.\n\n## Deep\n\nThe end.\n");
         let mut rt = synthetic("index/Outline.md", &source, &[], (900.0, 700.0));
+        rt.update(|state, _| {
+            let tab = &mut state.panes[0].tabs[0];
+            tab.editor.load(tab.note.as_ref().expect("note"));
+            state.set_editor_mode(0, crate::editor_view::Mode::Reading);
+        });
         open_panel(&mut rt, "right-tab-outline");
 
         let anchors: Vec<String> = rt
@@ -1950,6 +2013,51 @@ mod tests {
     }
 
     #[test]
+    fn unlinked_mentions_list_notes_that_name_the_title_without_linking() {
+        let mut rt = synthetic(
+            "Target.md",
+            "Body.\n",
+            &[
+                ("Linked.md", "See [[Target]].\n"),
+                ("Plain.md", "A target is mentioned here.\n"),
+            ],
+            (900.0, 900.0),
+        );
+        open_panel(&mut rt, "right-tab-backlinks");
+        assert_eq!(
+            count_keys(&rt, "right-unlinked-group:"),
+            0,
+            "closed by default"
+        );
+        click(&mut rt, "right-unlinked-header");
+        settle(&mut rt);
+        assert!(rt.find("right-unlinked-group:Plain.md").is_some());
+        assert!(rt.find("right-unlinked-group:Linked.md").is_none());
+    }
+
+    #[test]
+    fn the_outline_moves_the_live_caret_to_the_heading() {
+        let source = "# Start\n\nText.\n\n## Deep\n\nEnd.\n";
+        let mut rt = synthetic("Live.md", source, &[], (900.0, 700.0));
+        rt.update(|state, _| {
+            let tab = &mut state.panes[0].tabs[0];
+            tab.editor.load(tab.note.as_ref().expect("note"));
+        });
+        open_panel(&mut rt, "right-tab-outline");
+        let key = {
+            let cache = rt.state.right.cache.borrow();
+            format!(
+                "right-outline:{}",
+                cache.outline.as_ref().expect("rows")[1].anchor
+            )
+        };
+        click(&mut rt, &key);
+        settle(&mut rt);
+        let caret = rt.state.panes[0].tabs[0].editor.text.focus;
+        assert_eq!(&source[caret..caret + 7], "## Deep");
+    }
+
+    #[test]
     fn long_lists_show_a_page_at_a_time() {
         let others: Vec<(String, String)> = (0..250)
             .map(|index| (format!("Tag{index}.md"), format!("#tag{index:03}\n")))
@@ -1985,7 +2093,7 @@ mod tests {
         assert_eq!(count_keys(&rt, "right-backlink-group:"), 1);
 
         rt.update(|state, _| {
-            state.index.upsert(
+            state.index_upsert(
                 VaultPath::new("New.md").expect("valid path"),
                 "[[Target]] again\n",
             );
