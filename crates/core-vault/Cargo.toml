@@ -4,3 +4,6 @@ description = "Vault discovery, paths, file operations and atomic saves for Marg
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"

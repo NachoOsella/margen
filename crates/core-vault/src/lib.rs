@@ -3,10 +3,27 @@
 //!
 //! The crate keeps Rune out and reaches the filesystem, the network and credentials through the
 //! interfaces each platform provides, so it compiles for `wasm32-unknown-unknown`.
+//!
+//! - [`VaultPath`] is the only accepted way to name a file inside a vault.
+//! - [`Storage`] is the asynchronous interface desktop and web storage share.
+//! - [`LocalFs`] implements it for a folder on disk. It is not part of the wasm build.
+//! - [`VaultTree`] turns a listing into the sorted folder tree the file explorer renders.
 
-#[cfg(test)]
-mod tests {
-    /// Nothing is implemented yet; the test keeps `cargo test --workspace` covering this crate.
-    #[test]
-    fn crate_compiles() {}
-}
+mod error;
+mod path;
+mod storage;
+mod tree;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod local;
+
+pub use error::{Result, VaultError};
+pub use path::VaultPath;
+pub use storage::{Entry, Storage};
+pub use tree::{Node, TreeOptions, VaultTree};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use local::LocalFs;
+
+/// Folder inside the vault that receives deleted notes. [`Storage::list`] never reports it.
+pub const TRASH_DIR: &str = ".trash";
