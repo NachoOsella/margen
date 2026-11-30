@@ -143,6 +143,81 @@ fn tight_list_items_keep_inline_openers() {
 }
 
 #[test]
+fn tight_list_items_keep_math_openers() {
+    let document = parse("- $x$\n- $$y$$\n- $z$ and #tag\n");
+
+    let BlockKind::List(list) = &document.blocks[0].kind else {
+        panic!("expected a list");
+    };
+    assert_eq!(list.items.len(), 3);
+    let item = |index: usize| match &list.items[index].blocks[0].kind {
+        BlockKind::Paragraph(inlines) => inlines.clone(),
+        other => panic!("expected a paragraph, got {other:?}"),
+    };
+
+    assert_eq!(
+        item(0),
+        [Inline::Math {
+            text: "x".to_string(),
+            display: false,
+        }]
+    );
+    assert_eq!(
+        item(1),
+        [Inline::Math {
+            text: "y".to_string(),
+            display: true,
+        }]
+    );
+    assert_eq!(
+        item(2),
+        [
+            Inline::Math {
+                text: "z".to_string(),
+                display: false,
+            },
+            Inline::Text(" and ".to_string()),
+            Inline::Tag {
+                name: "tag".to_string(),
+            },
+        ]
+    );
+    assert_eq!(tags(&document), ["tag"]);
+}
+
+#[test]
+fn callout_titles_keep_escaped_and_entity_hashes_literal() {
+    let document = parse(
+        "> [!note] \\#escaped\n> body\n\n> [!note] &#35;entity\n> body\n\n> [!note] #tag\n> body\n",
+    );
+    let callouts = callouts(&document);
+    assert_eq!(callouts.len(), 3);
+
+    assert_eq!(callouts[0].title_text(), "#escaped");
+    assert_eq!(
+        callouts[0].title,
+        [Inline::Text("#escaped".to_string())],
+        "the title keeps the text the inline pass produced"
+    );
+
+    assert_eq!(callouts[1].title_text(), "#entity");
+    assert_eq!(
+        callouts[1].title,
+        [Inline::Text("#entity".to_string())],
+        "an entity-encoded hash does not become a tag"
+    );
+
+    assert_eq!(callouts[2].title_text(), "#tag");
+    assert_eq!(
+        callouts[2].title,
+        [Inline::Tag {
+            name: "tag".to_string(),
+        }]
+    );
+    assert_eq!(tags(&document), ["tag"]);
+}
+
+#[test]
 fn escaped_and_entity_hashes_are_not_tags() {
     let document = parse("\\#escaped &#35;entity \\#tag #real\n\n\\#start\n");
     assert_eq!(tags(&document), ["real"]);

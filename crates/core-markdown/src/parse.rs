@@ -203,6 +203,8 @@ impl<'a> Builder<'a> {
                 Event::Text(_)
                 | Event::Code(_)
                 | Event::InlineHtml(_)
+                | Event::InlineMath(_)
+                | Event::DisplayMath(_)
                 | Event::SoftBreak
                 | Event::HardBreak
                 | Event::FootnoteReference(_)
@@ -623,8 +625,12 @@ fn callout_header(inlines: &[Inline]) -> Option<CalloutHeader> {
     } else {
         rest.trim_start()
     };
+    // `rest` is already decoded text from the inline pass: re-scanning it would turn the `#` of
+    // `\#escaped` or `&#35;entity` back into a tag.
     let mut title = Vec::new();
-    crate::tags::push_text(&mut title, rest, false);
+    if !rest.is_empty() {
+        title.push(Inline::Text(rest.to_string()));
+    }
     title.extend(inlines[1..line_end].iter().cloned());
     let body = if line_end < inlines.len() {
         inlines[line_end + 1..].to_vec()
