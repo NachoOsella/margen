@@ -675,7 +675,7 @@ pub fn commands() -> Vec<crate::commands::Command> {
         core_config::commands::SEARCH,
         "Search in all files",
         |state, tx| {
-            state.sidebar_open = true;
+            state.open_sidebar();
             state.sidebar_panel = crate::sidebar::Panel::Search;
             tx.focus("search-input", true);
         },

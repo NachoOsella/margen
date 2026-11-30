@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+mod device;
 mod editor_view;
 mod embeds;
 mod hotkeys;
@@ -38,10 +39,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use core_config::{Chord, Key as BindingKey, Keybindings, Modifiers};
+use core_config::{Chord, DeviceSettings, Key as BindingKey, Keybindings, Modifiers};
 use core_index::{Index, QuickMatch};
 use core_vault::{VaultPath, VaultTree};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, el, row};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, row};
 
 use crate::commands::Command;
 use crate::hotkeys::{Hotkeys, Press};
@@ -189,11 +190,16 @@ pub struct State {
     pub sidebar_width: f32,
     /// The window width the last layout reported, which bounds the sidebar.
     pub window_width: f32,
+    /// The window height the last layout reported; zero until the first layout.
+    window_height: f32,
     /// Ratio of the left pane when the first pane splits, kept across launches.
     pub split_ratio: f32,
     /// The divider the pointer is over, and the one a drag holds.
     hovered_splitter: Option<String>,
     dragging_splitter: Option<String>,
+    /// Where the device settings live and the worker that writes them, when the app has a file.
+    device_path: Option<PathBuf>,
+    device_saver: Option<device::Saver>,
     pub settings: settings::SettingsUi,
     /// The GitHub sync panel: connection state, pending local changes and the manual sync.
     pub sync_ui: sync::SyncUi,
@@ -253,9 +259,12 @@ impl State {
             search: search::Search::default(),
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
+            window_height: 0.0,
             split_ratio: 0.5,
             hovered_splitter: None,
             dragging_splitter: None,
+            device_path: None,
+            device_saver: None,
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -308,9 +317,12 @@ impl State {
             search: search::Search::default(),
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
+            window_height: 0.0,
             split_ratio: 0.5,
             hovered_splitter: None,
             dragging_splitter: None,
+            device_path: None,
+            device_saver: None,
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -415,9 +427,17 @@ impl State {
     }
 
     /// Records the window width from layout, so the sidebar's bound follows a window resize.
-    pub fn set_window_width(&mut self, width: f32) {
-        if (self.window_width - width).abs() > 0.5 {
+    pub fn set_window_size(&mut self, width: f32, height: f32) {
+        let known = self.window_height > 0.0;
+        let changed =
+            (self.window_width - width).abs() > 0.5 || (self.window_height - height).abs() > 0.5;
+        if changed {
             self.window_width = width;
+            self.window_height = height;
+            // The first layout only reports the size the window opened at.
+            if known {
+                self.panels_changed();
+            }
         }
     }
 
@@ -451,8 +471,83 @@ impl State {
         self.panels_changed();
     }
 
-    /// Called whenever a panel size or a pane ratio changes, so it can be persisted later.
-    pub fn panels_changed(&mut self) {}
+    /// Starts reading the device settings file, on this thread when headless and on the loader
+    /// otherwise, and queues writes to it from then on.
+    pub fn attach_device(&mut self, path: Option<PathBuf>) {
+        // Headless runs and tests never read or write the device file.
+        let Some(path) = path.filter(|_| !rune::is_headless()) else {
+            return;
+        };
+        self.device_path = Some(path.clone());
+        self.device_saver = Some(device::Saver::new(path.clone()));
+        if self.sync {
+            let settings = device::read(&path);
+            self.apply_device(settings);
+        } else {
+            self.loader.start_device(path);
+        }
+    }
+
+    fn apply_device(&mut self, settings: DeviceSettings) {
+        if settings.left_sidebar.width > 0.0 {
+            self.sidebar_width = settings.left_sidebar.width;
+        }
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(theme::SIDEBAR_MIN_WIDTH, self.sidebar_max_width());
+        self.sidebar_open = !settings.left_sidebar.collapsed;
+        if settings.split_ratio.is_finite() && (0.0..=1.0).contains(&settings.split_ratio) {
+            self.split_ratio = settings.split_ratio;
+        }
+    }
+
+    /// The sizes this device remembers.
+    pub fn panels(&self) -> device::Panels {
+        device::Panels {
+            sidebar_width: self.sidebar_visible_width(),
+            sidebar_collapsed: !self.sidebar_open,
+            split_ratio: self.split_ratio,
+            window: (self.window_height > 0.0).then_some((self.window_width, self.window_height)),
+        }
+    }
+
+    /// Called whenever a panel size or a pane ratio changes, so the device file follows.
+    pub fn panels_changed(&mut self) {
+        if let Some(saver) = &self.device_saver {
+            saver.save(self.panels());
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.panels_changed();
+    }
+
+    pub fn open_sidebar(&mut self) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.panels_changed();
+        }
+    }
+
+    /// Applies a sidebar drag. Pulling it under `SIDEBAR_COLLAPSE_BELOW` collapses it; the
+    /// width stays at its last size so the toggle restores it.
+    pub fn drag_sidebar(&mut self, width: f32) {
+        if width < theme::SIDEBAR_COLLAPSE_BELOW {
+            self.collapse_sidebar();
+        } else {
+            self.set_sidebar_width(width.max(theme::SIDEBAR_MIN_WIDTH));
+        }
+    }
+
+    pub fn collapse_sidebar(&mut self) {
+        if self.sidebar_open {
+            self.sidebar_open = false;
+            self.dragging_splitter = None;
+            self.hovered_splitter = None;
+            self.panels_changed();
+        }
+    }
 
     /// Whether the divider named `key` is hovered or being dragged, so its rule stays lit.
     pub fn splitter_hot(&self, key: &str) -> bool {
@@ -1395,6 +1490,10 @@ impl State {
                 self.apply_vault(*loaded);
                 true
             }
+            LoadMessage::Device(settings) => {
+                self.apply_device(*settings);
+                true
+            }
             LoadMessage::Note { request, result } => {
                 let found = self
                     .panes
@@ -1450,7 +1549,13 @@ fn vault_candidates() -> Result<Vec<PathBuf>, String> {
 
 fn init() -> State {
     match vault_candidates() {
-        Ok(candidates) => State::open(candidates, rune::is_headless()),
+        Ok(candidates) => {
+            let mut state = State::open(candidates, rune::is_headless());
+            // Headless runs keep the default sizes, so a snapshot never depends on the machine
+            // that rendered it; `attach_device` also refuses to run headless.
+            state.attach_device(device::default_path());
+            state
+        }
         Err(error) => State::failed(error),
     }
 }
@@ -1464,8 +1569,8 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(theme.bg_primary)
-        .on_layout(|state: &mut State, [_, _, width, _]| {
-            state.set_window_width(width);
+        .on_layout(|state: &mut State, [_, _, width, height]| {
+            state.set_window_size(width, height);
         });
     if state.sidebar_open {
         shell = shell
@@ -1479,11 +1584,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     label: "Resize sidebar".to_owned(),
                     value: state.sidebar_visible_width(),
                     min: theme::SIDEBAR_MIN_WIDTH,
+                    floor: 0.0,
                     max: state.sidebar_max_width(),
                     default: theme::SIDEBAR_WIDTH,
                     step: theme::RESIZE_STEP,
                 },
-                |state: &mut State, width| state.set_sidebar_width(width),
+                |state: &mut State, width| state.drag_sidebar(width),
             ));
     } else {
         shell = shell.child(ribbon::view(&theme, false));
@@ -1722,6 +1828,14 @@ fn scene_split(state: &mut State) {
     let _ = state.split_with_note(PITCH_NOTE);
 }
 
+fn scene_split_ratio(state: &mut State, ratio: f32) {
+    scene_split(state);
+    if state.panes.len() == 2 {
+        state.panes[0].weight = ratio;
+        state.panes[1].weight = 1.0 - ratio;
+    }
+}
+
 fn scene_sync(state: &mut State) {
     if !state.sync {
         return;
@@ -1836,6 +1950,11 @@ fn scene_study(state: &mut State) {
 }
 
 fn main() {
+    let size = if rune::is_headless() {
+        None
+    } else {
+        device::default_path().and_then(|path| device::window_size(&path))
+    };
     rune::App::new(AppSpec {
         min_size: Some((900.0, 600.0)),
         setup: Some(|state: &mut State, waker: Waker| {
@@ -1851,6 +1970,16 @@ fn main() {
             ("pitches", scene_pitches),
             ("kitchen-sink", scene_kitchen_sink),
             ("split", scene_split),
+            ("sidebar-narrow", |state| {
+                scene_split(state);
+                state.set_sidebar_width(theme::SIDEBAR_MIN_WIDTH);
+            }),
+            ("sidebar-wide", |state| {
+                scene_split(state);
+                state.set_sidebar_width(state.sidebar_max_width());
+            }),
+            ("split-left-narrow", |state| scene_split_ratio(state, 0.05)),
+            ("split-left-wide", |state| scene_split_ratio(state, 0.95)),
             ("wikilinks", wikilinks::scene),
             ("wikilinks-create", |state| {
                 wikilinks::scene(state);
@@ -1873,7 +2002,7 @@ fn main() {
             ("edit-heading", scene_edit_heading),
             ("study", scene_study),
         ],
-        ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
+        ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })
     .on_close(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())
     .on_quit(|state: &mut State, _: &mut Tx| state.flush_tabs_blocking())

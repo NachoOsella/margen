@@ -214,7 +214,7 @@ pub fn is_subsequence(query: &str, text: &str) -> bool {
 
 /// Opens the explorer and focuses the open note's row, expanding its folders first.
 fn focus_explorer(state: &mut State, tx: &mut Tx) {
-    state.sidebar_open = true;
+    state.open_sidebar();
     let target = state.active_path().map(str::to_owned).or_else(|| {
         state
             .tree

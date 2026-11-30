@@ -3201,6 +3201,7 @@ fn a_match_loaded_into_a_background_tab_does_not_scroll_it() {
         rt.state.active_note().is_none(),
         "the front tab was not given the background load's note"
     );
+}
 
 fn split_shell() -> Runtime<State> {
     let mut state = State::open(vec![sample_root()], true);
@@ -3252,7 +3253,7 @@ fn dragging_the_sidebar_divider_resizes_it_and_the_workspace() {
 #[test]
 fn the_sidebar_divider_clamps_at_its_bounds() {
     let mut rt = shell(None, (1500.0, 844.0));
-    drag(&mut rt, "sidebar-divider", -800.0);
+    drag(&mut rt, "sidebar-divider", -60.0);
     assert_eq!(rt.state.sidebar_width, theme::SIDEBAR_MIN_WIDTH);
     drag(&mut rt, "sidebar-divider", 3000.0);
     assert_eq!(rt.state.sidebar_width, 750.0, "half of the window at most");
@@ -3358,4 +3359,105 @@ fn a_split_starts_from_the_stored_ratio() {
         .expect("the split pane is created");
     assert!((state.panes[0].weight - 0.7).abs() < 0.001);
     assert!((state.panes[1].weight - 0.3).abs() < 0.001);
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    std::env::temp_dir().join(format!("margen-{name}-{}-{stamp}", std::process::id()))
+}
+
+#[test]
+fn the_device_file_sets_the_sidebar_and_the_split_ratio_at_startup() {
+    let dir = scratch_dir("device-start");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(
+        &path,
+        "split_ratio = 0.6\n\n[left_sidebar]\nwidth = 300\ncollapsed = true\n",
+    )
+    .expect("device file");
+
+    let mut state = State::open(vec![sample_root()], true);
+    state.attach_device(Some(path));
+    assert_eq!(state.sidebar_width, 300.0);
+    assert!(!state.sidebar_open);
+    assert_eq!(state.split_ratio, 0.6);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dragging_the_sidebar_divider_writes_the_device_file_after_the_drag() {
+    let dir = scratch_dir("device-drag");
+    let path = dir.join("device.toml");
+    let mut state = State::open(vec![sample_root()], true);
+    state.attach_device(Some(path.clone()));
+    let mut rt = runtime(state, (1500.0, 844.0));
+    rt.frame(0.0);
+    drag(&mut rt, "sidebar-divider", 80.0);
+
+    let mut written = None;
+    for _ in 0..80 {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            written = Some(text);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let text = written.unwrap_or_else(|| panic!("{path:?} was written"));
+    let settings = core_config::DeviceSettings::parse(&text).expect("valid device TOML");
+    assert_eq!(settings.value.left_sidebar.width, 340.0);
+    assert!(!settings.value.left_sidebar.collapsed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dragging_the_sidebar_below_the_threshold_collapses_it_and_the_toggle_restores_it() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    drag(&mut rt, "sidebar-divider", 40.0);
+    assert!((rt.state.sidebar_width - 300.0).abs() < 0.5);
+    drag(&mut rt, "sidebar-divider", -200.0);
+    assert!(
+        !rt.state.sidebar_open,
+        "a drag under the threshold collapses"
+    );
+    assert!(rt.find("sidebar").is_none());
+    rt.update(|state, _| state.toggle_sidebar());
+    rt.frame(0.0);
+    assert!(rt.state.sidebar_open);
+    assert!(
+        (width_of(&rt, "sidebar") - 300.0).abs() < 0.5,
+        "the width before the collapse returns"
+    );
+}
+
+#[test]
+fn a_corrupt_device_file_leaves_the_defaults_and_is_kept_when_sizes_are_saved() {
+    let dir = scratch_dir("device-corrupt");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    std::fs::write(&path, "left_sidebar = [[[ not toml").expect("device file");
+    let mut state = State::open(vec![sample_root()], true);
+    state.attach_device(Some(path.clone()));
+    assert_eq!(state.sidebar_width, theme::SIDEBAR_WIDTH);
+    assert!(state.sidebar_open);
+    device::write(&path, state.panels()).expect("the sizes are written over a corrupt file");
+    assert!(dir.join("device.toml.bad").exists(), "the bad file is kept");
+    assert!(core_config::DeviceSettings::parse(&std::fs::read_to_string(&path).unwrap()).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_window_size_reaches_the_device_file() {
+    let dir = scratch_dir("device-window");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("device.toml");
+    let mut state = State::open(vec![sample_root()], true);
+    state.set_window_size(1500.0, 844.0);
+    state.set_window_size(1320.0, 760.0);
+    device::write(&path, state.panels()).expect("write");
+    assert_eq!(device::window_size(&path), Some((1320.0, 760.0)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

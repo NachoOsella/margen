@@ -17,7 +17,7 @@ pub fn commands() -> Vec<Command> {
     vec![Command::new(
         "app:toggle-left-sidebar",
         t(Msg::ToggleLeftSidebar),
-        |state, _| state.sidebar_open = !state.sidebar_open,
+        |state, _| state.toggle_sidebar(),
     )]
 }
 
@@ -104,7 +104,7 @@ fn header(theme: &Theme, state: &State) -> El {
                 &icons::SIDEBAR,
             )
             .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
-                s.sidebar_open = false;
+                s.collapse_sidebar();
                 tx.focus("sidebar-rail-toggle", tx.focus_visible());
             }),
         )

@@ -18,6 +18,8 @@ pub struct Splitter {
     /// The size the divider currently sets, in points.
     pub value: f32,
     pub min: f32,
+    /// The lowest value a drag reports; below `min` lets the caller collapse the panel.
+    pub floor: f32,
     pub max: f32,
     /// What a double press and Home return to.
     pub default: f32,
@@ -40,11 +42,13 @@ pub fn vertical(
         label,
         value,
         min,
+        floor,
         max,
         default,
         step,
     } = splitter;
     let max = max.max(min);
+    let floor = floor.min(min);
     let rule = el()
         .key(format!("{key}:line"))
         .w(theme::DIVIDER_WIDTH)
@@ -80,7 +84,7 @@ pub fn vertical(
                     state.set_splitter_drag(&down_key, true);
                 }
                 Phase::Move => {
-                    moving(state, (drag.data + drag.dx).clamp(min, max));
+                    moving(state, (drag.data + drag.dx).clamp(floor, max));
                     tx.instant();
                 }
                 Phase::Up => state.set_splitter_drag(&up_key, false),

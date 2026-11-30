@@ -121,6 +121,8 @@ pub const RIBBON_GAP: f32 = 6.0;
 pub const SIDEBAR_WIDTH: f32 = 260.0;
 /// The narrowest a sidebar can be dragged.
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+/// Dragging the sidebar below this width collapses it.
+pub const SIDEBAR_COLLAPSE_BELOW: f32 = 140.0;
 /// A sidebar never takes more than half of the window.
 pub const SIDEBAR_MAX_FRACTION: f32 = 0.5;
 /// The narrowest a pane can be dragged.

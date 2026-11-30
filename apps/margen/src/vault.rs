@@ -305,6 +305,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 
 pub enum LoadMessage {
     Vault(Box<Result<LoadedVault, String>>),
+    Device(Box<core_config::DeviceSettings>),
     Note {
         request: u64,
         result: Result<LoadedNote, String>,
@@ -373,6 +374,16 @@ impl Loader {
                 revision,
                 result: Err(error.to_string()),
             });
+        }
+    }
+
+    pub fn start_device(&self, path: PathBuf) {
+        let loader = self.clone();
+        let result = task::spawn("margen-device", move || {
+            loader.deliver(LoadMessage::Device(Box::new(crate::device::read(&path))));
+        });
+        if let Err(error) = result {
+            let _ = error;
         }
     }
 

@@ -31,7 +31,7 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
             )
             .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
             .on_press_tx(|s: &mut crate::State, tx: &mut rune::Tx| {
-                s.sidebar_open = !s.sidebar_open;
+                s.toggle_sidebar();
                 let target = if s.sidebar_open {
                     "sidebar-toggle"
                 } else {

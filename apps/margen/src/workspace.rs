@@ -82,6 +82,7 @@ fn pane_divider(theme: &Theme, state: &State, index: usize) -> El {
             label: "Resize panes".to_owned(),
             value: state.panes[index - 1].width,
             min,
+            floor: min,
             max: (total - min).max(min),
             default: total / 2.0,
             step: theme::RESIZE_STEP,
