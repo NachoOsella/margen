@@ -61,6 +61,13 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
+            icon_button(theme, "ribbon-sync", t(Msg::GitHubSync), &icons::SYNC)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.open_sync_panel(tx);
+                }),
+        )
+        .child(
             icon_button(
                 theme,
                 "ribbon-command",

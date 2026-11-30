@@ -1,0 +1,700 @@
+//! The sync session driven by a scripted GitHub, through the same [`HttpClient`] the window uses.
+//!
+//! No test opens a socket: the fake answers the Git Data routes the client calls, so the whole
+//! session — compare, plan, local writes, commit — runs for real against a vault in a temporary
+//! folder.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use core_github::{HttpClient, HttpRequest, HttpResponse, Method, Token, TransportError};
+use serde_json::{Value, json};
+
+use super::*;
+
+/// The instant every test syncs at: 2026-09-21, 14:13:20 UTC.
+const NOW: u64 = 1_790_000_000;
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("the scripted transport never suspends"),
+    }
+}
+
+fn run_sync(fake: &Fake, root: &Path) -> Result<SyncSummary, SyncFailure> {
+    let run = Run {
+        root: root.to_path_buf(),
+        repo: Repo::parse("o/vault").expect("a repository coordinate"),
+        branch: "main".to_owned(),
+        device: "test".to_owned(),
+        now: UNIX_EPOCH + Duration::from_secs(NOW),
+    };
+    block_on(sync(fake.clone(), Token::new("gho_test_token"), &run))
+}
+
+fn temp_vault(tag: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("margen-sync-{tag}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(root.join(".app")).expect("the temporary vault folder");
+    root
+}
+
+fn write(root: &Path, path: &str, content: &str) {
+    let target = root.join(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).expect("the note's folder");
+    }
+    std::fs::write(target, content).expect("the note");
+}
+
+fn read(root: &Path, path: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(path)).ok()
+}
+
+/// Every file under `.trash`, as `(path, bytes)`.
+fn trash(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    collect(&root.join(".trash"), &mut found);
+    found
+}
+
+fn collect(folder: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect(&path, found);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            found.push((path, bytes));
+        }
+    }
+}
+
+#[test]
+fn the_first_sync_uploads_the_vault_and_seeds_an_empty_repository() {
+    let root = temp_vault("first");
+    write(&root, "Notes/Today.md", "first draft\n");
+    write(&root, ".app/settings.toml", "[editor]\nfont_size = 16.0\n");
+    let fake = Fake::default();
+
+    let summary = run_sync(&fake, &root).expect("the first sync succeeds");
+
+    assert_eq!(summary.uploaded, 2, "both files were pushed");
+    assert_eq!(summary.downloaded, 0);
+    let remote = fake.files();
+    assert_eq!(
+        remote.get("Notes/Today.md").map(Vec::as_slice),
+        Some(b"first draft\n".as_slice())
+    );
+    assert!(remote.contains_key(".app/settings.toml"));
+    assert_eq!(
+        remote.get(SEED_PATH).map(Vec::as_slice),
+        Some(b"".as_slice()),
+        "the empty repository was seeded so a batch has a parent"
+    );
+
+    let state = std::fs::read_to_string(root.join(core_sync::SYNC_STATE_PATH))
+        .expect("the sync state is written");
+    assert!(state.contains("Notes/Today.md"), "{state}");
+    assert!(state.contains("o/vault"), "{state}");
+
+    let cached = std::fs::read_dir(root.join(CACHE_DIR))
+        .expect("the base blobs are cached")
+        .count();
+    assert_eq!(cached, 2, "one cached base per synced file");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_second_sync_with_no_edits_transfers_nothing() {
+    let root = temp_vault("repeat");
+    write(&root, "Notes/Today.md", "first draft\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+    let commits = fake.commit_count();
+
+    let summary = run_sync(&fake, &root).expect("the second sync succeeds");
+
+    assert!(
+        summary.is_quiet(),
+        "nothing to send or receive: {summary:?}"
+    );
+    assert_eq!(fake.commit_count(), commits, "the branch did not move");
+    assert_eq!(summary.head.as_deref(), Some(fake.head().as_str()));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_conflict_keeps_both_versions_and_pushes_the_local_one() {
+    let root = temp_vault("conflict");
+    write(&root, "Notes/Today.md", "ours version one\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    // Another device edits the note, and this one edits it too.
+    fake.set_remote("Notes/Today.md", "theirs version two\n");
+    write(&root, "Notes/Today.md", "ours version two\n");
+
+    let summary = run_sync(&fake, &root).expect("the conflicting sync succeeds");
+
+    let copy = format!("Notes/Today (conflict {}).md", date_string(NOW));
+    assert_eq!(summary.copies, vec![copy.clone()], "{summary:?}");
+    assert_eq!(
+        read(&root, &copy).as_deref(),
+        Some("theirs version two\n"),
+        "the remote version is preserved as a copy"
+    );
+    assert_eq!(
+        read(&root, "Notes/Today.md").as_deref(),
+        Some("ours version two\n"),
+        "the local note keeps this device's edit"
+    );
+    let remote = fake.files();
+    assert_eq!(
+        remote.get("Notes/Today.md").map(Vec::as_slice),
+        Some(b"ours version two\n".as_slice())
+    );
+    assert_eq!(
+        remote.get(copy.as_str()).map(Vec::as_slice),
+        Some(b"theirs version two\n".as_slice()),
+        "the remote side holds the copy too"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_note_both_sides_edited_differently_is_merged_when_the_lines_do_not_overlap() {
+    let root = temp_vault("merge");
+    write(&root, "Plan.md", "one\ntwo\nthree\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.set_remote("Plan.md", "one\ntwo\nthree\ntheirs\n");
+    write(&root, "Plan.md", "ours\none\ntwo\nthree\n");
+
+    let summary = run_sync(&fake, &root).expect("the merging sync succeeds");
+
+    assert!(summary.copies.is_empty(), "{summary:?}");
+    assert_eq!(
+        read(&root, "Plan.md").as_deref(),
+        Some("ours\none\ntwo\nthree\ntheirs\n")
+    );
+    assert_eq!(
+        fake.files().get("Plan.md").map(Vec::as_slice),
+        Some(b"ours\none\ntwo\nthree\ntheirs\n".as_slice())
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_remote_deletion_moves_the_local_copy_to_the_trash() {
+    let root = temp_vault("deleted");
+    write(&root, "Notes/Gone.md", "keep me somewhere\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.remove_remote("Notes/Gone.md");
+    let summary = run_sync(&fake, &root).expect("the deletion sync succeeds");
+
+    assert_eq!(summary.deleted_locally, 1, "{summary:?}");
+    assert_eq!(
+        read(&root, "Notes/Gone.md"),
+        None,
+        "the note left the vault"
+    );
+    let trashed = trash(&root);
+    assert_eq!(trashed.len(), 1, "{trashed:?}");
+    assert_eq!(
+        trashed[0].1, b"keep me somewhere\n",
+        "the bytes are in the trash, not destroyed"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_branch_that_moved_before_the_batch_stops_the_sync_without_writing() {
+    let root = temp_vault("moved");
+    write(&root, "Notes/Today.md", "first draft\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+    write(&root, "Notes/Today.md", "edited while offline\n");
+    fake.move_on_next_read();
+
+    let failure = run_sync(&fake, &root).expect_err("the branch moved");
+
+    assert!(
+        matches!(&failure, SyncFailure::Refused(message) if message.contains("another device")),
+        "{failure:?}"
+    );
+    assert_eq!(
+        read(&root, "Notes/Today.md").as_deref(),
+        Some("edited while offline\n"),
+        "the local edit was not touched"
+    );
+    assert_eq!(
+        fake.files().get("Notes/Today.md").map(Vec::as_slice),
+        Some(b"first draft\n".as_slice()),
+        "the remote note was not replaced"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_truncated_tree_defers_conflicts_and_deletions() {
+    let root = temp_vault("truncated");
+    write(&root, "Notes/Kept.md", "keep\n");
+    write(&root, "Notes/Both.md", "base\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.set_remote("Notes/Both.md", "theirs\n");
+    fake.remove_remote("Notes/Kept.md");
+    write(&root, "Notes/Both.md", "ours\n");
+    fake.truncate();
+
+    let summary = run_sync(&fake, &root).expect("the incomplete sync still finishes");
+
+    assert_eq!(
+        read(&root, "Notes/Both.md").as_deref(),
+        Some("ours\n"),
+        "the conflicted note is untouched"
+    );
+    assert_eq!(
+        read(&root, "Notes/Kept.md").as_deref(),
+        Some("keep\n"),
+        "a partial listing never implies a deletion"
+    );
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("incomplete")),
+        "{summary:?}"
+    );
+    assert!(trash(&root).is_empty(), "nothing was removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_deleted_local_note_is_removed_from_the_branch() {
+    let root = temp_vault("local-delete");
+    write(&root, "Notes/Old.md", "old\n");
+    write(&root, "Notes/New.md", "new\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    std::fs::remove_file(root.join("Notes/Old.md")).expect("the note is deleted locally");
+    let summary = run_sync(&fake, &root).expect("the deletion sync succeeds");
+
+    assert_eq!(summary.deleted_remotely, 1, "{summary:?}");
+    assert!(
+        !fake.files().contains_key("Notes/Old.md"),
+        "the remote tree dropped the path"
+    );
+    assert!(fake.files().contains_key("Notes/New.md"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn the_sync_state_of_another_branch_is_not_a_baseline() {
+    let root = temp_vault("retarget");
+    write(&root, "Notes/Today.md", "same bytes\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    let run = Run {
+        root: root.clone(),
+        repo: Repo::parse("o/vault").expect("a repository coordinate"),
+        branch: "notes".to_owned(),
+        device: "test".to_owned(),
+        now: UNIX_EPOCH + Duration::from_secs(NOW),
+    };
+    let failure = block_on(sync(fake.clone(), Token::new("gho_test_token"), &run))
+        .expect_err("the branch does not exist");
+
+    assert!(
+        matches!(&failure, SyncFailure::Refused(message) if message.contains("no branch notes")),
+        "{failure:?}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn ignored_paths_never_reach_the_comparison() {
+    let root = temp_vault("ignored");
+    write(&root, ".syncignore", "private/\n");
+    write(&root, "private/secret.md", "do not upload\n");
+    write(&root, "Public.md", "hello\n");
+    let fake = Fake::default();
+
+    let summary = run_sync(&fake, &root).expect("the sync succeeds");
+
+    assert_eq!(summary.uploaded, 2, "the ignore file and the public note");
+    assert!(
+        !fake.files().contains_key("private/secret.md"),
+        "{:?}",
+        fake.files().keys().collect::<Vec<_>>()
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_state_file_for_a_corrupt_entry_is_reported_not_ignored() {
+    let root = temp_vault("corrupt");
+    write(&root, "Notes/Today.md", "hello\n");
+    std::fs::create_dir_all(root.join(".app/local")).expect("the local folder");
+    std::fs::write(
+        root.join(core_sync::SYNC_STATE_PATH),
+        "{\"version\":1,\"files\":{\"../outside.md\":\"abc\"}}",
+    )
+    .expect("the state file");
+    let fake = Fake::default();
+
+    let failure = run_sync(&fake, &root).expect_err("the state is corrupt");
+
+    assert!(
+        matches!(&failure, SyncFailure::Plan(message) if message.contains("sync-state.json")),
+        "{failure:?}"
+    );
+    assert!(fake.files().is_empty(), "nothing was uploaded");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_note_makes_the_snapshot_incomplete_instead_of_deleted() {
+    let root = temp_vault("symlink");
+    write(&root, "Notes/Real.md", "real\n");
+    std::os::unix::fs::symlink(root.join("Notes/Real.md"), root.join("Notes/Link.md"))
+        .expect("a symlink");
+
+    let listing = collect_local(&root, &SyncIgnore::empty()).expect("the walk succeeds");
+
+    assert!(!listing.complete, "a symlink is not part of the snapshot");
+    assert_eq!(listing.files.len(), 1, "only the real note is listed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn pending_counts_what_the_next_sync_moves() {
+    let note = VaultPath::new("Notes/Today.md").expect("a vault path");
+    let gone = VaultPath::new("Notes/Gone.md").expect("a vault path");
+    let target = SyncTarget::new("o/vault", "main");
+    let mut state = SyncState::new();
+    state.set_target(target.clone());
+    state.set_blob(&note, blob_sha(b"first\n"));
+    state.set_blob(&gone, blob_sha(b"gone\n"));
+
+    let mut local = BTreeMap::new();
+    local.insert(note, blob_sha(b"edited\n"));
+    local.insert(
+        VaultPath::new("Notes/New.md").expect("a vault path"),
+        blob_sha(b"new\n"),
+    );
+
+    let pending = count_pending(&local, &state, &target, &SyncIgnore::empty());
+
+    assert_eq!(pending.added, 1);
+    assert_eq!(pending.modified, 1);
+    assert_eq!(pending.deleted, 1);
+    assert_eq!(pending.total(), 3);
+    assert!(pending.describe().contains("not synced yet"));
+}
+
+#[test]
+fn pending_is_every_file_when_the_state_belongs_to_another_target() {
+    let note = VaultPath::new("Notes/Today.md").expect("a vault path");
+    let mut state = SyncState::new();
+    state.set_target(SyncTarget::new("other/vault", "main"));
+    state.set_blob(&note, blob_sha(b"first\n"));
+    let mut local = BTreeMap::new();
+    local.insert(note, blob_sha(b"first\n"));
+
+    let pending = count_pending(
+        &local,
+        &state,
+        &SyncTarget::new("o/vault", "main"),
+        &SyncIgnore::empty(),
+    );
+
+    assert_eq!(pending.added, 1);
+    assert_eq!(pending.deleted, 0, "no deletion is inferred across targets");
+}
+
+#[test]
+fn dates_and_timestamps_are_utc() {
+    assert_eq!(date_string(0), "1970-01-01");
+    assert_eq!(timestamp_string(0), "1970-01-01 00:00 UTC");
+    assert_eq!(date_string(1_790_000_000), "2026-09-21");
+    assert_eq!(timestamp_string(1_790_000_000), "2026-09-21 14:13 UTC");
+    assert_eq!(date_string(1_724_006_400), "2024-08-18");
+}
+
+#[test]
+fn relative_times_read_the_way_the_panel_shows_them() {
+    assert_eq!(relative_time(100, 100), "just now");
+    assert_eq!(relative_time(100, 130), "just now");
+    assert_eq!(relative_time(100, 160), "1 minute ago");
+    assert_eq!(relative_time(100, 700), "10 minutes ago");
+    assert_eq!(relative_time(100, 100 + 7_200), "2 hours ago");
+    assert_eq!(relative_time(100, 100 + 3 * 86_400), "3 days ago");
+    assert_eq!(relative_time(100, 100 + 90 * 86_400), "1970-01-01");
+}
+
+/// A scripted GitHub: the Git Data routes the client calls, over an in-memory branch.
+#[derive(Clone, Default)]
+struct Fake {
+    inner: Arc<Mutex<Remote>>,
+}
+
+#[derive(Default)]
+struct Remote {
+    files: BTreeMap<String, Vec<u8>>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    head: Option<String>,
+    sequence: u64,
+    commits: u64,
+    pending: Vec<(String, Option<Vec<u8>>)>,
+    pending_commit: Option<String>,
+    ref_reads: usize,
+    /// Every ref read after this count answers a branch that moved.
+    move_after: Option<usize>,
+    truncate: bool,
+    calls: Vec<String>,
+}
+
+impl Fake {
+    fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        self.inner.lock().unwrap().files.clone()
+    }
+
+    fn head(&self) -> String {
+        self.inner.lock().unwrap().head.clone().unwrap_or_default()
+    }
+
+    fn commit_count(&self) -> u64 {
+        self.inner.lock().unwrap().commits
+    }
+
+    /// Another device edits a path, moving the branch.
+    fn set_remote(&self, path: &str, content: &str) {
+        let mut remote = self.inner.lock().unwrap();
+        remote
+            .files
+            .insert(path.to_owned(), content.as_bytes().to_vec());
+        remote.sequence += 1;
+        remote.head = Some(format!("other{}", remote.sequence));
+    }
+
+    /// Another device deletes a path, moving the branch.
+    fn remove_remote(&self, path: &str) {
+        let mut remote = self.inner.lock().unwrap();
+        remote.files.remove(path);
+        remote.sequence += 1;
+        remote.head = Some(format!("other{}", remote.sequence));
+    }
+
+    /// Answers ref reads after the next one with a branch that moved: the plan sees the head it
+    /// read, and the guard before the batch sees a different one.
+    fn move_on_next_read(&self) {
+        let mut remote = self.inner.lock().unwrap();
+        remote.move_after = Some(remote.ref_reads + 1);
+    }
+
+    fn truncate(&self) {
+        self.inner.lock().unwrap().truncate = true;
+    }
+
+    fn answer(&self, request: &HttpRequest) -> HttpResponse {
+        let mut remote = self.inner.lock().unwrap();
+        remote
+            .calls
+            .push(format!("{} {}", request.method, request.url));
+        let Some(path) = request
+            .url
+            .strip_prefix("https://api.github.com/repos/o/vault")
+        else {
+            return reply(404, json!({"message": "not found"}));
+        };
+        match (request.method, path) {
+            (Method::Get, "") => reply(
+                200,
+                json!({
+                    "name": "vault",
+                    "full_name": "o/vault",
+                    "private": true,
+                    "default_branch": "main",
+                    "permissions": {"admin": false, "push": true, "pull": true},
+                }),
+            ),
+            (Method::Get, "/git/ref/heads/main") => {
+                remote.ref_reads += 1;
+                if remote
+                    .move_after
+                    .is_some_and(|limit| remote.ref_reads > limit)
+                {
+                    return reply(
+                        200,
+                        json!({"ref": "refs/heads/main", "object": {"sha": "moved", "type": "commit"}}),
+                    );
+                }
+                match remote.head.clone() {
+                    Some(sha) => reply(
+                        200,
+                        json!({"ref": "refs/heads/main", "object": {"sha": sha, "type": "commit"}}),
+                    ),
+                    None => reply(409, json!({"message": "Git Repository is empty."})),
+                }
+            }
+            (Method::Get, path) if path.starts_with("/git/commits/") => {
+                let sha = path.trim_start_matches("/git/commits/");
+                reply(
+                    200,
+                    json!({
+                        "sha": sha,
+                        "message": "sync",
+                        "tree": {"sha": format!("tree-{sha}")},
+                        "parents": [],
+                    }),
+                )
+            }
+            (Method::Get, path) if path.starts_with("/git/trees/") => {
+                let entries: Vec<Value> = remote
+                    .files
+                    .iter()
+                    .map(|(path, content)| {
+                        json!({
+                            "path": path,
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": blob_sha(content),
+                            "size": content.len(),
+                        })
+                    })
+                    .collect();
+                reply(
+                    200,
+                    json!({"sha": "tree", "tree": entries, "truncated": remote.truncate}),
+                )
+            }
+            (Method::Get, path) if path.starts_with("/git/blobs/") => {
+                let sha = path.trim_start_matches("/git/blobs/");
+                let known = remote.blobs.get(sha).cloned().or_else(|| {
+                    remote
+                        .files
+                        .values()
+                        .find(|content| blob_sha(content) == sha)
+                        .cloned()
+                });
+                match known {
+                    Some(content) => reply(
+                        200,
+                        json!({
+                            "sha": sha,
+                            "content": STANDARD.encode(content),
+                            "encoding": "base64",
+                        }),
+                    ),
+                    None => reply(404, json!({"message": "Not Found"})),
+                }
+            }
+            (Method::Post, "/git/blobs") => {
+                let body = body_of(request);
+                let content = STANDARD
+                    .decode(body["content"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                let sha = blob_sha(&content);
+                remote.blobs.insert(sha.clone(), content);
+                reply(201, json!({"sha": sha}))
+            }
+            (Method::Post, "/git/trees") => {
+                let body = body_of(request);
+                let mut pending = Vec::new();
+                for entry in body["tree"].as_array().cloned().unwrap_or_default() {
+                    let path = entry["path"].as_str().unwrap_or_default().to_owned();
+                    let content = entry["sha"]
+                        .as_str()
+                        .and_then(|sha| remote.blobs.get(sha).cloned());
+                    pending.push((path, content));
+                }
+                remote.pending = pending;
+                reply(201, json!({"sha": "tree-next"}))
+            }
+            (Method::Post, "/git/commits") => {
+                let body = body_of(request);
+                assert_eq!(
+                    body["parents"].as_array().map(Vec::len),
+                    Some(1),
+                    "a batch builds on exactly one commit"
+                );
+                remote.sequence += 1;
+                remote.commits += 1;
+                let sha = format!("c{}", remote.sequence);
+                remote.pending_commit = Some(sha.clone());
+                reply(201, json!({"sha": sha}))
+            }
+            (Method::Patch, path) if path.starts_with("/git/refs/heads/") => {
+                for (path, content) in std::mem::take(&mut remote.pending) {
+                    match content {
+                        Some(content) => remote.files.insert(path, content),
+                        None => remote.files.remove(&path),
+                    };
+                }
+                let Some(commit) = remote.pending_commit.take() else {
+                    return reply(422, json!({"message": "no commit"}));
+                };
+                remote.head = Some(commit.clone());
+                reply(
+                    200,
+                    json!({"ref": "refs/heads/main", "object": {"sha": commit, "type": "commit"}}),
+                )
+            }
+            (Method::Put, "/contents/.app/local/.keep") => {
+                remote
+                    .files
+                    .insert(".app/local/.keep".to_owned(), Vec::new());
+                remote.sequence += 1;
+                remote.commits += 1;
+                let sha = format!("c{}", remote.sequence);
+                remote.head = Some(sha.clone());
+                reply(
+                    201,
+                    json!({"commit": {"sha": sha, "tree": {"sha": format!("tree-{sha}")}}}),
+                )
+            }
+            _ => reply(404, json!({"message": "not found"})),
+        }
+    }
+}
+
+impl HttpClient for Fake {
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        Ok(self.answer(&request))
+    }
+}
+
+fn body_of(request: &HttpRequest) -> Value {
+    serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null)
+}
+
+fn reply(status: u16, body: Value) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&body).expect("a JSON reply"),
+    }
+}

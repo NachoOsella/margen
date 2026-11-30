@@ -164,6 +164,15 @@ pub static TERMINAL: Icon = Icon {
     body: r#"<path d="m4 5 3 3-3 3M8.5 11H12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static SYNC: Icon = Icon {
+    name: "margen-sync",
+    view: 16.0,
+    body: r#"<path d="M13.2 6.6A5.4 5.4 0 0 0 4.1 4.3L2.9 5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M2.8 2.6v2.9h2.9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M2.8 9.4a5.4 5.4 0 0 0 9.1 2.3l1.2-1.2" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M13.2 13.4v-2.9H10.3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static CHECK: Icon = Icon {
     name: "margen-check",
     view: 16.0,

@@ -24,6 +24,7 @@ mod settings;
 mod sidebar;
 mod statusbar;
 mod study;
+mod sync;
 mod tab_menu;
 mod table;
 mod theme;
@@ -169,6 +170,8 @@ pub struct State {
     pub sidebar_panel: sidebar::Panel,
     pub search: search::Search,
     pub settings: settings::SettingsUi,
+    /// The GitHub sync panel: connection state, pending local changes and the manual sync.
+    pub sync_ui: sync::SyncUi,
     pub commands: Vec<Command>,
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
@@ -229,6 +232,7 @@ impl State {
             sidebar_panel: sidebar::Panel::Files,
             search: search::Search::default(),
             settings: settings::SettingsUi::new(),
+            sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -283,6 +287,7 @@ impl State {
             sidebar_panel: sidebar::Panel::Files,
             search: search::Search::default(),
             settings: settings::SettingsUi::new(),
+            sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -1263,6 +1268,7 @@ impl State {
                 self.more_menu = None;
                 let settings_root = self.persist.then(|| self.root.clone());
                 self.settings.adopt(vault.settings, settings_root);
+                self.sync_ui.attach(self.root.clone(), self.persist);
                 self.hotkeys
                     .set_bindings(self.settings.config.hotkeys.clone());
                 self.revision += 1;
@@ -1374,6 +1380,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = wikilinks::overlay(&theme, state) {
         shell = shell.child(layer);
     }
+    if state.sync_ui.open {
+        shell = shell.child(sync::view::view(&theme, state));
+    }
     let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
     root = root.child(shell);
     if state.study.is_open() {
@@ -1396,6 +1405,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(study::commands());
     commands.extend(properties::commands());
     commands.extend(commands::shell_commands());
+    commands.extend(sync::commands());
     commands
 }
 
@@ -1410,7 +1420,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // The settings modal owns the keyboard while it is open: Rune traps focus in it, its menus
     // handle Escape, and the shell's shortcuts stay out of the way.
-    if state.settings.open {
+    if state.settings.open || state.sync_ui.open {
         return false;
     }
     if study::on_key(state, event, tx) {
@@ -1530,6 +1540,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
+    changed |= state.poll_sync();
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -1594,6 +1605,35 @@ fn scene_split(state: &mut State) {
     }
     let _ = state.open_sync(ACTIVE_PROJECTS_NOTE);
     let _ = state.split_with_note(PITCH_NOTE);
+}
+
+fn scene_sync(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.sync_ui.preview_demo();
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+}
+
+fn scene_sync_signed_out(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+}
+
+fn scene_sync_sign_in(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.sync_ui.preview_device_code();
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
 }
 
 fn scene_settings(state: &mut State) {
@@ -1687,7 +1727,8 @@ fn main() {
             state.embeds.set_waker(waker.clone());
             state.study.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
-            state.saver.set_waker(waker);
+            state.saver.set_waker(waker.clone());
+            state.sync_ui.worker().set_waker(waker);
         }),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -1703,6 +1744,9 @@ fn main() {
             ("tabs-many", tab_menu::scene_many_tabs),
             ("properties-edit", properties::scene),
             ("settings", scene_settings),
+            ("sync", scene_sync),
+            ("sync-signed-out", scene_sync_signed_out),
+            ("sync-sign-in", scene_sync_sign_in),
             ("settings-light", scene_settings_light),
             ("settings-es", scene_settings_spanish),
             ("settings-editor", scene_settings_editor),

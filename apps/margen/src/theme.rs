@@ -165,6 +165,16 @@ pub const SLIDER_HIT_HEIGHT: f32 = 24.0;
 pub const SLIDER_BAR: f32 = 4.0;
 pub const SLIDER_KNOB: f32 = 14.0;
 
+// The GitHub sync panel.
+pub const SYNC_WIDTH: f32 = 560.0;
+pub const SYNC_MAX_HEIGHT: f32 = 620.0;
+pub const SYNC_RADIUS: f32 = 8.0;
+pub const SYNC_HEADER_HEIGHT: f32 = 46.0;
+pub const SYNC_PAD: f32 = 22.0;
+pub const SYNC_BUTTON_HEIGHT: f32 = 30.0;
+pub const SYNC_LABEL_WIDTH: f32 = 96.0;
+pub const SYNC_CODE_SIZE: f32 = 22.0;
+
 // The quick switcher and the command palette share one modal.
 pub const PALETTE_WIDTH: f32 = 700.0;
 pub const PALETTE_TOP: f32 = 100.0;

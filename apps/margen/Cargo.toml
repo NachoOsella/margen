@@ -8,10 +8,14 @@ license.workspace = true
 [dependencies]
 core-config = { workspace = true }
 core-editor = { workspace = true }
+# GitHub sync: `reqwest` is the desktop transport `core-github` ships; the window only ever calls
+# it from a task thread.
+core-github = { workspace = true, features = ["reqwest"] }
 core-index = { workspace = true }
 core-markdown = { workspace = true }
 core-review = { workspace = true }
 core-study = { workspace = true }
+core-sync = { workspace = true }
 core-vault = { workspace = true }
 # The same matcher `core-index` scores the switcher with: the palette pays for one alignment per
 # row so the highlight is exactly the match that ranked it.
@@ -19,5 +23,14 @@ nucleo-matcher = "0.3.1"
 rune = { workspace = true }
 # `core-review` takes every timestamp from the caller, so the app needs the type to read the clock.
 time = { version = "0.3.55", default-features = false, features = ["std"] }
+# `reqwest` needs a runtime to drive its futures. Only the current-thread scheduler is enabled
+# here; `net` and `time` are already in the graph through `core-github`'s transport.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 # The same segmentation nucleo indexes by, so its grapheme indices become byte ranges.
 unicode-segmentation = "1.13"
+
+[dev-dependencies]
+# Sync tests drive a scripted GitHub through `HttpClient`; both crates are already in the build
+# through `core-github`, so this adds no download.
+base64 = "0.22"
+serde_json = "1.0"

@@ -7,7 +7,7 @@
 //! reaches the UI thread. The parsed settings in [`SettingsUi::config`] are what the next frame
 //! paints, so a change applies without a restart or a reload.
 
-mod controls;
+pub(crate) mod controls;
 mod pages;
 
 use std::ops::ControlFlow;

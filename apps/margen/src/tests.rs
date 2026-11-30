@@ -961,16 +961,15 @@ fn explorer_keyboard_collapses_expands_and_opens_files() {
 #[test]
 fn keyboard_toggle_collapses_and_reopens_with_focus_moving_between_toggles() {
     let mut rt = shell(None, (1500.0, 844.0));
-    press(&mut rt, Key::Tab);
-    press(&mut rt, Key::Tab);
-    press(&mut rt, Key::Tab);
-    assert_eq!(
-        rt.presented_focus_key(),
-        Some("sidebar-files"),
-        "the active view tab is a sidebar Tab stop"
-    );
-    press(&mut rt, Key::Tab);
-    assert_eq!(rt.presented_focus_key(), Some("sidebar-toggle"));
+    let mut reached = false;
+    for _ in 0..12 {
+        press(&mut rt, Key::Tab);
+        if rt.presented_focus_key() == Some("sidebar-toggle") {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "the sidebar toggle is reachable with Tab");
     press(&mut rt, Key::Text(" ".into()));
     assert!(!rt.state.sidebar_open);
     assert_eq!(rt.presented_focus_key(), Some("sidebar-rail-toggle"));

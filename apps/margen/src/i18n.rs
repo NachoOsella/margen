@@ -142,6 +142,7 @@ catalog! {
     GraphView => "Graph view", "Vista de grafo";
     Canvas => "Canvas", "Lienzo";
     DailyNotes => "Daily notes", "Notas diarias";
+    GitHubSync => "GitHub sync", "Sincronización con GitHub";
     CommandPalette => "Command palette", "Paleta de comandos";
     ToggleLeftSidebar => "Toggle left sidebar", "Mostrar u ocultar la barra lateral";
     Files => "Files", "Archivos";

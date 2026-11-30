@@ -8,6 +8,16 @@ Each vault can connect to a private GitHub repository and choose a branch. The d
 - The setup wizard should let users create a private repository or select an existing one. Verify in the prototype how to initialize an empty repository and which permissions each operation requires. A token scoped to an existing repository does not grant permission to create repositories.
 - For editing and syncing with a fine-grained token, scope it to the vault repository and grant Contents read and write access. In a browser, follow the [web pairing flow](web.md#pairing).
 
+### In the app
+
+The sync panel lists the account, the last sync, the local changes waiting to be pushed, and one manual **Sync now** button. Open it from the ribbon or from the palette (`GitHub: Open the sync panel`).
+
+- Sign-in uses the device flow. The panel shows the code and the GitHub page, polls on a task thread, and stores the token in `.app/local/github.toml`, a reserved tree the planner never uploads. Start Margen with `MARGEN_GITHUB_CLIENT_ID` set to the OAuth app's client id; it is not committed.
+- One sync runs at a time. A second press, a sign-out, or a target change is ignored while a batch is in flight.
+- Every local write checks the blob the plan expected first, so an edit made during the sync aborts that path instead of losing it. A conflict that cannot be merged keeps the remote version as `<note> (conflict <YYYY-MM-DD>).md`; a remote deletion moves the local copy into `.trash/`.
+- If the branch moved between the comparison and the batch, the sync stops before writing anything and asks for another run.
+- Conflict copy names and the commit timestamp use UTC, because the app has no timezone database yet.
+
 ## Push and pull
 
 1. The desktop file watcher records pending changes and the last synced blob hash in `.app/local/sync-state.json`. The state is device-local and records the repository and branch; changing either invalidates the baseline. Base contents live in `.app/cache/`; neither reserved folder syncs.
