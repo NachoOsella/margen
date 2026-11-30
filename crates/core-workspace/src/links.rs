@@ -119,6 +119,17 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_target_of_an_embed() {
+        let mut index = Index::new();
+        index.upsert(path("Note.md"), "Before ![[Target#Heading|alias]] after.\n");
+        let note = index.note(&path("Note.md")).unwrap();
+        let source = note.source();
+
+        let range = target_range(source, &note.links[0]).expect("a target span");
+        assert_eq!(&source[range], "Target");
+    }
+
+    #[test]
     fn keeps_a_name_when_the_new_stem_resolves() {
         let index = index(&[("Archive/Note.md", ""), ("Daily/One.md", "[[Note]]")]);
         assert_eq!(
