@@ -13,7 +13,7 @@ use crate::fold::{Folded, fold};
 use crate::text::line_starts;
 
 /// A note as the indexes see it: names, structure, links and the text search scans.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Note {
     /// Vault path the note was indexed under.
     pub path: VaultPath,

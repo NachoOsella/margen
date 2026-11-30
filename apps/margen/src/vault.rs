@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use core_config::{Platform, Settings, WarningKind};
-use core_index::Index;
+use core_index::{Index, SearchOptions};
 use core_markdown::{Document, parse};
 use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultPath, VaultTree};
 use rune::Waker;
@@ -309,6 +309,11 @@ pub enum LoadMessage {
         request: u64,
         result: Result<LoadedNote, String>,
     },
+    Search {
+        generation: u64,
+        revision: u64,
+        result: Result<crate::search::Results, String>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -341,6 +346,33 @@ impl Loader {
         });
         if let Err(error) = result {
             self.deliver(LoadMessage::Vault(Box::new(Err(error.to_string()))));
+        }
+    }
+
+    /// Search the shared index off the UI thread and wake the window with the answer.
+    pub fn start_search(
+        &self,
+        index: Arc<Index>,
+        revision: u64,
+        generation: u64,
+        query: String,
+        options: SearchOptions,
+    ) {
+        let loader = self.clone();
+        let result = task::spawn("margen-search", move || {
+            loader.deliver(LoadMessage::Search {
+                generation,
+                revision,
+                result: crate::search::run(&index, &query, options)
+                    .map_err(|error| error.to_string()),
+            });
+        });
+        if let Err(error) = result {
+            self.deliver(LoadMessage::Search {
+                generation,
+                revision,
+                result: Err(error.to_string()),
+            });
         }
     }
 

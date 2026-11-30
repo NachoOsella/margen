@@ -13,6 +13,7 @@ pub fn view(
     headers: Vec<El>,
     rows: Vec<Vec<El>>,
     weights: &[f32],
+    row_keys: &[String],
 ) -> El {
     let columns = headers
         .len()
@@ -35,6 +36,9 @@ pub fn view(
     for (r, cells) in rows.into_iter().enumerate() {
         let last = r + 1 == row_count;
         let mut line = row().w_full();
+        if let Some(row_key) = row_keys.get(r) {
+            line = line.key(row_key.clone());
+        }
         for (i, cell) in cells.into_iter().enumerate() {
             line = line.child(cell_at(theme, shares[i], i + 1 != columns, !last, cell));
         }

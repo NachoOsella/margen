@@ -21,7 +21,7 @@ use core_vault::VaultPath;
 
 use crate::fold::fold;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PathIndex {
     /// Folded full path and folded path without `.md` -> the notes with that key.
     by_path: HashMap<String, BTreeSet<VaultPath>>,

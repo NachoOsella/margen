@@ -1,12 +1,13 @@
 //! The reading view: a Markdown document drawn as Rune elements.
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::ops::Range;
 use std::rc::Rc;
 
 use core_markdown::{
-    Alignment, Block, BlockKind, Callout, Heading, Inline, List, PropertyValue, Table, TaskState,
-    inlines_text,
+    Alignment, Block, BlockKind, Callout, Document, Heading, Inline, List, ListItem, PropertyValue,
+    Table, TaskState, inlines_text,
 };
 use rune::{Align, Color, El, Link, Span, SpanBox, Tx, col, el, icon, rich, row, text};
 
@@ -24,6 +25,7 @@ pub(crate) fn new_links() -> LinkSeq {
 
 pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let links: LinkSeq = Rc::new(Cell::new(0));
+    let lines = Lines::new(&note.source);
     let mut content = col()
         .key(pane_key(pane, "note-content"))
         .w_full()
@@ -37,15 +39,20 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
         content = content.child(properties(theme, state, pane, note, &links));
     }
     for (index, block) in note.document.blocks.iter().enumerate() {
-        content = content.child(block_view(
-            theme,
-            state,
-            pane,
-            &note.path,
-            block,
-            &format!("pane:{pane}:block-{index}"),
-            &links,
-        ));
+        content = content.child(
+            el().key(source_key(pane, &lines, &block.span))
+                .w_full()
+                .child(block_view(
+                    theme,
+                    state,
+                    pane,
+                    &note.path,
+                    block,
+                    &lines,
+                    &format!("pane:{pane}:block-{index}"),
+                    &links,
+                )),
+        );
     }
     content
 }
@@ -256,12 +263,14 @@ fn split_wikilink(inner: &str) -> (&str, Option<&str>, Option<&str>) {
     (target, heading, alias)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn block_view(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     block: &Block,
+    lines: &Lines,
     key: &str,
     links: &LinkSeq,
 ) -> El {
@@ -270,20 +279,43 @@ pub(crate) fn block_view(
         BlockKind::Paragraph(inlines) => {
             paragraph(theme, state, pane, path, inlines, block.span.start, links)
         }
-        BlockKind::List(list) => list_view(theme, state, pane, path, list, block.span.start, links),
-        BlockKind::Quote(blocks) => quote_view(theme, state, pane, path, blocks, key, links),
-        BlockKind::Callout(callout) => {
-            callout_view(theme, state, pane, path, callout, block.span.start, links)
-        }
+        BlockKind::List(list) => list_view(
+            theme,
+            state,
+            pane,
+            path,
+            list,
+            lines,
+            block.span.start,
+            links,
+        ),
+        BlockKind::Quote(blocks) => quote_view(theme, state, pane, path, blocks, lines, key, links),
+        BlockKind::Callout(callout) => callout_view(
+            theme,
+            state,
+            pane,
+            path,
+            callout,
+            lines,
+            block.span.start,
+            links,
+        ),
         BlockKind::CodeBlock(code) => code_block(
             theme,
             pane,
             code.text.trim_end_matches('\n'),
             block.span.start,
         ),
-        BlockKind::Table(table) => {
-            table_block(theme, state, pane, path, table, block.span.start, links)
-        }
+        BlockKind::Table(table) => table_block(
+            theme,
+            state,
+            pane,
+            path,
+            table,
+            lines,
+            block.span.start,
+            links,
+        ),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
         BlockKind::Html(html) => text(html.clone())
             .font(theme::mono(13.0))
@@ -306,6 +338,7 @@ pub(crate) fn block_view(
                 pane,
                 path,
                 &footnote.blocks,
+                lines,
                 &format!("{key}-body"),
                 links,
             )),
@@ -410,12 +443,14 @@ fn paragraph(
         .key(format!("pane:{pane}:paragraph-{start}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quote_view(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     blocks: &[Block],
+    lines: &Lines,
     key: &str,
     links: &LinkSeq,
 ) -> El {
@@ -431,17 +466,20 @@ fn quote_view(
             pane,
             path,
             blocks,
+            lines,
             &format!("{key}-quote"),
             links,
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn callout_view(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     callout: &Callout,
+    lines: &Lines,
     start: usize,
     links: &LinkSeq,
 ) -> El {
@@ -504,6 +542,7 @@ fn callout_view(
                 pane,
                 path,
                 &callout.blocks,
+                lines,
                 &format!("{key}-body"),
                 links,
             ),
@@ -531,12 +570,14 @@ fn tone(value: &str) -> Color {
     rune::color::hex(value).expect("callout tones are valid sRGB hex")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_view(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     list: &List,
+    lines: &Lines,
     start: usize,
     links: &LinkSeq,
 ) -> El {
@@ -564,17 +605,18 @@ fn list_view(
                     pane,
                     path,
                     block,
+                    lines,
                     &format!("pane:{pane}:item-{start}-{index}-{block_index}"),
                     links,
                 )
             }),
         );
+        let mut row = row().w_full().items_start().gap(2.0);
+        if let Some(span) = item_span(item) {
+            row = row.key(source_key(pane, lines, &span));
+        }
         block = block.child(
-            row()
-                .w_full()
-                .items_start()
-                .gap(2.0)
-                .child(el().w(20.0).h(24.0).center().child(marker))
+            row.child(el().w(20.0).h(24.0).center().child(marker))
                 .child(content),
         );
     }
@@ -644,12 +686,14 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn table_block(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     table: &Table,
+    lines: &Lines,
     start: usize,
     links: &LinkSeq,
 ) -> El {
@@ -684,12 +728,18 @@ fn table_block(
         }
         rows.push(cells);
     }
+    // A GFM table puts its header and delimiter on the first two lines of the block.
+    let first_row = lines.line(start) + 2;
+    let row_keys: Vec<String> = (0..table.rows.len())
+        .map(|index| line_key(pane, first_row + index, first_row + index))
+        .collect();
     table::view(
         theme,
         format!("pane:{pane}:table-{start}"),
         headers,
         rows,
         &weights,
+        &row_keys,
     )
 }
 
@@ -735,12 +785,14 @@ fn table_weights(table: &Table) -> Vec<f32> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blocks_view(
     theme: &Theme,
     state: &State,
     pane: usize,
     path: &str,
     blocks: &[Block],
+    lines: &Lines,
     key: &str,
     links: &LinkSeq,
 ) -> El {
@@ -749,16 +801,218 @@ fn blocks_view(
         .w_full()
         .gap(8.0)
         .children(blocks.iter().enumerate().map(|(index, block)| {
-            block_view(
-                theme,
-                state,
-                pane,
-                path,
-                block,
-                &format!("{key}-{index}"),
-                links,
-            )
+            el().key(source_key(pane, lines, &block.span))
+                .w_full()
+                .child(block_view(
+                    theme,
+                    state,
+                    pane,
+                    path,
+                    block,
+                    lines,
+                    &format!("{key}-{index}"),
+                    links,
+                ))
         }))
+}
+
+/// Line numbers of a note's source, for the keys that name the lines an element shows.
+pub struct Lines {
+    starts: Vec<usize>,
+}
+
+impl Lines {
+    pub fn new(source: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(source.match_indices('\n').map(|(index, _)| index + 1));
+        Self { starts }
+    }
+
+    /// The 1-based line that holds byte `offset`.
+    pub fn line(&self, offset: usize) -> usize {
+        self.starts.partition_point(|start| *start <= offset)
+    }
+}
+
+/// The reading-view key of an element that shows `span` of `pane`'s note.
+///
+/// Keys carry the 1-based source line range they show, so a search match can name the
+/// deepest element around its line.
+pub fn source_key(pane: usize, lines: &Lines, span: &Range<usize>) -> String {
+    let first = lines.line(span.start);
+    let last = lines.line(span.end.saturating_sub(1).max(span.start));
+    line_key(pane, first, last)
+}
+
+fn line_key(pane: usize, first: usize, last: usize) -> String {
+    format!("pane:{pane}:lines-{first}-{last}")
+}
+
+/// The span a list item covers: its first block to its last. Empty items have none.
+fn item_span(item: &ListItem) -> Option<Range<usize>> {
+    let first = item.blocks.first()?.span.start;
+    let last = item.blocks.last()?.span.end;
+    (first < last).then_some(first..last)
+}
+
+/// Whether a callout draws folded for `path`'s note: its marker, flipped by the reader.
+fn callout_folded(state: &State, path: &str, start: usize, callout: &Callout) -> bool {
+    let fold_key = format!("{path}:{start}");
+    callout.folded.unwrap_or(false) ^ state.toggled_callouts.contains(&fold_key)
+}
+
+/// One keyed source range the reading view draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceTarget {
+    /// 1-based source lines the element shows.
+    pub lines: Range<usize>,
+    /// The element's key.
+    pub key: String,
+    /// Nesting depth, higher for an element drawn inside another.
+    pub depth: u8,
+}
+
+/// Every element the reading view keys with a source line range, in document order.
+///
+/// This mirrors what `content`, `blocks_view`, `list_view` and `table_block` key: top-level
+/// blocks, blocks inside quotes, callouts and footnotes, list items and table rows.
+pub fn source_targets(
+    pane: usize,
+    state: &State,
+    path: &str,
+    lines: &Lines,
+    document: &Document,
+) -> Vec<SourceTarget> {
+    let mut targets = Vec::new();
+    collect_targets(
+        &document.blocks,
+        pane,
+        state,
+        path,
+        lines,
+        0,
+        true,
+        &mut targets,
+    );
+    targets
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_targets(
+    blocks: &[Block],
+    pane: usize,
+    state: &State,
+    path: &str,
+    lines: &Lines,
+    depth: u8,
+    wrapped: bool,
+    targets: &mut Vec<SourceTarget>,
+) {
+    for block in blocks {
+        if wrapped {
+            targets.push(target(pane, lines, &block.span, depth));
+        }
+        match &block.kind {
+            BlockKind::Quote(inner) => {
+                collect_targets(inner, pane, state, path, lines, depth + 1, true, targets);
+            }
+            BlockKind::Callout(callout) => {
+                // A folded callout draws no body, so nothing in it can be scrolled to.
+                if !callout_folded(state, path, block.span.start, callout) {
+                    collect_targets(
+                        &callout.blocks,
+                        pane,
+                        state,
+                        path,
+                        lines,
+                        depth + 1,
+                        true,
+                        targets,
+                    );
+                }
+            }
+            BlockKind::FootnoteDefinition(footnote) => {
+                collect_targets(
+                    &footnote.blocks,
+                    pane,
+                    state,
+                    path,
+                    lines,
+                    depth + 1,
+                    true,
+                    targets,
+                );
+            }
+            BlockKind::List(list) => {
+                for item in &list.items {
+                    if let Some(span) = item_span(item) {
+                        targets.push(target(pane, lines, &span, depth + 1));
+                    }
+                    // Items draw their blocks without a wrapper of their own.
+                    collect_targets(
+                        &item.blocks,
+                        pane,
+                        state,
+                        path,
+                        lines,
+                        depth + 1,
+                        false,
+                        targets,
+                    );
+                }
+            }
+            BlockKind::Table(table) => {
+                let first_row = lines.line(block.span.start) + 2;
+                for index in 0..table.rows.len() {
+                    let line = first_row + index;
+                    targets.push(SourceTarget {
+                        lines: line..line,
+                        key: line_key(pane, line, line),
+                        depth: depth + 1,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn target(pane: usize, lines: &Lines, span: &Range<usize>, depth: u8) -> SourceTarget {
+    let first = lines.line(span.start);
+    let last = lines.line(span.end.saturating_sub(1).max(span.start));
+    SourceTarget {
+        lines: first..last,
+        key: line_key(pane, first, last),
+        depth,
+    }
+}
+
+/// The key of the deepest element that shows source `line`, or of the nearest element that
+/// starts before it. `None` when the note draws nothing at or before the line.
+pub fn source_key_at(
+    pane: usize,
+    state: &State,
+    path: &str,
+    lines: &Lines,
+    document: &Document,
+    line: usize,
+) -> Option<String> {
+    let targets = source_targets(pane, state, path, lines, document);
+    if let Some(deepest) = targets
+        .iter()
+        .filter(|target| target.lines.start <= line && line <= target.lines.end)
+        .min_by_key(|target| {
+            let span = target.lines.end - target.lines.start;
+            (span, Reverse(target.depth))
+        })
+    {
+        return Some(deepest.key.clone());
+    }
+    targets
+        .into_iter()
+        .filter(|target| target.lines.start <= line)
+        .max_by_key(|target| (target.lines.start, target.depth))
+        .map(|target| target.key)
 }
 
 /// What pressing a Markdown link should do: open an external URL, open a vault note at its

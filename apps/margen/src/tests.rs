@@ -163,11 +163,14 @@ fn synthetic(source: &str) -> State {
     synthetic_at("Synthetic.md", source)
 }
 
+/// The tests build their own index; a live window shares it with the search task instead.
+fn index_mut(state: &mut State) -> &mut Index {
+    Arc::get_mut(&mut state.index).expect("the test holds the only reference")
+}
+
 fn synthetic_at(path: &str, source: &str) -> State {
     let mut state = State::open(vec![sample_root()], true);
-    state
-        .index
-        .upsert(VaultPath::new(path).expect("valid path"), source);
+    index_mut(&mut state).upsert(VaultPath::new(path).expect("valid path"), source);
     state.panes[0].tabs[0].note = Some(LoadedNote {
         path: path.to_owned(),
         source: source.to_owned(),
@@ -859,10 +862,8 @@ fn relative_markdown_links_open_vault_notes() {
 fn standard_markdown_links_use_exact_vault_paths_and_raw_delimiters() {
     let source = "[Local](./Folder/Local.md)\n\n[Encoded](./A%3FB.md)";
     let mut state = synthetic_at("Source.md", source);
-    state
-        .index
-        .upsert(VaultPath::new("Archive/Folder/Local.md").unwrap(), "");
-    state.index.upsert(VaultPath::new("A?B.md").unwrap(), "");
+    index_mut(&mut state).upsert(VaultPath::new("Archive/Folder/Local.md").unwrap(), "");
+    index_mut(&mut state).upsert(VaultPath::new("A?B.md").unwrap(), "");
     let mut rt = runtime(state, (900.0, 700.0));
 
     assert!(
@@ -962,6 +963,12 @@ fn keyboard_toggle_collapses_and_reopens_with_focus_moving_between_toggles() {
     let mut rt = shell(None, (1500.0, 844.0));
     press(&mut rt, Key::Tab);
     press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Tab);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("sidebar-files"),
+        "the active view tab is a sidebar Tab stop"
+    );
     press(&mut rt, Key::Tab);
     assert_eq!(rt.presented_focus_key(), Some("sidebar-toggle"));
     press(&mut rt, Key::Text(" ".into()));
@@ -2591,4 +2598,608 @@ fn history_hotkeys_do_nothing_without_history_and_step_once_with_it() {
 
 fn ids_back() -> &'static str {
     core_config::commands::BACK
+}
+
+// ── Search pane ────────────────────────────────────────────────────────────────────────────
+
+/// A window showing the search pane with `query` already listed.
+fn search_view(query: &str) -> Runtime<State> {
+    let mut state = State::open(vec![sample_root()], true);
+    state.sidebar_panel = sidebar::Panel::Search;
+    search::show(&mut state, query);
+    runtime(state, (1500.0, 844.0))
+}
+
+fn search_files(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .filter(|key| key.starts_with("search-file:"))
+        .collect()
+}
+
+fn search_lines(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .filter(|key| key.starts_with("search-line:"))
+        .collect()
+}
+
+#[test]
+fn the_search_pane_lists_matches_grouped_by_file() {
+    let rt = search_view("privacy");
+    for key in [
+        "search-field",
+        "search-input",
+        "search-match-case",
+        "search-clear",
+        "search-summary",
+        "search-results",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is in the pane");
+    }
+
+    let files = search_files(&rt);
+    let lines = search_lines(&rt);
+    assert!(files.len() >= 3, "several files matched: {files:?}");
+    assert!(
+        lines.len() > files.len(),
+        "a file lists one row per matching line"
+    );
+    assert_eq!(
+        lines.len(),
+        rt.state
+            .search
+            .hits()
+            .iter()
+            .map(|hit| hit.snippets.len())
+            .sum::<usize>()
+    );
+
+    for file in &files {
+        let header = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(file.as_str()))
+            .expect("file header");
+        assert_eq!(header.role, "treeitem");
+        assert_eq!(header.level, Some(1));
+        assert_eq!(header.expanded, Some(true), "groups start open");
+        assert!(header.focusable);
+        let title = rt
+            .state
+            .search
+            .hits()
+            .iter()
+            .find(|hit| format!("search-file:{}", hit.path.as_str()) == *file)
+            .map(|hit| hit.title.clone())
+            .expect("the header names a hit");
+        assert_eq!(header.label.as_deref(), Some(title.as_str()));
+        let drawn = header.path.as_str();
+        let title_text = rt
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.text.as_deref() == Some(title.as_str()) && element.path.starts_with(drawn)
+            })
+            .expect("the header draws its title");
+        assert_eq!(
+            title_text.text_color,
+            Some(theme::Theme::obsidian_dark().text_normal),
+            "the title keeps the normal text colour"
+        );
+        assert!(texts(&rt).contains(&title), "the header shows {title}");
+    }
+    for line in &lines {
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(line.as_str()))
+            .expect("line row");
+        assert_eq!(row.role, "treeitem");
+        assert_eq!(row.level, Some(2));
+        assert!(row.focusable);
+        let drawn = row.path.as_str();
+        let snippet = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.text.is_some() && element.path.starts_with(drawn))
+            .expect("the line draws its snippet");
+        assert_eq!(
+            snippet.rect[0] - row.rect[0],
+            24.0,
+            "snippets hang 24 points in from the pane edge"
+        );
+        assert_eq!(row.text_color, None, "the row draws its own rich text");
+    }
+
+    let summary = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("search-summary"))
+        .expect("the count line");
+    assert_eq!(
+        summary.text.as_deref(),
+        Some(format!("{} results", files.len()).as_str())
+    );
+    assert_eq!(
+        summary.text_color,
+        Some(theme::Theme::obsidian_dark().text_faint),
+        "the count is faint"
+    );
+
+    let empty = search_view("zxqv no such note");
+    assert!(search_files(&empty).is_empty());
+    assert!(texts(&empty).iter().any(|text| text == "No results"));
+}
+
+#[test]
+fn search_groups_collapse_expand_and_enter_their_first_line() {
+    let mut rt = search_view("privacy");
+    let file = search_files(&rt).remove(0);
+    let path = file.trim_start_matches("search-file:").to_owned();
+    let first_line = rt
+        .state
+        .search
+        .hits()
+        .iter()
+        .find(|hit| hit.path.as_str() == path)
+        .and_then(|hit| hit.snippets.first())
+        .map(|snippet| format!("search-line:{path}#{}", snippet.line))
+        .expect("the first group has a line");
+
+    let expanded = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(file.as_str()))
+            .expect("file header")
+            .expanded
+    };
+
+    click(&mut rt, &file);
+    assert_eq!(expanded(&rt), Some(false));
+    assert!(rt.find(&first_line).is_none(), "the group folded");
+
+    rt.update(|_, tx| tx.focus(&file, true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Right);
+    assert_eq!(expanded(&rt), Some(true), "Right opens the group");
+    press(&mut rt, Key::Right);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(first_line.as_str()),
+        "Right again enters the first match"
+    );
+    press(&mut rt, Key::Left);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(file.as_str()),
+        "Left returns to the file row"
+    );
+    press(&mut rt, Key::Left);
+    assert_eq!(expanded(&rt), Some(false), "Left closes the group");
+    press(&mut rt, Key::Enter);
+    assert_eq!(expanded(&rt), Some(true), "Return opens it");
+}
+
+#[test]
+fn match_case_is_a_checked_switch_that_reruns_the_query() {
+    let mut state = State::open(vec![sample_root()], true);
+    index_mut(&mut state).upsert(VaultPath::new("Case/Upper.md").unwrap(), "Local only.\n");
+    index_mut(&mut state).upsert(VaultPath::new("Case/Lower.md").unwrap(), "local only.\n");
+    state.sidebar_panel = sidebar::Panel::Search;
+    search::show(&mut state, "Local");
+    let mut rt = runtime(state, (1500.0, 844.0));
+    assert!(rt.find("search-file:Case/Upper.md").is_some());
+    assert!(rt.find("search-file:Case/Lower.md").is_some());
+
+    click(&mut rt, "search-match-case");
+    let toggle = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("search-match-case"))
+        .expect("the toggle");
+    assert!(toggle.item_selected, "the switch reads as on");
+    let json = rt.accessibility_json().to_string();
+    let at = json
+        .find("\"key\":\"search-match-case\"")
+        .expect("the switch is in the accessibility tree");
+    let node = &json[at..(at + 400).min(json.len())];
+    assert!(
+        node.contains("\"checked\""),
+        "the switch reports itself checked: {node}"
+    );
+    assert!(rt.find("search-file:Case/Upper.md").is_some());
+    assert!(
+        rt.find("search-file:Case/Lower.md").is_none(),
+        "the lowercase note no longer matches"
+    );
+}
+
+#[test]
+fn an_invalid_query_shows_a_faint_red_error_under_the_input() {
+    let rt = search_view("\"unclosed");
+    let theme = theme::Theme::obsidian_dark();
+    let error = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("search-error"))
+        .expect("the parse error is shown");
+    assert_eq!(error.role, "alert");
+    assert_eq!(error.text_color, Some(theme.text_error));
+    assert_eq!(
+        error.text.as_deref(),
+        Some("the quoted phrase is not closed")
+    );
+    let field = rt.presented("search-field").expect("the input box").0;
+    let row = rt.presented("search-error").expect("the error row").0;
+    assert!(
+        row[1] > field[1] + field[3],
+        "the error sits under the input: {row:?} against {field:?}"
+    );
+    assert!(rt.state.search.hits().is_empty());
+    assert!(
+        rt.find("search-summary").is_none(),
+        "no count for a bad query"
+    );
+}
+
+#[test]
+fn typing_rests_before_the_query_runs_and_drops_stale_results() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| state.sidebar_panel = sidebar::Panel::Search);
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("search-input", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Text("p".into()));
+    assert!(
+        rt.state.search.hits().is_empty(),
+        "the first keystroke does not search yet"
+    );
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.search.hits().is_empty(),
+        "66 ms is inside the debounce"
+    );
+    settle(&mut rt);
+    assert!(!rt.state.search.hits().is_empty(), "the resting query ran");
+
+    press(&mut rt, Key::Text("r".into()));
+    assert!(
+        rt.state.search.hits().is_empty(),
+        "an edit clears the previous answer at once"
+    );
+    assert!(search_files(&rt).is_empty());
+}
+
+#[test]
+fn enter_while_the_query_is_stale_waits_for_its_own_answer() {
+    let mut rt = search_view("privacy");
+    rt.update(|_, tx| tx.focus("search-input", true));
+    rt.frame(0.0);
+    let stale_first = rt.state.search.hits()[0].path.as_str().to_owned();
+    assert_ne!(stale_first, "Welcome.md");
+    press(&mut rt, Key::Escape);
+
+    // Retype a different query and press Return inside the debounce: the old query's first
+    // match must not open, and the new query's first match opens once its answer arrives.
+    for character in "welcome".chars() {
+        press(&mut rt, Key::Text(character.to_string()));
+    }
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    let opened = active_path(&rt);
+    let expected = rt
+        .state
+        .search
+        .hits()
+        .first()
+        .map(|hit| hit.path.as_str().to_owned())
+        .expect("the new query matched something");
+    assert_ne!(opened, stale_first, "the old answer did not open");
+    assert_eq!(opened, expected);
+    assert_eq!(rt.state.search.query(), "welcome");
+
+    // A stale Return that matches nothing opens nothing.
+    let before = active_path(&rt);
+    for character in " zzqv".chars() {
+        press(&mut rt, Key::Text(character.to_string()));
+    }
+    press(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert!(rt.state.search.hits().is_empty());
+    assert_eq!(active_path(&rt), before, "an empty answer opens nothing");
+}
+
+#[test]
+fn clicking_a_match_on_a_long_list_lands_on_its_item() {
+    let mut source = String::new();
+    for index in 1..=120 {
+        if index == 60 {
+            source.push_str("- item sixty target\n");
+        } else {
+            source.push_str(&format!("- item {index}\n"));
+        }
+    }
+    let mut state = synthetic(&source);
+    state.sidebar_panel = sidebar::Panel::Search;
+    search::show(&mut state, "\"item sixty target\"");
+    let mut rt = runtime(state, (1500.0, 844.0));
+
+    let line = source
+        .lines()
+        .position(|text| text.contains("item sixty target"))
+        .expect("the target item is in the source")
+        + 1;
+    assert_eq!(line, 60);
+    let key = format!("search-line:Synthetic.md#{line}");
+    assert!(rt.find(&key).is_some(), "the match is listed");
+    click(&mut rt, &key);
+    settle(&mut rt);
+
+    assert_eq!(active_path(&rt), "Synthetic.md");
+    let item_key = pane_key(0, &format!("lines-{line}-{line}"));
+    let item = rt
+        .presented(&item_key)
+        .unwrap_or_else(|| panic!("{item_key} is drawn"))
+        .0;
+    let viewport = rt
+        .presented(&pane_viewport(0))
+        .expect("the note viewport")
+        .0;
+    assert!(
+        item[1] >= viewport[1] && item[1] + item[3] <= viewport[1] + viewport[3],
+        "the matched item sits in the viewport: item {item:?} in {viewport:?}"
+    );
+    assert!(
+        item[1] > viewport[1] + 100.0,
+        "the list scrolled past its first item: {item:?}"
+    );
+}
+
+#[test]
+fn a_same_note_match_scrolls_to_its_own_line() {
+    let source = format!(
+        "# Top\n\n{}\n\n## Deep\n\nDeep target here.\n",
+        "Filler paragraph.\n\n".repeat(40)
+    );
+    let total = source.lines().count();
+    let line = source
+        .lines()
+        .position(|text| text.contains("Deep target"))
+        .expect("the target is in the note")
+        + 1;
+    let mut state = synthetic(&source);
+    state.sidebar_panel = sidebar::Panel::Search;
+    search::show(&mut state, "\"Deep target\"");
+    let mut rt = runtime(state, (900.0, 700.0));
+    let before = rt
+        .presented(&pane_key(0, "note-content"))
+        .expect("content")
+        .0[1];
+    click(&mut rt, &format!("search-line:Synthetic.md#{line}"));
+    settle(&mut rt);
+    assert_eq!(active_path(&rt), "Synthetic.md");
+    let key = pane_key(0, &format!("lines-{line}-{line}"));
+    let target = rt
+        .presented(&key)
+        .or_else(|| rt.presented(&pane_key(0, &format!("lines-{total}-{total}"))))
+        .map(|presented| presented.0)
+        .expect("the paragraph around the match is drawn");
+    let viewport = rt.presented(&pane_viewport(0)).expect("viewport").0;
+    assert!(
+        target[1] >= viewport[1] && target[1] < viewport[1] + viewport[3],
+        "the same-note match scrolled into view: {target:?} in {viewport:?}"
+    );
+    let after = rt
+        .presented(&pane_key(0, "note-content"))
+        .expect("content")
+        .0[1];
+    assert!(after < before, "the note scrolled: {before} -> {after}");
+}
+
+#[test]
+fn a_new_index_revision_reruns_the_query() {
+    let mut rt = search_view("privacy");
+    let before = rt.state.search.hits().len();
+    assert!(rt.find("search-file:Case/Fresh.md").is_none());
+
+    let mut index = Index::new();
+    index.upsert(
+        VaultPath::new("Case/Fresh.md").unwrap(),
+        "privacy now live\n",
+    );
+    rt.state.install_index(index);
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .search
+            .hits()
+            .iter()
+            .all(|hit| hit.path.as_str() == "Case/Fresh.md"),
+        "the answer names the revision it read"
+    );
+    assert!(rt.find("search-file:Case/Fresh.md").is_some());
+    assert_ne!(rt.state.search.hits().len(), before);
+}
+
+#[test]
+fn escape_in_the_field_clears_then_returns_to_the_note() {
+    let mut rt = search_view("privacy");
+    rt.update(|_, tx| tx.focus("search-input", true));
+    rt.frame(0.0);
+    let field = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("search-input"))
+        .expect("the field");
+    assert_eq!(field.label.as_deref(), Some("Search vault"));
+
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.search.hits().is_empty(), "the query cleared");
+    assert_eq!(rt.presented_focus_key(), Some("search-input"));
+    assert!(rt.find("search-clear").is_none(), "the field is empty");
+
+    press(&mut rt, Key::Escape);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(pane_viewport(0).as_str()),
+        "a second Escape returns focus to the note"
+    );
+    assert!(
+        rt.find("search-summary").is_none(),
+        "an empty field shows no count"
+    );
+}
+
+#[test]
+fn mod_shift_f_opens_the_search_pane_and_focuses_the_field() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, _| state.sidebar_open = false);
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.0);
+    assert!(rt.state.sidebar_open, "the pane reopens");
+    assert_eq!(rt.state.sidebar_panel, sidebar::Panel::Search);
+    assert_eq!(rt.presented_focus_key(), Some("search-input"));
+    assert!(rt.find("search-results").is_some());
+}
+
+#[test]
+fn the_sidebar_tabs_switch_panels_with_arrows_and_pointer() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|_, tx| tx.focus("sidebar-files", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Right);
+    assert_eq!(rt.state.sidebar_panel, sidebar::Panel::Search);
+    assert_eq!(rt.presented_focus_key(), Some("sidebar-search"));
+    assert!(rt.find("search-input").is_some());
+    assert!(rt.find("file-tree").is_none(), "the explorer is gone");
+
+    press(&mut rt, Key::Left);
+    assert_eq!(rt.state.sidebar_panel, sidebar::Panel::Files);
+    assert_eq!(rt.presented_focus_key(), Some("sidebar-files"));
+    assert!(rt.find("file-tree").is_some());
+
+    click(&mut rt, "sidebar-search");
+    assert_eq!(rt.state.sidebar_panel, sidebar::Panel::Search);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("search-input"),
+        "a pointer press on the tab lands in the field"
+    );
+}
+
+#[test]
+fn every_source_key_the_reveal_can_pick_is_rendered() {
+    let rt = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
+    let note = rt.state.active_note().expect("the kitchen sink is open");
+    let lines = reading::Lines::new(&note.source);
+    let targets = reading::source_targets(0, &rt.state, &note.path, &lines, &note.document);
+    assert!(targets.len() > 10, "the note has many source elements");
+    let rendered: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .filter(|key| key.contains(":lines-"))
+        .collect();
+    for target in &targets {
+        assert!(
+            rendered.contains(&target.key),
+            "{} is not rendered",
+            target.key
+        );
+    }
+    for key in &rendered {
+        assert!(
+            targets.iter().any(|target| target.key == *key),
+            "{key} is rendered but no reveal can name it"
+        );
+    }
+}
+
+#[test]
+fn the_search_answer_arrives_from_the_task_thread() {
+    let state = State::open(vec![sample_root()], false);
+    let mut rt = runtime(state, (1500.0, 844.0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.state.active_note().is_none() && std::time::Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(rt.state.active_note().is_some(), "the vault loaded");
+
+    rt.update(|state, _| state.sidebar_panel = sidebar::Panel::Search);
+    rt.update(|_, tx| tx.focus("search-input", true));
+    rt.frame(0.0);
+    for character in "privacy".chars() {
+        press(&mut rt, Key::Text(character.to_string()));
+    }
+    assert!(
+        rt.state.search.hits().is_empty(),
+        "an asynchronous window never searches on the UI thread"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.state.search.hits().is_empty() && std::time::Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        !rt.state.search.hits().is_empty(),
+        "the task thread fills the pane"
+    );
+    assert!(rt.find("search-summary").is_some());
+}
+
+#[test]
+fn a_match_loaded_into_a_background_tab_does_not_scroll_it() {
+    let state = State::open(vec![sample_root()], false);
+    let mut rt = runtime(state, (1500.0, 844.0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.state.active_note().is_none() && std::time::Instant::now() < deadline {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(rt.state.active_note().is_some(), "the vault loaded");
+
+    rt.state.sidebar_panel = sidebar::Panel::Search;
+    search::show(&mut rt.state, "\"alone does not sell\"");
+    // Start the open, then leave the tab before the loader answers.
+    rt.update(|state, tx| state.open_search_match(PITCH_NOTE, Some(25), tx));
+    rt.update(|state, tx| {
+        let pane = state.active_pane;
+        state.new_empty_tab(pane, tx);
+    });
+    let empty_tab = rt.state.active_tab().map(|tab| tab.id).expect("a tab");
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if rt.state.panes[0].tabs[0].note.is_some() {
+            break;
+        }
+    }
+    assert!(
+        rt.state.panes[0].tabs[0].note.is_some(),
+        "the match opened in its own tab"
+    );
+    assert_eq!(
+        rt.state.active_tab().map(|tab| tab.id),
+        Some(empty_tab),
+        "the new tab stayed in front"
+    );
+    assert!(
+        rt.state.active_note().is_none(),
+        "the front tab was not given the background load's note"
+    );
 }

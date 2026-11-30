@@ -1,12 +1,13 @@
 //! The left sidebar: view tabs, explorer actions, the vault tree and the vault footer.
 
 use core_vault::Node;
-use rune::{Color, Current, El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{Color, Current, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use crate::State;
 use crate::commands::Command;
 use crate::i18n::{Msg, t};
 use crate::icons;
+use crate::search;
 use crate::theme::{self, Theme};
 use crate::vault::{attachment_badge, display_name};
 use crate::widgets::{icon_button, placeholder_button};
@@ -15,34 +16,85 @@ use crate::widgets::{icon_button, placeholder_button};
 pub fn commands() -> Vec<Command> {
     vec![Command::new(
         "app:toggle-left-sidebar",
-        "Toggle left sidebar",
+        t(Msg::ToggleLeftSidebar),
         |state, _| state.sidebar_open = !state.sidebar_open,
     )]
 }
 
+/// Which view the sidebar header shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Panel {
+    #[default]
+    Files,
+    Search,
+}
+
 pub fn view(theme: &Theme, state: &State) -> El {
-    let header = row()
+    let mut panel = col()
+        .key("sidebar-panel")
+        .role("tabpanel")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .labelled_by(match state.sidebar_panel {
+            Panel::Files => "sidebar-files",
+            Panel::Search => "sidebar-search",
+        });
+    panel = match state.sidebar_panel {
+        Panel::Files => panel.child(toolbar(theme)).child(explorer(theme, state)),
+        Panel::Search => panel.child(search::view(theme, state)),
+    };
+
+    col()
+        .key("sidebar")
+        .w(theme::SIDEBAR_WIDTH)
+        .h_full()
+        .fill(theme.bg_secondary)
+        .child(header(theme, state))
+        .child(panel)
+        .child(footer(theme))
+}
+
+fn header(theme: &Theme, state: &State) -> El {
+    row()
         .h(theme::SIDEBAR_HEADER_HEIGHT)
         .w_full()
         .px(6.0)
         .items_center()
         .child(
-            placeholder_button(theme, "sidebar-files", t(Msg::Files), &icons::FILES)
-                .fill(theme.item_active)
-                .hover_fill(theme.border),
+            row()
+                .key("sidebar-views")
+                .role("tablist")
+                .label("Sidebar views")
+                .gap(2.0)
+                .items_center()
+                .focus_group()
+                .child(view_tab(
+                    theme,
+                    state,
+                    Panel::Files,
+                    "sidebar-files",
+                    t(Msg::Files),
+                    &icons::FILES,
+                ))
+                .child(view_tab(
+                    theme,
+                    state,
+                    Panel::Search,
+                    "sidebar-search",
+                    t(Msg::Search),
+                    &icons::SEARCH,
+                ))
+                .child(
+                    placeholder_button(
+                        theme,
+                        "sidebar-bookmarks",
+                        t(Msg::Bookmarks),
+                        &icons::BOOKMARK,
+                    )
+                    .role("tab"),
+                ),
         )
-        .child(placeholder_button(
-            theme,
-            "sidebar-search",
-            t(Msg::Search),
-            &icons::SEARCH,
-        ))
-        .child(placeholder_button(
-            theme,
-            "sidebar-bookmarks",
-            t(Msg::Bookmarks),
-            &icons::BOOKMARK,
-        ))
         .child(spacer())
         .child(
             icon_button(
@@ -55,9 +107,51 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 s.sidebar_open = false;
                 tx.focus("sidebar-rail-toggle", tx.focus_visible());
             }),
-        );
+        )
+}
 
-    let toolbar = row()
+/// One sidebar view tab. The active one carries the selection and the raised icon.
+fn view_tab(
+    theme: &Theme,
+    state: &State,
+    panel: Panel,
+    key: &str,
+    label: &str,
+    glyph: &'static Icon,
+) -> El {
+    let active = state.sidebar_panel == panel;
+    el().key(key)
+        .role("tab")
+        .label(label)
+        .focusable(true)
+        .focus_selected(active)
+        .controls("sidebar-panel")
+        .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
+        .radius(4.0)
+        .center()
+        .fill(if active {
+            theme.item_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(theme.item_hover)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.sidebar_panel = panel;
+            // A pointer press on Search goes straight into the field, as Obsidian's does; the
+            // keyboard keeps its focus on the tab so arrows can still switch views.
+            if panel == Panel::Search && !tx.focus_visible() {
+                tx.focus("search-input", true);
+            }
+        })
+        .child(icon(glyph, theme::ICON_SIZE).color(if active {
+            theme.text_normal
+        } else {
+            theme.text_faint
+        }))
+}
+
+fn toolbar(theme: &Theme) -> El {
+    row()
         .h(theme::SIDEBAR_TOOLBAR_HEIGHT)
         .w_full()
         .px(8.0)
@@ -94,8 +188,11 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 &icons::COLLAPSE,
             )
             .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
-        );
+        )
+}
 
+/// The vault tree inside its own scroll viewport.
+fn explorer(theme: &Theme, state: &State) -> El {
     let mut tree = col()
         .key("file-tree")
         .role("tree")
@@ -103,8 +200,17 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .focus_group()
         .w_full();
     append_nodes(&mut tree, theme, state, state.tree.children(), 0);
+    col()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .px(4.0)
+        .scroll(ScrollSpec::default())
+        .child(tree)
+}
 
-    let footer = row()
+fn footer(theme: &Theme) -> El {
+    row()
         .h(theme::SIDEBAR_FOOTER_HEIGHT)
         .w_full()
         .px(12.0)
@@ -135,25 +241,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             icon_button(theme, "settings", t(Msg::Settings), &icons::SETTINGS)
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
                 .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.open_settings(tx)),
-        );
-
-    col()
-        .key("sidebar")
-        .w(theme::SIDEBAR_WIDTH)
-        .h_full()
-        .fill(theme.bg_secondary)
-        .child(header)
-        .child(toolbar)
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .px(4.0)
-                .scroll(ScrollSpec::default())
-                .child(tree),
         )
-        .child(footer)
 }
 
 fn append_nodes(parent: &mut El, theme: &Theme, state: &State, nodes: &[Node], depth: usize) {

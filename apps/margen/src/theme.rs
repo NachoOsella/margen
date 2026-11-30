@@ -42,6 +42,12 @@ pub struct Theme {
     pub readable_line_length: bool,
     /// The palette modal's outline, a step lighter than the pane dividers.
     pub modal_border: Color,
+    /// Behind a search match: a soft yellow, shared with the backlinks panel.
+    pub search_match: Color,
+    /// Form fields inside a sidebar, such as the search box.
+    pub input_bg: Color,
+    /// Invalid input, such as a search query that does not parse.
+    pub text_error: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -80,6 +86,9 @@ impl Theme {
             readable_width: config.editor.line_width,
             readable_line_length: config.editor.readable_line_length,
             modal_border: if dark { hex("#3f3f3f") } else { hex("#d0d0d0") },
+            search_match: hex("#f0c674").alpha(0.30),
+            input_bg: if dark { hex("#2a2a2a") } else { hex("#f4f4f5") },
+            text_error: hex("#e93147"),
         }
     }
 
@@ -115,6 +124,8 @@ pub const SIDEBAR_FOOTER_HEIGHT: f32 = 30.0;
 pub const BUTTON_SIZE: f32 = 28.0;
 pub const ICON_SIZE: f32 = 16.0;
 pub const TOOLBAR_BUTTON_SIZE: f32 = 26.0;
+pub const SEARCH_FIELD_HEIGHT: f32 = 30.0;
+pub const SEARCH_OPTION_SIZE: f32 = 22.0;
 pub const TREE_ROW_HEIGHT: f32 = 24.0;
 pub const TREE_ROW_RADIUS: f32 = 4.0;
 pub const TREE_ICON: f32 = 12.0;

@@ -24,7 +24,7 @@ pub(crate) fn fold(text: &str) -> String {
 }
 
 /// Lowercase text plus the map needed to report offsets in the source.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Folded {
     text: String,
     /// Folded byte offset where the length delta changes, and the new delta.

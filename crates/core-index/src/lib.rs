@@ -116,7 +116,7 @@ fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
 }
 
 /// In-memory index over the notes of one vault.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Index {
     /// Notes by path, so iteration and results are stable between runs.
     pub(crate) notes: BTreeMap<VaultPath, Note>,

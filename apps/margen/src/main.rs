@@ -18,6 +18,7 @@ mod palette;
 mod reading;
 mod ribbon;
 mod save;
+mod search;
 mod settings;
 mod sidebar;
 mod statusbar;
@@ -163,6 +164,9 @@ pub struct State {
     pub loading: bool,
     pub sidebar_open: bool,
     pub status_bar_open: bool,
+    /// Which view the sidebar header shows: the file explorer or the search pane.
+    pub sidebar_panel: sidebar::Panel,
+    pub search: search::Search,
     pub settings: settings::SettingsUi,
     pub commands: Vec<Command>,
     pub palette: Palette,
@@ -173,7 +177,12 @@ pub struct State {
     recent: Vec<String>,
     /// Bumped when the index or the recent list changes, so the palette knows to recompute.
     revision: u64,
-    index: Index,
+    /// The vault index, shared with the search task thread.
+    index: Arc<Index>,
+    /// Counts installed index revisions, so a search answer names the one it read.
+    index_revision: u64,
+    /// A search match waiting for its note to arrive in `pane`.
+    pending_line: Option<(usize, String, usize)>,
     tree_index: TreeIndex,
     root: PathBuf,
     sync: bool,
@@ -215,6 +224,8 @@ impl State {
             loading: true,
             sidebar_open: true,
             status_bar_open: true,
+            sidebar_panel: sidebar::Panel::Files,
+            search: search::Search::default(),
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
@@ -223,7 +234,9 @@ impl State {
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
-            index: Index::new(),
+            index: Arc::new(Index::new()),
+            index_revision: 0,
+            pending_line: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync,
@@ -264,6 +277,8 @@ impl State {
             loading: false,
             sidebar_open: true,
             status_bar_open: true,
+            sidebar_panel: sidebar::Panel::Files,
+            search: search::Search::default(),
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
@@ -272,7 +287,9 @@ impl State {
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
-            index: Index::new(),
+            index: Arc::new(Index::new()),
+            index_revision: 0,
+            pending_line: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync: true,
@@ -302,9 +319,13 @@ impl State {
 
     /// Replaces the note's index record after a save, so backlinks and tags stay current.
     pub(crate) fn upsert_index(&mut self, path: &str, source: &str) {
-        if let Ok(path) = VaultPath::new(path) {
-            self.index.upsert(path, source);
-        }
+        let Ok(path) = VaultPath::new(path) else {
+            return;
+        };
+        Arc::make_mut(&mut self.index).upsert(path, source);
+        self.revision += 1;
+        self.index_revision += 1;
+        search::index_changed(self);
     }
 
     pub fn active_note(&self) -> Option<&LoadedNote> {
@@ -839,6 +860,28 @@ impl State {
         }
     }
 
+    /// Open a search match: the note takes the active tab and lands on `line`, if it has one.
+    pub fn open_search_match(&mut self, path: &str, line: Option<usize>, tx: &mut Tx) {
+        self.open_path(path, false, tx);
+        let pane = self.active_pane;
+        self.pending_line = line.map(|line| (pane, path.to_owned(), line));
+    }
+
+    /// Scroll `pane` to the deepest reading-view element that shows source `line`.
+    fn reveal_line(&mut self, pane: usize, line: usize, tx: &mut Tx) -> bool {
+        let Some(note) = self.pane_note(pane) else {
+            return false;
+        };
+        let lines = reading::Lines::new(&note.source);
+        let Some(key) =
+            reading::source_key_at(pane, self, &note.path, &lines, &note.document, line)
+        else {
+            return false;
+        };
+        tx.scroll_into_view_in(pane_viewport(pane), key);
+        true
+    }
+
     fn navigate(
         &mut self,
         pane: usize,
@@ -851,6 +894,7 @@ impl State {
         if pane >= self.panes.len() {
             return;
         }
+        self.pending_line = None;
         if kind != OpenKind::NewTab {
             let id = self.panes[pane].tabs[self.panes[pane].active].id;
             let action = PendingAction::Navigate {
@@ -1180,7 +1224,7 @@ impl State {
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
-                self.index = vault.index;
+                self.install_index(vault.index);
                 self.expanded.clear();
                 self.toggled_callouts.clear();
                 self.notice = None;
@@ -1227,6 +1271,13 @@ impl State {
         }
     }
 
+    /// Install an index revision and re-run the search pane against it.
+    fn install_index(&mut self, index: Index) {
+        self.index = Arc::new(index);
+        self.index_revision += 1;
+        search::index_changed(self);
+    }
+
     fn apply_message(&mut self, message: LoadMessage, tx: &mut Tx) -> bool {
         match message {
             LoadMessage::Vault(loaded) => {
@@ -1251,6 +1302,11 @@ impl State {
                 let _ = self.apply_note_result(pane, tab, result, Some(tx));
                 true
             }
+            LoadMessage::Search {
+                generation,
+                revision,
+                result,
+            } => search::apply_results(self, generation, revision, result, tx),
         }
     }
 
@@ -1325,6 +1381,7 @@ fn command_registry() -> Vec<Command> {
     let mut commands = palette::commands();
     commands.extend(sidebar::commands());
     commands.extend(editor_view::commands());
+    commands.extend(search::commands());
     commands.extend(statusbar::commands());
     commands.extend(study::commands());
     commands.extend(commands::shell_commands());
@@ -1472,6 +1529,13 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= editor_view::poll(state, now, tx);
+    changed |= search::poll(state, now, tx);
+    if let Some((pane, path, line)) = state.pending_line.clone()
+        && state.pane_note(pane).is_some_and(|note| note.path == path)
+    {
+        state.pending_line = None;
+        state.reveal_line(pane, line, tx);
+    }
     changed
 }
 
@@ -1502,6 +1566,15 @@ fn scene_commands(state: &mut State) {
         return;
     }
     state.open_palette(Mode::Commands);
+}
+
+/// The search pane listing matches that group across several files.
+fn scene_search(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    state.sidebar_panel = sidebar::Panel::Search;
+    search::show(state, "local");
 }
 
 fn scene_split(state: &mut State) {
@@ -1624,6 +1697,7 @@ fn main() {
             ("settings-hotkeys", scene_settings_hotkeys),
             ("palette-switcher", scene_switcher),
             ("palette-commands", scene_commands),
+            ("search", scene_search),
             ("edit", scene_edit),
             ("edit-heading", scene_edit_heading),
             ("study", scene_study),
