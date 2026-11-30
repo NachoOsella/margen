@@ -137,6 +137,21 @@ impl EditorTab {
         self.chars = char_count(body);
     }
 
+    /// Takes the frontmatter of `note`, edited elsewhere (the properties panel), and schedules a
+    /// save. The body, including unsaved edits, is left alone.
+    pub fn set_frontmatter(&mut self, note: &LoadedNote, now: f64) {
+        let start = note
+            .document
+            .frontmatter
+            .as_ref()
+            .map_or(0, |span| span.end.min(note.source.len()));
+        self.prefix = note.source[..start].to_owned();
+        self.revision += 1;
+        self.dirty = true;
+        self.dirty_since.get_or_insert(now);
+        self.save_due = Some(now);
+    }
+
     pub fn body(&self) -> &str {
         &self.text.text
     }
@@ -166,7 +181,8 @@ impl EditorTab {
             // The file ended on the closing fence: any save has to add the newline.
             return !body.is_empty() || self.saved != self.prefix;
         }
-        if self.saved.len() < self.prefix.len() {
+        // The properties panel replaces the prefix, so the saved bytes no longer start with it.
+        if !self.saved.starts_with(&self.prefix) {
             return true;
         }
         let saved_body = &self.saved[self.prefix.len()..];
@@ -853,8 +869,8 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         content = content.max_w(theme.readable_width);
     }
     content = content.child(reading::title(theme, pane, note));
-    if !note.document.properties.is_empty() {
-        content = content.child(reading::properties(theme, state, pane, note, &links));
+    if let Some(block) = crate::properties::block(theme, state, pane, note, &links) {
+        content = content.child(block);
     }
     let key = pane_key(pane, "editor");
     let tab_id = tab.id;

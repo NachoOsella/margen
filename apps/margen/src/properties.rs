@@ -1,29 +1,25 @@
 //! Editing frontmatter properties from the reading view.
 //!
 //! The Markdown file stays the source of truth. Each change is one operation (set, remove,
-//! rename) that `core_markdown` applies to the text on disk, so only the touched lines change and
-//! the body is preserved. The read, the edit and the guarded write (`replace_if`) run on a task
-//! thread; the result swaps the note into every tab that shows it and refreshes the index.
+//! rename) that `core_markdown` applies to the tab's frontmatter text, so only the touched lines
+//! change and the body is preserved. The tab's editor then saves through its usual autosave: off
+//! the UI thread, guarded against external changes, refreshing the index when it lands.
 //!
 //! A frontmatter block that does not parse as a mapping is shown read-only and never rewritten.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use core_markdown::{
     EditError, PropertyKind, PropertyValue, can_edit_properties, convert_property, parse,
     remove_property, rename_property, set_property, value_from_text,
 };
-use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultPath};
-use rune::task;
-use rune::{
-    Color, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, icon, row, spacer, text, text_input,
-};
+use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, spacer, text, text_input};
 
 use crate::commands::Command;
 use crate::icons;
+use crate::reading::LinkSeq;
 use crate::theme::{self, Theme};
-use crate::vault::{self, LoadedNote};
+use crate::vault::LoadedNote;
 use crate::{State, pane_key};
 
 #[derive(Clone)]
@@ -31,16 +27,6 @@ enum Change {
     Set(String, PropertyValue),
     Remove(String),
     Rename(String, String),
-}
-
-struct Job {
-    path: String,
-    change: Change,
-}
-
-struct Done {
-    path: String,
-    result: Result<String, String>,
 }
 
 struct Draft {
@@ -64,17 +50,9 @@ pub struct PropsUi {
     drafts: Vec<Draft>,
     /// The row whose type menu is open.
     menu: Option<usize>,
-    queue: VecDeque<Job>,
-    busy: bool,
-    done: Arc<Mutex<Vec<Done>>>,
-    waker: Option<Waker>,
 }
 
 impl PropsUi {
-    pub fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
-    }
-
     pub fn editing(&self, pane: usize) -> bool {
         self.editing == Some(pane)
     }
@@ -143,89 +121,61 @@ impl State {
         tx.focus(row_key(pane, self.props.drafts.len() - 1, "name"), true);
     }
 
-    fn enqueue(&mut self, pane: usize, change: Change) {
-        let Some(path) = self.pane_note(pane).map(|note| note.path.clone()) else {
+    /// Applies `change` to the pane's note, in memory, and hands the file to the editor's save.
+    fn enqueue(&mut self, pane: usize, change: Change, tx: &mut Tx) {
+        let Some(tab) = self
+            .panes
+            .get_mut(pane)
+            .and_then(|pane| pane.tabs.get_mut(pane.active))
+        else {
             return;
         };
-        self.props.queue.push_back(Job { path, change });
-        self.pump();
-    }
-
-    fn pump(&mut self) {
-        if self.props.busy {
-            return;
-        }
-        let Some(job) = self.props.queue.pop_front() else {
+        let (id, Some(note)) = (tab.id, tab.note.as_mut()) else {
             return;
         };
-        if !self.persist {
-            self.props.queue.clear();
-            self.notice = Some("Properties are not saved in a read-only run".to_owned());
-            return;
-        }
-        self.props.busy = true;
-        let root = self.root.clone();
-        if self.sync {
-            let result = write_change(&root, &job);
-            self.finish(Done {
-                path: job.path,
-                result,
-            });
-            return;
-        }
-        let done = Arc::clone(&self.props.done);
-        let waker = self.props.waker.clone();
-        let path = job.path.clone();
-        let spawned = task::spawn("margen-properties", move || {
-            let result = write_change(&root, &job);
-            done.lock().unwrap().push(Done {
-                path: job.path,
-                result,
-            });
-            if let Some(waker) = waker {
-                waker();
-            }
-        });
-        if let Err(error) = spawned {
-            self.finish(Done {
-                path,
-                result: Err(error.to_string()),
-            });
-        }
-    }
-
-    /// Swaps the written note into every tab that shows it and refreshes the index.
-    fn finish(&mut self, done: Done) {
-        self.props.busy = false;
-        match done.result {
-            Ok(source) => {
-                for pane in &mut self.panes {
-                    for tab in &mut pane.tabs {
-                        if tab.note.as_ref().is_some_and(|note| note.path == done.path) {
-                            tab.note = Some(LoadedNote {
-                                path: done.path.clone(),
-                                document: parse(&source),
-                                source: source.clone(),
-                            });
-                        }
-                    }
-                }
-                if let Ok(path) = VaultPath::new(&done.path) {
-                    self.index.upsert(path, &source);
-                }
-                self.revision += 1;
-                self.rebuild_drafts();
-            }
+        let original = if tab.editor.path == note.path {
+            tab.editor.source()
+        } else {
+            note.source.clone()
+        };
+        let edited = match &change {
+            Change::Set(key, value) => set_property(&original, key, value),
+            Change::Remove(key) => remove_property(&original, key),
+            Change::Rename(old, new) => rename_property(&original, old, new),
+        };
+        let edited = match edited {
+            Ok(edited) => edited,
             Err(error) => {
-                self.props.queue.clear();
-                self.notice = Some(error);
+                self.notice = Some(error.to_string());
                 self.rebuild_drafts();
+                return;
+            }
+        };
+        let path = note.path.clone();
+        note.source = edited;
+        note.document = parse(&note.source);
+        tab.editor.set_frontmatter(note, tx.clock());
+        let source = note.source.clone();
+        // Another tab on the same note follows, unless it holds unsaved edits of its own.
+        for other in self.panes.iter_mut().flat_map(|pane| pane.tabs.iter_mut()) {
+            if other.id != id
+                && !other.editor.dirty
+                && let Some(note) = other.note.as_mut().filter(|note| note.path == path)
+            {
+                note.source = source.clone();
+                note.document = parse(&source);
+                other.editor.load(note);
             }
         }
-        self.pump();
+        if self.is_sync() {
+            self.save_tab(id);
+        } else {
+            tx.wake_after(Duration::from_millis(1));
+        }
+        self.rebuild_drafts();
     }
 
-    fn commit_name(&mut self, pane: usize, index: usize) {
+    fn commit_name(&mut self, pane: usize, index: usize, tx: &mut Tx) {
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
         };
@@ -247,10 +197,10 @@ impl State {
         } else {
             Change::Rename(draft.key.clone(), name)
         };
-        self.enqueue(pane, change);
+        self.enqueue(pane, change, tx);
     }
 
-    fn commit_value(&mut self, pane: usize, index: usize) {
+    fn commit_value(&mut self, pane: usize, index: usize, tx: &mut Tx) {
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
         };
@@ -261,13 +211,13 @@ impl State {
         match value_from_text(draft.kind, &draft.value.text) {
             Ok(value) => {
                 let key = draft.key.clone();
-                self.enqueue(pane, Change::Set(key, value));
+                self.enqueue(pane, Change::Set(key, value), tx);
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
     }
 
-    fn set_kind(&mut self, pane: usize, index: usize, kind: PropertyKind) {
+    fn set_kind(&mut self, pane: usize, index: usize, kind: PropertyKind, tx: &mut Tx) {
         self.props.menu = None;
         let Some(draft) = self.props.drafts.get_mut(index) else {
             return;
@@ -278,10 +228,10 @@ impl State {
         }
         let value = convert_property(&draft.current, kind);
         let key = draft.key.clone();
-        self.enqueue(pane, Change::Set(key, value));
+        self.enqueue(pane, Change::Set(key, value), tx);
     }
 
-    fn remove_row(&mut self, pane: usize, index: usize) {
+    fn remove_row(&mut self, pane: usize, index: usize, tx: &mut Tx) {
         let Some(draft) = self.props.drafts.get(index) else {
             return;
         };
@@ -290,7 +240,7 @@ impl State {
             return;
         }
         let key = draft.key.clone();
-        self.enqueue(pane, Change::Remove(key));
+        self.enqueue(pane, Change::Remove(key), tx);
     }
 }
 
@@ -324,38 +274,6 @@ fn is_structured(value: &PropertyValue) -> bool {
     }
 }
 
-fn write_change(root: &std::path::Path, job: &Job) -> Result<String, String> {
-    let fs = LocalFs::open(root).map_err(|error| error.to_string())?;
-    let path = VaultPath::new(&job.path).map_err(|error| error.to_string())?;
-    let original = vault::block_on(fs.read_to_string(&path)).map_err(|error| error.to_string())?;
-    let edited = match &job.change {
-        Change::Set(key, value) => set_property(&original, key, value),
-        Change::Remove(key) => remove_property(&original, key),
-        Change::Rename(old, new) => rename_property(&original, old, new),
-    }
-    .map_err(|error| error.to_string())?;
-    if edited == original {
-        return Ok(original);
-    }
-    match vault::block_on(fs.replace_if(&path, original.as_bytes(), edited.as_bytes())) {
-        Ok(ReplaceOutcome::Replaced) => Ok(edited),
-        Ok(ReplaceOutcome::Changed) => {
-            Err("The note changed on disk, so the property was not saved".to_owned())
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-/// Applies finished writes. Called from `poll`; returns whether anything changed.
-pub fn drain(state: &mut State) -> bool {
-    let finished = std::mem::take(&mut *state.props.done.lock().unwrap());
-    let changed = !finished.is_empty();
-    for done in finished {
-        state.finish(done);
-    }
-    changed
-}
-
 fn row_key(pane: usize, index: usize, part: &str) -> String {
     pane_key(pane, &format!("prop-{index}:{part}"))
 }
@@ -366,7 +284,7 @@ pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
     let title = text(crate::i18n::t(crate::i18n::Msg::Properties))
         .font(theme::property_heading())
         .color(theme.text_normal);
-    let action = if editing || can_edit_properties(&note.source) {
+    let action = {
         text(if editing { "Done" } else { "Edit" })
             .key(pane_key(pane, "properties-edit"))
             .role("button")
@@ -390,11 +308,8 @@ pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
                     state.begin_editing(pane);
                 }
             })
-    } else {
-        text("Read-only")
-            .font(theme.ui(400.0))
-            .color(theme.text_faint)
     };
+    let _ = note;
     row()
         .w_full()
         .items_center()
@@ -402,6 +317,23 @@ pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
         .child(title)
         .child(spacer())
         .child(action)
+}
+
+fn read_only_heading(theme: &Theme) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .child(
+            text(crate::i18n::t(crate::i18n::Msg::Properties))
+                .font(theme::property_heading())
+                .color(theme.text_normal),
+        )
+        .child(spacer())
+        .child(
+            text("Read-only")
+                .font(theme.ui(400.0))
+                .color(theme.text_faint),
+        )
 }
 
 /// A frontmatter block that does not parse: its text, shown as written and never rewritten.
@@ -418,7 +350,7 @@ pub fn unparseable(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
         .w_full()
         .mb(20.0)
         .gap(6.0)
-        .child(heading(theme, &State::failed(String::new()), pane, note))
+        .child(read_only_heading(theme))
         .child(
             text("This properties block is not valid YAML, so it cannot be edited here.")
                 .font(theme.ui(400.0))
@@ -434,6 +366,26 @@ pub fn unparseable(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
                 .w_full()
                 .wrap(),
         )
+}
+
+/// What the note's properties look like in a pane: the editor, the read-only raw block, the
+/// reading view's list, or nothing for a note without properties.
+pub fn block(
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    note: &LoadedNote,
+    links: &LinkSeq,
+) -> Option<El> {
+    if state.props.editing(pane) {
+        Some(editor(theme, state, pane, note))
+    } else if shows_block(note) {
+        Some(unparseable(theme, pane, note))
+    } else if !note.document.properties.is_empty() {
+        Some(crate::reading::properties(theme, state, pane, note, links))
+    } else {
+        None
+    }
 }
 
 pub fn shows_block(note: &LoadedNote) -> bool {
@@ -504,7 +456,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         row_key(pane, index, "name"),
         "Property name",
         move |state: &mut State| &mut state.props.drafts[index].name,
-        move |state: &mut State| state.commit_name(pane, index),
+        move |state: &mut State, tx: &mut Tx| state.commit_name(pane, index, tx),
     )
     .w(150.0)
     .placeholder("Name", theme.text_faint);
@@ -528,7 +480,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
             row_key(pane, index, "value"),
             "Property value",
             move |state: &mut State| &mut state.props.drafts[index].value,
-            move |state: &mut State| state.commit_value(pane, index),
+            move |state: &mut State, tx: &mut Tx| state.commit_value(pane, index, tx),
         )
         .placeholder(
             match kind {
@@ -552,9 +504,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         .center()
         .radius(4.0)
         .hover_fill(theme.item_hover)
-        .on_press(move |state: &mut State| {
-            state.remove_row(pane, index);
-        })
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| state.remove_row(pane, index, tx))
         .child(icon(&icons::CLOSE, 14.0).color(theme.text_faint));
 
     row()
@@ -575,7 +525,7 @@ fn field(
     key: String,
     label: &str,
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
-    commit: impl Fn(&mut State) + 'static,
+    commit: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let commit = std::rc::Rc::new(commit);
     let on_submit = std::rc::Rc::clone(&commit);
@@ -592,10 +542,10 @@ fn field(
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .on_edit(on_edit)
-        .on_submit(move |state: &mut State, _: &mut Tx| on_submit(state))
-        .on_focus_change(move |state: &mut State, focused: bool, _: &mut Tx| {
+        .on_submit(move |state: &mut State, tx: &mut Tx| on_submit(state, tx))
+        .on_focus_change(move |state: &mut State, focused: bool, tx: &mut Tx| {
             if !focused {
-                commit(state);
+                commit(state, tx);
             }
         })
 }
@@ -614,9 +564,9 @@ fn checkbox(theme: &Theme, pane: usize, index: usize, draft: &Draft) -> El {
         .center()
         .fill(if on { theme.accent } else { Color::TRANSPARENT })
         .border(1.0, if on { theme.accent } else { theme.text_faint })
-        .on_press(move |state: &mut State| {
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             if !key.is_empty() {
-                state.enqueue(pane, Change::Set(key.clone(), PropertyValue::Bool(!on)));
+                state.enqueue(pane, Change::Set(key.clone(), PropertyValue::Bool(!on)), tx);
             }
         })
         .child(if on {
@@ -658,7 +608,9 @@ fn kind_menu(theme: &Theme, pane: usize, index: usize, current: PropertyKind) ->
                     Color::TRANSPARENT
                 })
                 .hover_fill(theme.item_hover)
-                .on_press(move |state: &mut State| state.set_kind(pane, index, kind)),
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.set_kind(pane, index, kind, tx)
+                }),
         );
     }
     menu

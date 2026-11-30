@@ -36,12 +36,8 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
         content = content.max_w(theme.readable_width);
     }
     content = content.child(title(theme, pane, note));
-    if state.props.editing(pane) {
-        content = content.child(properties::editor(theme, state, pane, note));
-    } else if properties::shows_block(note) {
-        content = content.child(properties::unparseable(theme, pane, note));
-    } else if !note.document.properties.is_empty() {
-        content = content.child(properties(theme, state, pane, note, &links));
+    if let Some(block) = properties::block(theme, state, pane, note, &links) {
+        content = content.child(block);
     }
     for (index, block) in note.document.blocks.iter().enumerate() {
         content = content.child(

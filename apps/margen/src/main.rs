@@ -1530,7 +1530,6 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
-    changed |= properties::drain(state);
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -1687,7 +1686,6 @@ fn main() {
         setup: Some(|state: &mut State, waker: Waker| {
             state.embeds.set_waker(waker.clone());
             state.study.set_waker(waker.clone());
-            state.props.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker);
         }),
