@@ -18,6 +18,10 @@ use crate::{State, pane_key};
 
 pub(crate) type LinkSeq = Rc<Cell<usize>>;
 
+pub(crate) fn new_links() -> LinkSeq {
+    Rc::new(Cell::new(0))
+}
+
 pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let links: LinkSeq = Rc::new(Cell::new(0));
     let mut content = col()
@@ -252,7 +256,7 @@ fn split_wikilink(inner: &str) -> (&str, Option<&str>, Option<&str>) {
     (target, heading, alias)
 }
 
-fn block_view(
+pub(crate) fn block_view(
     theme: &Theme,
     state: &State,
     pane: usize,
@@ -363,11 +367,39 @@ fn paragraph(
         match inline {
             Inline::WikiLink {
                 target,
+                heading,
+                alias,
                 embed: true,
                 ..
-            } if !target.is_empty() => return embed(theme, pane, target),
+            } if !target.is_empty() => {
+                return crate::embeds::view(
+                    theme,
+                    state,
+                    pane,
+                    path,
+                    &crate::embeds::Target {
+                        name: target,
+                        heading: heading.as_deref(),
+                        size: alias.as_deref(),
+                        loose: true,
+                    },
+                );
+            }
             Inline::Image { src, alt } => {
-                return embed(theme, pane, if alt.is_empty() { src } else { alt });
+                let (target, _) = src.split_once('#').unwrap_or((src, ""));
+                return crate::embeds::view(
+                    theme,
+                    state,
+                    pane,
+                    path,
+                    &crate::embeds::Target {
+                        name: &percent_decode(target),
+                        heading: None,
+                        size: None,
+                        loose: false,
+                    },
+                )
+                .label(alt.clone());
             }
             _ => {}
         }
@@ -609,21 +641,6 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
                 .font(theme::mono(14.0))
                 .color(theme.text_muted)
                 .wrap(),
-        )
-}
-
-fn embed(theme: &Theme, pane: usize, target: &str) -> El {
-    el().key(format!("pane:{pane}:embed-{target}"))
-        .w_full()
-        .h(110.0)
-        .fill(theme.bg_secondary)
-        .radius(4.0)
-        .border(1.0, theme.border)
-        .center()
-        .child(
-            text(target.to_owned())
-                .font(theme::mono(13.0))
-                .color(theme.text_faint),
         )
 }
 

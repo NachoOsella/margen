@@ -9,6 +9,7 @@
 
 mod commands;
 mod editor_view;
+mod embeds;
 mod hotkeys;
 mod i18n;
 mod icons;
@@ -166,6 +167,7 @@ pub struct State {
     loader: Loader,
     saver: save::Saver,
     scratch: rune::TextEdit,
+    pub embeds: embeds::Embeds,
 }
 
 impl State {
@@ -213,6 +215,7 @@ impl State {
             loader,
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
+            embeds: embeds::Embeds::with_sync(sync),
         };
         if sync {
             let loaded = vault::load_vault(&candidates);
@@ -260,6 +263,7 @@ impl State {
             loader: Loader::default(),
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
+            embeds: embeds::Embeds::with_sync(true),
         }
     }
 
@@ -437,6 +441,11 @@ impl State {
     /// Notes that link to `path`, for the status bar.
     pub fn backlink_count(&self, path: &str) -> usize {
         VaultPath::new(path).map_or(0, |path| self.index.backlink_count(&path))
+    }
+
+    /// The indexed source of a note, for transclusion.
+    pub fn note_source(&self, path: &VaultPath) -> Option<String> {
+        self.index.note(path).map(|note| note.source().to_owned())
     }
 
     pub fn resolve_link(&self, source: &str, target: &str) -> Option<String> {
@@ -1070,6 +1079,7 @@ impl State {
         match loaded {
             Ok(vault) => {
                 self.root = vault.root;
+                self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
                 self.index = vault.index;
@@ -1345,6 +1355,7 @@ fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
+    changed |= state.embeds.take_dirty();
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -1461,6 +1472,7 @@ fn main() {
     rune::App::new(AppSpec {
         min_size: Some((900.0, 600.0)),
         setup: Some(|state: &mut State, waker: Waker| {
+            state.embeds.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker);
         }),
