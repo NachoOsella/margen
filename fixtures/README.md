@@ -10,7 +10,9 @@ files Obsidian would. All content is fictional.
 
 - The file tree mirrors the reference screenshot: `Assets`, `Daily`, `index`,
   `Journal`, `Notes/UX`, `Personal & Identity`, `Pitches`, `References`,
-  `System & Maintenance`, plus `Welcome.md`.
+  `System & Maintenance`, plus `Welcome.md`. Three one-page synthetic PDFs sit
+  at the vault root, as in the reference: `JUNK_skeuomorphism-2018.pdf`,
+  `REF_color-theory-fundamentals.pdf`, and `REF_ia-principles.pdf`.
 - `index/active-projects.md` and `Pitches/Local LLMs make note-taking private
   again.md` are the two notes open in the reference. Their text matches it.
 - Note titles come from file names, as in Obsidian with inline titles on.
