@@ -6,4 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+core-markdown = { workspace = true }
+core-vault = { workspace = true }
 rune = { workspace = true }
