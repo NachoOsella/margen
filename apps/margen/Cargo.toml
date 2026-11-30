@@ -17,6 +17,8 @@ core-review = { workspace = true }
 core-study = { workspace = true }
 core-sync = { workspace = true }
 core-vault = { workspace = true }
+# Vault operations: creating, renaming with link rewriting, trashing, daily notes and the watcher.
+core-workspace = { workspace = true }
 # The same matcher `core-index` scores the switcher with: the palette pays for one alignment per
 # row so the highlight is exactly the match that ranked it.
 nucleo-matcher = "0.3.1"

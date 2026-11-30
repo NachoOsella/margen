@@ -83,6 +83,10 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::QUICK_SWITCHER => Msg::OpenQuickSwitcher,
         ids::COMMAND_PALETTE => Msg::OpenCommandPalette,
         ids::NEW_NOTE => Msg::CreateNewNote,
+        ids::NEW_FOLDER => Msg::CreateNewFolder,
+        ids::RENAME => Msg::RenameFile,
+        ids::DELETE => Msg::DeleteFile,
+        ids::OPEN_DAILY_NOTE => Msg::OpenDailyNote,
         ids::SETTINGS => Msg::OpenSettings,
         ids::TOGGLE_READING_VIEW => Msg::ToggleReadingView,
         ids::NEW_TAB => Msg::NewTab,
@@ -208,8 +212,58 @@ catalog! {
     PreviousTab => "Previous tab", "Pestaña anterior";
     NavigateBack => "Navigate back", "Ir atrás";
     NavigateForward => "Navigate forward", "Ir adelante";
-    CreateNotice => "Creating notes lands with core-workspace",
-        "Crear notas llegará con core-workspace";
+    CreateNotice => "Creating a note by name is not available yet. Use the new-note command instead.",
+        "Crear una nota por nombre aún no está disponible. Usa el comando de nota nueva.";
+
+    // Note operations
+    NotesWorkerFailed => "Could not start the notes worker", "No se pudo iniciar el trabajador de notas";
+    WatcherNotStarted => "The vault watcher could not start, so external edits are not noticed",
+        "No se pudo iniciar el observador de la bóveda, así que no se detectarán ediciones externas";
+    WatcherStopped => "The vault watcher stopped", "El observador de la bóveda se detuvo";
+    VaultNotReread => "The vault could not be re-read, so the explorer may be stale",
+        "No se pudo volver a leer la bóveda, así que el explorador puede estar desactualizado";
+    VaultStillLoading => "The vault is still loading; try again in a moment.",
+        "La bóveda aún se está cargando; inténtalo de nuevo en un momento.";
+    MovedToTrash => "Moved {} to the vault's trash.", "{} se movió a la papelera de la bóveda.";
+    CreatedNote => "Created {}.", "Se creó {}.";
+    SelectToRename => "Select a note or folder to rename.", "Selecciona una nota o carpeta para renombrar.";
+    SelectToDelete => "Select a note or folder to delete.", "Selecciona una nota o carpeta para eliminar.";
+    NameEmpty => "A name cannot be empty.", "El nombre no puede estar vacío.";
+    NameHasSlash => "A name cannot contain a slash. Move the note instead.",
+        "El nombre no puede contener una barra. Mueve la nota en su lugar.";
+    RenameFolder => "Rename folder", "Renombrar carpeta";
+    RenameNote => "Rename note", "Renombrar nota";
+    DeleteFolder => "Delete folder", "Eliminar carpeta";
+    DeleteNote => "Delete note", "Eliminar nota";
+    NewName => "New name", "Nombre nuevo";
+    Cancel => "Cancel", "Cancelar";
+    Rename => "Rename", "Renombrar";
+    Delete => "Delete", "Eliminar";
+    MoveToTrash => "Move to trash", "Mover a la papelera";
+    TrashFolderPrompt => "Move {} and everything inside it to the vault's trash?",
+        "¿Mover {} y todo su contenido a la papelera de la bóveda?";
+    TrashNotePrompt => "Move {} to the vault's trash?", "¿Mover {} a la papelera de la bóveda?";
+    FileActions => "File actions", "Acciones de archivo";
+    NewNoteHere => "New note here", "Nueva nota aquí";
+    NewFolderHere => "New folder here", "Nueva carpeta aquí";
+    OpenDailyNote => "Open today's daily note", "Abrir la nota diaria de hoy";
+    MovedEntries => "Moved {} entries", "Se movieron {} elementos";
+    RenamedTo => "Renamed to {}", "Renombrado a {}";
+    LinksRewritten => "{} links rewritten", "{} enlaces reescritos";
+    LinksLeftChanged => "{} notes changed on disk and kept their links",
+        "{} notas cambiaron en el disco y conservaron sus enlaces";
+    NotesNotUpdated => "{} notes could not be updated", "{} notas no se pudieron actualizar";
+    ChangedOnDiskKept => "{} changed on disk. This tab keeps its local edits; the file was not overwritten.",
+        "{} cambió en el disco. Esta pestaña conserva sus ediciones locales; el archivo no se sobrescribió.";
+    DeletedOnDiskKept => "{} was deleted on disk. This tab keeps its contents.",
+        "{} se eliminó en el disco. Esta pestaña conserva su contenido.";
+    HotkeyNewFolder => "File explorer: Create new folder", "Explorador de archivos: Crear carpeta nueva";
+    HotkeyRename => "File explorer: Rename file", "Explorador de archivos: Renombrar archivo";
+    HotkeyDelete => "File explorer: Delete file", "Explorador de archivos: Eliminar archivo";
+    HotkeyDailyNote => "Daily notes: Open today's daily note", "Notas diarias: Abrir la nota diaria de hoy";
+    CreateNewFolder => "Create new folder", "Crear carpeta nueva";
+    RenameFile => "Rename file", "Renombrar archivo";
+    DeleteFile => "Delete file", "Eliminar archivo";
 
     LegacyTrashKept => "Older trash entries were left in place and are never deleted automatically.",
         "Las entradas antiguas de la papelera se dejaron en su sitio y no se borran automáticamente.";

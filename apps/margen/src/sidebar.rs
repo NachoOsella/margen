@@ -159,22 +159,24 @@ fn toolbar(theme: &Theme) -> El {
         .items_center()
         .justify_center()
         .child(
-            placeholder_button(
+            icon_button(
                 theme,
                 "explorer-new-note",
                 t(Msg::NewNote),
                 &icons::NEW_NOTE,
             )
-            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+            .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.new_note(tx)),
         )
         .child(
-            placeholder_button(
+            icon_button(
                 theme,
                 "explorer-new-folder",
                 t(Msg::NewFolder),
                 &icons::NEW_FOLDER,
             )
-            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+            .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.new_folder(tx)),
         )
         .child(
             placeholder_button(theme, "explorer-sort", t(Msg::SortFiles), &icons::SORT)
@@ -314,6 +316,14 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         })
         .hover_fill(theme.item_hover)
         .items_center();
+
+    // The context menu is the explorer's own command list: create beside this row, open the
+    // daily note, rename or trash it.
+    let menu_path = path.clone();
+    let menu_is_dir = node.is_dir;
+    row = row.on_secondary_press(move |s: &mut State, press, tx: &mut rune::Tx| {
+        s.open_note_menu(menu_path.clone(), menu_is_dir, press, tx);
+    });
 
     if node.is_dir {
         let toggle = path.clone();

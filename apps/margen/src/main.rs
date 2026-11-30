@@ -16,6 +16,7 @@ mod hotkeys;
 mod i18n;
 mod icons;
 mod motion;
+mod notes_ops;
 mod palette;
 mod properties;
 mod reading;
@@ -269,6 +270,8 @@ pub struct State {
     pub settings: settings::SettingsUi,
     /// The GitHub sync panel: connection state, pending local changes and the manual sync.
     pub sync_ui: sync::SyncUi,
+    /// Creating, renaming, trashing and watching notes, with their dialogs.
+    pub notes: notes_ops::Notes,
     pub commands: Vec<Command>,
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
@@ -334,6 +337,7 @@ impl State {
             right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
+            notes: notes_ops::Notes::default(),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -393,6 +397,7 @@ impl State {
             right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
+            notes: notes_ops::Notes::default(),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -1676,6 +1681,7 @@ impl State {
                     .legacy_trash
                     .then(|| crate::i18n::t(crate::i18n::Msg::LegacyTrashKept).to_owned());
                 self.loading = false;
+                self.start_notes();
                 self.error = vault.note_error;
                 self.recent.clear();
                 let id = self.allocate_tab_id();
@@ -1860,13 +1866,19 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.settings.open {
         root = root.child(settings::view(&theme, state));
     }
+    if let Some(layer) = notes_ops::view(&theme, state) {
+        root = root.child(layer);
+    }
     motion::root(root)
 }
 
 /// The registry the palette lists and hotkeys dispatch to: every feature module's commands plus
 /// the shell's own. A new lane adds its `commands()` here.
 fn command_registry() -> Vec<Command> {
-    let mut commands = palette::commands();
+    // Notes come first: creating, renaming, trashing and the daily note are the file actions the
+    // palette is opened for most often.
+    let mut commands = notes_ops::commands();
+    commands.extend(palette::commands());
     commands.extend(sidebar::commands());
     commands.extend(editor_view::commands());
     commands.extend(search::commands());
@@ -1893,6 +1905,12 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     // handle Escape, and the shell's shortcuts stay out of the way.
     if state.settings.open || state.sync_ui.open {
         return false;
+    }
+    if state.notes.dialog_open() {
+        return false;
+    }
+    if event.key == Key::Escape && state.close_note_menu() {
+        return true;
     }
     if study::on_key(state, event, tx) {
         return true;
@@ -2015,6 +2033,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
     changed |= state.poll_sync();
+    changed |= state.poll_notes(tx);
     let messages = state.loader.take();
     for message in messages {
         changed |= state.apply_message(message, tx);
@@ -2154,6 +2173,35 @@ fn scene_sync_sign_in(state: &mut State) {
     state.open_sync_panel(&mut tx);
 }
 
+fn scene_notes_menu(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.open_note_menu(
+        PITCH_NOTE.to_owned(),
+        false,
+        rune::PointerPress { x: 130.0, y: 320.0 },
+        &mut Tx::default(),
+    );
+}
+
+fn scene_notes_rename(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.begin_rename(&mut Tx::default());
+}
+
+fn scene_notes_delete(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.begin_delete(&mut Tx::default());
+}
+
 fn scene_settings(state: &mut State) {
     if !state.sync {
         return;
@@ -2252,7 +2300,8 @@ fn main() {
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker.clone());
             state.graph.set_engine_waker(waker.clone());
-            state.sync_ui.worker().set_waker(waker);
+            state.sync_ui.worker().set_waker(waker.clone());
+            state.notes.set_waker(waker);
         }),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -2296,6 +2345,9 @@ fn main() {
             ("right-panel-es", scene_right_spanish),
             ("right-tags", scene_right_tags),
             ("right-outline", scene_right_outline),
+            ("notes-menu", scene_notes_menu),
+            ("notes-rename", scene_notes_rename),
+            ("notes-delete", scene_notes_delete),
         ],
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })

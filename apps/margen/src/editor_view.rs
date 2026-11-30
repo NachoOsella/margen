@@ -533,7 +533,7 @@ impl State {
         let Some(tab) = self.tab_with_id(id) else {
             return false;
         };
-        if tab.editor.conflict {
+        if tab.editor.conflict || self.notes.holds(id) {
             return false;
         }
         if tab.editor.in_flight != 0 {
@@ -733,7 +733,11 @@ impl State {
         for pane in &self.panes {
             for tab in &pane.tabs {
                 let editor = &tab.editor;
-                if !editor.dirty || editor.conflict || editor.in_flight != 0 {
+                if !editor.dirty
+                    || editor.conflict
+                    || editor.in_flight != 0
+                    || self.notes.holds(tab.id)
+                {
                     continue;
                 }
                 if let Some(retry) = editor.retry_at {

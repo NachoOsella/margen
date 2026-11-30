@@ -4392,6 +4392,342 @@ fn a_deeply_nested_quote_does_not_overflow_the_reveal() {
     }
 }
 
+/// Runs a command and waits for the notes worker's answer, so the assertions see the disk state
+/// and the reopened tabs the command produced.
+fn run_note_command(rt: &mut Runtime<State>, run: impl Fn(&mut State, &mut Tx)) {
+    rt.update(|state, _| run(state, &mut Tx::default()));
+    rt.update(|state, _| state.notes_settle(&mut Tx::default()));
+    rt.frame(0.0);
+}
+
+fn note_source(rt: &Runtime<State>) -> String {
+    rt.state.active_note().expect("an open note").source.clone()
+}
+
+fn find_named(root: &Path, name: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|file| file == name) {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_named(&path, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn creating_notes_uses_the_configured_folder_and_the_first_free_name() {
+    let vault = TempVault::new("notes-create");
+    vault.write("Pitches/A.md", "# A\n");
+    vault.write(
+        ".app/settings.toml",
+        "[files]\nnew_note_location = \"current\"\n",
+    );
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.open_sync("Pitches/A.md").expect("the note opens");
+    });
+
+    run_note_command(&mut rt, |state, tx| state.new_note(tx));
+    assert_eq!(active_path(&rt), "Pitches/Untitled.md");
+    assert!(vault.path().join("Pitches/Untitled.md").is_file());
+
+    run_note_command(&mut rt, |state, tx| state.new_note(tx));
+    assert_eq!(
+        active_path(&rt),
+        "Pitches/Untitled 1.md",
+        "the second note takes the next free name"
+    );
+    assert!(vault.path().join("Pitches/Untitled 1.md").is_file());
+    assert!(
+        find_named(&vault.path().join("Pitches"), "Untitled.md").is_some(),
+        "the first note is kept"
+    );
+}
+
+#[test]
+fn renaming_a_note_rewrites_links_and_moves_its_tab() {
+    let vault = TempVault::new("notes-rename");
+    vault.write("Target.md", "# Target\n");
+    vault.write("Source.md", "See [[Target]] for more.\n");
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    rt.update(|state, tx| {
+        state.open_path("Target.md", false, tx);
+        state.open_path("Source.md", true, tx);
+        state.activate_tab(0, 0, tx);
+    });
+    assert_eq!(active_path(&rt), "Target.md");
+    press(&mut rt, Key::Function(2));
+    assert!(
+        rt.state.notes.dialog_open(),
+        "F2 opens the rename prompt for the open note"
+    );
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("notes-dialog-field"),
+        "the prompt focuses its field"
+    );
+    assert_eq!(rt.state.notes.rename_text.text, "Target");
+    // The field starts with the whole name selected, so typing replaces it.
+    type_text(&mut rt, "Renamed");
+    press(&mut rt, Key::Enter);
+    rt.update(|state, _| state.notes_settle(&mut Tx::default()));
+    rt.frame(0.0);
+
+    let renamed = vault.path().join("Renamed.md");
+    assert!(renamed.is_file(), "the note moved on disk");
+    assert!(!vault.path().join("Target.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("Source.md")).expect("the linking note"),
+        "See [[Renamed]] for more.\n",
+        "the link follows the note"
+    );
+    assert_eq!(active_path(&rt), "Renamed.md");
+    assert_eq!(
+        rt.state.active_note().expect("the note").source,
+        "# Target\n",
+        "the open note keeps its contents"
+    );
+    assert!(
+        rt.state
+            .index
+            .note(&VaultPath::new("Renamed.md").expect("valid path"))
+            .is_some(),
+        "the index follows the rename"
+    );
+    let linking = rt.state.panes[0]
+        .tabs
+        .iter()
+        .find(|tab| {
+            tab.note
+                .as_ref()
+                .is_some_and(|note| note.path == "Source.md")
+        })
+        .expect("the linking note stays open");
+    assert_eq!(
+        linking.note.as_ref().expect("the note").source,
+        "See [[Renamed]] for more.\n",
+        "an open note whose link was rewritten reloads"
+    );
+}
+
+#[test]
+fn deleting_a_note_moves_it_to_the_trash_and_closes_its_tab() {
+    let vault = TempVault::new("notes-delete");
+    vault.write("Keep.md", "# Keep\n");
+    vault.write("Doomed.md", "# Doomed\n");
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    rt.update(|state, tx| {
+        state.open_path("Doomed.md", false, tx);
+        state.open_path("Keep.md", true, tx);
+    });
+    assert_eq!(active_path(&rt), "Keep.md");
+    assert_eq!(rt.state.panes[0].tabs.len(), 2);
+
+    run_note_command(&mut rt, |state, tx| {
+        state.notes_prompt_delete_for_test("Doomed.md");
+        state.confirm_delete(tx);
+    });
+
+    assert!(!vault.path().join("Doomed.md").exists());
+    let trashed = find_named(&vault.path().join(".trash"), "Doomed.md")
+        .expect("the note waits in the vault's trash");
+    assert_eq!(
+        std::fs::read_to_string(trashed).expect("the trashed note"),
+        "# Doomed\n",
+        "the trash keeps the contents"
+    );
+    assert_eq!(active_path(&rt), "Keep.md");
+    assert_eq!(
+        rt.state.panes[0].tabs.len(),
+        1,
+        "the deleted note's tab is closed"
+    );
+    assert!(
+        rt.state.panes[0].tabs.iter().all(|tab| tab
+            .note
+            .as_ref()
+            .is_none_or(|note| note.path != "Doomed.md")),
+        "no tab still shows the deleted note"
+    );
+}
+
+#[test]
+fn the_daily_note_is_created_from_the_configured_template() {
+    let vault = TempVault::new("notes-daily");
+    vault.write("Welcome.md", "# Welcome\n");
+    vault.write("Templates/Daily.md", "# {{title}}\n\n{{date}}\n");
+    vault.write(
+        ".app/settings.toml",
+        "[daily_notes]\nfolder = \"Journal\"\ntemplate = \"Templates/Daily.md\"\n",
+    );
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    run_note_command(&mut rt, |state, _| state.open_daily_note(&mut Tx::default()));
+
+    let path = active_path(&rt);
+    assert!(
+        path.starts_with("Journal/"),
+        "{path} is in the daily folder"
+    );
+    let date = path
+        .rsplit_once('/')
+        .map(|(_, name)| name)
+        .and_then(|name| name.strip_suffix(".md"))
+        .expect("a markdown note")
+        .to_owned();
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join(&path)).expect("the daily note"),
+        format!("# {date}\n\n{date}\n"),
+        "the template renders the note title and date"
+    );
+    assert!(rt.state.notice.is_some(), "the new daily note is announced");
+}
+
+#[test]
+fn an_external_edit_reloads_an_unmodified_note() {
+    let vault = TempVault::new("notes-external");
+    vault.write("Note.md", "first\n");
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.open_sync("Note.md").expect("the note opens");
+    });
+    assert_eq!(note_source(&rt), "first\n");
+
+    std::fs::write(vault.path().join("Note.md"), "second\n").expect("the external edit");
+    rt.update(|state, tx| {
+        state.notes_external(
+            vec![core_workspace::Change::Modified(
+                VaultPath::new("Note.md").expect("valid path"),
+            )],
+            tx,
+        );
+    });
+    assert_eq!(
+        note_source(&rt),
+        "second\n",
+        "an unmodified note follows the file"
+    );
+    assert_eq!(
+        rt.state.active_note().expect("the note").path,
+        "Note.md",
+        "the tab keeps its path"
+    );
+}
+
+#[test]
+fn an_external_edit_keeps_a_note_with_local_edits() {
+    let vault = TempVault::new("notes-conflict");
+    vault.write("Note.md", "first\n");
+    let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
+    rt.update(|state, _| {
+        state.open_sync("Note.md").expect("the note opens");
+    });
+    // The editor owns the dirty state: a tab with unsaved edits must not be reloaded.
+    rt.update(|state, _| {
+        state.sync_editors();
+        state.panes[0].tabs[0].editor.dirty = true;
+    });
+
+    std::fs::write(vault.path().join("Note.md"), "second\n").expect("the external edit");
+    rt.update(|state, tx| {
+        state.notes_external(
+            vec![core_workspace::Change::Modified(
+                VaultPath::new("Note.md").expect("valid path"),
+            )],
+            tx,
+        );
+    });
+    assert_eq!(
+        note_source(&rt),
+        "first\n",
+        "the buffer with local edits is kept"
+    );
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
+    let notice = rt.state.notice.as_deref().unwrap_or_default();
+    assert!(
+        notice.contains("changed on disk") && notice.contains("local edits"),
+        "the notice explains the conflict: {notice:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("Note.md")).expect("the file"),
+        "second\n",
+        "the changed file is not overwritten"
+    );
+}
+
+#[test]
+fn the_explorer_menu_offers_every_note_command() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, tx| {
+        state.open_note_menu(
+            "Welcome.md".to_owned(),
+            false,
+            rune::PointerPress { x: 120.0, y: 260.0 },
+            tx,
+        );
+    });
+    rt.frame(0.0);
+    for key in [
+        "notes-menu:new-note",
+        "notes-menu:new-folder",
+        "notes-menu:daily",
+        "notes-menu:rename",
+        "notes-menu:delete",
+    ] {
+        assert!(rt.find(key).is_some(), "{key} is offered");
+    }
+    let (menu, _) = rt.presented("notes-menu").expect("the menu is placed");
+    assert_eq!(
+        (menu[0], menu[1]),
+        (120.0, 260.0),
+        "the menu opens where the pointer asked"
+    );
+
+    click(&mut rt, "notes-menu:delete");
+    assert!(rt.state.notes.dialog_open(), "Delete asks for confirmation");
+    press(&mut rt, Key::Escape);
+    assert!(
+        !rt.state.notes.dialog_open(),
+        "Escape cancels without deleting"
+    );
+    assert!(rt.state.notice.as_deref() != Some("Moved Welcome.md to the vault's trash."));
+}
+
+#[test]
+fn the_new_note_and_folder_commands_are_bound_and_listed() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    for id in [
+        core_config::commands::NEW_NOTE,
+        core_config::commands::NEW_FOLDER,
+        core_config::commands::RENAME,
+        core_config::commands::DELETE,
+        core_config::commands::OPEN_DAILY_NOTE,
+    ] {
+        assert!(rt.state.command(id).is_some(), "{id} is registered");
+    }
+    assert_eq!(
+        commands::hotkey(&rt.state, core_config::commands::RENAME),
+        ["F2"],
+        "F2 renames, as in Obsidian"
+    );
+    shortcut(&mut rt, Key::Command('p'));
+    for id in [
+        core_config::commands::NEW_FOLDER,
+        core_config::commands::RENAME,
+        core_config::commands::DELETE,
+        core_config::commands::OPEN_DAILY_NOTE,
+    ] {
+        assert!(
+            rt.find(&format!("palette-command:{id}")).is_some(),
+            "{id} is in the palette"
+        );
+    }
+}
+
 #[test]
 fn a_submit_dies_with_the_query_it_was_made_for() {
     let dir = vault_with(&[
@@ -4416,4 +4752,60 @@ fn a_submit_dies_with_the_query_it_was_made_for() {
             .all(|hit| hit.path.as_str() == "Two.md"),
         "the listed answer is the new query's"
     );
+}
+
+#[test]
+fn renaming_a_note_saves_its_dirty_buffer_first_and_writes_to_the_new_path() {
+    let vault = TempVault::new("notes-rename-dirty");
+    vault.write("Old.md", "Hello\n");
+    let mut rt = runtime_live(State::open(vec![vault.path()], true), (900.0, 700.0));
+    rt.update(|state, _| {
+        state.open_sync("Old.md").expect("the note opens");
+        state.sync_editors();
+    });
+    rt.frame(0.0);
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    type_text(&mut rt, " there");
+    assert!(rt.state.panes[0].tabs[0].editor.dirty);
+    rt.update(|state, tx| {
+        state.notes.rename_text = rune::TextEdit::new("New");
+        state.notes.dialog = Some(notes_ops::Dialog::Rename {
+            target: "Old.md".to_owned(),
+            is_dir: false,
+        });
+        state.submit_rename(tx);
+    });
+    rt.update(|state, tx| state.notes_settle(tx));
+    rt.frame(0.0);
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join("New.md")).expect("renamed note"),
+        "Hello there\n",
+        "the buffer was saved before the move"
+    );
+    assert!(!vault.path().join("Old.md").exists());
+    assert_eq!(rt.state.panes[0].tabs[0].editor.path, "New.md");
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+}
+
+#[test]
+fn an_external_edit_reloads_a_clean_editor() {
+    let vault = TempVault::new("notes-reload-clean");
+    vault.write("Note.md", "first\n");
+    let mut rt = runtime_live(State::open(vec![vault.path()], true), (900.0, 700.0));
+    rt.update(|state, _| {
+        state.open_sync("Note.md").expect("the note opens");
+        state.sync_editors();
+    });
+    std::fs::write(vault.path().join("Note.md"), "second\n").expect("the external edit");
+    rt.update(|state, tx| {
+        state.notes_external(
+            vec![core_workspace::Change::Modified(
+                VaultPath::new("Note.md").expect("valid path"),
+            )],
+            tx,
+        );
+    });
+    assert_eq!(editor_body(&rt), "second\n");
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty);
 }

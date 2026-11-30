@@ -2059,6 +2059,7 @@ dependencies = [
  "core-study",
  "core-sync",
  "core-vault",
+ "core-workspace",
  "nucleo-matcher",
  "rune",
  "serde_json",

@@ -210,6 +210,15 @@ pub const PALETTE_MAX_ROWS: usize = 10;
 pub const PALETTE_LIST_INSET: f32 = 8.0;
 pub const PALETTE_FOOTER_HEIGHT: f32 = 34.0;
 
+/// The rename and delete prompts.
+pub const DIALOG_WIDTH: f32 = 440.0;
+pub const DIALOG_RADIUS: f32 = 8.0;
+pub const DIALOG_PAD: f32 = 20.0;
+
+/// The explorer's context menu.
+pub const MENU_WIDTH: f32 = 220.0;
+pub const MENU_ROW_HEIGHT: f32 = 28.0;
+
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
 /// Small UI labels: panel headers, count badges and graph labels.

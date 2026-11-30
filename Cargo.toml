@@ -18,6 +18,7 @@ core-review = { path = "crates/core-review" }
 core-study = { path = "crates/core-study" }
 core-sync = { path = "crates/core-sync" }
 core-vault = { path = "crates/core-vault" }
+core-workspace = { path = "crates/core-workspace" }
 
 # Rune is pre-release and has no API compatibility policy: pin one `dev` revision for the UI.
 rune = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }

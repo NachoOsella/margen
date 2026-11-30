@@ -11,7 +11,6 @@ use rune::Tx;
 
 use crate::State;
 
-/// Shown when a command would create a note: the workspace crate owns creation.
 /// One row of the command palette.
 pub struct Command {
     /// The command id, as `core-config` binds it.
@@ -64,9 +63,8 @@ impl Command {
 pub fn shell_commands() -> Vec<Command> {
     vec![
         Command::new("app:focus-explorer", "Focus file explorer", focus_explorer),
-        Command::new(ids::NEW_NOTE, "Create new note", |state, _| {
-            state.show_notice(crate::i18n::t(crate::i18n::Msg::CreateNotice).to_owned());
-        }),
+        // Creating, renaming and trashing notes belong to `notes_ops`, which owns the workspace
+        // worker; the shell only dispatches their ids.
         Command::new(ids::SETTINGS, "Open settings", |state, tx| {
             state.open_settings(tx);
         }),

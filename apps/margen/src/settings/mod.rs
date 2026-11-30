@@ -130,6 +130,22 @@ const COMMANDS: &[Command] = &[
         name: Msg::HotkeyNewNote,
     },
     Command {
+        id: command_ids::NEW_FOLDER,
+        name: Msg::HotkeyNewFolder,
+    },
+    Command {
+        id: command_ids::RENAME,
+        name: Msg::HotkeyRename,
+    },
+    Command {
+        id: command_ids::DELETE,
+        name: Msg::HotkeyDelete,
+    },
+    Command {
+        id: command_ids::OPEN_DAILY_NOTE,
+        name: Msg::HotkeyDailyNote,
+    },
+    Command {
         id: command_ids::SEARCH,
         name: Msg::HotkeySearch,
     },
