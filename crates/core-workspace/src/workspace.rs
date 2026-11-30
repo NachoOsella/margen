@@ -1,0 +1,259 @@
+//! The workspace: the vault, its index and settings as one app-level object.
+//!
+//! App operations share the fields of this type, which stays private to the crate.
+
+use std::collections::BTreeMap;
+
+use core_config::{Platform, Settings, VAULT_SETTINGS_PATH};
+use core_index::Index;
+use core_vault::{Storage, VaultError, VaultPath};
+
+use crate::change::Change;
+use crate::error::Result;
+
+/// A vault loaded into the index, with the operations the app performs on it.
+///
+/// The storage is owned: callers that need it for raw reads use [`Workspace::storage`], which does
+/// not change the index.
+#[derive(Debug)]
+pub struct Workspace<S: Storage> {
+    pub(crate) storage: S,
+    pub(crate) settings: Settings,
+    pub(crate) index: Index,
+    /// Every known file and folder, with `true` for folders.
+    pub(crate) entries: BTreeMap<VaultPath, bool>,
+}
+
+impl<S: Storage> Workspace<S> {
+    /// Loads the vault: lists its entries, reads every Markdown note into the index and parses
+    /// `.app/settings.toml`.
+    ///
+    /// A missing settings file means [`Settings::default`]. Notes that are not valid UTF-8 are
+    /// left out of the index; they stay in the path cache, so they can still be renamed or
+    /// deleted. A note deleted between the listing and its read is skipped too.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot list or read an entry, except for a missing file, or when the
+    /// settings file is not valid TOML.
+    pub async fn load(storage: S) -> Result<Self> {
+        let entries: BTreeMap<VaultPath, bool> = storage
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.path, entry.is_dir))
+            .collect();
+
+        let mut index = Index::new();
+        for (path, is_dir) in &entries {
+            if *is_dir || !path.is_markdown() {
+                continue;
+            }
+            match storage.read(path).await {
+                Ok(bytes) => {
+                    if let Ok(source) = String::from_utf8(bytes) {
+                        index.upsert(path.clone(), &source);
+                    }
+                }
+                Err(VaultError::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let settings = read_settings(&storage, Platform::current()).await?;
+        Ok(Self {
+            storage,
+            settings,
+            index,
+            entries,
+        })
+    }
+
+    /// The note index, rebuilt from the notes the workspace loaded.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// The vault settings in effect. They are not reloaded when another window edits the file.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The storage the workspace operates on.
+    pub fn storage(&self) -> &S {
+        &self.storage
+    }
+
+    /// Whether the vault has a file or folder at `path`.
+    pub fn contains(&self, path: &VaultPath) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    /// Whether `path` is a folder, `Some(false)` for a file and `None` when it does not exist.
+    pub fn is_dir(&self, path: &VaultPath) -> Option<bool> {
+        self.entries.get(path).copied()
+    }
+
+    /// Updates the cache and the index with changes made outside the app.
+    ///
+    /// Created and modified notes are read again; a missing file counts as deleted. Renaming a
+    /// folder is enough: every entry below it moves with it. Attachments are tracked by path only,
+    /// so their contents are never read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot read a changed note. The changes already applied stay
+    /// applied.
+    pub async fn apply(&mut self, changes: &[Change]) -> Result<()> {
+        for change in changes {
+            match change {
+                Change::Created(path) => {
+                    if path.is_markdown() {
+                        self.reload(path).await?;
+                    } else {
+                        self.insert_path(path, false);
+                    }
+                }
+                // Attachment contents are never indexed, so a modified attachment needs no work.
+                Change::Modified(path) if path.is_markdown() => self.reload(path).await?,
+                Change::Modified(_) => {}
+                Change::Deleted(path) => self.forget(path),
+                Change::Renamed { from, to } => self.relocate(from, to),
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a note again and updates the index, treating a missing file as deleted.
+    async fn reload(&mut self, path: &VaultPath) -> Result<()> {
+        match self.storage.read_to_string(path).await {
+            Ok(source) => {
+                self.index.upsert(path.clone(), &source);
+                self.insert_path(path, false);
+                Ok(())
+            }
+            Err(VaultError::NotFound { .. }) => {
+                self.forget(path);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Drops a path and everything below it from the cache and the index.
+    pub(crate) fn forget(&mut self, path: &VaultPath) {
+        let removed: Vec<VaultPath> = self
+            .entries
+            .keys()
+            .filter(|entry| is_within(entry, path))
+            .cloned()
+            .collect();
+        for entry in removed {
+            self.entries.remove(&entry);
+            self.index.remove(&entry);
+        }
+        let stale: Vec<VaultPath> = self
+            .index
+            .paths()
+            .filter(|entry| is_within(entry, path))
+            .cloned()
+            .collect();
+        for entry in stale {
+            self.index.remove(&entry);
+        }
+    }
+
+    /// Caches a path and every missing folder above it.
+    pub(crate) fn insert_path(&mut self, path: &VaultPath, is_dir: bool) {
+        let mut current = path.clone();
+        loop {
+            let kind = if current == *path { is_dir } else { true };
+            self.entries.insert(current.clone(), kind);
+            match current.parent() {
+                Some(parent) => {
+                    current = VaultPath::new(parent).expect("a parent of a vault path is valid")
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Applies a rename reported by the watcher or another window.
+    ///
+    /// The index follows the new paths without touching note sources: an external move is not an
+    /// app-level rename, so links are not rewritten.
+    fn relocate(&mut self, from: &VaultPath, to: &VaultPath) {
+        if from == to {
+            return;
+        }
+        let moved = self.moved_entries(from, to);
+        if moved.is_empty() {
+            self.index.rename(from, to.clone());
+            return;
+        }
+        self.apply_move(&moved);
+    }
+
+    /// The paths the move covers: cached entries first, then notes only the index knows.
+    pub(crate) fn moved_entries(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Vec<(VaultPath, VaultPath, bool)> {
+        let mut moved = Vec::new();
+        for (path, is_dir) in &self.entries {
+            if let Some(destination) = rebase(path, from, to) {
+                moved.push((path.clone(), destination, *is_dir));
+            }
+        }
+        for path in self.index.paths() {
+            if !self.entries.contains_key(path)
+                && let Some(destination) = rebase(path, from, to)
+            {
+                moved.push((path.clone(), destination, false));
+            }
+        }
+        moved
+    }
+
+    /// Applies a computed move to the cache and the index.
+    pub(crate) fn apply_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
+        for (from, to, is_dir) in moved {
+            self.entries.remove(from);
+            self.insert_path(to, *is_dir);
+            if !is_dir {
+                self.index.rename(from, to.clone());
+            }
+        }
+    }
+}
+
+/// Reads `.app/settings.toml`, falling back to the defaults when it is missing.
+async fn read_settings<S: Storage>(storage: &S, platform: Platform) -> Result<Settings> {
+    let path =
+        VaultPath::new(VAULT_SETTINGS_PATH).expect("the settings path is a valid vault path");
+    match storage.read_to_string(&path).await {
+        Ok(source) => Ok(Settings::parse(&source, platform)?.value),
+        Err(VaultError::NotFound { .. }) => Ok(Settings::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `path` rebased from the moved `from` to `to`, when it lies at or below `from`.
+pub(crate) fn rebase(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Option<VaultPath> {
+    if path == from {
+        return Some(to.clone());
+    }
+    let rest = path.as_str().strip_prefix(from.as_str())?;
+    let rest = rest.strip_prefix('/')?;
+    to.join(rest).ok()
+}
+
+/// Whether `path` is `root` or lies below it.
+fn is_within(path: &VaultPath, root: &VaultPath) -> bool {
+    path == root
+        || path
+            .as_str()
+            .strip_prefix(root.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+}

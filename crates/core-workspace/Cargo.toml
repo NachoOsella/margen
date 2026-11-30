@@ -1,0 +1,14 @@
+[package]
+name = "core-workspace"
+description = "App-level vault operations for Margen: loading, indexing, renames with link rewriting, daily notes, templates and attachments."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-config = { workspace = true }
+core-index = { workspace = true }
+core-vault = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.27"
