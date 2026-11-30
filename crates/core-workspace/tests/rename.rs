@@ -365,14 +365,15 @@ fn rename_refuses_a_plain_frontmatter_target_that_needs_quoting() {
         );
     let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
 
-    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("-Draft.md")));
+    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("Unsafe/New .md")));
 
     assert!(matches!(
         result,
         Err(WorkspaceError::UnsafeLinkTarget { .. })
     ));
     assert!(storage.contains("Notes/Old.md"));
-    assert!(!storage.contains("-Draft.md"));
+    assert!(!storage.contains("Unsafe/New .md"));
+    assert!(!storage.contains("Unsafe"));
     assert_eq!(
         storage.file("Source.md").unwrap(),
         "---\nrelated: see [[Notes/Old]]\n---\n\nBody.\n"

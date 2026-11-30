@@ -17,7 +17,7 @@ use crate::workspace::{Workspace, rebase};
 pub struct RenameReport {
     /// Every file and folder the move covered, in the order of their paths before the move.
     pub moved: Vec<(VaultPath, VaultPath)>,
-    /// Notes whose inbound links were rewritten, in path order after the move.
+    /// Notes whose links were rewritten, in path order after the move.
     pub rewritten: Vec<VaultPath>,
     /// Notes skipped because they changed on disk after the workspace indexed them.
     pub conflicts: Vec<VaultPath>,
@@ -150,12 +150,10 @@ impl<S: Storage> Workspace<S> {
             });
         }
 
-        if let Some(parent) = to.parent() {
-            let parent = VaultPath::new(parent).expect("a parent of a vault path is valid");
-            self.check_folder(Some(&parent))?;
-            self.storage.create_dir(&parent).await?;
-            self.insert_path(&parent, true);
-        }
+        let parent = to
+            .parent()
+            .map(|parent| VaultPath::new(parent).expect("a parent of a vault path is valid"));
+        self.check_folder(parent.as_ref())?;
 
         let moved = self.moved_entries(from, to);
         let mapping: BTreeMap<VaultPath, VaultPath> = moved
@@ -318,6 +316,14 @@ impl<S: Storage> Workspace<S> {
             return Err(error);
         }
 
+        // The plan and its targets are settled; now the storage may change.
+        if let Some(parent) = parent {
+            if let Err(error) = self.storage.create_dir(&parent).await {
+                self.index_rollback(&moved);
+                return Err(error.into());
+            }
+            self.insert_path(&parent, true);
+        }
         if let Err(error) = self.storage.rename(from, to).await {
             self.index_rollback(&moved);
             return Err(error.into());
