@@ -7,11 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-mod graph;
 mod commands;
 mod device;
 mod editor_view;
 mod embeds;
+mod graph;
 mod hotkeys;
 mod i18n;
 mod icons;
@@ -2353,10 +2353,12 @@ fn main() {
     })
     .on_close(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
+        state.flush_study_blocking();
         state.flush_device();
     })
     .on_quit(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
+        state.flush_study_blocking();
         state.flush_device();
     })
     .run();

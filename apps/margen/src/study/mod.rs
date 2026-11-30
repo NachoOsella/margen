@@ -1,10 +1,12 @@
 //! The study session: flashcards from a note or the whole vault, reviewed in an overlay.
 //!
 //! Cards come from `core-study` and the schedule from `core-review`; [`store`] moves the bytes.
-//! Loading cards and re-reading a note run on one worker thread, so the UI thread does not wait for
-//! them. A rating is appended to `.app/study/reviews.jsonl` before the next card appears: it is a
-//! few bytes, and a review that only lived in a queue was lost when the app quit. Headless runs
-//! execute the worker jobs inline so a snapshot is deterministic.
+//! Loading cards, re-reading a note and appending a rating to `.app/study/reviews.jsonl` run on
+//! one worker thread, so the UI thread never waits for the disk, not even on a stalled network
+//! vault. A rating does not advance the session: the card shows as saving and takes no further
+//! rating until the worker confirms the write. A failed write keeps the card on screen with the
+//! error and a retry. Quitting waits for a write in flight. Headless runs execute the worker jobs
+//! inline so a snapshot is deterministic.
 //!
 //! The review log is private data. Nothing here logs card text, ratings or the log's contents.
 
@@ -15,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_review::{QueueConfig, Rating};
+use core_review::{QueueConfig, Rating, Record};
 use rune::{Key, KeyEvent, Tx, Waker};
 use time::OffsetDateTime;
 
@@ -39,6 +41,11 @@ enum Job {
         note: String,
         generation: u64,
     },
+    Append {
+        root: PathBuf,
+        record: Record,
+        generation: u64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,10 @@ enum Message {
         generation: u64,
         note: String,
         result: Result<Vec<CardView>, String>,
+    },
+    Saved {
+        generation: u64,
+        result: Result<(), String>,
     },
 }
 
@@ -103,6 +114,14 @@ fn run(job: Job) -> Message {
             result: store::refresh_note(&root, &note),
             note,
         },
+        Job::Append {
+            root,
+            record,
+            generation,
+        } => Message::Saved {
+            generation,
+            result: store::append_review(&root, record),
+        },
     }
 }
 
@@ -127,12 +146,22 @@ pub struct Session {
     /// Whether the current card was read from its note after the session reached it. A card is
     /// not rateable before that, so a rating never lands on a card that was just deleted.
     confirmed: bool,
+    /// The rating being written, or the one that failed and waits for a retry.
+    pub saving: Option<Saving>,
     /// Clock reading when the current card appeared, in seconds.
     shown_at: f64,
     pub rated: [usize; 4],
     /// Cards removed because their note changed during the session.
     pub dropped: usize,
     pub skipped: usize,
+}
+
+/// A rating on its way to the log.
+pub struct Saving {
+    record: Record,
+    rating: Rating,
+    /// Why the write failed. `None` while the worker is still writing.
+    pub failed: Option<String>,
 }
 
 impl Session {
@@ -173,6 +202,11 @@ pub struct Study {
     generation: u64,
     /// Run jobs on the calling thread: headless snapshots and tests.
     inline: bool,
+    /// Writes handed to the worker that have not come back.
+    in_flight: usize,
+    /// Held by a test to keep the worker from starting its next job.
+    #[cfg(test)]
+    hold: Arc<Mutex<()>>,
 }
 
 impl Study {
@@ -192,6 +226,9 @@ impl Study {
     }
 
     fn submit(&mut self, job: Job) {
+        if matches!(job, Job::Append { .. }) {
+            self.in_flight += 1;
+        }
         let inbox = Arc::clone(&self.inbox);
         if self.inline {
             deliver(&inbox, run(job));
@@ -200,7 +237,11 @@ impl Study {
         if self.jobs.is_none() {
             let (jobs, incoming) = mpsc::channel::<Job>();
             let worker = Arc::clone(&inbox);
+            #[cfg(test)]
+            let hold = Arc::clone(&self.hold);
             let served = rune::task::serve("margen-study", incoming, move |job| {
+                #[cfg(test)]
+                let _held = hold.lock().unwrap();
                 deliver(&worker, run(job));
                 std::ops::ControlFlow::Continue(())
             });
@@ -257,6 +298,31 @@ impl State {
         self.study.submit(job);
     }
 
+    /// Waits for the writes in flight and tries a failed rating once more, for quit and close.
+    /// A rating that still cannot be written is reported on stderr without its contents.
+    pub fn flush_study_blocking(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.study.in_flight > 0 && std::time::Instant::now() < deadline {
+            self.drain_study(0.0);
+            if self.study.in_flight > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        self.drain_study(0.0);
+        if let Some(Overlay::Card(session)) = &self.study.overlay
+            && let Some(saving) = &session.saving
+            && saving.failed.is_some()
+            && store::append_review(&self.root, saving.record.clone()).is_ok()
+        {
+            return;
+        }
+        let unsaved = self.study.in_flight > 0
+            || matches!(&self.study.overlay, Some(Overlay::Card(session)) if session.saving.is_some());
+        if unsaved {
+            eprintln!("margen: the last study rating could not be saved");
+        }
+    }
+
     pub fn close_study(&mut self) {
         self.study.generation += 1;
         self.study.overlay = None;
@@ -269,8 +335,9 @@ impl State {
         }
     }
 
-    /// Rates the current card: the record is written to the log and the next card appears. A
-    /// rating before the answer is shown, or before the card is confirmed, is ignored.
+    /// Rates the current card: the record goes to the worker and the card shows as saving. The
+    /// session advances when the worker confirms (see `drain_study`). A rating before the answer
+    /// is shown, before the card is confirmed, or while another one is saving is ignored.
     pub fn rate_card(&mut self, rating: Rating, clock: f64) {
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
@@ -278,20 +345,68 @@ impl State {
         if !session.revealed || !session.confirmed {
             return;
         }
+        if session
+            .saving
+            .as_ref()
+            .is_some_and(|saving| saving.failed.is_none())
+        {
+            return;
+        }
         let Some(card) = session.current() else {
             return;
         };
         let elapsed_ms = ((clock - session.shown_at).max(0.0) * 1000.0) as u64;
-        let saved = store::record(&card.key, rating, now(), elapsed_ms)
-            .and_then(|record| store::append_review(&self.root, record));
-        if let Err(error) = saved {
-            self.study.save_error = Some(error);
+        match store::record(&card.key, rating, now(), elapsed_ms) {
+            Ok(record) => {
+                session.saving = Some(Saving {
+                    record,
+                    rating,
+                    failed: None,
+                });
+                self.study.save_error = None;
+                self.submit_saving();
+            }
+            Err(error) => self.study.save_error = Some(error),
         }
+    }
+
+    /// Writes the record of the failed rating again.
+    pub fn retry_save(&mut self) {
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
         };
-        let slot = RATINGS.iter().position(|known| *known == rating);
-        if let Some(slot) = slot {
+        if let Some(saving) = &mut session.saving
+            && saving.failed.take().is_some()
+        {
+            self.study.save_error = None;
+            self.submit_saving();
+        }
+    }
+
+    fn submit_saving(&mut self) {
+        let Some(Overlay::Card(session)) = &self.study.overlay else {
+            return;
+        };
+        let Some(saving) = &session.saving else {
+            return;
+        };
+        let job = Job::Append {
+            root: self.root.clone(),
+            record: saving.record.clone(),
+            generation: self.study.generation,
+        };
+        self.study.submit(job);
+    }
+
+    /// A rating the worker has written: count it and show the next card.
+    fn rating_saved(&mut self, clock: f64) {
+        let Some(Overlay::Card(session)) = &mut self.study.overlay else {
+            return;
+        };
+        let Some(saving) = session.saving.take() else {
+            return;
+        };
+        if let Some(slot) = RATINGS.iter().position(|known| *known == saving.rating) {
             session.rated[slot] += 1;
         }
         session.index += 1;
@@ -326,6 +441,27 @@ impl State {
         let changed = !messages.is_empty();
         for message in messages {
             match message {
+                Message::Saved { generation, result } => {
+                    self.study.in_flight = self.study.in_flight.saturating_sub(1);
+                    if generation != self.study.generation {
+                        // The session is gone, so there is no card to keep: say it once.
+                        if let Err(error) = result {
+                            self.study.save_error = Some(error);
+                        }
+                    } else {
+                        match result {
+                            Ok(()) => self.rating_saved(clock),
+                            Err(error) => {
+                                if let Some(Overlay::Card(session)) = &mut self.study.overlay
+                                    && let Some(saving) = &mut session.saving
+                                {
+                                    saving.failed = Some(error.clone());
+                                }
+                                self.study.save_error = Some(error);
+                            }
+                        }
+                    }
+                }
                 Message::Loaded {
                     generation,
                     purpose: Purpose::Count,
@@ -357,7 +493,8 @@ impl State {
                                 cards: loaded.cards,
                                 index: 0,
                                 revealed: false,
-                                confirmed: true,
+                                confirmed: false,
+                                saving: None,
                                 shown_at: clock,
                                 rated: [0; 4],
                                 dropped: 0,
@@ -366,6 +503,7 @@ impl State {
                             Overlay::Card(Box::new(session))
                         }
                     });
+                    self.after_card_change();
                 }
                 Message::Loaded { .. } => {}
                 Message::Refreshed {
@@ -449,6 +587,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(text) if plain => match text.as_str() {
             " " => state.reveal_card(),
             "o" => state.open_card_note(tx),
+            "r" => state.retry_save(),
             digit => {
                 let rating = digit.parse::<u8>().ok().and_then(Rating::from_level);
                 if let Some(rating) = rating {

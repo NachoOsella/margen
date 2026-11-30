@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
+use std::sync::Arc;
 
 struct Temp(PathBuf);
 
@@ -125,6 +126,7 @@ fn a_note_edited_mid_session_updates_or_drops_its_cards() {
     std::fs::write(vault.0.join("Locks.md"), edited).unwrap();
     press(&mut rt, " ");
     press(&mut rt, "3");
+    rt.frame(0.0);
     let Some(Overlay::Card(card)) = &rt.state.study.overlay else {
         panic!("a card is still due");
     };
@@ -133,6 +135,7 @@ fn a_note_edited_mid_session_updates_or_drops_its_cards() {
     std::fs::remove_file(vault.0.join("Locks.md")).unwrap();
     press(&mut rt, " ");
     press(&mut rt, "2");
+    rt.frame(0.0);
     assert!(
         rt.find("study:summary").is_some(),
         "the session ends without panicking"
@@ -173,52 +176,155 @@ fn the_commands_and_the_due_count_are_in_the_palette() {
     );
 }
 
+fn wait_until(rt: &mut Runtime<State>, mut done: impl FnMut(&Runtime<State>) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done(rt) {
+        assert!(std::time::Instant::now() < deadline, "the worker answers");
+        rt.state.drain_study(0.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn card(rt: &Runtime<State>) -> &Session {
+    match &rt.state.study.overlay {
+        Some(Overlay::Card(session)) => session,
+        _ => panic!("a card is shown"),
+    }
+}
+
+/// Starts a session whose jobs run on the real worker thread.
+fn threaded(vault: &Temp) -> Runtime<State> {
+    let mut rt = session(vault);
+    rt.state.study.inline = false;
+    rt.state.start_study(Scope::Vault);
+    wait_until(&mut rt, card_confirmed);
+    rt
+}
+
+fn card_confirmed(rt: &Runtime<State>) -> bool {
+    matches!(&rt.state.study.overlay, Some(Overlay::Card(card)) if card.confirmed)
+}
+
+fn log_lines(vault: &Temp) -> usize {
+    read(vault, ".app/study/reviews.jsonl").lines().count()
+}
+
 #[test]
-fn a_rating_is_in_the_log_before_the_next_card_even_with_a_background_worker() {
+fn a_rating_waits_for_the_worker_and_blocks_a_second_rating_but_not_escape() {
+    let vault = two_cards();
+    let mut rt = threaded(&vault);
+    let hold = Arc::clone(&rt.state.study.hold);
+    let stalled = hold.lock().unwrap();
+
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert_eq!(card(&rt).index, 0, "the card stays until the write lands");
+    assert!(card(&rt).saving.is_some());
+    rt.frame(0.0);
+    assert!(rt.find("study:saving").is_some());
+    rt.state.rate_card(Rating::Again, 0.0);
+    assert_eq!(rt.state.study.in_flight, 1, "a second rating is ignored");
+
+    drop(stalled);
+    wait_until(
+        &mut rt,
+        |rt| matches!(&rt.state.study.overlay, Some(Overlay::Card(c)) if c.index == 1),
+    );
+    assert_eq!(log_lines(&vault), 1);
+
+    // Escape closes the overlay while a write is stalled.
+    wait_until(&mut rt, card_confirmed);
+    let stalled = hold.lock().unwrap();
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    press(&mut rt, "esc");
+    assert!(!rt.state.study.is_open());
+    drop(stalled);
+}
+
+#[test]
+fn a_failed_write_keeps_the_card_and_a_retry_saves_it() {
     let vault = two_cards();
     let mut rt = session(&vault);
     rt.state.start_study(Scope::Vault);
     rt.frame(0.0);
+    // A folder where the log belongs makes every write fail.
+    std::fs::create_dir_all(vault.0.join(".app/study/reviews.jsonl")).unwrap();
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+    assert_eq!(card(&rt).index, 0, "the failed card is not advanced");
+    assert_eq!(card(&rt).rated, [0; 4], "and not counted");
+    assert!(rt.state.study.save_error.is_some());
+    assert!(rt.find("study:retry").is_some());
+    press(&mut rt, "2");
+    assert_eq!(card(&rt).index, 0, "still on the same card");
+
+    std::fs::remove_dir_all(vault.0.join(".app/study/reviews.jsonl")).unwrap();
+    press(&mut rt, "r");
+    assert_eq!(card(&rt).index, 1);
+    assert_eq!(log_lines(&vault), 1);
+    assert!(rt.state.study.save_error.is_none());
+}
+
+#[test]
+fn quitting_waits_for_a_rating_in_flight() {
+    let vault = two_cards();
+    let mut rt = threaded(&vault);
+    let hold = Arc::clone(&rt.state.study.hold);
+    let (started, ready) = std::sync::mpsc::channel();
+    let slow = std::thread::spawn(move || {
+        let _stalled = hold.lock().unwrap();
+        started.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    });
+    ready.recv().unwrap();
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert_eq!(log_lines(&vault), 0, "the worker has not written yet");
+    rt.state.flush_study_blocking();
+    assert_eq!(log_lines(&vault), 1, "quit let the write finish");
+    slow.join().unwrap();
+}
+
+#[test]
+fn the_first_card_is_not_rateable_until_its_note_is_read_again() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
     rt.state.study.inline = false;
-    for _ in 0..2 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !matches!(&rt.state.study.overlay, Some(Overlay::Card(card)) if card.confirmed) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the card is confirmed"
-            );
-            rt.state.drain_study(0.0);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        rt.state.reveal_card();
-        rt.state.rate_card(Rating::Good, 0.0);
-    }
-    // Nothing waits for a worker: quitting now loses nothing.
-    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 2);
+    rt.state.start_study(Scope::Vault);
+    wait_until(&mut rt, |rt| {
+        matches!(&rt.state.study.overlay, Some(Overlay::Card(_)))
+    });
+    assert!(!card(&rt).confirmed);
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert!(card(&rt).saving.is_none());
+    assert_eq!(log_lines(&vault), 0);
 }
 
 #[test]
 fn a_card_is_not_rateable_until_its_note_is_read_again() {
     let vault = two_cards();
-    let mut rt = session(&vault);
-    rt.state.start_study(Scope::Vault);
-    rt.frame(0.0);
-    rt.state.study.inline = false;
+    let mut rt = threaded(&vault);
+    let hold = Arc::clone(&rt.state.study.hold);
+    let stalled = hold.lock().unwrap();
     rt.state.reveal_card();
     rt.state.rate_card(Rating::Good, 0.0);
-
-    // The refresh is queued but unread, and the note is gone: a fast key must not rate it.
+    // The note disappears before the worker can read it again.
     std::fs::remove_file(vault.0.join("Locks.md")).unwrap();
+    drop(stalled);
+
+    wait_until(
+        &mut rt,
+        |rt| matches!(&rt.state.study.overlay, Some(Overlay::Card(c)) if c.index == 1),
+    );
+    // The save is confirmed and the refresh is queued but not applied: a fast key does nothing.
     rt.state.reveal_card();
     rt.state.rate_card(Rating::Good, 0.0);
-    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 1);
+    assert_eq!(rt.state.study.in_flight, 0);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while matches!(rt.state.study.overlay, Some(Overlay::Card(_))) {
-        assert!(std::time::Instant::now() < deadline, "the refresh arrives");
-        rt.state.drain_study(0.0);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    assert!(matches!(rt.state.study.overlay, Some(Overlay::Summary(_))));
-    assert_eq!(read(&vault, ".app/study/reviews.jsonl").lines().count(), 1);
+    wait_until(&mut rt, |rt| {
+        matches!(rt.state.study.overlay, Some(Overlay::Summary(_)))
+    });
+    assert_eq!(log_lines(&vault), 1);
 }

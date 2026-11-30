@@ -154,15 +154,41 @@ fn note_cards(
     Ok(identify(&source, &path, sidecar, fresh))
 }
 
-/// Card ids the sidecar knows, by note and then by the hash of the card block.
-type Sidecar = HashMap<String, HashMap<String, String>>;
+/// A card block the sidecar recorded: what it looked like when its id was last confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    kind: String,
+    question: String,
+    answer: String,
+    position: usize,
+    id: String,
+}
 
-/// One sidecar line: note path, block hash, id.
-type Entry = (String, String, String);
+/// The recorded blocks of each note. A later line for an id replaces the earlier one.
+type Sidecar = HashMap<String, Vec<Known>>;
+
+/// One sidecar line to write: the note and what it recorded.
+type Entry = (String, Known);
+
+/// A card block of the note as it reads now.
+struct Block {
+    line: usize,
+    kind: CardKind,
+    question: String,
+    answer: String,
+    /// Whether the card may keep its id after one of its two texts changed. A reversed card has
+    /// no single question and a cloze line is one text, so they only match exactly.
+    loose: bool,
+}
 
 /// The cards of `source` with an id each. An id written in the note is kept as it is. A card
-/// without one takes the id the sidecar holds for its block, or a new id derived from the block
-/// text and pushed to `fresh` for the caller to record. Cards that share a line share its id.
+/// without one takes an id from the sidecar, or a new id that is pushed to `fresh` for the caller
+/// to record. Cards that share a line share its id.
+///
+/// The rule that decides which id a block takes (see docs/study.md): first an exact match on
+/// question and answer, in document order; then, among the blocks left, the block at the same
+/// position of the same kind whose question or answer is unchanged; everything else is a new card.
+/// A recorded id goes to at most one block, so an id never moves to a different card.
 fn identify(
     source: &str,
     note: &VaultPath,
@@ -170,45 +196,94 @@ fn identify(
     fresh: &mut Vec<Entry>,
 ) -> Vec<CardView> {
     let lines: Vec<&str> = source.lines().collect();
-    let known = sidecar.get(note.as_str());
-    let mut taken: HashSet<String> = known
-        .map(|known| known.values().cloned().collect())
-        .unwrap_or_default();
-    let mut occurrences: HashMap<String, usize> = HashMap::new();
-    let mut by_line: HashMap<usize, String> = HashMap::new();
+    let cards = extract(source, note);
+    let mut blocks: Vec<Block> = Vec::new();
+    for card in cards.iter().filter(|card| card.id.is_none()) {
+        if blocks.iter().any(|block| block.line == card.lines.start) {
+            continue;
+        }
+        blocks.push(block_of(card, &lines));
+    }
+
+    let known = sidecar.get(note.as_str()).map_or(&[][..], Vec::as_slice);
+    let mut taken: HashSet<String> = known.iter().map(|known| known.id.clone()).collect();
+    let mut owner: Vec<Option<usize>> = vec![None; known.len()];
+    let mut ids: Vec<Option<String>> = vec![None; blocks.len()];
+    for (at, block) in blocks.iter().enumerate() {
+        let hit = known.iter().enumerate().find(|(slot, known)| {
+            owner[*slot].is_none()
+                && known.kind == kind_name(block.kind)
+                && known.question == block.question
+                && known.answer == block.answer
+        });
+        if let Some((slot, known)) = hit {
+            owner[slot] = Some(at);
+            ids[at] = Some(known.id.clone());
+        }
+    }
+    for (at, block) in blocks.iter().enumerate() {
+        if ids[at].is_some() || !block.loose {
+            continue;
+        }
+        let hit = known.iter().enumerate().find(|(slot, known)| {
+            owner[*slot].is_none()
+                && known.kind == kind_name(block.kind)
+                && known.position == at
+                && (known.question == block.question || known.answer == block.answer)
+        });
+        if let Some((slot, known)) = hit {
+            owner[slot] = Some(at);
+            ids[at] = Some(known.id.clone());
+        }
+    }
+    for (at, block) in blocks.iter().enumerate() {
+        let id = match ids[at].clone() {
+            Some(id) => id,
+            None => {
+                let seed = block_hash(note.as_str(), block, at);
+                let id = new_id(&seed, &taken);
+                taken.insert(id.clone());
+                id
+            }
+        };
+        let entry = Known {
+            kind: kind_name(block.kind).to_owned(),
+            question: block.question.clone(),
+            answer: block.answer.clone(),
+            position: at,
+            id: id.clone(),
+        };
+        if !known.contains(&entry) {
+            fresh.push((note.as_str().to_owned(), entry));
+        }
+        ids[at] = Some(id);
+    }
+
     let mut views = Vec::new();
-    for mut card in extract(source, note) {
+    for mut card in cards {
         if card.id.is_none() {
-            let id = match by_line.get(&card.lines.start) {
-                Some(id) => id.clone(),
-                None => {
-                    let text = block_text(&card, &lines);
-                    let count = occurrences.entry(text.clone()).or_default();
-                    let hash = block_hash(note.as_str(), card.kind, &text, *count);
-                    *count += 1;
-                    let id = match known.and_then(|known| known.get(&hash)) {
-                        Some(id) => id.clone(),
-                        None => {
-                            let id = new_id(&hash, &taken);
-                            taken.insert(id.clone());
-                            fresh.push((note.as_str().to_owned(), hash, id.clone()));
-                            id
-                        }
-                    };
-                    by_line.insert(card.lines.start, id.clone());
-                    id
-                }
-            };
-            card.id = Some(id);
+            let at = blocks
+                .iter()
+                .position(|block| block.line == card.lines.start);
+            card.id = at.and_then(|at| ids[at].clone());
         }
         views.extend(CardView::new(&card));
     }
     views
 }
 
-/// What identifies a card block: its question, so editing an answer keeps the history. A reversed
-/// card has no single question, and a cloze line is its own text.
-fn block_text(card: &Card, lines: &[&str]) -> String {
+fn kind_name(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Line => "line",
+        CardKind::Reversed => "reversed",
+        CardKind::Multiline => "multiline",
+        CardKind::Cloze => "cloze",
+        CardKind::Heading => "heading",
+    }
+}
+
+fn block_of(card: &Card, lines: &[&str]) -> Block {
+    let line = card.lines.start;
     match card.kind {
         CardKind::Reversed => {
             let (low, high) = if card.front <= card.back {
@@ -216,20 +291,45 @@ fn block_text(card: &Card, lines: &[&str]) -> String {
             } else {
                 (&card.back, &card.front)
             };
-            format!("{low}\u{1f}{high}")
+            Block {
+                line,
+                kind: card.kind,
+                question: format!("{low}\u{1f}{high}"),
+                answer: String::new(),
+                loose: false,
+            }
         }
-        CardKind::Cloze => lines
-            .get(card.lines.start)
-            .map_or_else(String::new, |line| (*line).to_owned()),
-        _ => card.front.clone(),
+        CardKind::Cloze => Block {
+            line,
+            kind: card.kind,
+            question: lines
+                .get(line)
+                .map_or_else(String::new, |text| (*text).to_owned()),
+            answer: String::new(),
+            loose: false,
+        },
+        _ => Block {
+            line,
+            kind: card.kind,
+            question: card.front.clone(),
+            answer: card.back.clone(),
+            loose: true,
+        },
     }
 }
 
-/// FNV-1a over the note, the card kind, the block text and how many equal blocks came before, in
-/// hex. Stable across platforms and releases, so every device derives the same id.
-fn block_hash(note: &str, kind: CardKind, text: &str, occurrence: usize) -> String {
+/// FNV-1a over the note, the block's texts and its position, in hex. Stable across platforms and
+/// releases. It only seeds a new id; the id is then recorded, so editing the card does not change it.
+fn block_hash(note: &str, block: &Block, position: usize) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let parts = [note, &format!("{kind:?}"), text, &occurrence.to_string()];
+    let position = position.to_string();
+    let parts = [
+        note,
+        kind_name(block.kind),
+        &block.question,
+        &block.answer,
+        &position,
+    ];
     for part in parts {
         for byte in part.bytes().chain(std::iter::once(0x1f)) {
             hash ^= u64::from(byte);
@@ -260,8 +360,9 @@ fn sidecar_path() -> VaultPath {
     VaultPath::new(SIDECAR_PATH).expect("the sidecar path is valid")
 }
 
-/// The recorded ids. A missing file is empty and a malformed line is ignored: the ids are derived
-/// from the cards, so a damaged sidecar costs nothing but the lookup.
+/// The recorded blocks. A missing file is empty and a malformed line is ignored: a damaged
+/// sidecar costs the lookup, and the cards get new ids. Fields are tab separated, with the texts
+/// escaped: note, kind, position, id, question, answer.
 fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
     let bytes = match block_on(fs.read(&sidecar_path())) {
         Ok(bytes) => bytes,
@@ -270,18 +371,51 @@ fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
     };
     let mut sidecar = Sidecar::new();
     for line in String::from_utf8_lossy(&bytes).lines() {
-        let mut fields = line.split('\t');
-        if let (Some(note), Some(hash), Some(id), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        {
-            sidecar
-                .entry(note.to_owned())
-                .or_default()
-                .entry(hash.to_owned())
-                .or_insert_with(|| id.to_owned());
-        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [note, kind, position, id, question, answer] = fields[..] else {
+            continue;
+        };
+        let Ok(position) = position.parse() else {
+            continue;
+        };
+        let entry = Known {
+            kind: kind.to_owned(),
+            question: unescape(question),
+            answer: unescape(answer),
+            position,
+            id: id.to_owned(),
+        };
+        let blocks = sidecar.entry(note.to_owned()).or_default();
+        blocks.retain(|known| known.id != entry.id);
+        blocks.push(entry);
     }
     Ok(sidecar)
+}
+
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
 }
 
 /// Appends the entries the file lacks. Paths that hold a tab or a line break cannot be written in
@@ -289,8 +423,17 @@ fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
 fn save_sidecar(fs: &LocalFs, entries: &[Entry]) -> Result<(), String> {
     let lines: Vec<String> = entries
         .iter()
-        .filter(|(note, _, _)| !note.contains(['\t', '\n', '\r']))
-        .map(|(note, hash, id)| format!("{note}\t{hash}\t{id}"))
+        .filter(|(note, _)| !note.contains(['\t', '\n', '\r']))
+        .map(|(note, known)| {
+            format!(
+                "{note}\t{}\t{}\t{}\t{}\t{}",
+                known.kind,
+                known.position,
+                known.id,
+                escape(&known.question),
+                escape(&known.answer)
+            )
+        })
         .collect();
     update(fs, &sidecar_path(), |current| append_lines(current, &lines))
 }
@@ -506,6 +649,77 @@ mod tests {
             }
             expected
         });
+    }
+
+    fn keys(vault: &Temp, config: &QueueConfig) -> Vec<(String, String)> {
+        let loaded = load(&vault.0, &Scope::Vault, NOW, config, true).unwrap();
+        loaded
+            .cards
+            .into_iter()
+            .map(|card| (card.front, card.key))
+            .collect()
+    }
+
+    #[test]
+    fn a_duplicate_question_never_passes_its_id_to_the_other_card() {
+        let vault = Temp::new("dup");
+        let config = QueueConfig::default();
+        vault.write("D.md", "#flashcards\n\nQ :: First\nQ :: Second\n");
+        let by_answer = |vault: &Temp| {
+            let loaded = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+            loaded
+                .cards
+                .into_iter()
+                .map(|card| (card.back, card.key))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let old = by_answer(&vault);
+        assert_ne!(old["First"], old["Second"]);
+
+        // Editing the first question must not hand its id to the second card.
+        vault.write("D.md", "#flashcards\n\nQ edited :: First\nQ :: Second\n");
+        let new = by_answer(&vault);
+        assert_eq!(
+            new["First"], old["First"],
+            "same answer and place: history kept"
+        );
+        assert_eq!(
+            new["Second"], old["Second"],
+            "the second card keeps its own id"
+        );
+
+        // Swapping the order moves each card with its text, not with its place.
+        vault.write("D.md", "#flashcards\n\nQ :: Second\nQ edited :: First\n");
+        let swapped = by_answer(&vault);
+        assert_eq!(swapped["First"], old["First"]);
+        assert_eq!(swapped["Second"], old["Second"]);
+
+        // A card whose question and answer both change is a new card.
+        vault.write("D.md", "#flashcards\n\nQ :: Second\nOther :: Else\n");
+        let reset = by_answer(&vault);
+        assert_eq!(reset["Second"], old["Second"]);
+        assert!(!old.values().any(|key| *key == reset["Else"]));
+    }
+
+    #[test]
+    fn rewording_a_question_keeps_the_card_when_answer_and_place_stay() {
+        let vault = Temp::new("reword");
+        let config = QueueConfig::default();
+        vault.write(
+            "R.md",
+            "#flashcards\n\nWhat is a mutex? :: A lock\nB :: C\n",
+        );
+        let before = keys(&vault, &config);
+        vault.write("R.md", "#flashcards\n\nDefine a mutex :: A lock\nB :: C\n");
+        let after = keys(&vault, &config);
+        let id = |list: &[(String, String)], front: &str| {
+            list.iter().find(|(f, _)| f == front).unwrap().1.clone()
+        };
+        assert_eq!(
+            id(&before, "What is a mutex?"),
+            id(&after, "Define a mutex")
+        );
+        assert_eq!(id(&before, "B"), id(&after, "B"));
     }
 
     #[test]

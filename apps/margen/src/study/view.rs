@@ -144,7 +144,13 @@ fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
                     .w_full()
                     .wrap(),
             )
-            .child(rating_row(theme));
+            .child(match &session.saving {
+                Some(saving) if saving.failed.is_none() => text("Saving")
+                    .key("study:saving")
+                    .font(theme.ui(500.0))
+                    .color(theme.text_faint),
+                _ => rating_row(theme),
+            });
     } else {
         body = body.child(
             el().key("study:reveal")
@@ -186,6 +192,30 @@ fn card(theme: &Theme, session: &Session, save_error: Option<&str>) -> El {
                 .color(theme.warning)
                 .w_full()
                 .wrap(),
+        );
+    }
+    if session
+        .saving
+        .as_ref()
+        .is_some_and(|saving| saving.failed.is_some())
+    {
+        body = body.child(
+            el().key("study:retry")
+                .role("button")
+                .label("Retry")
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .radius(6.0)
+                .center()
+                .fill(theme.item_hover)
+                .hover_fill(theme.item_active)
+                .on_press(|state: &mut State| state.retry_save())
+                .child(
+                    text("Retry save   r")
+                        .font(theme.ui(500.0))
+                        .color(theme.text_normal),
+                ),
         );
     }
     body.child(
