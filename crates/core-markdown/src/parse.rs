@@ -1,0 +1,689 @@
+//! Turn Markdown source into the document model.
+//!
+//! One pass over `pulldown-cmark`'s event stream builds the block tree. The CommonMark parser
+//! handles syntax and escapes; this module groups events into blocks, adds Obsidian callouts, and
+//! lifts tags out of text runs. Wikilinks arrive as links from the parser itself: `[[target]]`,
+//! `[[target#heading]]`, `[[target|alias]]` and `![[target]]` are recognised by
+//! `Options::ENABLE_WIKILINKS`.
+
+use std::ops::Range;
+
+use pulldown_cmark::{
+    Alignment as GfmAlignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+    TagEnd,
+};
+
+use crate::model::{
+    Alignment, Block, BlockKind, Callout, CodeBlock, Document, FootnoteDefinition, Heading, Inline,
+    List, ListItem, Table, TaskState,
+};
+
+/// Parse a note. Frontmatter is split first; block spans are byte ranges into `source`.
+pub(crate) fn document(source: &str) -> Document {
+    let (properties, frontmatter) = crate::frontmatter::split(source);
+    let body_start = frontmatter.as_ref().map_or(0, |span| span.end);
+    let body = source.get(body_start..).unwrap_or_default();
+    let events = collect_events(body, body_start);
+
+    let mut builder = Builder {
+        events: &events,
+        position: 0,
+        slugs: Vec::new(),
+    };
+    let blocks = builder.blocks(None);
+
+    Document {
+        properties,
+        blocks,
+        frontmatter,
+    }
+}
+
+fn options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_WIKILINKS);
+    options
+}
+
+/// The parser splits text at escapes and entities. Adjacent text is merged so tag scanning sees
+/// whole words, and every event is owned so the document outlives the source slice.
+fn collect_events(body: &str, offset: usize) -> Vec<(Event<'static>, Range<usize>)> {
+    let mut events: Vec<(Event<'static>, Range<usize>)> = Vec::new();
+    for (event, range) in Parser::new_ext(body, options()).into_offset_iter() {
+        let range = range.start + offset..range.end + offset;
+        match (&event, events.last_mut()) {
+            (Event::Text(text), Some((Event::Text(previous), previous_range))) => {
+                let mut merged = String::with_capacity(previous.len() + text.len());
+                merged.push_str(previous);
+                merged.push_str(text);
+                *previous = merged.into();
+                previous_range.end = range.end;
+            }
+            _ => events.push((event.into_static(), range)),
+        }
+    }
+    events
+}
+
+struct Builder<'a> {
+    events: &'a [(Event<'static>, Range<usize>)],
+    position: usize,
+    /// Heading slugs already used in this note, so repeated headings get distinct ids.
+    slugs: Vec<String>,
+}
+
+impl<'a> Builder<'a> {
+    fn peek(&self) -> Option<(&'a Event<'static>, &'a Range<usize>)> {
+        self.events
+            .get(self.position)
+            .map(|(event, range)| (event, range))
+    }
+
+    fn peek_event(&self) -> Option<&'a Event<'static>> {
+        self.events.get(self.position).map(|(event, _)| event)
+    }
+
+    /// The end offset of the last consumed event, used to close a block's span.
+    fn last_end(&self) -> usize {
+        self.events
+            .get(self.position.saturating_sub(1))
+            .map_or(0, |(_, range)| range.end)
+    }
+
+    fn blocks(&mut self, end: Option<&TagEnd>) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        while let Some((event, range)) = self.peek() {
+            let start = range.start;
+            match event {
+                Event::End(tag_end) => {
+                    if end.is_some_and(|expected| same_tag(tag_end, expected)) {
+                        self.position += 1;
+                        break;
+                    }
+                    if is_block_end(tag_end) {
+                        // The caller's container closes here; leave the event for it.
+                        break;
+                    }
+                    self.position += 1;
+                }
+                Event::Start(tag) => match tag {
+                    Tag::Paragraph => {
+                        self.position += 1;
+                        let inlines = self.inlines(TagEnd::Paragraph, true);
+                        blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
+                    }
+                    Tag::Heading { level, .. } => {
+                        let level = *level;
+                        self.position += 1;
+                        let inlines = self.inlines(TagEnd::Heading(level), false);
+                        let kind = heading(level, inlines, &mut self.slugs);
+                        blocks.push(self.block(start, kind));
+                    }
+                    Tag::BlockQuote(_) => {
+                        self.position += 1;
+                        let inner = self.blocks(Some(&TagEnd::BlockQuote(None)));
+                        blocks.push(self.block(start, callout(inner)));
+                    }
+                    Tag::List(start_number) => {
+                        let start_number = *start_number;
+                        self.position += 1;
+                        let list = self.list(start_number);
+                        blocks.push(self.block(start, BlockKind::List(list)));
+                    }
+                    Tag::CodeBlock(kind) => {
+                        let lang = code_lang(kind);
+                        self.position += 1;
+                        let text = self.block_text(TagEnd::CodeBlock);
+                        blocks.push(
+                            self.block(start, BlockKind::CodeBlock(CodeBlock { lang, text })),
+                        );
+                    }
+                    Tag::Table(alignments) => {
+                        let alignments = alignments.iter().map(alignment).collect();
+                        self.position += 1;
+                        let table = self.table(alignments);
+                        blocks.push(self.block(start, BlockKind::Table(table)));
+                    }
+                    Tag::FootnoteDefinition(label) => {
+                        let label = label.to_string();
+                        self.position += 1;
+                        let inner = self.blocks(Some(&TagEnd::FootnoteDefinition));
+                        blocks.push(self.block(
+                            start,
+                            BlockKind::FootnoteDefinition(FootnoteDefinition {
+                                label,
+                                blocks: inner,
+                            }),
+                        ));
+                    }
+                    Tag::HtmlBlock => {
+                        self.position += 1;
+                        let raw = self.block_text(TagEnd::HtmlBlock);
+                        blocks.push(self.block(start, BlockKind::Html(raw)));
+                    }
+                    // An extension this crate does not model: skip the opener and keep the content.
+                    _ => self.position += 1,
+                },
+                Event::Rule => {
+                    let span = range.clone();
+                    self.position += 1;
+                    blocks.push(Block {
+                        span,
+                        kind: BlockKind::ThematicBreak,
+                    });
+                }
+                // Tight list items have no paragraph wrapper; collect the run as one paragraph.
+                Event::Text(_)
+                | Event::Code(_)
+                | Event::InlineHtml(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::FootnoteReference(_)
+                | Event::TaskListMarker(_) => {
+                    let inlines = self.inline_run();
+                    blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
+                }
+                _ => self.position += 1,
+            }
+        }
+        blocks
+    }
+
+    fn block(&self, start: usize, kind: BlockKind) -> Block {
+        Block {
+            span: start..self.last_end(),
+            kind,
+        }
+    }
+
+    fn list(&mut self, start_number: Option<u64>) -> List {
+        let mut items = Vec::new();
+        while let Some(event) = self.peek_event() {
+            match event {
+                Event::Start(Tag::Item) => {
+                    self.position += 1;
+                    items.push(self.item());
+                }
+                Event::End(TagEnd::List(_)) => {
+                    self.position += 1;
+                    break;
+                }
+                _ => self.position += 1,
+            }
+        }
+        List {
+            ordered: start_number.is_some(),
+            start: start_number.unwrap_or(1),
+            items,
+        }
+    }
+
+    fn item(&mut self) -> ListItem {
+        let mut blocks = Vec::new();
+        let task = self.item_task(&mut blocks);
+        blocks.extend(self.blocks(Some(&TagEnd::Item)));
+        ListItem { task, blocks }
+    }
+
+    /// Take a GFM task marker that opens an item. A tight item emits the marker directly, a loose
+    /// item emits it inside the item's first paragraph; in the loose case the paragraph is parsed
+    /// here so the marker does not stay in its inlines.
+    fn item_task(&mut self, blocks: &mut Vec<Block>) -> Option<TaskState> {
+        if let Some((Event::TaskListMarker(checked), _)) = self.peek() {
+            let state = task_state(*checked);
+            self.position += 1;
+            return Some(state);
+        }
+        let Some((Event::Start(Tag::Paragraph), paragraph)) = self.peek() else {
+            return None;
+        };
+        let Some((Event::TaskListMarker(checked), _)) = self.events.get(self.position + 1) else {
+            return None;
+        };
+        let state = task_state(*checked);
+        let start = paragraph.start;
+        self.position += 2;
+        let inlines = self.inlines(TagEnd::Paragraph, true);
+        blocks.push(self.block(start, BlockKind::Paragraph(inlines)));
+        Some(state)
+    }
+
+    fn table(&mut self, alignments: Vec<Alignment>) -> Table {
+        let mut header = Vec::new();
+        let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
+        let mut row: Option<Vec<Vec<Inline>>> = None;
+        while let Some(event) = self.peek_event() {
+            match event {
+                // The header row arrives as cells directly inside `TableHead`, without the
+                // `TableRow` wrapper body rows have.
+                Event::Start(Tag::TableHead) => {
+                    row = Some(Vec::new());
+                    self.position += 1;
+                }
+                Event::End(TagEnd::TableHead) => {
+                    if let Some(cells) = row.take() {
+                        header = cells;
+                    }
+                    self.position += 1;
+                }
+                Event::Start(Tag::TableRow) => {
+                    row = Some(Vec::new());
+                    self.position += 1;
+                }
+                Event::End(TagEnd::TableRow) => {
+                    if let Some(cells) = row.take() {
+                        rows.push(cells);
+                    }
+                    self.position += 1;
+                }
+                Event::Start(Tag::TableCell) => {
+                    self.position += 1;
+                    let cell = self.inlines(TagEnd::TableCell, true);
+                    if let Some(row) = row.as_mut() {
+                        row.push(cell);
+                    }
+                }
+                Event::End(TagEnd::Table) => {
+                    self.position += 1;
+                    break;
+                }
+                _ => self.position += 1,
+            }
+        }
+        Table {
+            alignments,
+            header,
+            rows,
+        }
+    }
+
+    /// The raw text of a code or HTML block, up to `end`.
+    fn block_text(&mut self, end: TagEnd) -> String {
+        let mut text = String::new();
+        while let Some(event) = self.peek_event() {
+            match event {
+                Event::End(tag_end) if same_tag(tag_end, &end) => {
+                    self.position += 1;
+                    break;
+                }
+                Event::Text(chunk) | Event::Html(chunk) => {
+                    text.push_str(chunk);
+                    self.position += 1;
+                }
+                _ => self.position += 1,
+            }
+        }
+        text.trim_end_matches(['\r', '\n']).to_string()
+    }
+
+    /// Inline events until `end`, which is consumed. A block boundary stops the run without
+    /// consuming it, so malformed nesting cannot swallow the rest of the note.
+    fn inlines(&mut self, end: TagEnd, allow_tags: bool) -> Vec<Inline> {
+        let mut inlines = Vec::new();
+        while let Some((event, _)) = self.peek() {
+            match event {
+                Event::End(tag_end) if same_tag(tag_end, &end) => {
+                    self.position += 1;
+                    return inlines;
+                }
+                Event::End(tag_end) if is_block_end(tag_end) => return inlines,
+                Event::Start(tag) if is_block_start(tag) => return inlines,
+                _ => self.inline_event(&mut inlines, allow_tags),
+            }
+        }
+        inlines
+    }
+
+    fn inline_run(&mut self) -> Vec<Inline> {
+        let mut inlines = Vec::new();
+        while let Some(event) = self.peek_event() {
+            match event {
+                Event::Start(tag) if is_block_start(tag) => break,
+                Event::End(tag_end) if is_block_end(tag_end) => break,
+                _ => self.inline_event(&mut inlines, true),
+            }
+        }
+        inlines
+    }
+
+    fn inline_event(&mut self, out: &mut Vec<Inline>, allow_tags: bool) {
+        let Some((event, _)) = self.peek() else {
+            return;
+        };
+        match event {
+            Event::Text(text) => {
+                crate::tags::push_text(out, text, allow_tags);
+                self.position += 1;
+            }
+            Event::Code(code) => {
+                out.push(Inline::Code(code.to_string()));
+                self.position += 1;
+            }
+            Event::InlineHtml(html) => {
+                out.push(Inline::Html(html.to_string()));
+                self.position += 1;
+            }
+            Event::FootnoteReference(label) => {
+                out.push(Inline::FootnoteReference {
+                    label: label.to_string(),
+                });
+                self.position += 1;
+            }
+            Event::SoftBreak => {
+                out.push(Inline::SoftBreak);
+                self.position += 1;
+            }
+            Event::HardBreak => {
+                out.push(Inline::LineBreak);
+                self.position += 1;
+            }
+            Event::Start(Tag::Emphasis) => {
+                self.position += 1;
+                out.push(Inline::Emphasis(self.inlines(TagEnd::Emphasis, allow_tags)));
+            }
+            Event::Start(Tag::Strong) => {
+                self.position += 1;
+                out.push(Inline::Strong(self.inlines(TagEnd::Strong, allow_tags)));
+            }
+            Event::Start(Tag::Strikethrough) => {
+                self.position += 1;
+                out.push(Inline::Strike(
+                    self.inlines(TagEnd::Strikethrough, allow_tags),
+                ));
+            }
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                let wiki = wikilink_alias(link_type);
+                let destination = dest_url.to_string();
+                self.position += 1;
+                let children = self.inlines(TagEnd::Link, allow_tags);
+                out.push(match wiki {
+                    Some(has_alias) => wikilink(destination, has_alias, false, children),
+                    None => Inline::Link {
+                        url: destination,
+                        children,
+                    },
+                });
+            }
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                let wiki = wikilink_alias(link_type);
+                let destination = dest_url.to_string();
+                self.position += 1;
+                let children = self.inlines(TagEnd::Image, allow_tags);
+                out.push(match wiki {
+                    Some(has_alias) => wikilink(destination, has_alias, true, children),
+                    None => Inline::Image {
+                        src: destination,
+                        alt: crate::text::inlines_text(&children),
+                    },
+                });
+            }
+            // Task markers are read by the list item. Other extension containers keep their text
+            // and lose the wrapper.
+            _ => self.position += 1,
+        }
+    }
+}
+
+fn heading(level: HeadingLevel, inlines: Vec<Inline>, slugs: &mut Vec<String>) -> BlockKind {
+    let text = crate::text::inlines_text(&inlines);
+    let slug = crate::text::slugify(&text);
+    let mut id = slug.clone();
+    let mut suffix = 1;
+    while slugs.contains(&id) {
+        id = format!("{slug}-{suffix}");
+        suffix += 1;
+    }
+    slugs.push(id.clone());
+    BlockKind::Heading(Heading {
+        level: level as u8,
+        inlines,
+        id,
+    })
+}
+
+fn task_state(checked: bool) -> TaskState {
+    if checked {
+        TaskState::Checked
+    } else {
+        TaskState::Unchecked
+    }
+}
+
+/// Build an [`Inline::WikiLink`] from a parsed wikilink. The parser gives the destination and the
+/// display text; the target, heading and alias split happens here.
+fn wikilink(destination: String, has_alias: bool, embed: bool, children: Vec<Inline>) -> Inline {
+    let destination = destination.trim();
+    // A pipe escaped for a table cell (`[[note\|alias]]`) leaves its backslash on the target.
+    let destination = destination.trim_end_matches('\\');
+    let (target, heading) = match destination.split_once('#') {
+        Some((target, heading)) => {
+            let heading = heading.trim();
+            (
+                target.trim(),
+                (!heading.is_empty()).then(|| heading.to_string()),
+            )
+        }
+        None => (destination, None),
+    };
+    let alias = if has_alias {
+        let text = crate::text::inlines_text(&children);
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+    Inline::WikiLink {
+        target: target.to_string(),
+        heading,
+        alias,
+        embed,
+    }
+}
+
+/// `Some(true)` when the wikilink had a display text after `|`.
+fn wikilink_alias(link_type: &LinkType) -> Option<bool> {
+    match link_type {
+        LinkType::WikiLink { has_pothole } => Some(*has_pothole),
+        _ => None,
+    }
+}
+
+/// Turn a blockquote into a callout when its first paragraph opens with `[!type]`.
+fn callout(mut blocks: Vec<Block>) -> BlockKind {
+    let Some(header) = blocks.first().and_then(|block| match &block.kind {
+        BlockKind::Paragraph(inlines) => callout_header(inlines),
+        _ => None,
+    }) else {
+        return BlockKind::Quote(blocks);
+    };
+    let paragraph = blocks.remove(0);
+    if !header.body.is_empty() {
+        blocks.insert(
+            0,
+            Block {
+                span: paragraph.span,
+                kind: BlockKind::Paragraph(header.body),
+            },
+        );
+    }
+    let title = if crate::text::inlines_text(&header.title).trim().is_empty() {
+        vec![Inline::Text(capitalize(&header.kind))]
+    } else {
+        header.title
+    };
+    BlockKind::Callout(Callout {
+        kind: header.kind,
+        title,
+        folded: header.folded,
+        blocks,
+    })
+}
+
+struct CalloutHeader {
+    kind: String,
+    folded: Option<bool>,
+    title: Vec<Inline>,
+    body: Vec<Inline>,
+}
+
+/// Read `[!type]`, an optional `+`/`-` fold marker and the optional title from the first line of a
+/// blockquote. Anything that does not match Obsidian's syntax leaves the quote alone.
+fn callout_header(inlines: &[Inline]) -> Option<CalloutHeader> {
+    let Inline::Text(first) = inlines.first()? else {
+        return None;
+    };
+    let rest = first.strip_prefix("[!")?;
+    let (kind, rest) = rest.split_once(']')?;
+    let kind = kind.trim().to_lowercase();
+    let valid_kind = !kind.is_empty()
+        && kind
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_'));
+    if !valid_kind {
+        return None;
+    }
+    let (folded, rest) = match (rest.strip_prefix('-'), rest.strip_prefix('+')) {
+        (Some(rest), _) => (Some(true), rest),
+        (None, Some(rest)) => (Some(false), rest),
+        (None, None) => (None, rest),
+    };
+    let line_end = inlines
+        .iter()
+        .position(|inline| matches!(inline, Inline::SoftBreak))
+        .unwrap_or(inlines.len());
+    // Keep the space before a trailing link or emphasis; trim it when the line ends here.
+    let rest = if line_end == 1 {
+        rest.trim()
+    } else {
+        rest.trim_start()
+    };
+    let mut title = Vec::new();
+    crate::tags::push_text(&mut title, rest, true);
+    title.extend(inlines[1..line_end].iter().cloned());
+    let body = if line_end < inlines.len() {
+        inlines[line_end + 1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some(CalloutHeader {
+        kind,
+        folded,
+        title,
+        body,
+    })
+}
+
+fn capitalize(text: &str) -> String {
+    let mut characters = text.chars();
+    match characters.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+        None => String::new(),
+    }
+}
+
+fn code_lang(kind: &CodeBlockKind<'_>) -> Option<String> {
+    let info = match kind {
+        CodeBlockKind::Fenced(info) => info,
+        CodeBlockKind::Indented => return None,
+    };
+    info.split_whitespace()
+        .next()
+        .map(|word| word.to_lowercase())
+        .filter(|word| !word.is_empty())
+}
+
+fn alignment(alignment: &GfmAlignment) -> Alignment {
+    match alignment {
+        GfmAlignment::None => Alignment::None,
+        GfmAlignment::Left => Alignment::Left,
+        GfmAlignment::Center => Alignment::Center,
+        GfmAlignment::Right => Alignment::Right,
+    }
+}
+
+/// End tags compare loosely: a heading or list closes with the level or kind it opened with, and
+/// this crate never enables the extensions that would add more detail to an end tag.
+fn same_tag(left: &TagEnd, right: &TagEnd) -> bool {
+    matches!(
+        (left, right),
+        (TagEnd::Paragraph, TagEnd::Paragraph)
+            | (TagEnd::Heading(_), TagEnd::Heading(_))
+            | (TagEnd::BlockQuote(_), TagEnd::BlockQuote(_))
+            | (TagEnd::CodeBlock, TagEnd::CodeBlock)
+            | (TagEnd::HtmlBlock, TagEnd::HtmlBlock)
+            | (TagEnd::List(_), TagEnd::List(_))
+            | (TagEnd::Item, TagEnd::Item)
+            | (TagEnd::FootnoteDefinition, TagEnd::FootnoteDefinition)
+            | (TagEnd::DefinitionList, TagEnd::DefinitionList)
+            | (TagEnd::DefinitionListTitle, TagEnd::DefinitionListTitle)
+            | (
+                TagEnd::DefinitionListDefinition,
+                TagEnd::DefinitionListDefinition
+            )
+            | (TagEnd::Table, TagEnd::Table)
+            | (TagEnd::TableHead, TagEnd::TableHead)
+            | (TagEnd::TableRow, TagEnd::TableRow)
+            | (TagEnd::TableCell, TagEnd::TableCell)
+            | (TagEnd::Emphasis, TagEnd::Emphasis)
+            | (TagEnd::Strong, TagEnd::Strong)
+            | (TagEnd::Strikethrough, TagEnd::Strikethrough)
+            | (TagEnd::Superscript, TagEnd::Superscript)
+            | (TagEnd::Subscript, TagEnd::Subscript)
+            | (TagEnd::Link, TagEnd::Link)
+            | (TagEnd::Image, TagEnd::Image)
+            | (TagEnd::MetadataBlock(_), TagEnd::MetadataBlock(_))
+    )
+}
+
+fn is_block_start(tag: &Tag<'_>) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::List(_)
+            | Tag::Item
+            | Tag::FootnoteDefinition(_)
+            | Tag::Table(_)
+            | Tag::TableHead
+            | Tag::TableRow
+            | Tag::TableCell
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition
+    )
+}
+
+fn is_block_end(tag_end: &TagEnd) -> bool {
+    matches!(
+        tag_end,
+        TagEnd::Paragraph
+            | TagEnd::Heading(_)
+            | TagEnd::BlockQuote(_)
+            | TagEnd::CodeBlock
+            | TagEnd::HtmlBlock
+            | TagEnd::List(_)
+            | TagEnd::Item
+            | TagEnd::FootnoteDefinition
+            | TagEnd::Table
+            | TagEnd::TableHead
+            | TagEnd::TableRow
+            | TagEnd::TableCell
+            | TagEnd::DefinitionList
+            | TagEnd::DefinitionListTitle
+            | TagEnd::DefinitionListDefinition
+    )
+}
