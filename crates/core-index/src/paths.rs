@@ -168,17 +168,26 @@ pub(crate) fn note_stem(path: &VaultPath) -> String {
 /// A link target's basename is grouped by the same two forms, so `[[./Report.md]]` can find a note
 /// named `Report.md.md` even though a single stem key would not.
 pub(crate) fn note_name_keys(path: &VaultPath) -> Vec<String> {
-    name_keys(&fold(path.file_name()))
+    name_keys(path.file_name())
 }
 
 /// Reverse-index keys of an already folded link target: its basename and the basename without one
 /// `.md`.
 pub(crate) fn target_name_keys(target: &str) -> Vec<String> {
     let basename = target.rsplit('/').next().unwrap_or(target);
-    name_keys(basename)
+    folded_name_keys(basename)
 }
 
-fn name_keys(basename: &str) -> Vec<String> {
+/// Folded lookup keys the resolver uses for a file name or link target basename.
+///
+/// The first key is the case-folded name; when it ends in `.md`, the second is the folded name
+/// without that extension. The fold maps final sigma to sigma, as the rest of the index does, so
+/// `ΟΣ.md` and `οσ` share a key.
+pub fn name_keys(name: &str) -> Vec<String> {
+    folded_name_keys(&fold(name))
+}
+
+fn folded_name_keys(basename: &str) -> Vec<String> {
     let stripped = without_markdown(basename);
     if stripped == basename {
         vec![basename.to_string()]
@@ -454,5 +463,14 @@ mod tests {
         let source = path("Daily/Source.md");
         assert!(index.resolve(&source, "Folder/Note").is_none());
         assert!(index.resolve(&source, "Note").is_none());
+    }
+
+    #[test]
+    fn name_keys_fold_names_and_strip_one_markdown_extension() {
+        assert_eq!(name_keys("ΟΣ.md"), ["οσ.md", "οσ"]);
+        assert_eq!(name_keys("Ος.md"), ["οσ.md", "οσ"]);
+        assert_eq!(name_keys("οσ"), ["οσ"]);
+        assert_eq!(name_keys("Note.MD"), ["note.md", "note"]);
+        assert_eq!(name_keys("photo.png"), ["photo.png"]);
     }
 }
