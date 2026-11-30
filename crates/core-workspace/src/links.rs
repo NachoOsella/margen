@@ -13,13 +13,10 @@ use core_vault::VaultPath;
 /// The byte range of the raw target inside a link occurrence's source span.
 ///
 /// The parser trims and, for quoted YAML scalars, decodes the target, so its position is found by
-/// splitting the raw construct at the heading and alias delimiters rather than by searching for
-/// the decoded text. A backslash that escapes a table cell's pipe stays outside the range.
-pub(crate) fn target_range(
-    source: &str,
-    occurrence: &LinkOccurrence,
-    style: ScalarStyle,
-) -> Option<Range<usize>> {
+/// splitting the raw construct at the first heading or alias delimiter rather than by searching
+/// for the decoded text. A backslash before the alias pipe keeps a table cell from splitting and
+/// is not part of the target.
+pub(crate) fn target_range(source: &str, occurrence: &LinkOccurrence) -> Option<Range<usize>> {
     if occurrence.target.is_empty() {
         return None;
     }
@@ -29,25 +26,7 @@ pub(crate) fn target_range(
     let inner = link.strip_prefix(opening)?.strip_suffix("]]")?;
     let inner_start = span.start + opening.len();
 
-    let mut escaped = false;
-    let mut end = inner.len();
-    for (offset, character) in inner.char_indices() {
-        if style == ScalarStyle::DoubleQuoted {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if character == '\\' {
-                escaped = true;
-                continue;
-            }
-        }
-        if character == '#' || character == '|' {
-            end = offset;
-            break;
-        }
-    }
-
+    let end = inner.find(['#', '|']).unwrap_or(inner.len());
     let raw = &inner[..end];
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -56,10 +35,7 @@ pub(crate) fn target_range(
     let start = raw.find(trimmed)?;
     let mut length = trimmed.len();
     // A backslash before the alias pipe keeps a table cell from splitting; it is not target text.
-    if style != ScalarStyle::DoubleQuoted
-        && trimmed.ends_with('\\')
-        && !occurrence.target.ends_with('\\')
-    {
+    if trimmed.ends_with('\\') && !occurrence.target.ends_with('\\') {
         length -= 1;
     }
     (length > 0).then(|| inner_start + start..inner_start + start + length)
@@ -222,10 +198,7 @@ mod tests {
         let occurrence = index.note(&path("Note.md")).unwrap().links[0].clone();
         let source = index.note(&path("Note.md")).unwrap().source();
 
-        assert_eq!(
-            target_range(source, &occurrence, ScalarStyle::Plain),
-            Some(9..15)
-        );
+        assert_eq!(target_range(source, &occurrence), Some(9..15));
         assert_eq!(&source[9..15], "Target");
     }
 
@@ -236,8 +209,7 @@ mod tests {
         let note = index.note(&path("Note.md")).unwrap();
         let source = note.source();
 
-        let range =
-            target_range(source, &note.links[0], ScalarStyle::Plain).expect("a target span");
+        let range = target_range(source, &note.links[0]).expect("a target span");
         assert_eq!(&source[range], "Target");
     }
 
@@ -247,7 +219,7 @@ mod tests {
         let document = core_markdown::parse(source);
         let occurrence = &document.frontmatter_links[0];
 
-        let range = target_range(source, occurrence, occurrence.style.unwrap()).unwrap();
+        let range = target_range(source, occurrence).unwrap();
 
         assert_eq!(&source[range], "Notes/It's \\\"new\\\"");
         assert_eq!(occurrence.target, "Notes/It's \"new\"");
@@ -262,7 +234,7 @@ mod tests {
         let note = index.note(&path("Linker.md")).unwrap();
         let occurrence = &note.links[0];
 
-        let range = target_range(source, occurrence, ScalarStyle::Plain).unwrap();
+        let range = target_range(source, occurrence).unwrap();
 
         assert_eq!(&source[range], "Note");
     }

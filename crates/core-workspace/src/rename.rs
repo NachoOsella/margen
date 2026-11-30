@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_index::LinkOccurrence;
-use core_markdown::ScalarStyle;
 use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::error::{Result, WorkspaceError};
@@ -262,7 +261,6 @@ impl<S: Storage> Workspace<S> {
                     break;
                 }
 
-                let style = occurrence.style.unwrap_or(ScalarStyle::Plain);
                 let replacement = match occurrence.style {
                     Some(style) => match escape_yaml_target(&raw, style) {
                         Some(escaped) => escaped,
@@ -280,7 +278,7 @@ impl<S: Storage> Workspace<S> {
                 if raw == occurrence.target && replacement == occurrence.target {
                     continue;
                 }
-                let Some(range) = target_range(text, occurrence, style) else {
+                let Some(range) = target_range(text, occurrence) else {
                     continue;
                 };
                 expected_targets[index] = raw;
@@ -327,10 +325,14 @@ impl<S: Storage> Workspace<S> {
                 .iter()
                 .enumerate()
                 .find(|(index, occurrence)| {
+                    let Some((original, _)) = records.get(*index) else {
+                        return true;
+                    };
                     expected_targets.get(*index) != Some(&occurrence.target)
-                        || records
-                            .get(*index)
-                            .is_none_or(|(original, _)| original.style != occurrence.style)
+                        || original.heading != occurrence.heading
+                        || original.alias != occurrence.alias
+                        || original.embed != occurrence.embed
+                        || original.style != occurrence.style
                 })
                 .map(|(index, occurrence)| {
                     expected_targets
