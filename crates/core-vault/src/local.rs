@@ -1,5 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,9 +19,17 @@ use crate::{Entry, Result, Storage, TRASH_DIR, VaultError, VaultPath};
 /// cannot leave the vault through a link. Listing likewise skips symlinks, non-UTF-8 names and
 /// names a [`VaultPath`] cannot represent, such as ones containing `\` on Unix.
 ///
+/// The root is canonicalized when the vault is opened, so later changes to the process working
+/// directory do not move the vault. Each operation checks its path component by component
+/// first; a component swapped for a symlink between that check and the operation is still a
+/// race. Closing it needs handle-relative traversal (`openat` with `O_NOFOLLOW`), which is an
+/// accepted MVP limitation.
+///
 /// Deletions move into `.trash/`. Each deletion gets its own timestamped folder there, with the
 /// original path preserved inside it, so a previously trashed file named like a folder cannot
 /// block a later deletion.
+///
+/// On Unix a new note is created owner-only (`0600`); replacing a note keeps its mode.
 #[derive(Clone, Debug)]
 pub struct LocalFs {
     root: PathBuf,
@@ -27,6 +37,9 @@ pub struct LocalFs {
 
 impl LocalFs {
     /// Opens an existing folder as a vault.
+    ///
+    /// The stored root is absolute and canonical, so later changes to the process working
+    /// directory do not affect the vault.
     ///
     /// # Errors
     ///
@@ -39,10 +52,13 @@ impl LocalFs {
                 format!("{} is not a folder", root.display()),
             ));
         }
-        Ok(Self { root })
+        // Absolute and resolved so later working-directory changes cannot move the vault.
+        Ok(Self {
+            root: root.canonicalize()?,
+        })
     }
 
-    /// The folder that holds the vault.
+    /// The folder that holds the vault, absolute and with symlinks resolved.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -237,7 +253,11 @@ fn create_temporary(target: &Path) -> io::Result<(File, PathBuf)> {
     for _ in 0..MAX_TEMPORARY_ATTEMPTS {
         let counter = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = target.with_file_name(format!(".margen-{}-{counter}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -257,11 +277,11 @@ fn replace_file(
     permissions: Option<fs::Permissions>,
     directories: &[PathBuf],
 ) -> io::Result<()> {
+    file.write_all(contents)?;
     if let Some(permissions) = permissions {
-        // Apply the mode before writing so a private note never sits in a readable temporary.
+        // On Unix the temporary starts owner-only; expose the note's real mode once written.
         file.set_permissions(permissions)?;
     }
-    file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
     fs::rename(temporary, target)?;
@@ -306,9 +326,9 @@ fn flush_directories(_directories: &[PathBuf]) -> io::Result<()> {
 
 /// Moves `from` to `to` atomically, failing instead of replacing an existing destination.
 fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if let Some(result) = linux_rename_noreplace(from, to) {
-        return result;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rename_with_noreplace(from, to)
     }
 
     #[cfg(windows)]
@@ -316,35 +336,32 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         move_file_noreplace(from, to)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
-        portable_rename_noreplace(from, to)
+        hard_link_noreplace(from, to)
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        checked_rename(from, to)
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform has no atomic no-replace rename",
+        ))
     }
 }
 
-#[cfg(target_os = "linux")]
-fn linux_rename_noreplace(from: &Path, to: &Path) -> Option<io::Result<()>> {
-    use rustix::io::Errno;
-
-    match rustix::fs::renameat_with(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_with_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    // Linux uses renameat2(RENAME_NOREPLACE) and macOS renamex_np(RENAME_EXCL). If the
+    // filesystem does not implement the flag, the error is returned without moving anything.
+    rustix::fs::renameat_with(
         rustix::fs::CWD,
         from,
         rustix::fs::CWD,
         to,
         rustix::fs::RenameFlags::NOREPLACE,
-    ) {
-        Ok(()) => Some(Ok(())),
-        Err(error) if error == Errno::NOSYS || error == Errno::INVAL => {
-            // An old kernel or filesystem without RENAME_NOREPLACE; use the portable fallback.
-            None
-        }
-        Err(error) => Some(Err(io::Error::from(error))),
-    }
+    )
+    .map_err(io::Error::from)
 }
 
 #[cfg(windows)]
@@ -370,31 +387,22 @@ fn move_file_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn portable_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    // A hard link creates the destination or fails when it exists, unlike rename. Directories
-    // cannot be linked, so they fall back to a checked rename.
-    match fs::hard_link(from, to) {
-        Ok(()) => match fs::remove_file(from) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(to);
-                Err(error)
-            }
-        },
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => checked_rename(from, to),
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn hard_link_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    // A hard link either creates the destination or fails when it exists. Only files can be
+    // linked, so folders fail rather than fall back to a racy check-then-rename.
+    if !fs::symlink_metadata(from)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform cannot move folders without replacing the destination",
+        ));
     }
-}
-
-#[cfg(not(windows))]
-fn checked_rename(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(to) {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "the destination already exists",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(from, to),
-        Err(error) => Err(error),
+    fs::hard_link(from, to)?;
+    match fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(to);
+            Err(error)
+        }
     }
 }

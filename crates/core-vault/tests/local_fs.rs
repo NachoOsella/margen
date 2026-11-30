@@ -305,13 +305,29 @@ fn write_atomic_preserves_existing_permissions() {
     let note = path("Notes/private.md");
     block_on(storage.write_atomic(&note, b"old")).unwrap();
     let file = directory.path().join("Notes/private.md");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
 
     block_on(storage.write_atomic(&note, b"new")).unwrap();
 
     assert_eq!(fs::read_to_string(&file).unwrap(), "new");
     let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert_eq!(mode, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_creates_owner_only_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, storage) = open_vault();
+    block_on(storage.write_atomic(&path("new.md"), b"text")).unwrap();
+
+    let mode = fs::metadata(directory.path().join("new.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode & 0o077, 0, "group and other bits should be clear");
 }
 
 #[test]
@@ -370,4 +386,27 @@ fn open_requires_a_folder() {
 
     assert!(LocalFs::open(&file).is_err());
     assert!(LocalFs::open(directory.path().join("missing")).is_err());
+}
+
+#[test]
+fn open_stores_an_absolute_canonical_root() {
+    let directory = TempDir::new().unwrap();
+    let storage = LocalFs::open(directory.path()).unwrap();
+
+    assert!(storage.root().is_absolute());
+    assert_eq!(storage.root(), directory.path().canonicalize().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn open_resolves_a_symlinked_root() {
+    use std::os::unix::fs::symlink;
+
+    let vault = TempDir::new().unwrap();
+    let parent = TempDir::new().unwrap();
+    let link = parent.path().join("vault");
+    symlink(vault.path(), &link).unwrap();
+
+    let storage = LocalFs::open(&link).unwrap();
+    assert_eq!(storage.root(), vault.path().canonicalize().unwrap());
 }
