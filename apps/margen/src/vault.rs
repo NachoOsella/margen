@@ -15,6 +15,8 @@ use core_config::{Platform, Settings, WarningKind};
 use core_index::{Index, SearchOptions};
 use core_markdown::{Document, parse};
 use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultPath, VaultTree};
+
+use crate::graph::GraphData;
 use rune::Waker;
 use rune::task;
 
@@ -29,6 +31,9 @@ pub struct LoadedVault {
     pub tree: VaultTree,
     pub tree_index: TreeIndex,
     pub index: Index,
+    /// Notes and resolved wiki links, built here so opening the graph never touches the index
+    /// on the UI thread.
+    pub graph: GraphData,
     pub note: Option<LoadedNote>,
     pub note_error: Option<String>,
     pub settings: LoadedSettings,
@@ -212,11 +217,13 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
     }
     let index = Index::from_sources(sources);
 
+    let graph = GraphData::from_index(&index);
     Ok(LoadedVault {
         root,
         tree,
         tree_index,
         index,
+        graph,
         note,
         note_error,
         settings,

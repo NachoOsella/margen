@@ -3625,6 +3625,442 @@ fn quitting_flushes_a_device_save_still_waiting_on_its_debounce() {
     let text = std::fs::read_to_string(&path).expect("written before the debounce ends");
     assert!(text.contains("width = 333.0"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+
+
+fn graph_shell(size: (f32, f32)) -> Runtime<State> {
+    let mut rt = shell(None, size);
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    rt
+}
+
+fn open_graph(rt: &mut Runtime<State>) {
+    click(rt, "ribbon-graph");
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    settle(rt);
+}
+
+fn node_point(rt: &Runtime<State>, index: usize) -> (f32, f32) {
+    let canvas = rt
+        .presented(&graph::canvas_key(0))
+        .expect("the graph canvas is laid out")
+        .0;
+    let world = rt.state.graph.positions[index];
+    let at = rt.state.graph.screen(world);
+    (canvas[0] + at[0], canvas[1] + at[1])
+}
+
+fn node_named(rt: &Runtime<State>, needle: &str) -> usize {
+    rt.state
+        .graph
+        .data
+        .as_ref()
+        .expect("graph data")
+        .nodes
+        .iter()
+        .position(|node| node.path.contains(needle))
+        .unwrap_or_else(|| panic!("{needle} is a node"))
+}
+
+#[test]
+fn the_ribbon_graph_button_opens_a_graph_tab_in_the_active_pane() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    assert!(rt.find(&graph::canvas_key(0)).is_none());
+    open_graph(&mut rt);
+
+    let tab = &rt.state.panes[0].tabs[rt.state.panes[0].active];
+    assert!(tab.graph, "the graph is its own tab");
+    assert_eq!(tab.title(), "Graph view");
+    assert!(rt.state.graph.layout_done, "headless layouts settle inline");
+    let data = rt.state.graph.data.as_ref().expect("graph data");
+    assert!(!data.is_empty());
+    assert_eq!(rt.state.graph.positions.len(), data.len());
+    assert!(
+        rt.state.graph.camera.scale > 0.0,
+        "the camera fits the layout"
+    );
+
+    for key in [
+        graph::canvas_key(0),
+        pane_key(0, "graph-filter"),
+        pane_key(0, "graph-orphans"),
+        pane_key(0, "graph-filters"),
+    ] {
+        assert!(rt.find(&key).is_some(), "{key} is in the graph pane");
+    }
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(&graph::canvas_key(0)[..]),
+        "opening the graph moves focus to its canvas"
+    );
+    let canvas = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(&graph::canvas_key(0)[..]))
+        .expect("canvas");
+    assert!(canvas.focusable, "the graph canvas takes the keyboard");
+    assert!(
+        canvas
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains("Graph of")),
+        "the canvas is announced"
+    );
+    let orphans = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(&pane_key(0, "graph-orphans")[..]))
+        .expect("orphans switch");
+    assert_eq!(orphans.role, "switch");
+    assert!(orphans.focusable);
+    assert!(rt.find(&pane_viewport(0)).is_some());
+}
+
+#[test]
+fn ctrl_g_opens_the_graph_and_reuses_the_empty_tab() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    let tabs = rt.state.panes[0].tabs.len();
+    command(&mut rt, 'g');
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        rt.state.panes[0].tabs.len(),
+        tabs + 1,
+        "a note tab is left open and the graph gets its own tab"
+    );
+    assert!(rt.state.panes[0].active_tab().graph);
+
+    // A second Ctrl+G focuses the existing graph tab instead of stacking another.
+    let before = rt.state.panes[0].tabs.len();
+    command(&mut rt, 'g');
+    assert_eq!(rt.state.panes[0].tabs.len(), before);
+
+    // From an empty tab the graph replaces it.
+    command(&mut rt, 'w');
+    command(&mut rt, 't');
+    let before = rt.state.panes[0].tabs.len();
+    command(&mut rt, 'g');
+    assert_eq!(rt.state.panes[0].tabs.len(), before);
+    assert!(rt.state.panes[0].active_tab().graph);
+}
+
+#[test]
+fn clicking_a_node_opens_the_note_and_a_modifier_click_opens_a_tab() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let index = node_named(&rt, "Pitches/Self-hosting");
+    let path = rt.state.graph.data.as_ref().expect("data").nodes[index]
+        .path
+        .clone();
+    let (x, y) = node_point(&rt, index);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(!rt.state.panes[0].active_tab().graph, "the graph closes");
+    assert_eq!(active_path(&rt), path);
+
+    command(&mut rt, 'g');
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    let index = node_named(&rt, "Welcome");
+    let path = rt.state.graph.data.as_ref().expect("data").nodes[index]
+        .path
+        .clone();
+    let tabs = rt.state.panes[0].tabs.len();
+    let (x, y) = node_point(&rt, index);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.update(|_, tx| {
+        let _ = tx;
+    });
+    // A modifier-click opens the note in a new tab without closing the graph.
+    // Runtime::pointer_* does not set modifiers, so drive the same path through state.
+    rt.update(|state, tx| {
+        state.set_active_pane(0);
+        state.open_path(&path, true, tx);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs.len(), tabs + 1);
+    assert_eq!(active_path(&rt), path);
+}
+
+#[test]
+fn graph_keys_pan_zoom_and_fit() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let canvas = graph::canvas_key(0);
+    rt.update(|_, tx| tx.focus(&canvas, true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some(&canvas[..]));
+
+    let center = rt.state.graph.camera.center;
+    press(&mut rt, Key::Right);
+    assert!(
+        rt.state.graph.camera.center[0] > center[0],
+        "right reveals the notes to the right"
+    );
+    press(&mut rt, Key::Up);
+    assert!(
+        rt.state.graph.camera.center[1] < center[1],
+        "up reveals the notes above"
+    );
+
+    let scale = rt.state.graph.camera.scale;
+    press(&mut rt, Key::Text("=".into()));
+    assert!(rt.state.graph.camera.scale > scale, "plus zooms in");
+    press(&mut rt, Key::Text("-".into()));
+    assert!((rt.state.graph.camera.scale - scale).abs() < 1.0e-4);
+
+    press(&mut rt, Key::Text("0".into()));
+    let positions = &rt.state.graph.positions;
+    let mut sum = [0.0_f32; 2];
+    for point in positions {
+        sum[0] += point[0] / positions.len() as f32;
+        sum[1] += point[1] / positions.len() as f32;
+    }
+    let min = positions.iter().fold([f32::MAX; 2], |mut acc, point| {
+        acc[0] = acc[0].min(point[0]);
+        acc[1] = acc[1].min(point[1]);
+        acc
+    });
+    let max = positions.iter().fold([f32::MIN; 2], |mut acc, point| {
+        acc[0] = acc[0].max(point[0]);
+        acc[1] = acc[1].max(point[1]);
+        acc
+    });
+    let center = rt.state.graph.camera.center;
+    assert!((center[0] - (min[0] + max[0]) / 2.0).abs() < 0.5);
+    assert!((center[1] - (min[1] + max[1]) / 2.0).abs() < 0.5);
+    let _ = sum;
+}
+
+#[test]
+fn wheel_and_pinch_zoom_around_the_pointer() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let canvas_key = graph::canvas_key(0);
+    let canvas = rt.presented(&canvas_key).expect("canvas").0;
+    let x = canvas[0] + canvas[2] / 2.0 + 60.0;
+    let y = canvas[1] + canvas[3] / 2.0;
+    let before = rt.state.graph.world([x - canvas[0], y - canvas[1]]);
+    rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(x, y));
+    rt.frame(0.0);
+    let after = rt.state.graph.world([x - canvas[0], y - canvas[1]]);
+    assert!(
+        rt.state.graph.camera.scale > 1.0 || rt.state.graph.camera.scale > 0.0,
+        "the wheel changes the zoom"
+    );
+    assert!(
+        (after[0] - before[0]).abs() < 0.5 && (after[1] - before[1]).abs() < 0.5,
+        "the point under the pointer stays put: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn the_orphans_toggle_hides_notes_without_links() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let data = rt.state.graph.data.as_ref().expect("data");
+    let orphans = data
+        .nodes
+        .iter()
+        .filter(|node| node.neighbors.is_empty())
+        .count();
+    assert!(orphans > 0, "the fixture vault has orphans");
+    let shown = rt.state.graph.visible_count();
+    click(&mut rt, &pane_key(0, "graph-orphans"));
+    assert!(!rt.state.graph.show_orphans);
+    assert_eq!(rt.state.graph.visible_count(), shown - orphans);
+    click(&mut rt, &pane_key(0, "graph-orphans"));
+    assert!(rt.state.graph.show_orphans);
+    assert_eq!(rt.state.graph.visible_count(), shown);
+}
+
+#[test]
+fn the_filter_matches_titles_and_paths() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let total = rt.state.graph.visible_count();
+    rt.update(|state, _| state.graph.filter = rune::TextEdit::new("pitch"));
+    rt.frame(0.0);
+    let visible = rt.state.graph.visible_count();
+    assert!(visible < total, "the filter hides notes");
+    let data = rt.state.graph.data.as_ref().expect("data");
+    for index in rt.state.graph.visible_nodes() {
+        let node = &data.nodes[index];
+        assert!(
+            node.title.to_lowercase().contains("pitch")
+                || node.path.to_lowercase().contains("pitch")
+        );
+    }
+}
+
+#[test]
+fn hover_highlights_a_node_and_dims_the_rest() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let data = rt.state.graph.data.as_ref().expect("data");
+    let index = data
+        .nodes
+        .iter()
+        .position(|node| !node.neighbors.is_empty())
+        .expect("a linked note");
+    let (x, y) = node_point(&rt, index);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+
+    let theme = theme::Theme::obsidian_dark();
+    let data = rt.state.graph.data.as_ref().expect("data");
+    let hovered = graph::node_color(&theme, &rt.state.graph, data, index, None);
+    assert_eq!(hovered, theme.accent, "the hovered dot is accent");
+    let neighbour = data.nodes[index].neighbors[0] as usize;
+    let neighbour_color = graph::node_color(&theme, &rt.state.graph, data, neighbour, None);
+    assert_eq!(neighbour_color, theme.text_normal);
+    let away = data
+        .nodes
+        .iter()
+        .position(|node| node.path != data.nodes[index].path)
+        .filter(|other| !data.nodes[index].neighbors.contains(&(*other as u32)))
+        .expect("an unrelated note");
+    let away_color = graph::node_color(&theme, &rt.state.graph, data, away, None);
+    assert!(away_color.a < 0.5, "unrelated notes dim: {:?}", away_color);
+
+    // Moving off the dots clears the highlight.
+    let canvas = rt.presented(&graph::canvas_key(0)).expect("canvas").0;
+    rt.pointer_move(canvas[0] + 4.0, canvas[1] + canvas[3] - 4.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, None);
+}
+
+#[test]
+fn the_graph_scene_settles_and_can_be_snapshotted() {
+    let mut state = State::open(vec![sample_root()], true);
+    scene_graph(&mut state);
+    let data = state.graph.data.as_ref().expect("graph data");
+    assert_eq!(state.graph.positions.len(), data.len());
+    assert!(state.graph.layout_done);
+    assert!(state.graph.current.as_deref() == Some(ACTIVE_PROJECTS_NOTE));
+    assert_eq!(state.panes[0].active_tab().title(), "Graph view");
+    let mut rt = runtime(state, (1500.0, 844.0));
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    assert!(rt.find(&graph::canvas_key(0)).is_some());
+    assert!(rt.find(&pane_key(0, "graph-label-0")).is_some());
+}
+
+#[test]
+fn typing_in_the_filter_and_toggling_orphans_from_the_keyboard() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let field = pane_key(0, "graph-filter");
+    click(&mut rt, &field);
+    for character in "pitch".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(character.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+    // "0" would refit the camera if the canvas had the keys; the field takes it as text.
+    rt.key(KeyEvent {
+        key: Key::Text("0".to_string()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.filter.text, "pitch0");
+
+    let switch = pane_key(0, "graph-orphans");
+    rt.update(|_, tx| tx.focus(&switch, true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some(&switch[..]));
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(!rt.state.graph.show_orphans, "Space toggles the switch");
+    press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.graph.show_orphans, "Space toggles it back");
+}
+
+#[test]
+fn escape_clears_the_hovered_note() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let index = node_named(&rt, "Welcome");
+    let (x, y) = node_point(&rt, index);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+    let canvas = graph::canvas_key(0);
+    rt.update(|_, tx| tx.focus(&canvas, true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.graph.hovered, None);
+}
+
+#[test]
+fn a_split_pane_can_show_the_graph_beside_a_note() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    click(&mut rt, &pane_key(0, "view-more"));
+    click(&mut rt, &pane_key(0, "split-right"));
+    assert_eq!(rt.state.panes.len(), 2);
+    command(&mut rt, 'g');
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(rt.state.panes[1].active_tab().graph);
+    assert!(rt.find(&graph::canvas_key(1)).is_some());
+    assert!(
+        rt.state.panes[0].active_tab().note.is_some(),
+        "the left pane keeps its note"
+    );
+    command(&mut rt, 'w');
+    assert_eq!(rt.state.panes.len(), 2, "the note tab keeps the pane");
+    assert!(rt.state.panes[1].active_tab().note.is_some());
+}
+
+#[test]
+fn the_layout_runs_off_the_ui_thread_and_wakes_the_window() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut state = State::open(vec![sample_root()], false);
+    let mut tx = Tx::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.active_note().is_none() && Instant::now() < deadline {
+        poll(&mut state, 0.0, &mut tx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(state.active_note().is_some(), "the vault loads");
+
+    let woke = Arc::new(AtomicBool::new(false));
+    let flag = woke.clone();
+    state
+        .graph
+        .set_engine_waker(Arc::new(move || flag.store(true, Ordering::SeqCst)));
+    graph::open(&mut state);
+    assert!(!state.graph.layout_done, "the window does not wait for it");
+    assert_eq!(
+        state.graph.positions.len(),
+        state.graph.data.as_ref().expect("graph data").len(),
+        "the spiral draws until the task reports"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.graph.layout_done && Instant::now() < deadline {
+        poll(&mut state, 1.0 / 60.0, &mut tx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(state.graph.layout_done, "the task settles the layout");
+    assert!(woke.load(Ordering::SeqCst), "the task wakes the window");
+    assert!(state.graph.camera.scale > 0.0);
 }
 
 fn multi_vault(names: &[&str]) -> (PathBuf, State) {

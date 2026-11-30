@@ -49,8 +49,12 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
                 .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
         .child(
-            placeholder_button(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+            icon_button(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
+                    let pane = crate::graph::open(state);
+                    tx.focus(crate::graph::canvas_key(pane), true);
+                }),
         )
         .child(
             placeholder_button(theme, "ribbon-canvas", t(Msg::Canvas), &icons::LAYOUT_GRID)

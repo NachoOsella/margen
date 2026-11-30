@@ -273,14 +273,22 @@ fn tab_view(
 }
 
 fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
-    let note = pane.active_tab().note.as_ref();
+    let tab = pane.active_tab();
+    let note = tab.note.as_ref();
     let mut crumbs = row()
         .grow(1.0)
         .min_w(0.0)
         .gap(6.0)
         .items_center()
         .justify_center();
-    if let Some(note) = note {
+    if tab.graph {
+        crumbs = crumbs.child(
+            text("Graph view")
+                .font(theme.ui(400.0))
+                .color(theme.text_muted)
+                .nowrap(),
+        );
+    } else if let Some(note) = note {
         let parts = breadcrumbs(&note.path);
         let last = parts.len().saturating_sub(1);
         for (index, part) in parts.iter().enumerate() {
@@ -409,6 +417,9 @@ fn breadcrumbs(path: &str) -> Vec<String> {
 
 fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
     let tab = pane.active_tab();
+    if tab.graph {
+        return crate::graph::view(theme, state, pane_index, tab.id);
+    }
     let label = tab.title();
     let live = pane.scroll_live.clone();
     let mut viewport = col()

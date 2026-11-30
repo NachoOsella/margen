@@ -91,6 +91,7 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::BACK => Msg::NavigateBack,
         ids::FORWARD => Msg::NavigateForward,
         ids::SPLIT_RIGHT => Msg::SplitRight,
+        ids::OPEN_GRAPH => Msg::OpenGraphView,
         _ => return english,
     };
     t(key)
@@ -140,6 +141,7 @@ catalog! {
     NewNote => "New note", "Nueva nota";
     Search => "Search", "Buscar";
     GraphView => "Graph view", "Vista de grafo";
+    OpenGraphView => "Open graph view", "Abrir vista de grafo";
     Canvas => "Canvas", "Lienzo";
     DailyNotes => "Daily notes", "Notas diarias";
     GitHubSync => "GitHub sync", "Sincronización con GitHub";

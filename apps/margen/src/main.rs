@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod graph;
 mod commands;
 mod device;
 mod editor_view;
@@ -99,6 +100,8 @@ struct PendingView {
 
 pub struct Tab {
     pub id: u64,
+    /// A graph tab draws the vault's link graph instead of a note.
+    pub graph: bool,
     pub note: Option<LoadedNote>,
     pub editor: editor_view::EditorTab,
     pub history: Vec<HistoryEntry>,
@@ -113,6 +116,7 @@ impl Tab {
     fn empty(id: u64) -> Self {
         Self {
             id,
+            graph: false,
             note: None,
             editor: editor_view::EditorTab::empty(),
             history: Vec::new(),
@@ -125,6 +129,9 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
+        if self.graph {
+            return "Graph view".to_owned();
+        }
         self.note
             .as_ref()
             .map(|note| vault::note_title(&note.path))
@@ -173,6 +180,8 @@ pub struct State {
     pub active_pane: usize,
     pub more_menu: Option<usize>,
     pub tab_menu: Option<usize>,
+    pub graph: graph::GraphState,
+
     pub tree: VaultTree,
     pub expanded: HashSet<String>,
     pub toggled_callouts: HashSet<String>,
@@ -245,6 +254,7 @@ impl State {
             active_pane: 0,
             more_menu: None,
             tab_menu: None,
+            graph: graph::GraphState::default(),
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -303,6 +313,7 @@ impl State {
             active_pane: 0,
             more_menu: None,
             tab_menu: None,
+            graph: graph::GraphState::default(),
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -1185,6 +1196,7 @@ impl State {
             }
             _ => self.panes[pane].active,
         };
+        self.panes[pane].tabs[tab_index].graph = false;
         self.next_request += 1;
         let request = self.next_request;
         {
@@ -1473,6 +1485,7 @@ impl State {
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
                 self.install_index(vault.index);
+                self.graph.reset_data(std::sync::Arc::new(vault.graph));
                 self.expanded.clear();
                 self.toggled_callouts.clear();
                 self.notice = vault
@@ -1560,7 +1573,13 @@ impl State {
         }
     }
 
-    fn allocate_tab_id(&mut self) -> u64 {
+    /// Whether loads run on the UI thread (headless snapshots and tests), so derived work such
+    /// as the graph layout may settle inline.
+    pub fn sync_loads(&self) -> bool {
+        self.sync
+    }
+
+    pub(crate) fn allocate_tab_id(&mut self) -> u64 {
         self.next_tab_id += 1;
         self.next_tab_id
     }
@@ -1667,6 +1686,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(properties::commands());
     commands.extend(commands::shell_commands());
     commands.extend(sync::commands());
+    commands.extend(graph::commands());
     commands
 }
 
@@ -1716,6 +1736,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 Press::Ignored => {}
             }
         }
+    }
+    if graph::on_key(state, event, tx) {
+        return true;
     }
     if event.mods != Mods::default() {
         return false;
@@ -1820,6 +1843,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.pending_line = None;
         state.reveal_line(pane, line, tx);
     }
+    changed |= graph::poll(state, now, tx);
     changed
 }
 
@@ -1859,6 +1883,15 @@ fn scene_search(state: &mut State) {
     }
     state.sidebar_panel = sidebar::Panel::Search;
     search::show(state, "local");
+}
+
+fn scene_graph(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    // The vault's default note stays behind the graph, so the graph marks it in the accent
+    // colour and a snapshot shows the same shell as the other scenes.
+    graph::open(state);
 }
 
 fn scene_split(state: &mut State) {
@@ -2003,6 +2036,7 @@ fn main() {
             state.study.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker.clone());
+            state.graph.set_engine_waker(waker.clone());
             state.sync_ui.worker().set_waker(waker);
         }),
         poll: Some(poll),
@@ -2042,6 +2076,7 @@ fn main() {
             ("edit", scene_edit),
             ("edit-heading", scene_edit_heading),
             ("study", scene_study),
+            ("graph", scene_graph),
         ],
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })

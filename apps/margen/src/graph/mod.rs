@@ -1,0 +1,1051 @@
+//! The graph view: notes as nodes, resolved wiki links as edges, drawn in a pane.
+//!
+//! Data comes from [`core_index::Index`]: every indexed note is a node (orphans included) and a
+//! link that resolves to another note is an edge. Unresolved links and self links are dropped.
+//! Layout runs on Rune's task threads (see [`GraphEngine`]); the pane draws the positions that
+//! come back and animates between snapshots, so opening a large vault never blocks the window.
+
+mod layout;
+mod view;
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use core_index::Index;
+use rune::{Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
+
+use crate::theme::Theme;
+use crate::{State, Tab, pane_key};
+
+pub use view::view;
+
+/// Nodes smaller than this many points radius would vanish at a glance.
+const MIN_RADIUS: f32 = 3.0;
+/// The busiest notes stop growing here, so one hub cannot dwarf the graph.
+const MAX_RADIUS: f32 = 10.0;
+/// Screen spacing between notes at which labels start fading in.
+const LABEL_SPACING_MIN: f32 = 18.0;
+/// Labels go fully opaque once notes sit this far apart on screen.
+const LABEL_SPACING_FULL: f32 = 30.0;
+/// Most labels drawn at once; hovered nodes and their neighbours are always labelled.
+const LABEL_LIMIT: usize = 160;
+/// Graphs larger than this do not animate between layout snapshots: rebuilding ten thousand
+/// nodes every frame would cost more than the settle shows.
+const ANIMATE_LIMIT: usize = 1500;
+/// Seconds an animated settle takes between snapshots.
+const SETTLE_SECONDS: f32 = 0.22;
+/// Zoom range the camera allows.
+const MIN_ZOOM: f32 = 0.08;
+const MAX_ZOOM: f32 = 6.0;
+/// The graph area of the default 1500×844 window: ribbon, sidebar, tab strip and view header
+/// removed. The canvas reports its real size on the first frame, so this only sets the first
+/// frame for a default-size window and for a headless snapshot.
+const DEFAULT_VIEW: [f32; 2] = [1195.0, 764.0];
+
+/// A note and the notes it links with, folded for lookup.
+#[derive(Clone, Debug)]
+pub struct GraphNode {
+    pub path: String,
+    pub title: String,
+    /// Indices of linked notes, ascending.
+    pub neighbors: Vec<u32>,
+    /// Lowercased title and path, for the "Search files" filter.
+    search: String,
+}
+
+/// The global graph: every indexed note, plus one edge per linked pair.
+#[derive(Clone, Debug, Default)]
+pub struct GraphData {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<[u32; 2]>,
+}
+
+impl GraphData {
+    pub fn from_index(index: &Index) -> Self {
+        let mut nodes: Vec<GraphNode> = index
+            .notes()
+            .map(|note| GraphNode {
+                path: note.path.as_str().to_owned(),
+                title: note.title.clone(),
+                neighbors: Vec::new(),
+                search: format!("{} {}", note.title, note.path.as_str()).to_lowercase(),
+            })
+            .collect();
+        let mut positions = HashMap::with_capacity(nodes.len());
+        for (slot, node) in nodes.iter().enumerate() {
+            positions.insert(node.path.clone(), slot as u32);
+        }
+
+        let mut pairs = BTreeSet::new();
+        for note in index.notes() {
+            let Some(&from) = positions.get(note.path.as_str()) else {
+                continue;
+            };
+            for link in &note.links {
+                if link.target.trim().is_empty() {
+                    continue;
+                }
+                let Some(target) = index.resolve(&note.path, &link.target) else {
+                    continue;
+                };
+                let Some(&to) = positions.get(target.as_str()) else {
+                    continue;
+                };
+                if from != to {
+                    pairs.insert((from.min(to), from.max(to)));
+                }
+            }
+        }
+        let edges: Vec<[u32; 2]> = pairs.into_iter().map(|(from, to)| [from, to]).collect();
+        for [from, to] in &edges {
+            nodes[*from as usize].neighbors.push(*to);
+            nodes[*to as usize].neighbors.push(*from);
+        }
+        Self { nodes, edges }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+/// The camera: the world point at the viewport centre and points per world unit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub scale: f32,
+    pub center: [f32; 2],
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            center: [0.0, 0.0],
+        }
+    }
+}
+
+/// One layout snapshot handed back from the task thread.
+pub enum LayoutMessage {
+    Positions {
+        generation: u64,
+        positions: Vec<[f32; 2]>,
+        done: bool,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct GraphEngine {
+    inner: Arc<Mutex<EngineInner>>,
+}
+
+#[derive(Default)]
+struct EngineInner {
+    waker: Option<Waker>,
+    generation: u64,
+    messages: Vec<LayoutMessage>,
+}
+
+impl GraphEngine {
+    pub fn set_waker(&self, waker: Waker) {
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.waker = Some(waker);
+            !inner.messages.is_empty()
+        };
+        if pending {
+            self.wake();
+        }
+    }
+
+    /// Start settling `positions` for `generation` on a task thread. Older batches are dropped
+    /// when they land.
+    pub fn start(&self, generation: u64, edges: Arc<Vec<[u32; 2]>>, positions: Vec<[f32; 2]>) {
+        let engine = self.clone();
+        let iterations = layout::planned_iterations(positions.len());
+        let initial = layout::spiral(positions.len());
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.generation = generation;
+            inner.messages.clear();
+        }
+        let fallback = engine.clone();
+        let spawned = task::spawn("margen-graph", move || {
+            let mut positions = positions;
+            layout::settle(
+                &mut positions,
+                edges.as_slice(),
+                iterations,
+                |points, done| {
+                    engine.deliver(generation, points, done);
+                },
+            );
+        });
+        if spawned.is_err() {
+            // Layout is derived data: without a task thread the spiral still draws something.
+            fallback.deliver(generation, &initial, true);
+        }
+    }
+
+    pub fn take(&self) -> Vec<LayoutMessage> {
+        std::mem::take(&mut self.inner.lock().unwrap().messages)
+    }
+
+    fn deliver(&self, generation: u64, positions: &[[f32; 2]], done: bool) {
+        let waker = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.generation != generation {
+                return;
+            }
+            inner.messages.push(LayoutMessage::Positions {
+                generation,
+                positions: positions.to_vec(),
+                done,
+            });
+            inner.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    fn wake(&self) {
+        let waker = self.inner.lock().unwrap().waker.clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+}
+
+/// Everything the graph tab keeps: the topology, the settled positions, the camera and filters.
+pub struct GraphState {
+    /// Topology built off the UI thread with the vault index.
+    pub data: Option<Arc<GraphData>>,
+    /// World positions being drawn.
+    pub positions: Vec<[f32; 2]>,
+    from: Vec<[f32; 2]>,
+    to: Vec<[f32; 2]>,
+    settle: f32,
+    pub camera: Camera,
+    /// The note the graph was opened from: its dot takes the accent colour.
+    pub current: Option<String>,
+    pub hovered: Option<usize>,
+    /// "Search files" text.
+    pub filter: TextEdit,
+    /// Whether notes without links are shown.
+    pub show_orphans: bool,
+    /// Pane size in points, reported by the canvas layout.
+    pub view_size: [f32; 2],
+    fit_pending: bool,
+    generation: u64,
+    pub layout_done: bool,
+    drag_start: Option<[f32; 2]>,
+    drag_travel: f32,
+    engine: GraphEngine,
+}
+
+impl Default for GraphState {
+    fn default() -> Self {
+        Self {
+            data: None,
+            positions: Vec::new(),
+            from: Vec::new(),
+            to: Vec::new(),
+            settle: 1.0,
+            camera: Camera::default(),
+            current: None,
+            hovered: None,
+            filter: TextEdit::new(""),
+            show_orphans: true,
+            view_size: DEFAULT_VIEW,
+            fit_pending: true,
+            generation: 0,
+            layout_done: false,
+            drag_start: None,
+            drag_travel: 0.0,
+            engine: GraphEngine::default(),
+        }
+    }
+}
+
+impl GraphState {
+    pub fn set_engine_waker(&self, waker: Waker) {
+        self.engine.set_waker(waker);
+    }
+
+    /// Adopt the vault's graph. Positions restart when the topology changed.
+    pub fn set_data(&mut self, data: Arc<GraphData>, sync: bool) {
+        let fresh = self
+            .data
+            .as_ref()
+            .is_none_or(|current| current.len() != data.len() || current.edges != data.edges);
+        self.data = Some(data);
+        self.hovered = None;
+        if fresh {
+            self.start_layout(sync);
+        }
+    }
+
+    /// Adopt a freshly loaded vault: forget the old camera, filter and positions. The layout
+    /// starts when the graph tab opens, not at vault load.
+    pub fn reset_data(&mut self, data: Arc<GraphData>) {
+        self.data = Some(data);
+        self.positions.clear();
+        self.from.clear();
+        self.to.clear();
+        self.settle = 1.0;
+        self.layout_done = false;
+        self.hovered = None;
+        self.current = None;
+        self.filter = TextEdit::new("");
+        self.camera = Camera::default();
+        self.fit_pending = true;
+        self.generation += 1;
+    }
+
+    /// Settle the graph if it has no positions yet.
+    pub fn ensure(&mut self, sync: bool) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        if self.positions.len() != data.len() {
+            self.start_layout(sync);
+        }
+    }
+
+    fn start_layout(&mut self, sync: bool) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let nodes = data.nodes.len();
+        self.generation += 1;
+        self.layout_done = false;
+        self.positions = layout::spiral(nodes);
+        self.settle = 1.0;
+        self.fit_pending = true;
+        if sync {
+            // Headless snapshots and tests settle inline: there is no window to keep responsive,
+            // and a snapshot must contain the finished layout.
+            let mut positions = self.positions.clone();
+            layout::settle(
+                &mut positions,
+                &data.edges,
+                layout::planned_iterations(nodes),
+                |_, _| {},
+            );
+            self.positions = positions;
+            self.from = self.positions.clone();
+            self.to = self.positions.clone();
+            self.layout_done = true;
+            self.fit();
+        } else {
+            self.from.clear();
+            self.to.clear();
+            self.engine.start(
+                self.generation,
+                Arc::new(data.edges.clone()),
+                self.positions.clone(),
+            );
+        }
+    }
+
+    /// Drain layout snapshots and advance the settle animation. Returns whether anything the
+    /// view shows changed.
+    pub fn poll(&mut self, dt: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        for message in self.engine.take() {
+            let LayoutMessage::Positions {
+                generation,
+                positions,
+                done,
+            } = message;
+            if generation != self.generation {
+                continue;
+            }
+            let Some(data) = &self.data else {
+                continue;
+            };
+            if positions.len() != data.len() {
+                continue;
+            }
+            self.layout_done = done;
+            if done {
+                self.fit_pending = true;
+            }
+            self.from = std::mem::take(&mut self.positions);
+            if self.from.len() != positions.len() {
+                self.from = vec![[0.0; 2]; positions.len()];
+            }
+            self.to = positions;
+            self.settle = 0.0;
+            changed = true;
+        }
+        if self.settle < 1.0 {
+            if self.to.len() > ANIMATE_LIMIT {
+                self.positions = std::mem::take(&mut self.to);
+                self.settle = 1.0;
+            } else {
+                self.settle = (self.settle + dt as f32 / SETTLE_SECONDS).clamp(0.0, 1.0);
+                let t = ease(self.settle);
+                let mut next = Vec::with_capacity(self.to.len());
+                for (index, target) in self.to.iter().enumerate() {
+                    let start = self.from.get(index).copied().unwrap_or(*target);
+                    next.push([
+                        start[0] + (target[0] - start[0]) * t,
+                        start[1] + (target[1] - start[1]) * t,
+                    ]);
+                }
+                self.positions = next;
+                if self.settle < 1.0 {
+                    tx.wake_after(Duration::ZERO);
+                }
+            }
+            changed = true;
+        }
+        if self.settle >= 1.0 && self.fit_pending && !self.positions.is_empty() {
+            changed |= self.fit();
+        }
+        changed
+    }
+
+    pub fn set_view_size(&mut self, size: [f32; 2]) {
+        if size[0] <= 0.0 || size[1] <= 0.0 || self.view_size == size {
+            return;
+        }
+        self.view_size = size;
+        if self.fit_pending {
+            self.fit();
+        }
+    }
+
+    /// Centre and scale the camera so the whole graph fits with a margin. Returns whether the
+    /// camera moved. The pane keeps fitting to its size until the user pans or zooms.
+    pub fn fit(&mut self) -> bool {
+        if self.positions.is_empty() {
+            return false;
+        }
+        let mut min = [f32::MAX; 2];
+        let mut max = [f32::MIN; 2];
+        for point in &self.positions {
+            for axis in 0..2 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+        let [width, height] = self.view_size;
+        let padding = 64.0;
+        let extent = [(max[0] - min[0]).max(1.0), (max[1] - min[1]).max(1.0)];
+        let scale = ((width - padding * 2.0) / extent[0])
+            .min((height - padding * 2.0) / extent[1])
+            .clamp(MIN_ZOOM, 1.6);
+        let camera = Camera {
+            scale,
+            center: [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0],
+        };
+        if camera == self.camera {
+            return false;
+        }
+        self.camera = camera;
+        true
+    }
+
+    /// Where a world point lands in the pane, in points from its top-left.
+    pub fn screen(&self, world: [f32; 2]) -> [f32; 2] {
+        [
+            self.view_size[0] / 2.0 + (world[0] - self.camera.center[0]) * self.camera.scale,
+            self.view_size[1] / 2.0 + (world[1] - self.camera.center[1]) * self.camera.scale,
+        ]
+    }
+
+    /// The world point under a pane point.
+    pub fn world(&self, screen: [f32; 2]) -> [f32; 2] {
+        [
+            self.camera.center[0] + (screen[0] - self.view_size[0] / 2.0) / self.camera.scale,
+            self.camera.center[1] + (screen[1] - self.view_size[1] / 2.0) / self.camera.scale,
+        ]
+    }
+
+    /// Zoom by `factor` around `at`, keeping the world point under the pointer in place.
+    pub fn zoom(&mut self, factor: f32, at: [f32; 2]) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let anchor = self.world(at);
+        let scale = (self.camera.scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.camera.scale = scale;
+        self.camera.center = [
+            anchor[0] - (at[0] - self.view_size[0] / 2.0) / scale,
+            anchor[1] - (at[1] - self.view_size[1] / 2.0) / scale,
+        ];
+        self.fit_pending = false;
+    }
+
+    /// Pan by a screen-space delta.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera.center[0] -= dx / self.camera.scale;
+        self.camera.center[1] -= dy / self.camera.scale;
+        self.fit_pending = false;
+    }
+
+    /// The note under a pane point, preferring the closest dot. Hidden nodes never hit.
+    pub fn hit(&self, screen: [f32; 2]) -> Option<usize> {
+        let data = self.data.as_ref()?;
+        let filter = normalized_filter(&self.filter.text);
+        let mut found = None;
+        let mut best = f32::MAX;
+        for (index, node) in data.nodes.iter().enumerate() {
+            if !self.is_visible(node, &filter) {
+                continue;
+            }
+            let Some(world) = self.positions.get(index) else {
+                continue;
+            };
+            let at = self.screen(*world);
+            let radius = drawn_radius(data, index, self.camera.scale);
+            let distance = (screen[0] - at[0]).hypot(screen[1] - at[1]);
+            if distance <= radius + 4.0 && distance < best {
+                best = distance;
+                found = Some(index);
+            }
+        }
+        found
+    }
+
+    pub fn is_visible(&self, node: &GraphNode, filter: &str) -> bool {
+        if !self.show_orphans && node.neighbors.is_empty() {
+            return false;
+        }
+        if !filter.is_empty() && !node.search.contains(filter) {
+            return false;
+        }
+        true
+    }
+
+    /// Visible node indices in path order.
+    pub fn visible_nodes(&self) -> Vec<usize> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let filter = normalized_filter(&self.filter.text);
+        (0..data.nodes.len())
+            .filter(|index| self.is_visible(&data.nodes[*index], &filter))
+            .collect()
+    }
+
+    pub fn visible_count(&self) -> usize {
+        self.visible_nodes().len()
+    }
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Pointer gesture on the canvas: dragging pans, a press without travel opens the note under it
+/// (a modifier opens it in a new tab).
+pub(super) fn drag(state: &mut State, pane: usize, drag: &rune::Drag, tx: &mut Tx) {
+    match drag.phase {
+        rune::Phase::Down => {
+            state.graph.drag_start = Some(state.graph.camera.center);
+            state.graph.drag_travel = 0.0;
+        }
+        rune::Phase::Move => {
+            state.graph.drag_travel = drag.dx.hypot(drag.dy).max(state.graph.drag_travel);
+            if let Some(start) = state.graph.drag_start {
+                state.graph.camera.center = [
+                    start[0] - drag.dx / state.graph.camera.scale,
+                    start[1] - drag.dy / state.graph.camera.scale,
+                ];
+                state.graph.fit_pending = false;
+            }
+        }
+        rune::Phase::Up => {
+            let start = state.graph.drag_start.take();
+            if drag.cancelled() {
+                if let Some(start) = start {
+                    state.graph.camera.center = start;
+                }
+            } else if state.graph.drag_travel < 4.0 {
+                let hit = state.graph.hit([drag.x, drag.y]);
+                state.graph.hovered = hit;
+                if let Some(index) = hit {
+                    let new_tab = tx.mods().cmd || tx.mods().ctrl;
+                    if let Some(path) = graph_path(state, index) {
+                        state.set_active_pane(pane);
+                        state.open_path(&path, new_tab, tx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn graph_path(state: &State, index: usize) -> Option<String> {
+    state
+        .graph
+        .data
+        .as_ref()
+        .and_then(|data| data.nodes.get(index))
+        .map(|node| node.path.clone())
+}
+
+pub(super) fn normalized_filter(text: &str) -> String {
+    text.trim().to_lowercase()
+}
+
+/// Radius of a note's dot in screen points: three for a note without links, growing with the
+/// square root of its link count up to ten.
+pub fn node_radius(data: &GraphData, index: usize) -> f32 {
+    let degree = data.nodes.get(index).map_or(0, |node| node.neighbors.len());
+    (MIN_RADIUS + 2.2 * (degree as f32).sqrt()).min(MAX_RADIUS)
+}
+
+/// Radius in points as drawn: the link-count radius, shrunk when a large graph packs notes
+/// tighter than their dots at the current zoom, so a ten-thousand-note vault is a texture of
+/// dots instead of a solid disc.
+pub fn drawn_radius(data: &GraphData, index: usize, scale: f32) -> f32 {
+    let spacing = layout::spacing(data.len()) * scale;
+    // Dots never take more than a little under half the space between notes, so a packed
+    // vault shows texture instead of one grey disc.
+    node_radius(data, index).min(spacing * 0.4).max(1.0)
+}
+
+/// Label opacity: hidden while notes are packed tight on screen, fading in once they spread
+/// apart. Notes per screen area is what matters, so a thirty-note vault labels at its fit zoom
+/// and a ten-thousand-note vault needs to be zoomed in first.
+pub fn label_alpha(data: &GraphData, scale: f32) -> f32 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let spacing = layout::spacing(data.len()) * scale;
+    ((spacing - LABEL_SPACING_MIN) / (LABEL_SPACING_FULL - LABEL_SPACING_MIN)).clamp(0.0, 1.0)
+}
+
+/// Colour of a node's dot.
+pub fn node_color(
+    theme: &Theme,
+    graph: &GraphState,
+    data: &GraphData,
+    index: usize,
+    current: Option<&str>,
+) -> Color {
+    let node = &data.nodes[index];
+    let is_current = current == Some(node.path.as_str());
+    let hovered = graph.hovered;
+    if hovered == Some(index) {
+        return theme.accent;
+    }
+    match hovered {
+        Some(hover) => {
+            let neighbour = data.nodes[hover].neighbors.contains(&(index as u32));
+            if is_current {
+                theme.accent.alpha(0.55)
+            } else if neighbour {
+                theme.text_normal
+            } else {
+                theme.graph_node.alpha(0.22)
+            }
+        }
+        None => {
+            if is_current {
+                theme.accent
+            } else {
+                theme.graph_node
+            }
+        }
+    }
+}
+
+/// Colour of an edge, dimmed unless it touches the hovered node.
+pub fn edge_color(theme: &Theme, graph: &GraphState, edge: [u32; 2]) -> Color {
+    match graph.hovered {
+        Some(hover) => {
+            let hover = hover as u32;
+            if edge[0] == hover || edge[1] == hover {
+                theme.graph_edge.alpha(0.95)
+            } else {
+                theme.graph_edge.alpha(0.3)
+            }
+        }
+        None => theme.graph_edge,
+    }
+}
+
+/// Focus the graph tab in the active pane, creating it when needed. Returns the pane.
+pub fn open(state: &mut State) -> usize {
+    let pane = state.active_pane;
+    open_in(state, pane);
+    pane
+}
+
+pub fn open_in(state: &mut State, pane: usize) {
+    if pane >= state.panes.len() {
+        return;
+    }
+    state.active_pane = pane;
+    state.more_menu = None;
+    let active = state.panes[pane].active;
+    if state.panes[pane].tabs[active].graph {
+        // Already showing the graph: keep its camera and ring.
+    } else if state.panes[pane].tabs[active].note.is_none()
+        && state.panes[pane].tabs[active].history.is_empty()
+    {
+        state.panes[pane].tabs[active].graph = true;
+    } else {
+        let from = state.panes[pane].tabs[active]
+            .note
+            .as_ref()
+            .map(|note| note.path.clone());
+        state.graph.current = from;
+        let id = state.allocate_tab_id();
+        let mut tab = Tab::empty(id);
+        tab.graph = true;
+        state.panes[pane].tabs.push(tab);
+        state.panes[pane].active = state.panes[pane].tabs.len() - 1;
+    }
+    let active = state.panes[pane].active;
+    state.panes[pane].tabs[active].graph = true;
+    state.more_menu = None;
+    let sync = state.sync_loads();
+    state.graph.ensure(sync);
+}
+
+/// Key handling for a focused graph canvas. Returns whether the key was consumed.
+pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if pane_of_key(tx.focused().unwrap_or("")).is_none() {
+        return false;
+    }
+    let plain =
+        event.mods == Mods::default() || (event.mods.shift && !event.mods.cmd && !event.mods.ctrl);
+    if !plain {
+        return false;
+    }
+    let step = if event.mods.shift { 240.0 } else { 72.0 };
+    match &event.key {
+        Key::Left => {
+            state.graph.pan(step, 0.0);
+            true
+        }
+        Key::Right => {
+            state.graph.pan(-step, 0.0);
+            true
+        }
+        Key::Up => {
+            state.graph.pan(0.0, step);
+            true
+        }
+        Key::Down => {
+            state.graph.pan(0.0, -step);
+            true
+        }
+        Key::Text(text) => match text.as_str() {
+            "+" | "=" => {
+                state.graph.zoom(1.2, center_of(state));
+                true
+            }
+            "-" => {
+                state.graph.zoom(1.0 / 1.2, center_of(state));
+                true
+            }
+            "0" => state.graph.fit(),
+            _ => false,
+        },
+        Key::Enter => {
+            let Some(index) = state.graph.hovered else {
+                return false;
+            };
+            let Some(path) = graph_path(state, index) else {
+                return false;
+            };
+            let new_tab = tx.mods().cmd || tx.mods().ctrl;
+            state.open_path(&path, new_tab, tx);
+            true
+        }
+        Key::Escape => state.graph.hovered.take().is_some(),
+        _ => false,
+    }
+}
+
+fn center_of(state: &State) -> [f32; 2] {
+    [
+        state.graph.view_size[0] / 2.0,
+        state.graph.view_size[1] / 2.0,
+    ]
+}
+
+/// Whether `key` names a graph canvas, and which pane holds it.
+pub fn pane_of_key(key: &str) -> Option<usize> {
+    let rest = key.strip_prefix("pane:")?;
+    let (pane, suffix) = rest.split_once(':')?;
+    if suffix != "graph-canvas" {
+        return None;
+    }
+    pane.parse().ok()
+}
+
+/// The graph pane's canvas key.
+pub fn canvas_key(pane: usize) -> String {
+    pane_key(pane, "graph-canvas")
+}
+
+/// The label style: 11 point muted text under a dot.
+pub fn label_style() -> TextStyle {
+    TextStyle::new(11.0, 400.0).lh(14.0)
+}
+
+/// The graph's palette and hotkey entry.
+pub fn commands() -> Vec<crate::commands::Command> {
+    vec![crate::commands::Command::new(
+        core_config::commands::OPEN_GRAPH,
+        "Open graph view",
+        |state, tx| {
+            let pane = open(state);
+            tx.focus(canvas_key(pane), true);
+        },
+    )]
+}
+
+/// Animates the settle without blocking: called from the app's poll hook.
+pub fn poll(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
+    state.graph.poll(dt, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_vault::VaultPath;
+
+    fn index(notes: &[(&str, &str)]) -> Index {
+        let mut index = Index::new();
+        for (path, source) in notes {
+            index.upsert(VaultPath::new(path).expect("valid path"), source);
+        }
+        index
+    }
+
+    fn slot(data: &GraphData, path: &str) -> usize {
+        data.nodes
+            .iter()
+            .position(|node| node.path == path)
+            .unwrap_or_else(|| panic!("{path} is a node"))
+    }
+
+    #[test]
+    fn the_graph_keeps_orphans_and_drops_unresolved_and_self_links() {
+        let index = index(&[
+            (
+                "A.md",
+                "[[B]] and [[Folder/B|alias]] and [[A]] and [[Missing]] and [[#Heading]]\n",
+            ),
+            ("Folder/B.md", "No links here.\n"),
+            ("C.md", "Orphan.\n"),
+        ]);
+        let data = GraphData::from_index(&index);
+        assert_eq!(data.len(), 3);
+        let (a, b, c) = (
+            slot(&data, "A.md"),
+            slot(&data, "Folder/B.md"),
+            slot(&data, "C.md"),
+        );
+        assert_eq!(
+            data.edges,
+            vec![[a as u32, b as u32]],
+            "one edge per linked pair"
+        );
+        assert_eq!(data.nodes[a].neighbors, vec![b as u32]);
+        assert_eq!(data.nodes[b].neighbors, vec![a as u32]);
+        assert!(
+            data.nodes[c].neighbors.is_empty(),
+            "a note without links is still a node"
+        );
+        assert_eq!(data.nodes[a].title, "A");
+    }
+
+    #[test]
+    fn node_radius_grows_with_links_and_stays_in_range() {
+        let node = |links: usize| GraphNode {
+            path: format!("{links}.md"),
+            title: links.to_string(),
+            neighbors: (0..links as u32).collect(),
+            search: String::new(),
+        };
+        let data = GraphData {
+            nodes: vec![node(0), node(1), node(9), node(200)],
+            edges: Vec::new(),
+        };
+        assert_eq!(node_radius(&data, 0), MIN_RADIUS);
+        let one = node_radius(&data, 1);
+        assert!(one > MIN_RADIUS && one < node_radius(&data, 2), "{one}");
+        assert_eq!(node_radius(&data, 3), MAX_RADIUS);
+    }
+
+    #[test]
+    fn labels_fade_in_as_notes_spread_apart_on_screen() {
+        let data = GraphData {
+            nodes: (0..40)
+                .map(|index| GraphNode {
+                    path: format!("{index}.md"),
+                    title: String::new(),
+                    neighbors: Vec::new(),
+                    search: String::new(),
+                })
+                .collect(),
+            edges: Vec::new(),
+        };
+        assert_eq!(label_alpha(&data, 0.05), 0.0, "too dense to read");
+        assert_eq!(label_alpha(&data, 1.5), 1.0, "zoomed in");
+        let mid = label_alpha(&data, 0.15);
+        assert!(mid > 0.0 && mid < 1.0, "fades in between: {mid}");
+        assert_eq!(label_alpha(&GraphData::default(), 1.0), 0.0);
+    }
+
+    #[test]
+    fn hit_testing_finds_the_nearest_visible_dot() {
+        let data = GraphData {
+            nodes: vec![
+                GraphNode {
+                    path: "Near.md".to_owned(),
+                    title: "Near".to_owned(),
+                    neighbors: vec![1],
+                    search: "near near.md".to_owned(),
+                },
+                GraphNode {
+                    path: "Far.md".to_owned(),
+                    title: "Far".to_owned(),
+                    neighbors: vec![0],
+                    search: "far far.md".to_owned(),
+                },
+            ],
+            edges: vec![[0, 1]],
+        };
+        let mut graph = GraphState {
+            data: Some(Arc::new(data)),
+            positions: vec![[-100.0, 0.0], [100.0, 0.0]],
+            view_size: [500.0, 400.0],
+            ..GraphState::default()
+        };
+        graph.camera = Camera {
+            scale: 1.0,
+            center: [0.0, 0.0],
+        };
+        assert_eq!(graph.hit([150.0, 200.0]), Some(0));
+        assert_eq!(graph.hit([350.0, 200.0]), Some(1));
+        assert_eq!(graph.hit([250.0, 40.0]), None, "empty space");
+        graph.filter = TextEdit::new("far");
+        assert_eq!(graph.hit([150.0, 200.0]), None, "hidden dots never hit");
+        assert_eq!(graph.visible_count(), 1);
+    }
+
+    #[test]
+    fn graph_keys_are_namespaced_to_their_pane() {
+        assert_eq!(pane_of_key("pane:2:graph-canvas"), Some(2));
+        assert_eq!(pane_of_key("pane:0:note-content"), None);
+        assert_eq!(pane_of_key("ribbon-graph"), None);
+        assert_eq!(canvas_key(1), "pane:1:graph-canvas");
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchor_under_the_pointer() {
+        let mut graph = GraphState {
+            view_size: [600.0, 400.0],
+            ..GraphState::default()
+        };
+        graph.camera = Camera {
+            scale: 1.0,
+            center: [0.0, 0.0],
+        };
+        let at = [420.0, 140.0];
+        let before = graph.world(at);
+        graph.zoom(2.0, at);
+        let after = graph.world(at);
+        assert!((before[0] - after[0]).abs() < 1.0e-3);
+        assert!((before[1] - after[1]).abs() < 1.0e-3);
+        graph.zoom(100.0, at);
+        assert_eq!(graph.camera.scale, MAX_ZOOM);
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test -p margen --release ten_thousand -- --ignored --nocapture"]
+    fn ten_thousand_notes_settle_in_bounded_time() {
+        use crate::theme::Theme;
+        use std::time::{Duration, Instant};
+
+        let count = 10_000usize;
+        let mut pairs = BTreeSet::new();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for from in 0..count as u32 {
+            for _ in 0..4 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let to = ((seed >> 33) as usize % count) as u32;
+                if to != from {
+                    pairs.insert((from.min(to), from.max(to)));
+                }
+            }
+        }
+        let edges: Vec<[u32; 2]> = pairs.into_iter().map(|(a, b)| [a, b]).collect();
+        let mut nodes = vec![
+            GraphNode {
+                path: String::new(),
+                title: String::new(),
+                neighbors: Vec::new(),
+                search: String::new(),
+            };
+            count
+        ];
+        for [a, b] in &edges {
+            nodes[*a as usize].neighbors.push(*b);
+            nodes[*b as usize].neighbors.push(*a);
+        }
+        for (index, node) in nodes.iter_mut().enumerate() {
+            node.path = format!("Notes/{index}.md");
+            node.title = format!("Note {index}");
+        }
+        let data = GraphData { nodes, edges };
+
+        let start = Instant::now();
+        let mut positions = layout::spiral(count);
+        let mut ticks = 0;
+        layout::settle(
+            &mut positions,
+            &data.edges,
+            layout::planned_iterations(count),
+            |_, done| {
+                ticks += 1;
+                assert!(ticks <= 16 || done);
+            },
+        );
+        let layout_time = start.elapsed();
+        assert!(positions.iter().all(|point| point[0].is_finite()));
+        assert!(
+            layout_time < Duration::from_secs(10),
+            "layout took {layout_time:?}"
+        );
+
+        let mut graph = GraphState {
+            positions,
+            view_size: DEFAULT_VIEW,
+            ..GraphState::default()
+        };
+        graph.data = Some(Arc::new(data));
+        graph.fit();
+        let start = Instant::now();
+        let shape = view::shape(&Theme::obsidian_dark(), &graph);
+        let shape_time = start.elapsed();
+        eprintln!(
+            "10k: layout {:?} ({ticks} ticks), shape {:?} ({} ops), scale {}",
+            layout_time,
+            shape_time,
+            shape.ops.len(),
+            graph.camera.scale
+        );
+        assert!(!shape.ops.is_empty());
+    }
+}

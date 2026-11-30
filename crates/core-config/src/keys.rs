@@ -48,6 +48,8 @@ pub mod commands {
     pub const SETTINGS: &str = "app:open-settings";
     /// Open the GitHub sync panel. Obsidian has no default hotkey for it.
     pub const SYNC: &str = "sync:open";
+    /// Open the graph view.
+    pub const OPEN_GRAPH: &str = "graph:open";
 }
 
 /// Which platform's primary modifier `Mod` means.
@@ -753,4 +755,5 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::BACK, &["Mod+Alt+Left"]),
     (commands::FORWARD, &["Mod+Alt+Right"]),
     (commands::SETTINGS, &["Mod+,"]),
+    (commands::OPEN_GRAPH, &["Mod+G"]),
 ];
