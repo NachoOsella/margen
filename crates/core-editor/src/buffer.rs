@@ -47,6 +47,12 @@ impl Buffer {
         self.rope.lines()
     }
 
+    /// One line as a rope slice, terminator included.
+    pub(crate) fn line_slice(&self, line: usize) -> ropey::RopeSlice<'_> {
+        self.rope
+            .line(line.min(self.line_count().saturating_sub(1)))
+    }
+
     /// The text in `range`, clamped to character boundaries inside the buffer.
     pub fn slice(&self, range: Range<usize>) -> String {
         let start = self.clamp_boundary(range.start);

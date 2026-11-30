@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::Buffer;
-use crate::change::{Bias, ChangeSet, EditSpan, Plan, Transaction};
+use crate::change::{Bias, Change, ChangeSet, EditSpan, Plan, Transaction};
 use crate::command::{self, Command};
 use crate::history::{EditKind, History};
 use crate::search::{self, SearchError, SearchMatch, SearchOptions};
@@ -97,14 +97,14 @@ impl Editor {
         let Some(outcome) = command::run(&mut self.buffer, &self.selections, command) else {
             return false;
         };
+        let span = span_of(&self.buffer, &outcome.changes, old_lines);
         let transaction = Transaction {
             changes: outcome.changes,
             before: self.selections.clone(),
             after: outcome.after,
-            old_line_count: old_lines,
+            span,
         };
         self.selections = transaction.after.clone();
-        let span = span_of(&self.buffer, &transaction, false);
         self.record_edit(span);
         self.history.record(transaction, kind, now_ms);
         true
@@ -124,7 +124,7 @@ impl Editor {
             .before
             .clone();
         let line_delta = self.buffer.line_count() as isize - old_lines as isize;
-        let span = span_of_lines(&self.buffer, &group, true, line_delta);
+        let span = span_of_group(&self.buffer, &group, line_delta);
         self.record_edit(span);
         true
     }
@@ -143,7 +143,7 @@ impl Editor {
             .after
             .clone();
         let line_delta = self.buffer.line_count() as isize - old_lines as isize;
-        let span = span_of_lines(&self.buffer, &group, false, line_delta);
+        let span = span_of_group(&self.buffer, &group, line_delta);
         self.record_edit(span);
         true
     }
@@ -218,73 +218,67 @@ impl Editor {
         ) else {
             return Ok(0);
         };
+        let span = span_of(&self.buffer, &outcome.changes, old_lines);
         let transaction = Transaction {
             changes: outcome.changes,
             before: self.selections.clone(),
             after: outcome.after,
-            old_line_count: old_lines,
+            span,
         };
         let count = replacements.len();
         self.selections = transaction.after.clone();
-        let span = span_of(&self.buffer, &transaction, false);
         self.record_edit(span);
         self.history.record(transaction, EditKind::Other, now_ms);
         Ok(count)
     }
 }
 
-/// Byte range of the text a transaction inserted, in the buffer after it ran.
-fn span_of(buffer: &Buffer, transaction: &Transaction, inverted: bool) -> EditSpan {
-    let line_delta = buffer.line_count() as isize - transaction.old_line_count as isize;
+/// Lines touched by the inserted text of a transaction, in the buffer after it ran.
+fn span_of(buffer: &Buffer, changes: &[Change], old_line_count: usize) -> EditSpan {
     let mut shift: isize = 0;
     let mut first: Option<usize> = None;
     let mut last = 0;
-    for change in &transaction.changes {
-        let inserted = if inverted {
-            change.removed.len()
-        } else {
-            change.inserted.len()
-        };
+    for change in changes {
         let start = (change.range.start as isize + shift).max(0) as usize;
-        let end = start + inserted;
+        let end = start + change.inserted.len();
         first = Some(first.map_or(start, |first| first.min(start)));
         last = last.max(end);
-        shift += inserted as isize - (change.range.end - change.range.start) as isize;
+        shift += change.inserted.len() as isize - (change.range.end - change.range.start) as isize;
     }
     let first = first.unwrap_or(0).min(buffer.len_bytes());
     let last = last.min(buffer.len_bytes());
     EditSpan {
         first_line: buffer.byte_to_line(first),
         last_line: buffer.byte_to_line(last),
-        line_delta,
+        line_delta: buffer.line_count() as isize - old_line_count as isize,
     }
 }
 
-/// Span for an undo or redo group.
+/// Span for undo or redo, from the per-transaction spans recorded when they were applied.
 ///
-/// A single transaction has an exact span. A typing group can touch lines far from its first or
-/// last transaction (inserting several lines and then typing elsewhere moves every line index),
-/// so the whole cache is invalidated for multi-transaction groups.
-fn span_of_lines(
-    buffer: &Buffer,
-    group: &[Transaction],
-    inverted: bool,
-    line_delta: isize,
-) -> EditSpan {
-    if group.len() != 1 {
-        return EditSpan {
-            first_line: 0,
-            last_line: buffer.line_count().saturating_sub(1),
-            line_delta,
-        };
-    }
-    let Some(anchor) = group.first() else {
+/// The line indices of a transaction's span are in the state after that transaction; the final
+/// buffer may differ by the group's total line delta. Widening the union by that delta covers
+/// inserted or removed lines without scanning or hashing the whole note.
+fn span_of_group(buffer: &Buffer, group: &[Transaction], line_delta: isize) -> EditSpan {
+    if group.is_empty() {
         return EditSpan::whole(buffer.line_count());
-    };
-    let span = span_of(buffer, anchor, inverted);
+    }
+    let first = group
+        .iter()
+        .map(|transaction| transaction.span.first_line)
+        .min()
+        .unwrap_or(0);
+    let last = group
+        .iter()
+        .map(|transaction| transaction.span.last_line)
+        .max()
+        .unwrap_or(0);
+    let spread = line_delta.unsigned_abs();
     EditSpan {
-        first_line: span.first_line,
-        last_line: span.last_line,
+        first_line: first.saturating_sub(spread),
+        last_line: last
+            .saturating_add(spread)
+            .min(buffer.line_count().saturating_sub(1)),
         line_delta,
     }
 }

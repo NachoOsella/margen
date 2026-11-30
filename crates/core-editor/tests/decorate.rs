@@ -546,3 +546,72 @@ fn an_unclosed_frontmatter_marker_is_body_text() {
     assert!(!lines[1].in_frontmatter);
     assert_eq!(lines[1].spans, [span(2..3, Syntax::Bold)]);
 }
+
+#[test]
+fn prose_after_a_quoted_fence_is_decorated() {
+    let lines = decorate("> ```\n> code\n\n**bold**\n");
+    assert!(lines[0].in_code);
+    assert!(lines[1].in_code);
+    assert!(!lines[2].in_code);
+    assert_eq!(lines[3].spans, [span(2..6, Syntax::Bold)]);
+}
+
+#[test]
+fn undo_of_a_line_delete_restores_decorations() {
+    let mut editor = core_editor::Editor::new("### A\n**b**\n");
+    let mut decorator = Decorator::new();
+    let first = decorator
+        .decorate(editor.buffer(), &BTreeSet::new())
+        .to_vec();
+    assert_eq!(first[0].spans, [span(4..5, Syntax::Heading(3))]);
+    assert_eq!(first[1].spans, [span(2..3, Syntax::Bold)]);
+
+    editor.set_selections(core_editor::Selections::new(vec![
+        core_editor::Selection::new(0, 6),
+    ]));
+    assert!(editor.apply(core_editor::Command::DeleteBackward, 0));
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+
+    assert!(editor.undo());
+    let edit = editor.take_edit().unwrap();
+    let lines = decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    assert_eq!(lines[0].spans, [span(4..5, Syntax::Heading(3))]);
+    assert_eq!(lines[1].spans, [span(2..3, Syntax::Bold)]);
+}
+
+#[test]
+#[ignore = "benchmark: grouped undo and decoration on a 12.5k-line note"]
+fn grouped_undo_of_a_small_typing_group() {
+    let mut source = String::with_capacity(12_500 * 12);
+    for index in 0..12_500 {
+        source.push_str(&format!("line {index}\n"));
+    }
+    let mut editor = core_editor::Editor::new(&source);
+    let mut decorator = Decorator::new();
+    decorator.decorate(editor.buffer(), &BTreeSet::new());
+
+    let caret = editor.buffer().line_end(6_000);
+    editor.set_caret(caret);
+    assert!(editor.apply(core_editor::Command::InsertText("a".into()), 0));
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    assert!(editor.apply(core_editor::Command::InsertText("b".into()), 100));
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+
+    let start = Instant::now();
+    assert!(editor.undo());
+    let edit = editor.take_edit().unwrap();
+    decorator.decorate_after_edit(editor.buffer(), &BTreeSet::new(), edit);
+    let elapsed = start.elapsed();
+    assert!(!editor.can_undo(), "the two inserts are one group");
+
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(2)
+    };
+    eprintln!("grouped undo on 12.5k lines: {elapsed:?}");
+    assert!(elapsed < limit, "grouped undo took {elapsed:?}");
+}

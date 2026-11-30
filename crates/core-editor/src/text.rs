@@ -31,16 +31,21 @@ pub(crate) fn grapheme_before(buffer: &Buffer, pos: usize) -> Option<Range<usize
     }
     let line = buffer.byte_to_line(pos);
     let line_start = buffer.line_start(line);
-    if pos > line_start {
+    let range = if pos > line_start {
         let before = buffer.slice(line_start..pos);
         let (offset, _) = before
             .grapheme_indices(true)
             .next_back()
             .expect("a non-empty prefix has a grapheme");
-        Some(line_start + offset..pos)
+        line_start + offset..pos
     } else {
-        Some(buffer.line_end(line - 1)..pos)
+        buffer.line_end(line - 1)..pos
+    };
+    if range.start >= range.end {
+        debug_assert!(false, "grapheme_before({pos}) made no progress: {range:?}");
+        return None;
     }
+    Some(range)
 }
 
 /// The extended grapheme cluster that starts at `pos`, if any.
@@ -51,17 +56,42 @@ pub(crate) fn grapheme_after(buffer: &Buffer, pos: usize) -> Option<Range<usize>
     }
     let line = buffer.byte_to_line(pos);
     let line_end = buffer.line_end(line);
-    if pos < line_end {
+    let range = if pos < line_end {
         let after = buffer.slice(pos..line_end);
         let len = after
             .graphemes(true)
             .next()
             .expect("a non-empty suffix has a grapheme")
             .len();
-        Some(pos..pos + len)
+        pos..pos + len
     } else {
-        Some(pos..buffer.line_start(line + 1))
+        pos..buffer.line_start(line + 1)
+    };
+    if range.start >= range.end {
+        debug_assert!(false, "grapheme_after({pos}) made no progress: {range:?}");
+        return None;
     }
+    Some(range)
+}
+
+/// One grapheme step backward that must move the position.
+fn step_back(buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
+    let range = grapheme_before(buffer, pos)?;
+    if range.end != pos || range.start >= pos {
+        debug_assert!(false, "backward step at {pos} did not progress: {range:?}");
+        return None;
+    }
+    Some(range)
+}
+
+/// One grapheme step forward that must move the position.
+fn step_forward(buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
+    let range = grapheme_after(buffer, pos)?;
+    if range.start != pos || range.end <= pos {
+        debug_assert!(false, "forward step at {pos} did not progress: {range:?}");
+        return None;
+    }
+    Some(range)
 }
 
 /// The word under or next to `pos`, in bytes. Empty when the caret is between non-word characters.
@@ -75,14 +105,14 @@ pub fn word_range(buffer: &Buffer, pos: usize) -> Range<usize> {
         (None, None) => return pos..pos,
     };
     let mut start = anchor;
-    while let Some(g) = grapheme_before(buffer, start) {
+    while let Some(g) = step_back(buffer, start) {
         if !starts_word(buffer, &g) {
             break;
         }
         start = g.start;
     }
     let mut end = anchor;
-    while let Some(g) = grapheme_after(buffer, end) {
+    while let Some(g) = step_forward(buffer, end) {
         if !starts_word(buffer, &g) {
             break;
         }
@@ -97,7 +127,7 @@ pub fn word_range(buffer: &Buffer, pos: usize) -> Range<usize> {
 /// grapheme clusters so emoji and combining marks stay whole.
 pub(crate) fn word_start_before(buffer: &Buffer, pos: usize) -> usize {
     let mut pos = buffer.clamp_boundary(pos.min(buffer.len_bytes()));
-    while let Some(g) = grapheme_before(buffer, pos) {
+    while let Some(g) = step_back(buffer, pos) {
         if !is_space(buffer, &g) {
             break;
         }
@@ -108,7 +138,7 @@ pub(crate) fn word_start_before(buffer: &Buffer, pos: usize) -> usize {
     };
     let word = starts_word(buffer, &first);
     let mut boundary = pos;
-    while let Some(g) = grapheme_before(buffer, boundary) {
+    while let Some(g) = step_back(buffer, boundary) {
         let matches = if word {
             starts_word(buffer, &g)
         } else {
@@ -133,7 +163,7 @@ pub(crate) fn word_end_after(buffer: &Buffer, pos: usize) -> usize {
     };
     let mut end = pos;
     if is_space(buffer, &first) {
-        while let Some(g) = grapheme_after(buffer, end) {
+        while let Some(g) = step_forward(buffer, end) {
             if !is_space(buffer, &g) {
                 break;
             }
@@ -142,7 +172,7 @@ pub(crate) fn word_end_after(buffer: &Buffer, pos: usize) -> usize {
         return end;
     }
     let word = starts_word(buffer, &first);
-    while let Some(g) = grapheme_after(buffer, end) {
+    while let Some(g) = step_forward(buffer, end) {
         let matches = if word {
             starts_word(buffer, &g)
         } else {
@@ -153,7 +183,7 @@ pub(crate) fn word_end_after(buffer: &Buffer, pos: usize) -> usize {
         }
         end = g.end;
     }
-    while let Some(g) = grapheme_after(buffer, end) {
+    while let Some(g) = step_forward(buffer, end) {
         if !is_space(buffer, &g) {
             break;
         }

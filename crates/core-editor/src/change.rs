@@ -85,6 +85,11 @@ impl ChangeSet {
 
     /// An edit shared by every selection, such as a line-level renumber or indent.
     pub fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.push(range, text.to_string(), Vec::new());
+    }
+
+    /// A shared edit that already owns its text, avoiding a second copy for bulk renumbering.
+    pub fn replace_owned(&mut self, range: Range<usize>, text: String) {
         self.push(range, text, Vec::new());
     }
 
@@ -96,17 +101,17 @@ impl ChangeSet {
 
     /// An edit produced for one selection.
     pub fn replace_for(&mut self, owner: usize, range: Range<usize>, text: &str) {
-        self.push(range, text, vec![owner]);
+        self.push(range, text.to_string(), vec![owner]);
     }
 
-    fn push(&mut self, range: Range<usize>, text: &str, owners: Vec<usize>) {
+    fn push(&mut self, range: Range<usize>, text: String, owners: Vec<usize>) {
         if range.is_empty() && text.is_empty() {
             return;
         }
         self.changes.push(Change {
             range,
             removed: String::new(),
-            inserted: text.to_string(),
+            inserted: text,
             owners,
         });
     }
@@ -115,10 +120,23 @@ impl ChangeSet {
         self.changes.is_empty()
     }
 
+    /// Whether any gathered edit overlaps `range`.
+    pub fn has_edit_in(&self, range: &Range<usize>) -> bool {
+        self.changes
+            .iter()
+            .any(|change| change.range.start < range.end && change.range.end > range.start)
+    }
+
     /// Applies every change, highest offset first, and returns how the old text maps to the new.
     pub fn apply(mut self, buffer: &mut Buffer) -> Mapping {
-        self.changes
-            .sort_by_key(|change| (change.range.start, change.range.end));
+        if !self.changes.windows(2).all(|pair| {
+            pair[0].range.start < pair[1].range.start
+                || (pair[0].range.start == pair[1].range.start
+                    && pair[0].range.end <= pair[1].range.end)
+        }) {
+            self.changes
+                .sort_by_key(|change| (change.range.start, change.range.end));
+        }
         let mut seen = Vec::new();
         for change in &self.changes {
             mark_owners(&mut seen, &change.owners);
@@ -284,8 +302,8 @@ pub(crate) struct Transaction {
     pub changes: Vec<Change>,
     pub before: crate::Selections,
     pub after: crate::Selections,
-    /// Lines in the buffer before the transaction ran, to describe the edit to caches.
-    pub old_line_count: usize,
+    /// Lines the transaction touched after it ran. Undo and redo widen this by their line delta.
+    pub span: EditSpan,
 }
 
 impl Transaction {

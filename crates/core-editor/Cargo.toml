@@ -8,7 +8,8 @@ license.workspace = true
 [dependencies]
 # All three are pure Rust and build for `wasm32-unknown-unknown`. `ropey` holds the text and makes
 # large notes cheap to edit; `regex` backs find/replace; `unicode-segmentation` keeps deletion and
-# word commands on grapheme boundaries.
-ropey = "1.6.1"
+# word commands on grapheme boundaries. Ropey's default line rules also break on bare CR, VT, FF,
+# NEL and U+2028/U+2029; disabling them keeps only LF and CRLF line breaks, as Markdown expects.
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 regex = "1.13.2"
 unicode-segmentation = "1.13.3"

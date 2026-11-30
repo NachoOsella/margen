@@ -4,7 +4,7 @@ use crate::Buffer;
 use crate::change::{Bias, ChangeSet, Plan};
 use crate::command::{Outcome, finish};
 use crate::selection::{Selection, Selections};
-use crate::text::{Fence, LineStart, ListMarker, classify_fence, parse_line_start};
+use crate::text::{Fence, LineStart, classify_fence, parse_line_start};
 
 /// Indent added by [`crate::Command::Indent`] and removed by [`crate::Command::Outdent`].
 const INDENT: &str = "  ";
@@ -32,8 +32,11 @@ fn fence_mask(buffer: &Buffer) -> Vec<bool> {
     let mut mask = Vec::with_capacity(buffer.line_count());
     let mut state = Fence::default();
     for slice in buffer.line_slices() {
-        if !fence_candidate(slice) {
-            mask.push(state.is_inside());
+        // Outside a fence, only marker-like lines can change the state. Inside one, every line
+        // must be checked: a line that drops the blockquote depth ends the fence even when it
+        // looks like ordinary prose.
+        if !state.is_inside() && !fence_candidate(slice) {
+            mask.push(false);
             continue;
         }
         let text = slice.to_string();
@@ -227,11 +230,179 @@ fn continuation_text(text: &str, start: &LineStart, number: Option<u64>) -> Stri
     out
 }
 
-/// Renumbers once per list after every split, so caret 1 and 2 of a list end up `1..5`, not `1,2,3,3,4`.
+/// The structural prefix of a line, parsed from a rope slice without allocating.
+struct OrderedPrefix {
+    quotes: usize,
+    /// Byte offset of the list marker.
+    indent: usize,
+    /// Byte offset just past the number and delimiter.
+    token_end: usize,
+    number: Option<u64>,
+    delimiter: char,
+    /// Byte offset after the quote markers and before the list indentation.
+    content_start: usize,
+    /// The line starts with a backtick or tilde after its prefix, so it may be a fence marker.
+    starts_fence: bool,
+}
+
+fn parse_ordered_prefix(slice: ropey::RopeSlice<'_>) -> OrderedPrefix {
+    if let Some(chunk) = slice.chunks().next() {
+        let bytes = chunk.as_bytes();
+        if bytes.len() >= slice.len_bytes() {
+            return parse_ordered_prefix_bytes(&bytes[..slice.len_bytes()]);
+        }
+    }
+    parse_ordered_prefix_chars(slice)
+}
+
+fn parse_ordered_prefix_bytes(bytes: &[u8]) -> OrderedPrefix {
+    let len = bytes.len();
+    let mut at = 0;
+    while at < len && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    let mut quotes = 0;
+    let mut quote_end = at;
+    loop {
+        let mut probe = quote_end;
+        while probe < len && matches!(bytes[probe], b' ' | b'\t') {
+            probe += 1;
+        }
+        if probe < len && bytes[probe] == b'>' {
+            quotes += 1;
+            quote_end = probe + 1;
+            if quote_end < len && matches!(bytes[quote_end], b' ' | b'\t') {
+                quote_end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let content_start = quote_end;
+    let mut indent = content_start;
+    while indent < len && matches!(bytes[indent], b' ' | b'\t') {
+        indent += 1;
+    }
+    let mut digits = 0;
+    while indent + digits < len && bytes[indent + digits].is_ascii_digit() {
+        digits += 1;
+    }
+    let mut number = None;
+    let mut delimiter = ' ';
+    let mut token_end = indent;
+    if (1..=9).contains(&digits)
+        && indent + digits < len
+        && matches!(bytes[indent + digits], b'.' | b')')
+    {
+        let after = indent + digits + 1;
+        if after < len && matches!(bytes[after], b' ' | b'\t') {
+            let mut value = 0u64;
+            for byte in &bytes[indent..indent + digits] {
+                value = value * 10 + u64::from(byte - b'0');
+            }
+            number = Some(value);
+            delimiter = char::from(bytes[indent + digits]);
+            token_end = after;
+        }
+    }
+    OrderedPrefix {
+        quotes,
+        indent,
+        token_end,
+        number,
+        delimiter,
+        content_start,
+        starts_fence: matches!(bytes.get(indent), Some(b'`' | b'~')),
+    }
+}
+
+fn parse_ordered_prefix_chars(slice: ropey::RopeSlice<'_>) -> OrderedPrefix {
+    let chars = slice.len_chars();
+    let mut at = 0;
+    while at < chars && matches!(slice.char(at), ' ' | '\t') {
+        at += 1;
+    }
+    let mut quotes = 0;
+    let mut quote_end = at;
+    loop {
+        let mut probe = quote_end;
+        while probe < chars && matches!(slice.char(probe), ' ' | '\t') {
+            probe += 1;
+        }
+        if probe < chars && slice.char(probe) == '>' {
+            quotes += 1;
+            quote_end = probe + 1;
+            if quote_end < chars && matches!(slice.char(quote_end), ' ' | '\t') {
+                quote_end += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let content_start = quote_end;
+    let mut indent = content_start;
+    while indent < chars && matches!(slice.char(indent), ' ' | '\t') {
+        indent += 1;
+    }
+    let mut digits = 0;
+    while indent + digits < chars && slice.char(indent + digits).is_ascii_digit() {
+        digits += 1;
+    }
+    let mut number = None;
+    let mut delimiter = ' ';
+    let mut token_end = indent;
+    if (1..=9).contains(&digits)
+        && indent + digits < chars
+        && matches!(slice.char(indent + digits), '.' | ')')
+    {
+        let after = indent + digits + 1;
+        if after < chars && matches!(slice.char(after), ' ' | '\t') {
+            let mut value = 0u64;
+            for index in 0..digits {
+                value =
+                    value * 10 + u64::from(slice.char(indent + index).to_digit(10).unwrap_or(0));
+            }
+            number = Some(value);
+            delimiter = slice.char(indent + digits);
+            token_end = after;
+        }
+    }
+    OrderedPrefix {
+        quotes,
+        indent,
+        token_end,
+        number,
+        delimiter,
+        content_start,
+        starts_fence: indent < chars && matches!(slice.char(indent), '`' | '~'),
+    }
+}
+
+/// Largest ordered marker CommonMark accepts (nine digits).
+const MAX_ORDERED: u64 = 999_999_999;
+
+/// One change inside a list run, in bytes relative to the run's first line.
+enum RunEdit {
+    Number {
+        start: usize,
+        end: usize,
+        value: u64,
+        delimiter: char,
+    },
+    Insert {
+        owner: usize,
+        at: usize,
+        end: usize,
+        text: String,
+    },
+}
+
+/// Renumbers once per list after every split.
 ///
-/// Splits are processed from the first affected item to the end of that list; items before the
-/// caret keep their numbers. Nothing scans backward, so splitting the last item of a long list
-/// stays proportional to the tail.
+/// The scan walks the parent items of the list, skipping nested blocks and blank lines, and
+/// assigns both existing items and new items from one sequence. A run is applied as one edit of
+/// the whole list region, so splitting the head of a 12.5k-line list does not create 12.5k
+/// changes. A marker never grows past nine digits.
 fn process_ordered_splits(
     buffer: &Buffer,
     changes: &mut ChangeSet,
@@ -254,80 +425,276 @@ fn process_ordered_splits(
         let Some(prototype_list) = &prototype.list else {
             continue;
         };
-        let run_end = ordered_run_end(buffer, first_line, prototype, prototype_list);
-        let mut group: Vec<usize> = Vec::new();
-        for &index in &order {
-            if used[index] || splits[index].line < first_line || splits[index].line > run_end {
-                continue;
+        let Some(mut next) = prototype_list.number else {
+            continue;
+        };
+        let quotes = prototype.quotes;
+        let indent = prototype_list.start;
+        let delimiter = prototype_list.delimiter;
+        let mut cursor = order
+            .iter()
+            .position(|&index| index == first_index)
+            .unwrap_or(0);
+        let mut line = first_line;
+        let mut line_start = buffer.line_start(first_line);
+        let region_start = line_start;
+        let mut last_line = first_line;
+        let mut fence = Fence::default();
+        let mut edits: Vec<RunEdit> =
+            Vec::with_capacity(buffer.line_count().saturating_sub(first_line));
+        let mut ordered_ok = true;
+
+        while line < buffer.line_count() {
+            while cursor < order.len() && used[order[cursor]] {
+                cursor += 1;
             }
-            used[index] = true;
-            group.push(index);
+            let slice = buffer.line_slice(line);
+            let prefix = parse_ordered_prefix(slice);
+            let mut in_code = false;
+            if fence.is_inside() || prefix.starts_fence {
+                let text = slice.to_string();
+                let (fence_line, after) = classify_fence(&text, fence);
+                in_code = fence.is_inside() || fence_line.in_code;
+                fence = after;
+            }
+
+            if line != first_line {
+                let sibling = prefix.quotes == quotes
+                    && prefix.number.is_some()
+                    && prefix.indent == indent
+                    && prefix.delimiter == delimiter;
+                if in_code || !sibling {
+                    let blank = slice.chars().all(char::is_whitespace);
+                    let nested = prefix.quotes > quotes
+                        || (prefix.quotes == quotes && prefix.content_start > indent);
+                    if in_code || blank || nested {
+                        line_start += slice.len_bytes();
+                        line += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            let Some(number) = prefix.number else {
+                break;
+            };
+            if next > MAX_ORDERED {
+                // Never emit a ten-digit marker: give the new items the largest valid number,
+                // then leave the rest of the list as it is.
+                let mut capped = MAX_ORDERED;
+                process_run_line(
+                    splits,
+                    &mut used,
+                    &order,
+                    &mut cursor,
+                    line,
+                    line_start,
+                    region_start,
+                    &prefix,
+                    &mut capped,
+                    &mut edits,
+                    &mut ordered_ok,
+                );
+                last_line = line;
+                break;
+            }
+            if number != next {
+                edits.push(RunEdit::Number {
+                    start: line_start - region_start + prefix.indent,
+                    end: line_start - region_start + prefix.token_end,
+                    value: next,
+                    delimiter: prefix.delimiter,
+                });
+            }
+            next = next.checked_add(1).unwrap_or(MAX_ORDERED + 1);
+            process_run_line(
+                splits,
+                &mut used,
+                &order,
+                &mut cursor,
+                line,
+                line_start,
+                region_start,
+                &prefix,
+                &mut next,
+                &mut edits,
+                &mut ordered_ok,
+            );
+            last_line = line;
+            line_start += slice.len_bytes();
+            line += 1;
         }
-        renumber_run(buffer, changes, plans, splits, first_line, run_end, &group);
+
+        let region = region_start..region_end(buffer, last_line);
+        // A split in a nested list shares the region but is handled as its own run; keep this run
+        // as per-line changes so the two never overlap.
+        let nested_split = splits.iter().enumerate().any(|(index, split)| {
+            !used[index] && split.line > first_line && split.line <= last_line
+        });
+        if ordered_ok && !nested_split && !changes.has_edit_in(&region) {
+            apply_run_as_one(buffer, changes, plans, region, &edits);
+        } else {
+            apply_run_per_line(changes, plans, region_start, &edits);
+        }
     }
 }
 
-/// Last line of the contiguous ordered list run that starts at `line`.
-fn ordered_run_end(buffer: &Buffer, line: usize, start: &LineStart, list: &ListMarker) -> usize {
-    let mut last = line;
-    while last + 1 < buffer.line_count() {
-        let text = buffer.line(last + 1);
-        let sibling = parse_line_start(&text);
-        let is_sibling = sibling.list.as_ref().is_some_and(|sibling_list| {
-            sibling.quotes == start.quotes
-                && sibling_list.start == list.start
-                && sibling_list.delimiter == list.delimiter
-                && sibling_list.number.is_some()
-        });
-        if !is_sibling {
+/// Handles the new items on one list line, appending their insert edits.
+#[allow(clippy::too_many_arguments)]
+fn process_run_line(
+    splits: &[PendingSplit],
+    used: &mut [bool],
+    order: &[usize],
+    cursor: &mut usize,
+    line: usize,
+    line_start: usize,
+    region_start: usize,
+    prefix: &OrderedPrefix,
+    next: &mut u64,
+    edits: &mut Vec<RunEdit>,
+    ordered_ok: &mut bool,
+) {
+    while *cursor < order.len() {
+        let index = order[*cursor];
+        if splits[index].line != line {
             break;
         }
-        last += 1;
+        if used[index] {
+            *cursor += 1;
+            continue;
+        }
+        let split = &splits[index];
+        let assigned = (*next).min(MAX_ORDERED);
+        let continuation = continuation_text(&split.text, &split.start, Some(assigned));
+        let text = format!("{}{continuation}", split.newline);
+        if split.at < line_start + prefix.token_end || !split.range.is_empty() {
+            *ordered_ok = false;
+        }
+        edits.push(RunEdit::Insert {
+            owner: split.owner,
+            at: split.at - region_start,
+            end: split.range.end - region_start,
+            text,
+        });
+        used[index] = true;
+        *next = next.checked_add(1).unwrap_or(MAX_ORDERED + 1);
+        *cursor += 1;
     }
-    last
 }
 
-fn renumber_run(
+/// Rewrites the whole list region once, writing new numbers and new items into one string.
+fn apply_run_as_one(
     buffer: &Buffer,
     changes: &mut ChangeSet,
     plans: &mut [Option<(Plan, Plan)>],
-    splits: &[PendingSplit],
-    first_line: usize,
-    run_end: usize,
-    group: &[usize],
+    region: std::ops::Range<usize>,
+    edits: &[RunEdit],
 ) {
-    let first_text = buffer.line(first_line);
-    let first_start = parse_line_start(&first_text);
-    let Some(mut next) = first_start.list.as_ref().and_then(|list| list.number) else {
-        return;
-    };
-    let mut split_position = 0;
-    for line in first_line..=run_end {
-        let text = buffer.line(line);
-        let start = parse_line_start(&text);
-        let Some(list) = &start.list else {
-            continue;
+    let original = buffer.slice(region.clone());
+    let extra = edits
+        .iter()
+        .map(|edit| match edit {
+            RunEdit::Insert { text, .. } => text.len(),
+            RunEdit::Number { .. } => 0,
+        })
+        .sum::<usize>();
+    let mut new_text = String::with_capacity(original.len() + extra);
+    let mut cursor = 0;
+    let mut previous = 0;
+    let mut ordered = true;
+    for edit in edits {
+        let start = match edit {
+            RunEdit::Number { start, .. } | RunEdit::Insert { at: start, .. } => *start,
         };
-        if list.number.is_none() {
-            continue;
+        if let RunEdit::Insert { at, end, .. } = edit
+            && at != end
+        {
+            ordered = false;
+            break;
         }
-        let line_start = buffer.line_start(line);
-        if list.number != Some(next) {
-            changes.replace(
-                line_start + list.start..line_start + list.token_end,
-                &format!("{next}{}", list.delimiter),
-            );
+        if start < previous {
+            ordered = false;
+            break;
         }
-        next = next.checked_add(1).unwrap_or(next);
-        while split_position < group.len() && splits[group[split_position]].line == line {
-            let split = &splits[group[split_position]];
-            let continuation = continuation_text(&split.text, &split.start, Some(next));
-            let inserted = format!("{}{continuation}", split.newline);
-            changes.replace_for(split.owner, split.range.clone(), &inserted);
-            let caret = Plan::Inside(split.at, inserted.len());
-            plans[split.owner] = Some((caret, caret));
-            next = next.checked_add(1).unwrap_or(next);
-            split_position += 1;
+        previous = start;
+        match edit {
+            RunEdit::Number {
+                start,
+                end,
+                value,
+                delimiter,
+            } => {
+                new_text.push_str(&original[cursor..*start]);
+                push_number(&mut new_text, *value, *delimiter);
+                cursor = *end;
+            }
+            RunEdit::Insert {
+                owner, at, text, ..
+            } => {
+                new_text.push_str(&original[cursor..*at]);
+                new_text.push_str(text);
+                let caret = Plan::Inside(region.start, new_text.len());
+                plans[*owner] = Some((caret, caret));
+                cursor = *at;
+            }
+        }
+    }
+    if !ordered {
+        apply_run_per_line(changes, plans, region.start, edits);
+        return;
+    }
+    new_text.push_str(&original[cursor..]);
+    changes.replace_owned(region, new_text);
+}
+
+/// Appends an ordered marker without going through formatting machinery.
+fn push_number(out: &mut String, mut value: u64, delimiter: char) {
+    let mut digits = [0u8; 20];
+    let mut len = 0;
+    loop {
+        digits[digits.len() - 1 - len] = b'0' + (value % 10) as u8;
+        value /= 10;
+        len += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    let start = digits.len() - len;
+    out.push_str(std::str::from_utf8(&digits[start..]).expect("digits are ASCII"));
+    out.push(delimiter);
+}
+
+/// Fallback for runs that overlap another edit or have a caret inside a marker.
+fn apply_run_per_line(
+    changes: &mut ChangeSet,
+    plans: &mut [Option<(Plan, Plan)>],
+    region_start: usize,
+    edits: &[RunEdit],
+) {
+    for edit in edits {
+        match edit {
+            RunEdit::Number {
+                start,
+                end,
+                value,
+                delimiter,
+            } => {
+                changes.replace_owned(
+                    region_start + start..region_start + end,
+                    format!("{value}{delimiter}"),
+                );
+            }
+            RunEdit::Insert {
+                owner,
+                at,
+                end,
+                text,
+            } => {
+                let caret = Plan::Inside(region_start + at, text.len());
+                plans[*owner] = Some((caret, caret));
+                changes.replace_for(*owner, region_start + at..region_start + end, text);
+            }
         }
     }
 }

@@ -917,3 +917,68 @@ fn enter_at_the_tail_of_a_long_list() {
     eprintln!("Enter at the tail of 12.5k lines: {elapsed:?}");
     assert!(elapsed < limit, "Enter took {elapsed:?}");
 }
+
+#[test]
+fn a_quoted_fence_ends_when_the_quote_depth_drops() {
+    let (text, caret) = run("> ```\n> code\n\n- item", 20, Command::Enter);
+    assert_eq!(text, "> ```\n> code\n\n- item\n- ");
+    assert_eq!(caret, 23);
+}
+
+#[test]
+fn enter_renumbers_past_nested_children() {
+    let (text, _) = run("1. first\n   - child\n2. second", 8, Command::Enter);
+    assert_eq!(text, "1. first\n2. \n   - child\n3. second");
+}
+
+#[test]
+fn ordered_renumbering_never_emits_ten_digits() {
+    let mut editor = Editor::new("999999999. nine\n999999999. ten");
+    editor.set_caret(15);
+    assert!(editor.apply(Command::Enter, 0));
+    let text = editor.text();
+    assert!(!text.contains("1000000000"), "{text:?}");
+    assert!(text.starts_with("999999999. nine\n999999999. "), "{text:?}");
+}
+
+#[test]
+#[ignore = "benchmark: Enter at the head of a 12.5k-line ordered list"]
+fn enter_at_the_head_of_a_long_ordered_list() {
+    let mut source = String::new();
+    for index in 1..=12_500 {
+        source.push_str(&format!("{index}. item {index}\n"));
+    }
+    let mut editor = Editor::new(&source);
+    editor.set_caret(editor.buffer().line_end(0));
+    let start = Instant::now();
+    assert!(editor.apply(Command::Enter, 0));
+    let elapsed = start.elapsed();
+    let limit = if cfg!(debug_assertions) {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(8)
+    };
+    eprintln!("Enter at the head of 12.5k ordered lines: {elapsed:?}");
+    assert!(elapsed < limit, "Enter took {elapsed:?}");
+}
+
+#[test]
+fn enter_on_an_ordered_item_replaces_the_selection() {
+    let (text, caret) = run_selected("1. one two", 7, 10, Command::Enter);
+    assert_eq!(text, "1. one \n2. ");
+    assert_eq!(caret, Selection::caret(11));
+}
+
+#[test]
+fn enter_on_a_parent_and_a_nested_ordered_item_keeps_both() {
+    let mut editor = Editor::new("1. first\n   1. child\n2. second");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(8),
+        Selection::caret(20),
+    ]));
+    assert!(editor.apply(Command::Enter, 0));
+    assert_eq!(
+        editor.text(),
+        "1. first\n2. \n   1. child\n   2. \n3. second"
+    );
+}
