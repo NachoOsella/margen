@@ -420,10 +420,21 @@ fn the_note_path_travels_with_every_card() {
 }
 
 #[test]
-fn a_card_whose_answer_crosses_a_multiline_code_span_is_skipped() {
+fn an_answer_that_contains_a_multiline_code_span_is_read() {
     let source = "#flashcards\n\nQuestion\n?\n`a\nb`\n";
+    let cards = cards(source);
 
-    assert!(cards(source).is_empty());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].back, "`a\nb`");
+}
+
+#[test]
+fn a_card_that_contains_display_math_is_read() {
+    let source = "#flashcards\n\nQ\n?\n$$\nx = 1\n$$\n";
+    let cards = cards(source);
+
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].back, "$$\nx = 1\n$$");
 }
 
 #[test]

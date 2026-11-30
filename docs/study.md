@@ -26,9 +26,10 @@ The table above lists formats without saying when a note holds cards. The PRD wo
 Each card block carries one id such as `^c-3f9a`:
 
 - Line, reversed and cloze cards take it at the end of their line. When the line ends in a hard break or is a heading it goes on its own line right after, because an id at the end would end the break.
+- A standalone id line gets a blank line before the block that follows it, so it never turns indented code or a table into a paragraph, or joins the text of a setext heading. The exception is an id line written inside a paragraph after a hard break: there the paragraph continues on purpose.
 - A multiline card takes it at the end of the last answer line, unless that line closes a code fence, table or list, in which case it goes on its own line after the answer, separated by a blank line so the block cannot absorb it.
 - Heading cards always take it on its own line after the heading, which for a setext heading means after the underline, so the heading text and anchor do not change.
-- The `?` marker of a multiline card never carries an id, and no id is ever written inside code or a formula.
+- The `?` marker of a multiline card never carries an id, and no id is ever written inside code or a formula. A card is dropped only when its boundary would split a code span that wraps lines; a card that contains a code span or a formula whole is kept.
 
 A card is identified by its note path and block id, `<note path>#^<block id>`, such as `Notes/Locks.md#^c-3f9a`, plus what tells the block's cards apart. The second direction of a reversed card adds `#rev`. A cloze adds `#<hash of the blank text>`, so inserting or reordering blanks keeps the other blanks' history, while editing a blank's own text starts that blank over. Ids a note already holds are reserved before new ones are chosen. Each id line has one owner, and two cards that would share an id are reported as duplicates: the first card keeps the history and the duplicate is left out rather than silently sharing it.
 

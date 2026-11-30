@@ -275,7 +275,8 @@ fn puts_the_id_after_a_heading() {
     let lines: Vec<&str> = update.source.lines().collect();
     assert_eq!(lines[2], "# What is osmosis?");
     own(lines[3]);
-    assert_eq!(lines[4], "Water crossing a membrane.");
+    assert_eq!(lines[4], "", "the answer needs its own paragraph");
+    assert_eq!(lines[5], "Water crossing a membrane.");
     let cards = extract(&update.source, &locks());
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].id.as_deref(), Some(&own(lines[3])[1..]));
@@ -377,4 +378,179 @@ fn puts_the_id_after_a_setext_heading_without_changing_it() {
     assert_eq!(cards[0].id.as_deref(), Some(&id[1..]));
     let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
     assert_eq!(again.source, update.source);
+}
+
+/// The note's top-level block kinds, with the paragraphs that hold only a card id removed.
+fn shape(source: &str) -> Vec<String> {
+    use core_markdown::{BlockKind, headings, inlines_text, parse};
+
+    let document = parse(source);
+    let kinds: Vec<String> = document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::Paragraph(inlines) => {
+                let text = inlines_text(inlines);
+                (!is_id_paragraph(text.trim())).then(|| "paragraph".to_string())
+            }
+            BlockKind::Heading(heading) => {
+                Some(format!("heading {} {}", heading.level, heading.text()))
+            }
+            BlockKind::CodeBlock(code) => Some(format!("code {:?}", code.lang)),
+            BlockKind::Table(table) => {
+                Some(format!("table {} {}", table.header.len(), table.rows.len()))
+            }
+            BlockKind::List(list) => Some(format!("list {} {}", list.ordered, list.items.len())),
+            BlockKind::Quote(_) => Some("quote".to_string()),
+            BlockKind::Callout(callout) => Some(format!("callout {}", callout.kind)),
+            BlockKind::ThematicBreak => Some("break".to_string()),
+            BlockKind::Html(_) => Some("html".to_string()),
+            BlockKind::FootnoteDefinition(footnote) => Some(format!("footnote {}", footnote.label)),
+        })
+        .collect();
+    // Anchors travel with the headings, so a setext heading that takes an id as text shows up
+    // here even when its kind is unchanged.
+    let anchors: Vec<String> = headings(&document)
+        .iter()
+        .map(|heading| format!("anchor {}", heading.id))
+        .collect();
+    kinds.into_iter().chain(anchors).collect()
+}
+
+fn is_id_paragraph(text: &str) -> bool {
+    text.strip_prefix("^c-").is_some_and(|hex| {
+        (4..=6).contains(&hex.len()) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Insert ids into a corpus of tricky notes and check that the note keeps its structure.
+#[test]
+fn inserting_ids_preserves_the_note_structure() {
+    let notes = [
+        // A heading card whose section starts with indented code.
+        "#flashcards/headings\n\n# Heading\n    Q :: A\n",
+        // A heading card whose section starts with a paragraph.
+        "#flashcards/headings\n\n# Heading\nParagraph answer.\n",
+        // A heading card whose section starts with a fenced block.
+        "#flashcards/headings\n\n# Heading\n```rust\nlet x = 1;\n```\n",
+        // A heading card whose section starts with a table.
+        "#flashcards/headings\n\n# Heading\n| a | b |\n| --- | --- |\n",
+        // A heading card whose section starts with a list.
+        "#flashcards/headings\n\n# Heading\n- one\n- two\n",
+        // A setext heading card.
+        "#flashcards/headings\n\nOsmosis\n=======\nWater crossing a membrane.\n",
+        // A multiline answer that contains display math.
+        "#flashcards\n\nQ\n?\n$$\nx = 1\n$$\n",
+        // A multiline answer with a fence that holds blank lines.
+        "#flashcards\n\nQ\n?\n```rust\nfn main() {}\n\nfn other() {}\n```\n",
+        // A multiline answer that is a table.
+        "#flashcards\n\nQ\n?\n| a | b |\n| --- | --- |\n",
+        // A multiline answer that is a list.
+        "#flashcards\n\nQ\n?\n- one\n- two\n",
+        // A hard break card with the paragraph continuing below it.
+        "#flashcards\n\nCard :: answer  \ncontinuation of the paragraph\n",
+        // A hard break card followed by an indented code block.
+        "#flashcards\n\nCard :: answer  \n\n    indented code\n",
+        // A line card followed by an ATX heading.
+        "#flashcards\n\nCard :: answer\n# Heading\n\nBody\n",
+        // Cloze and reversed cards.
+        "#flashcards\n\nA ==blank== line\n\nMutex ::: A lock\n",
+        // A frontmatter tag with an id line after a list.
+        "---\ntags: [flashcards]\n---\n\nQ\n?\n- one\n\nNext :: card\n",
+        // A multiline answer right before a heading card that holds the next id line.
+        "#flashcards/headings\n\nQ\n?\nA\n# Heading\n^c-1234\nHeading answer\n",
+    ];
+
+    for source in notes {
+        let before = shape(source);
+        let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+        assert_ne!(update.source, source, "no id was written in {source:?}");
+        assert!(update.duplicates.is_empty(), "duplicate id in {source:?}");
+        assert_eq!(
+            shape(&update.source),
+            before,
+            "the structure changed in {source:?}:\n{}",
+            update.source
+        );
+
+        let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+        assert_eq!(again.source, update.source, "a second pass in {source:?}");
+        assert!(again.duplicates.is_empty(), "duplicate id in {source:?}");
+    }
+
+    // A note whose cards all carry an id is left alone, including one id on its own line.
+    let complete = "#flashcards\n\nQ :: A ^c-1a2b\n\nR :: B\n^c-3c4d\n";
+    let update = insert_missing_ids(complete, &locks(), &mut HashSet::new());
+    assert_eq!(update.source, complete);
+    assert_eq!(shape(&update.source), shape(complete));
+}
+
+#[test]
+fn a_heading_card_keeps_the_id_line_right_after_its_heading() {
+    let source = "#flashcards/headings\n\nQ\n?\nA\n# Heading\n^c-1234\nHeading answer\n";
+    let cards = extract(source, &locks());
+
+    let heading = cards
+        .iter()
+        .find(|card| card.kind == core_study::CardKind::Heading)
+        .expect("the heading card");
+    assert_eq!(heading.front, "Heading");
+    assert_eq!(heading.back, "Heading answer");
+    assert_eq!(heading.id.as_deref(), Some("c-1234"));
+
+    let multiline = cards
+        .iter()
+        .find(|card| card.kind == core_study::CardKind::Multiline)
+        .expect("the multiline card");
+    assert_eq!(multiline.front, "Q");
+    assert_eq!(multiline.back, "A");
+    assert_eq!(multiline.id, None, "the id belongs to the heading card");
+}
+
+#[test]
+fn an_id_line_does_not_turn_indented_code_into_a_paragraph() {
+    let source = "#flashcards/headings\n\n# Heading\n    Q :: A\n";
+    let before = shape(source);
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[2], "# Heading");
+    own(lines[3]);
+    assert_eq!(lines[4], "", "the code block needs the blank line");
+    assert_eq!(lines[5], "    Q :: A");
+    assert_eq!(shape(&update.source), before);
+    let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+    assert_eq!(again.source, update.source);
+}
+
+/// The math inlines of a note's paragraphs, in document order.
+fn math_texts(source: &str) -> Vec<String> {
+    use core_markdown::{BlockKind, Inline, parse};
+
+    let mut texts = Vec::new();
+    for block in &parse(source).blocks {
+        let inlines = match &block.kind {
+            BlockKind::Paragraph(inlines)
+            | BlockKind::Heading(core_markdown::Heading { inlines, .. }) => inlines,
+            _ => continue,
+        };
+        for inline in inlines {
+            if let Inline::Math { text, .. } = inline {
+                texts.push(text.clone());
+            }
+        }
+    }
+    texts
+}
+
+#[test]
+fn an_id_written_into_the_answer_keeps_display_math_intact() {
+    let source = "#flashcards\n\nQ\n?\n$$\nx = 1\n$$\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    assert_eq!(math_texts(source), ["x = 1"]);
+    assert_eq!(math_texts(&update.source), ["x = 1"]);
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].back, "$$\nx = 1\n$$");
 }

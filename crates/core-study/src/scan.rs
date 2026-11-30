@@ -645,7 +645,8 @@ impl<'a> Context<'a> {
 
     /// An id inside the answer or right after it. The answer can grow below an id, and an id line
     /// written after a table or a list joins that block, so the id is not always at the placement
-    /// position.
+    /// position. The lookup stops at the first block that can own an id itself, such as a heading
+    /// or the start of another card, so it never takes an id line that belongs to the next card.
     fn discover_answer_id(&self, marker: usize, lines: &Range<usize>) -> Option<String> {
         let end = lines.end.min(self.lines.len());
         for line in marker + 1..end {
@@ -658,7 +659,17 @@ impl<'a> Context<'a> {
                 return Some(id.clone());
             }
         }
-        (end..(end + 2).min(self.lines.len())).find_map(|line| self.own_line_id(line))
+        let mut line = end;
+        while line < self.lines.len() {
+            if let Some(id) = self.own_line_id(line) {
+                return Some(id);
+            }
+            if !self.is_blank(line) {
+                break;
+            }
+            line += 1;
+        }
+        None
     }
 
     fn line_place(&self, index: usize) -> Place {
@@ -699,6 +710,13 @@ impl<'a> Context<'a> {
                         after: String::new(),
                     }
                 } else {
+                    // An id line next to a following block needs a blank line of its own, or the
+                    // two would become one block and the note's structure would change.
+                    let after = if self.separates(line) {
+                        format!("{ending}{ending}")
+                    } else {
+                        ending.to_string()
+                    };
                     Insertion {
                         offset: self.lines.next(line),
                         before: if blank {
@@ -706,14 +724,32 @@ impl<'a> Context<'a> {
                         } else {
                             String::new()
                         },
-                        after: ending.to_string(),
+                        after,
                     }
                 }
             }
         }
     }
 
-    /// A card is dropped when its lines cross an inline code span that wraps lines, and when its
+    /// Whether the id line inserted after `line` needs a blank line before the block that used to
+    /// follow `line`.
+    ///
+    /// Without one, the id line joins that block: a paragraph swallows it, an indented code block
+    /// or a table stops being one, and a setext heading takes the id as part of its text. The
+    /// exception is an id line written inside a paragraph, after a hard break: there the paragraph
+    /// continues on purpose and a blank line would split it.
+    fn separates(&self, line: usize) -> bool {
+        let next = line + 1;
+        if next >= self.lines.len() || self.is_blank(next) {
+            return false;
+        }
+        !self
+            .outline
+            .entry(line)
+            .is_some_and(|entry| entry.end > line)
+    }
+
+    /// A card is dropped when a card boundary or an id would split an inline literal, and when its
     /// id would land inside code: writing there would corrupt the note.
     fn block(
         &self,
@@ -722,7 +758,7 @@ impl<'a> Context<'a> {
         lines: Range<usize>,
         cards: Vec<Card>,
     ) -> Option<Found> {
-        if self.crosses_literal(&lines) {
+        if self.splits_literal(&lines) {
             return None;
         }
         let insert = self.insertion(place);
@@ -741,12 +777,16 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// Whether an inline code span or formula that wraps lines crosses `range`.
-    fn crosses_literal(&self, range: &Range<usize>) -> bool {
+    /// Whether an inline code span or formula that wraps lines starts before `range` and ends
+    /// inside it, or starts inside it and ends after. A literal the card wholly contains is fine:
+    /// its answer renders as the note does, and the id goes outside it.
+    fn splits_literal(&self, range: &Range<usize>) -> bool {
+        let last = range.end.saturating_sub(1);
         self.outline.literals().iter().any(|span| {
             let start = self.lines.line_of(span.start);
             let end = self.lines.line_of(span.end.saturating_sub(1));
-            start != end && start < range.end && end >= range.start
+            start != end
+                && ((start < range.start && end >= range.start) || (start <= last && end > last))
         })
     }
 
