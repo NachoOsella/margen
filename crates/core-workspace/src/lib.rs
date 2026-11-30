@@ -3,7 +3,7 @@
 //!
 //! The crate composes [`core_vault::Storage`], [`core_index::Index`], [`core_config::Settings`]
 //! and the Markdown parser behind [`core_index`]. It keeps Rune out and builds for
-//! `wasm32-unknown-unknown`; the native file watcher arrives with its own module.
+//! `wasm32-unknown-unknown`; the native file watcher is behind `cfg(not(target_arch = "wasm32"))`.
 //!
 //! ```
 //! use core_workspace::{Timestamp, render_template};
@@ -26,8 +26,8 @@
 //!
 //! # Changes and renames
 //!
-//! [`Workspace::apply`] folds [`Change`]s reported by another window into the cache and the
-//! index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
+//! [`Workspace::apply`] folds [`Change`]s reported by the watcher or another window into the cache
+//! and the index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
 //! the source spans in [`core_index::Index::inbound_occurrences`], so headings and aliases stay
 //! untouched and only the target text changes.
 //!
@@ -44,6 +44,9 @@ mod ops;
 mod rename;
 mod template;
 mod workspace;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod watch;
 
 pub use change::Change;
 pub use clock::Timestamp;

@@ -1,7 +1,8 @@
 //! The workspace: the vault, its index and settings as one app-level object.
 //!
-//! App operations are split by concern into sibling modules: renames live in
-//! [`crate::rename`]. They share the fields of this type, which stays private to the crate.
+//! App operations are split by concern into sibling modules: renames in [`crate::rename`],
+//! creation, daily notes and templates in [`crate::ops`], and the native watcher in
+//! `watch`. They share the fields of this type, which stays private to the crate.
 
 use std::collections::BTreeMap;
 
