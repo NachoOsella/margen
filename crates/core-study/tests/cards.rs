@@ -72,7 +72,7 @@ fn reads_a_card_that_already_has_an_id() {
     assert_eq!(cards[0].id.as_deref(), Some("c-3f9a"));
     assert_eq!(cards[0].front, "Mutex");
     assert_eq!(cards[0].back, "A mutual exclusion lock");
-    assert_eq!(cards[0].key().as_deref(), Some("c-3f9a"));
+    assert_eq!(cards[0].key().as_deref(), Some("Notes/Locks.md#^c-3f9a"));
 }
 
 #[test]
@@ -97,8 +97,11 @@ fn reversed_line_produces_both_directions() {
     assert_eq!(cards[1].front, "A mutual exclusion lock");
     assert_eq!(cards[1].back, "Mutex");
     assert!(cards[1].reversed);
-    assert_eq!(cards[0].key().as_deref(), Some("c-3f9a"));
-    assert_eq!(cards[1].key().as_deref(), Some("c-3f9a#rev"));
+    assert_eq!(cards[0].key().as_deref(), Some("Notes/Locks.md#^c-3f9a"));
+    assert_eq!(
+        cards[1].key().as_deref(),
+        Some("Notes/Locks.md#^c-3f9a#rev")
+    );
     assert_eq!(cards[0].lines, 2..3);
 }
 
@@ -215,8 +218,8 @@ fn clozes_on_one_line_keep_separate_keys() {
     assert_eq!(cards[0].id.as_deref(), Some("c-3f9a"));
     let first = cards[0].key().expect("the card has an id");
     let second = cards[1].key().expect("the card has an id");
-    assert!(first.starts_with("c-3f9a#"));
-    assert!(second.starts_with("c-3f9a#"));
+    assert!(first.starts_with("Notes/Locks.md#^c-3f9a#"));
+    assert!(second.starts_with("Notes/Locks.md#^c-3f9a#"));
     assert_ne!(first, second);
 }
 

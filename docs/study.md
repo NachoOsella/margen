@@ -30,7 +30,7 @@ Each card block carries one id such as `^c-3f9a`:
 - Heading cards always take it on its own line after the heading, which for a setext heading means after the underline, so the heading text and anchor do not change.
 - The `?` marker of a multiline card never carries an id, and no id is ever written inside code or a formula.
 
-A card is identified by its block id plus what tells the block's cards apart. The second direction of a reversed card is `<id>#rev`. A cloze is `<id>#<hash of the blank text>`, so inserting or reordering blanks keeps the other blanks' history, while editing a blank's own text starts that blank over. Ids a note already holds are reserved before new ones are chosen. Each id line has one owner, and two cards that would share an id are reported as duplicates: the first card keeps the history and the duplicate is left out rather than silently sharing it.
+A card is identified by its note path and block id, `<note path>#^<block id>`, such as `Notes/Locks.md#^c-3f9a`, plus what tells the block's cards apart. The second direction of a reversed card adds `#rev`. A cloze adds `#<hash of the blank text>`, so inserting or reordering blanks keeps the other blanks' history, while editing a blank's own text starts that blank over. Ids a note already holds are reserved before new ones are chosen. Each id line has one owner, and two cards that would share an id are reported as duplicates: the first card keeps the history and the duplicate is left out rather than silently sharing it.
 
 ## Reviews and exams
 

@@ -48,10 +48,12 @@ pub struct Card {
 }
 
 impl Card {
-    /// Identity of the review history, or `None` while the card has no id.
+    /// The card id the review log stores, or `None` while the card has no block id.
     ///
-    /// Cards that share a line share its id, so the key adds what tells them apart: `c-3f9a#1f3c2a`
-    /// for a blank, `c-3f9a#rev` for the back-to-front direction of a reversed card. Editing a
+    /// The key is the note path and the block id, which `core-review` keeps as an opaque string:
+    /// `Notes/Locks.md#^c-3f9a`. Cards that share a line share its id, so the key adds what tells
+    /// them apart: `Notes/Locks.md#^c-3f9a#1f3c2a` for a blank, and
+    /// `Notes/Locks.md#^c-3f9a#rev` for the back-to-front direction of a reversed card. Editing a
     /// card's text keeps the id and therefore the key.
     ///
     /// A blank is keyed by the text it hides, not by its position, so inserting or reordering
@@ -59,7 +61,7 @@ impl Card {
     /// new key, which starts that blank's history over.
     pub fn key(&self) -> Option<String> {
         let id = self.id.as_ref()?;
-        let mut key = id.clone();
+        let mut key = format!("{}#^{id}", self.note.as_str());
         if let Some(hash) = &self.cloze_hash {
             key.push('#');
             key.push_str(hash);
