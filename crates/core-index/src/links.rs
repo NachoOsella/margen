@@ -32,7 +32,7 @@ pub struct Backlink {
     /// The line, trimmed and clipped around the link.
     pub context: String,
     /// Byte range of the link inside `context`, for highlighting the mention.
-    pub highlight: std::ops::Range<usize>,
+    pub highlight: Range<usize>,
 }
 
 /// A link whose target does not exist in the index.
@@ -67,9 +67,29 @@ impl Index {
             .collect()
     }
 
-    /// Number of backlink occurrences `backlinks` would return.
+    /// Number of backlink occurrences `backlinks` would return, without building their snippets.
+    ///
+    /// The status bar asks for this every frame, so it counts resolution results instead of
+    /// clipping a context line per occurrence.
     pub fn backlink_count(&self, path: &VaultPath) -> usize {
-        self.backlinks(path).len()
+        if !self.notes.contains_key(path) {
+            return 0;
+        }
+        let mut count = 0;
+        for source in self.inbound_sources(path) {
+            let Some(note) = self.notes.get(&source) else {
+                continue;
+            };
+            for link in &note.links {
+                if link.target.trim().is_empty() {
+                    continue;
+                }
+                if self.paths.resolve(&source, &link.target) == Some(path) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Every link occurrence that resolves to `path`, with the note that holds it.
@@ -84,24 +104,8 @@ impl Index {
             return Vec::new();
         }
 
-        let mut sources = BTreeSet::new();
-        for key in path_keys(path) {
-            if let Some(linkers) = self.sources_by_target.get(&key) {
-                sources.extend(linkers.iter().cloned());
-            }
-        }
-        for key in note_name_keys(path) {
-            if let Some(targets) = self.targets_by_name.get(&key) {
-                for target in targets {
-                    if let Some(linkers) = self.sources_by_target.get(target) {
-                        sources.extend(linkers.iter().cloned());
-                    }
-                }
-            }
-        }
-
         let mut occurrences = Vec::new();
-        for source in sources {
+        for source in self.inbound_sources(path) {
             let Some(note) = self.notes.get(&source) else {
                 continue;
             };
@@ -123,6 +127,26 @@ impl Index {
                 .then_with(|| left.span.start.cmp(&right.span.start))
         });
         occurrences
+    }
+
+    /// Notes that can hold a link to `path`, narrowed by the folded target and name indexes.
+    fn inbound_sources(&self, path: &VaultPath) -> BTreeSet<VaultPath> {
+        let mut sources = BTreeSet::new();
+        for key in path_keys(path) {
+            if let Some(linkers) = self.sources_by_target.get(&key) {
+                sources.extend(linkers.iter().cloned());
+            }
+        }
+        for key in note_name_keys(path) {
+            if let Some(targets) = self.targets_by_name.get(&key) {
+                for target in targets {
+                    if let Some(linkers) = self.sources_by_target.get(target) {
+                        sources.extend(linkers.iter().cloned());
+                    }
+                }
+            }
+        }
+        sources
     }
 
     /// Every link in the index whose target does not resolve to a note.
@@ -159,8 +183,6 @@ fn position(note: &Note, span: &Range<usize>) -> (usize, String, Range<usize>) {
     let text = note.source.get(bounds.clone()).unwrap_or_default();
     let focus = span.start.saturating_sub(bounds.start)..span.end.saturating_sub(bounds.start);
     let window = clip(text, focus.clone(), CONTEXT_BYTES);
-    // A window is always trimmed around the link, so `map` covers its start; clamp defensively
-    // for the clipped tail of a range that runs past the window.
     let highlight = window
         .map(focus)
         .map(|range| range.start.min(window.text.len())..range.end.min(window.text.len()))

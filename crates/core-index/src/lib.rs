@@ -125,6 +125,8 @@ pub struct Index {
     pub(crate) sources_by_target: HashMap<String, BTreeSet<VaultPath>>,
     /// Folded link basename, with and without one `.md` -> the folded targets it can name.
     pub(crate) targets_by_name: HashMap<String, BTreeSet<String>>,
+    /// Bumped on every change, so views can cache what they derive from the index.
+    revision: u64,
 }
 
 impl Index {
@@ -141,6 +143,14 @@ impl Index {
     /// Whether the index holds no notes.
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+    }
+
+    /// A counter that changes whenever the index changes.
+    ///
+    /// Views derive lists from the index; caching them by revision keeps a rebuild to the frames
+    /// where the vault actually changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether a note is indexed under `path`.
@@ -196,6 +206,7 @@ impl Index {
     }
 
     fn insert_note(&mut self, note: Note) {
+        self.revision += 1;
         let path = note.path.clone();
         if let Some(previous) = self.notes.remove(&path) {
             self.paths.remove(&path);
@@ -213,6 +224,7 @@ impl Index {
         let Some(note) = self.notes.remove(path) else {
             return false;
         };
+        self.revision += 1;
         self.paths.remove(path);
         self.detach_links(path, &note);
         true
@@ -232,6 +244,7 @@ impl Index {
         let Some(note) = self.notes.remove(from) else {
             return false;
         };
+        self.revision += 1;
         self.paths.remove(from);
         self.detach_links(from, &note);
         if let Some(replaced) = self.notes.remove(&to) {
@@ -320,6 +333,34 @@ mod tests {
         assert!(index.unresolved_links().is_empty());
         assert_eq!(index.note(&path("Note.md")).unwrap().tags, ["two"]);
         assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn revision_changes_with_index_mutations() {
+        let mut index = Index::new();
+        let start = index.revision();
+        index.upsert(path("One.md"), "Body.\n");
+        let after_upsert = index.revision();
+        assert!(after_upsert > start, "an upsert invalidates derived views");
+        index.upsert(path("One.md"), "Body.\n");
+        assert!(index.revision() > after_upsert, "a replacement counts too");
+        let before_remove = index.revision();
+        assert!(index.remove(&path("One.md")));
+        assert!(index.revision() > before_remove);
+        let before_missing = index.revision();
+        assert!(!index.remove(&path("Missing.md")));
+        assert_eq!(
+            index.revision(),
+            before_missing,
+            "a no-op keeps the caches valid"
+        );
+        index.upsert(path("Two.md"), "Body.\n");
+        let before_rename = index.revision();
+        assert!(index.rename(&path("Two.md"), path("Three.md")));
+        assert!(index.revision() > before_rename);
+        let after_rename = index.revision();
+        assert!(index.rename(&path("Three.md"), path("Three.md")));
+        assert_eq!(index.revision(), after_rename, "a no-op rename keeps it");
     }
 
     #[test]
