@@ -154,18 +154,15 @@ fn escape_globset_only(line: &str) -> String {
 
 /// Whether the path names device or repository state that never syncs.
 ///
-/// `.app/local` and `.app/cache` are reserved at the vault root. `.git` and `.trash` are
-/// reserved wherever they appear as a path component, so a nested repository or trash folder
-/// cannot leak into the remote. All comparisons ignore ASCII case.
+/// `.app/local` and `.app/cache` are reserved at any depth, so a linked vault nested inside
+/// another one cannot upload its own credential. `.git` and `.trash` are reserved wherever they
+/// appear as a path component. All comparisons ignore ASCII case.
 fn is_reserved(path: &str) -> bool {
-    let mut components = path.split('/');
-    let app = components.next().unwrap_or_default();
-    let area = components.next();
-    if app.eq_ignore_ascii_case(".app")
-        && area.is_some_and(|area| {
-            area.eq_ignore_ascii_case("local") || area.eq_ignore_ascii_case("cache")
-        })
-    {
+    let components: Vec<&str> = path.split('/').collect();
+    if components.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case(".app")
+            && (pair[1].eq_ignore_ascii_case("local") || pair[1].eq_ignore_ascii_case("cache"))
+    }) {
         return true;
     }
 

@@ -144,3 +144,13 @@ fn a_malformed_pattern_does_not_disable_the_other_rules() {
     assert_eq!(ignore.warnings().len(), 1);
     assert_eq!(ignore.warnings()[0].line, "a\\");
 }
+
+#[test]
+fn a_nested_vaults_reserved_folders_never_sync() {
+    let ignore = SyncIgnore::empty();
+    assert!(ignore.is_file_ignored(&path("inner/.app/local/github.toml")));
+    assert!(ignore.is_file_ignored(&path("a/b/.APP/Local/sync-state.json")));
+    assert!(ignore.is_file_ignored(&path("inner/.app/cache/blob")));
+    assert!(!ignore.is_file_ignored(&path("inner/.app/settings.toml")));
+    assert!(!ignore.is_file_ignored(&path("inner/app/local/note.md")));
+}
