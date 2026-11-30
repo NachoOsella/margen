@@ -23,6 +23,27 @@ pub fn view(theme: &Theme, state: &State) -> El {
     if let Some(note) = &state.open {
         workspace = workspace.child(statusbar::view(theme, note));
     }
+    if let Some(notice) = &state.notice {
+        workspace = workspace.child(
+            el().key("note-notice")
+                .role("status")
+                .label("Could not open note")
+                .pin(None, Some(88.0), Some(12.0), None)
+                .max_w(420.0)
+                .px(12.0)
+                .py(8.0)
+                .fill(theme.bg_secondary)
+                .border(1.0, theme.border)
+                .radius(6.0)
+                .child(
+                    text(notice)
+                        .font(theme::ui(400.0))
+                        .color(theme.text_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
     workspace
 }
 

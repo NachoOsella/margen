@@ -95,6 +95,11 @@ pub fn note(weight: f32) -> TextStyle {
     TextStyle::new(NOTE_SIZE, weight).lh(NOTE_LINE)
 }
 
+/// The inline note title above the document.
+pub fn inline_title() -> TextStyle {
+    TextStyle::new(28.0, 600.0).lh(34.0)
+}
+
 /// Headings use Inter SemiBold, the heaviest face Rune bundles.
 pub fn h1() -> TextStyle {
     TextStyle::new(H1_SIZE, 600.0).lh(32.0)

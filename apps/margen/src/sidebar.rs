@@ -116,7 +116,6 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .w(theme::SIDEBAR_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .child(header)
         .child(toolbar)
         .child(
@@ -186,7 +185,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     }
 
     let mut row = row()
-        .key(path.clone())
+        .key(format!("tree:{path}"))
         .role("treeitem")
         .label(display_name(&path, node.is_dir))
         .focusable(true)
@@ -209,8 +208,9 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         });
     } else if node.path.is_markdown() {
         let target = path.clone();
-        row = row.on_press(move |s: &mut State| {
+        row = row.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
             s.request_open(&target);
+            s.apply_open_requests(tx);
         });
     }
 

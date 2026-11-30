@@ -1,8 +1,8 @@
 //! Vault loading and indexing for the shell.
 //!
-//! Disk access happens on a task thread. The headless tooling and tests load synchronously so a
-//! snapshot always contains the same note; the native window starts empty and fills in when the
-//! loader waker fires.
+//! Listing, reading, parsing, the tree and the link index all run on a task thread. The headless
+//! tooling and tests load synchronously so a snapshot always contains the same note; the native
+//! window starts empty and fills in when the loader waker fires.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,6 +11,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use core_index::Index;
 use core_markdown::{Document, parse};
 use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultPath, VaultTree};
 use rune::Waker;
@@ -23,7 +24,10 @@ pub struct LoadedNote {
 }
 
 pub struct LoadedVault {
+    pub root: PathBuf,
     pub tree: VaultTree,
+    pub tree_index: TreeIndex,
+    pub index: Index,
     pub note: Option<LoadedNote>,
     pub note_error: Option<String>,
 }
@@ -34,35 +38,19 @@ pub struct NodeMeta {
     pub first_child: Option<String>,
 }
 
-/// Lookups built once per load: the tree shape for keyboard movement and the note paths for
-/// wikilink resolution.
+/// The tree shape used by keyboard movement. The link index lives in `core_index`.
 #[derive(Default)]
 pub struct TreeIndex {
-    pub nodes: HashMap<String, NodeMeta>,
-    path_by_note: HashMap<String, String>,
-    path_by_stem: HashMap<String, String>,
+    nodes: HashMap<String, NodeMeta>,
 }
 
 impl TreeIndex {
-    pub fn resolve(&self, target: &str) -> Option<String> {
-        let target = target.trim().trim_start_matches("./");
-        let target = target.split('#').next().unwrap_or(target).trim();
-        if target.is_empty() {
-            return None;
-        }
-        let target = target.strip_suffix(".md").unwrap_or(target).to_lowercase();
-        self.path_by_note
-            .get(&target)
-            .or_else(|| self.path_by_stem.get(&target))
-            .cloned()
-    }
-
     pub fn node(&self, path: &str) -> Option<&NodeMeta> {
         self.nodes.get(path)
     }
 }
 
-pub fn build_index(tree: &VaultTree) -> TreeIndex {
+pub fn build_tree_index(tree: &VaultTree) -> TreeIndex {
     let mut index = TreeIndex::default();
     visit_nodes(tree.children(), &mut index);
     index
@@ -72,7 +60,7 @@ fn visit_nodes(nodes: &[Node], index: &mut TreeIndex) {
     for node in nodes {
         let key = node.path.as_str().to_owned();
         index.nodes.insert(
-            key.clone(),
+            key,
             NodeMeta {
                 is_dir: node.is_dir,
                 parent: node.path.parent().map(str::to_owned),
@@ -82,13 +70,6 @@ fn visit_nodes(nodes: &[Node], index: &mut TreeIndex) {
                     .map(|child| child.path.as_str().to_owned()),
             },
         );
-        if !node.is_dir && node.path.is_markdown() {
-            let path = key.clone();
-            let full = key[..key.len() - 3].to_lowercase();
-            let stem = note_title(&key).to_lowercase();
-            index.path_by_note.entry(full).or_insert(path.clone());
-            index.path_by_stem.entry(stem).or_insert(path);
-        }
         visit_nodes(&node.children, index);
     }
 }
@@ -134,9 +115,13 @@ pub fn ancestors(path: &str) -> Vec<String> {
     folders
 }
 
+fn read_source(fs: &LocalFs, path: &VaultPath) -> Result<String, String> {
+    block_on(fs.read_to_string(path)).map_err(|error| error.to_string())
+}
+
 fn read_note(fs: &LocalFs, path: &str) -> Result<LoadedNote, String> {
     let vault_path = VaultPath::new(path).map_err(|error| error.to_string())?;
-    let source = block_on(fs.read_to_string(&vault_path)).map_err(|error| error.to_string())?;
+    let source = read_source(fs, &vault_path)?;
     let document = parse(&source);
     Ok(LoadedNote {
         path: path.to_owned(),
@@ -145,8 +130,26 @@ fn read_note(fs: &LocalFs, path: &str) -> Result<LoadedNote, String> {
     })
 }
 
-pub fn load_vault(root: &Path) -> Result<LoadedVault, String> {
-    let fs = LocalFs::open(root).map_err(|error| format!("{}: {error}", root.display()))?;
+/// Opens the first readable candidate folder, lists it, builds the explorer tree and the link
+/// index, and reads the startup note. Everything here runs off the UI thread except a synchronous
+/// headless or test load.
+pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
+    let mut first_error = None;
+    let mut opened = None;
+    for candidate in candidates {
+        match LocalFs::open(candidate) {
+            Ok(fs) => {
+                opened = Some(fs);
+                break;
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| format!("{}: {error}", candidate.display()));
+            }
+        }
+    }
+    let fs =
+        opened.ok_or_else(|| first_error.unwrap_or_else(|| "no vault folder given".to_owned()))?;
+    let root = fs.root().to_path_buf();
     let entries = block_on(fs.list()).map_err(|error| error.to_string())?;
     let tree = VaultTree::build_with(
         &entries,
@@ -154,16 +157,41 @@ pub fn load_vault(root: &Path) -> Result<LoadedVault, String> {
             include_attachments: true,
         },
     );
-    let chosen = default_note(&tree);
-    let (note, note_error) = match chosen {
-        Some(path) => match read_note(&fs, &path) {
-            Ok(note) => (Some(note), None),
-            Err(error) => (None, Some(error)),
-        },
-        None => (None, None),
-    };
+    let tree_index = build_tree_index(&tree);
+
+    let mut notes = Vec::new();
+    collect_notes(tree.children(), &mut notes);
+    let chosen = default_note(&notes);
+    let mut index = Index::new();
+    let mut note = None;
+    let mut note_error = None;
+    for path in &notes {
+        let Ok(vault_path) = VaultPath::new(path) else {
+            continue;
+        };
+        match read_source(&fs, &vault_path) {
+            Ok(source) => {
+                index.upsert(vault_path, &source);
+                if chosen.as_deref() == Some(path.as_str()) {
+                    note = Some(LoadedNote {
+                        path: path.clone(),
+                        document: parse(&source),
+                        source,
+                    });
+                }
+            }
+            Err(error) if chosen.as_deref() == Some(path.as_str()) => {
+                note_error = Some(error);
+            }
+            Err(_) => {}
+        }
+    }
+
     Ok(LoadedVault {
+        root,
         tree,
+        tree_index,
+        index,
         note,
         note_error,
     })
@@ -174,16 +202,14 @@ pub fn load_note(root: &Path, path: &str) -> Result<LoadedNote, String> {
     read_note(&fs, path)
 }
 
-fn default_note(tree: &VaultTree) -> Option<String> {
-    let mut notes = Vec::new();
-    collect_notes(tree.children(), &mut notes);
+fn default_note(notes: &[String]) -> Option<String> {
     if notes.iter().any(|path| path == "index/active-projects.md") {
         return Some("index/active-projects.md".to_owned());
     }
     if notes.iter().any(|path| path == "Welcome.md") {
         return Some("Welcome.md".to_owned());
     }
-    notes.into_iter().next()
+    notes.first().cloned()
 }
 
 fn collect_notes(nodes: &[Node], notes: &mut Vec<String>) {
@@ -210,7 +236,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 pub enum LoadMessage {
-    Vault(Result<LoadedVault, String>),
+    Vault(Box<Result<LoadedVault, String>>),
     Note {
         request: u64,
         result: Result<LoadedNote, String>,
@@ -240,13 +266,13 @@ impl Loader {
         }
     }
 
-    pub fn start_vault(&self, root: PathBuf) {
+    pub fn start_vault(&self, candidates: Vec<PathBuf>) {
         let loader = self.clone();
         let result = task::spawn("margen-vault", move || {
-            loader.deliver(LoadMessage::Vault(load_vault(&root)));
+            loader.deliver(LoadMessage::Vault(Box::new(load_vault(&candidates))));
         });
         if let Err(error) = result {
-            self.deliver(LoadMessage::Vault(Err(error.to_string())));
+            self.deliver(LoadMessage::Vault(Box::new(Err(error.to_string()))));
         }
     }
 

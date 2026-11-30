@@ -25,7 +25,7 @@ pub fn content(theme: &Theme, state: &State) -> El {
     if let Some(note) = &state.open {
         content = content.child(title(theme, note));
         if !note.document.properties.is_empty() {
-            content = content.child(properties(theme, note));
+            content = content.child(properties(theme, state, note));
         }
         for (index, block) in note.document.blocks.iter().enumerate() {
             content = content.child(block_view(
@@ -60,10 +60,10 @@ pub fn content(theme: &Theme, state: &State) -> El {
 fn title(theme: &Theme, note: &LoadedNote) -> El {
     text(vault::note_title(&note.path))
         .key("note-title")
-        .font(theme::h1())
+        .font(theme::inline_title())
         .color(theme.text_normal)
         .w_full()
-        .mb(4.0)
+        .mb(8.0)
 }
 
 fn error_block(theme: &Theme, error: &str) -> El {
@@ -81,26 +81,19 @@ fn error_block(theme: &Theme, error: &str) -> El {
         )
 }
 
-fn properties(theme: &Theme, note: &LoadedNote) -> El {
+fn properties(theme: &Theme, state: &State, note: &LoadedNote) -> El {
     if note.document.properties.is_empty() {
         return col();
     }
 
-    let mut block = col().key("properties").w_full().mb(2.0).child(
+    let mut block = col().key("properties").w_full().mb(20.0).child(
         text("Properties")
             .font(theme::property_heading())
             .color(theme.text_normal)
-            .mb(2.0),
+            .mb(4.0),
     );
 
-    let count = note.document.properties.len();
     for (index, (name, value)) in note.document.properties.iter().enumerate() {
-        let (label, empty) = property_text(value);
-        let value_color = if empty {
-            theme.text_faint
-        } else {
-            theme.text_normal
-        };
         block = block.child(
             row()
                 .key(format!("property-{index}"))
@@ -108,11 +101,6 @@ fn properties(theme: &Theme, note: &LoadedNote) -> El {
                 .items_start()
                 .gap(8.0)
                 .py(5.0)
-                .mt(2.0)
-                .border_sides(
-                    [0.0, 0.0, if index + 1 < count { 1.0 } else { 0.0 }, 0.0],
-                    theme.border,
-                )
                 .child(
                     el().w(20.0)
                         .center()
@@ -126,16 +114,18 @@ fn properties(theme: &Theme, note: &LoadedNote) -> El {
                         .truncate(),
                 )
                 .child(
-                    text(label)
-                        .font(theme::ui(400.0))
-                        .color(value_color)
-                        .grow(1.0)
+                    el().grow(1.0)
                         .min_w(0.0)
-                        .wrap(),
+                        .child(property_value(theme, state, &note.path, value)),
                 ),
         );
     }
-    block
+    block.child(
+        text("+ Add property")
+            .font(theme::ui(400.0))
+            .color(theme.text_faint)
+            .py(6.0),
+    )
 }
 
 fn property_icon(value: &PropertyValue) -> &'static rune::Icon {
@@ -149,36 +139,92 @@ fn property_icon(value: &PropertyValue) -> &'static rune::Icon {
     }
 }
 
-fn property_text(value: &PropertyValue) -> (String, bool) {
+fn property_value(theme: &Theme, state: &State, source: &str, value: &PropertyValue) -> El {
     match value {
-        PropertyValue::Empty => ("Empty".to_owned(), true),
-        PropertyValue::List(items) => (
-            items
-                .iter()
-                .map(|item| strip_wikilink(item))
-                .collect::<Vec<_>>()
-                .join(", "),
-            false,
-        ),
-        _ => (strip_wikilink(&value.text()), false),
+        PropertyValue::Empty => text("Empty").font(theme::ui(400.0)).color(theme.text_faint),
+        PropertyValue::List(items) if items.is_empty() => {
+            text("Empty").font(theme::ui(400.0)).color(theme.text_faint)
+        }
+        PropertyValue::List(items) => row()
+            .w_full()
+            .flex_wrap()
+            .gap(4.0)
+            .children(items.iter().map(|item| property_pill(theme, item))),
+        _ => property_flow(theme, state, source, &value.text()),
     }
 }
 
-fn strip_wikilink(value: &str) -> String {
+fn property_pill(theme: &Theme, value: &str) -> El {
     let value = value.trim();
-    if let Some(inner) = value.strip_prefix("[[").and_then(|v| v.strip_suffix("]]")) {
-        return inner
-            .rsplit_once('|')
-            .map_or(inner, |(_, alias)| alias)
-            .to_owned();
+    let (label, is_link) = match whole_wikilink(value) {
+        Some((target, _, alias)) => (alias.unwrap_or(target).to_owned(), !target.is_empty()),
+        None => (value.to_owned(), false),
+    };
+    el().fill(Color::WHITE.alpha(0.06))
+        .radius(4.0)
+        .px(6.0)
+        .py(1.0)
+        .child(
+            text(label)
+                .font(theme::ui(400.0))
+                .color(if is_link {
+                    theme.link
+                } else {
+                    theme.text_normal
+                })
+                .nowrap(),
+        )
+}
+
+fn property_flow(theme: &Theme, state: &State, source: &str, value: &str) -> El {
+    let mut flow = Flow::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("[[") {
+        flow.text.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            flow.text.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let inner = &after[..end];
+        let (target, heading, alias) = split_wikilink(inner);
+        let cx = InlineCtx {
+            theme,
+            state,
+            source,
+        };
+        flow.push_wikilink(&cx, target, heading, alias, false);
+        rest = &after[end + 2..];
     }
-    value.to_owned()
+    flow.text.push_str(rest);
+    flow.into_el(theme, theme::ui(400.0), theme.text_normal)
+        .wrap()
+}
+
+fn whole_wikilink(value: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let inner = value.strip_prefix("[[")?.strip_suffix("]]")?;
+    Some(split_wikilink(inner))
+}
+
+fn split_wikilink(inner: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (before_alias, alias) = inner
+        .split_once('|')
+        .map_or((inner, None), |(before, alias)| {
+            (before, Some(alias.trim()))
+        });
+    let (target, heading) = before_alias
+        .split_once('#')
+        .map_or((before_alias, None), |(target, heading)| {
+            (target.trim(), Some(heading.trim()))
+        });
+    (target, heading, alias)
 }
 
 fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str) -> El {
     match &block.kind {
-        BlockKind::Heading(heading) => heading_view(theme, state, heading, block.span.start),
-        BlockKind::Paragraph(inlines) => paragraph(theme, state, inlines, block.span.start),
+        BlockKind::Heading(heading) => heading_view(theme, state, path, heading),
+        BlockKind::Paragraph(inlines) => paragraph(theme, state, path, inlines, block.span.start),
         BlockKind::List(list) => list_view(theme, state, path, list, block.span.start),
         BlockKind::Quote(blocks) => quote_view(theme, state, path, blocks, key),
         BlockKind::Callout(callout) => {
@@ -187,7 +233,7 @@ fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str
         BlockKind::CodeBlock(code) => {
             code_block(theme, code.text.trim_end_matches('\n'), block.span.start)
         }
-        BlockKind::Table(table) => table_block(theme, state, table, block.span.start),
+        BlockKind::Table(table) => table_block(theme, state, path, table, block.span.start),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
         BlockKind::Html(html) => text(html.clone())
             .font(theme::mono(13.0))
@@ -214,7 +260,7 @@ fn block_view(theme: &Theme, state: &State, path: &str, block: &Block, key: &str
     }
 }
 
-fn heading_view(theme: &Theme, state: &State, heading: &Heading, start: usize) -> El {
+fn heading_view(theme: &Theme, state: &State, path: &str, heading: &Heading) -> El {
     let (font, margin) = match heading.level {
         1 => (theme::h1(), 2.0),
         2 => (theme::h2(), 16.0),
@@ -224,15 +270,15 @@ fn heading_view(theme: &Theme, state: &State, heading: &Heading, start: usize) -
         _ => (theme::h6(), 8.0),
     };
     let size = font.size;
-    flow(theme, state, &heading.inlines, size * 0.85)
+    flow(theme, state, path, &heading.inlines, size * 0.85)
         .into_el(theme, font, theme.text_normal)
-        .key(format!("heading-{start}"))
+        .key(format!("heading-{}", heading.id))
         .w_full()
         .mt(margin)
         .mb(2.0)
 }
 
-fn paragraph(theme: &Theme, state: &State, inlines: &[Inline], start: usize) -> El {
+fn paragraph(theme: &Theme, state: &State, path: &str, inlines: &[Inline], start: usize) -> El {
     if let [
         Inline::Math {
             text,
@@ -255,7 +301,7 @@ fn paragraph(theme: &Theme, state: &State, inlines: &[Inline], start: usize) -> 
             _ => {}
         }
     }
-    flow(theme, state, inlines, 14.0)
+    flow(theme, state, path, inlines, 14.0)
         .into_el(theme, theme::note(400.0), theme.text_normal)
         .w_full()
         .key(format!("paragraph-{start}"))
@@ -306,13 +352,14 @@ fn callout_view(
             .hover_fill(tint.alpha(0.06))
             .on_press(move |s: &mut State| s.toggle_callout(fold_key.clone()));
     }
-    header = header.child(icon(glyph, 16.0).color(tint)).child(
-        text(title)
-            .font(theme::h4())
-            .color(theme.text_normal)
-            .grow(1.0)
-            .truncate(),
+    let title_view = flow(theme, state, path, &callout.title, 13.0).into_el(
+        theme,
+        theme::h4(),
+        theme.text_normal,
     );
+    header = header
+        .child(icon(glyph, 16.0).color(tint))
+        .child(el().grow(1.0).min_w(0.0).child(title_view));
     if callout.folded.is_some() {
         header = header.child(
             icon(
@@ -476,14 +523,21 @@ fn embed(theme: &Theme, target: &str) -> El {
         )
 }
 
-fn table_block(theme: &Theme, state: &State, table: &Table, start: usize) -> El {
+fn table_block(theme: &Theme, state: &State, path: &str, table: &Table, start: usize) -> El {
     let columns = table.header.len();
     let weights = table_weights(table);
     let mut headers = Vec::with_capacity(columns);
     for (index, cell) in table.header.iter().enumerate() {
         headers.push(
-            cell_text(theme, state, cell, theme::table(500.0), theme.text_muted)
-                .align(alignment(table.alignments.get(index).copied())),
+            cell_text(
+                theme,
+                state,
+                path,
+                cell,
+                theme::table(500.0),
+                theme.text_muted,
+            )
+            .align(alignment(table.alignments.get(index).copied())),
         );
     }
     let mut rows = Vec::with_capacity(table.rows.len());
@@ -496,7 +550,7 @@ fn table_block(theme: &Theme, state: &State, table: &Table, start: usize) -> El 
                 theme.text_muted
             };
             cells.push(
-                cell_text(theme, state, cell, theme::table(400.0), color)
+                cell_text(theme, state, path, cell, theme::table(400.0), color)
                     .align(alignment(table.alignments.get(index).copied())),
             );
         }
@@ -508,11 +562,12 @@ fn table_block(theme: &Theme, state: &State, table: &Table, start: usize) -> El 
 fn cell_text(
     theme: &Theme,
     state: &State,
+    path: &str,
     inlines: &[Inline],
     font: rune::TextStyle,
     color: Color,
 ) -> El {
-    flow(theme, state, inlines, 11.5)
+    flow(theme, state, path, inlines, 11.5)
         .into_el(theme, font, color)
         .w_full()
         .wrap()
@@ -579,6 +634,12 @@ struct Flow {
     boxes: Vec<(Range<usize>, SpanBox)>,
 }
 
+struct InlineCtx<'a> {
+    theme: &'a Theme,
+    state: &'a State,
+    source: &'a str,
+}
+
 impl Flow {
     fn new() -> Self {
         Self {
@@ -594,7 +655,7 @@ impl Flow {
         self.text.len()
     }
 
-    fn push_inlines(&mut self, theme: &Theme, state: &State, inlines: &[Inline], code_size: f32) {
+    fn push_inlines(&mut self, cx: &InlineCtx, inlines: &[Inline], code_size: f32) {
         for inline in inlines {
             match inline {
                 Inline::Text(value) => self.text.push_str(value),
@@ -605,23 +666,23 @@ impl Flow {
                         Span::new(start, self.len())
                             .mono()
                             .size(code_size)
-                            .color(theme.text_normal)
-                            .bg(theme.code_bg, code_size * 0.1),
+                            .color(cx.theme.text_normal)
+                            .bg(cx.theme.code_bg, code_size * 0.1),
                     );
                 }
                 Inline::Emphasis(children) => {
                     let start = self.len();
-                    self.push_inlines(theme, state, children, code_size);
+                    self.push_inlines(cx, children, code_size);
                     self.spans.push(Span::new(start, self.len()).italic());
                 }
                 Inline::Strong(children) => {
                     let start = self.len();
-                    self.push_inlines(theme, state, children, code_size);
+                    self.push_inlines(cx, children, code_size);
                     self.spans.push(Span::new(start, self.len()).weight(600.0));
                 }
                 Inline::Strike(children) => {
                     let start = self.len();
-                    self.push_inlines(theme, state, children, code_size);
+                    self.push_inlines(cx, children, code_size);
                     self.strikes.push((start, self.len()));
                 }
                 Inline::Link { url, children } => {
@@ -629,13 +690,17 @@ impl Flow {
                     if children.is_empty() {
                         self.text.push_str(url);
                     } else {
-                        self.push_inlines(theme, state, children, code_size);
+                        self.push_inlines(cx, children, code_size);
                     }
                     self.spans.push(
                         Span::new(start, self.len())
-                            .color(theme.link)
-                            .underline(theme.link),
+                            .color(cx.theme.link)
+                            .underline(cx.theme.link),
                     );
+                    if !url.trim().is_empty() {
+                        self.links
+                            .push((start..self.len(), format!("url:{}", url.trim())));
+                    }
                 }
                 Inline::WikiLink {
                     target,
@@ -643,14 +708,7 @@ impl Flow {
                     alias,
                     embed,
                     ..
-                } => self.push_wikilink(
-                    theme,
-                    state,
-                    target,
-                    heading.as_deref(),
-                    alias.as_deref(),
-                    *embed,
-                ),
+                } => self.push_wikilink(cx, target, heading.as_deref(), alias.as_deref(), *embed),
                 Inline::Tag { name } => {
                     let start = self.len();
                     self.text.push('#');
@@ -658,13 +716,13 @@ impl Flow {
                     let range = start..self.len();
                     self.spans.push(
                         Span::new(range.start, range.end)
-                            .color(theme.accent)
+                            .color(cx.theme.accent)
                             .size(11.5),
                     );
                     self.boxes.push((
                         range,
                         SpanBox::new()
-                            .bg(theme.accent.alpha(0.10))
+                            .bg(cx.theme.accent.alpha(0.10))
                             .radius(999.0)
                             .pad(5.0),
                     ));
@@ -675,7 +733,7 @@ impl Flow {
                     let start = self.len();
                     self.text.push_str(if alt.is_empty() { src } else { alt });
                     self.spans
-                        .push(Span::new(start, self.len()).color(theme.text_faint));
+                        .push(Span::new(start, self.len()).color(cx.theme.text_faint));
                 }
                 Inline::Math { text, .. } => {
                     let start = self.len();
@@ -684,7 +742,7 @@ impl Flow {
                         Span::new(start, self.len())
                             .mono()
                             .size(code_size)
-                            .color(theme.text_muted),
+                            .color(cx.theme.text_muted),
                     );
                 }
                 Inline::FootnoteReference { label } => {
@@ -694,7 +752,7 @@ impl Flow {
                     self.text.push(']');
                     self.spans.push(
                         Span::new(start, self.len())
-                            .color(theme.text_faint)
+                            .color(cx.theme.text_faint)
                             .size(12.0),
                     );
                 }
@@ -705,7 +763,7 @@ impl Flow {
                         Span::new(start, self.len())
                             .mono()
                             .size(code_size)
-                            .color(theme.text_faint),
+                            .color(cx.theme.text_faint),
                     );
                 }
             }
@@ -714,8 +772,7 @@ impl Flow {
 
     fn push_wikilink(
         &mut self,
-        theme: &Theme,
-        state: &State,
+        cx: &InlineCtx,
         target: &str,
         heading: Option<&str>,
         alias: Option<&str>,
@@ -736,25 +793,31 @@ impl Flow {
         let end = self.len();
         if embed {
             self.spans
-                .push(Span::new(start, end).color(theme.text_muted).italic());
+                .push(Span::new(start, end).color(cx.theme.text_muted).italic());
             return;
         }
         let same_note = target.is_empty();
-        let resolved = same_note || state.resolve_link(target).is_some();
+        let resolved = same_note || cx.state.resolve_link(cx.source, target).is_some();
         if resolved {
             self.spans.push(
                 Span::new(start, end)
-                    .color(theme.link)
-                    .underline(theme.link),
+                    .color(cx.theme.link)
+                    .underline(cx.theme.link),
             );
-            if !same_note {
-                self.links.push((start..end, target.to_owned()));
+            if !same_note || heading.is_some() {
+                let id = match heading {
+                    Some(heading) => {
+                        format!("vault:{target}\u{1f}{heading}")
+                    }
+                    None => format!("vault:{target}"),
+                };
+                self.links.push((start..end, id));
             }
         } else {
             self.spans.push(
                 Span::new(start, end)
-                    .color(theme.text_muted)
-                    .underline(theme.text_muted),
+                    .color(cx.theme.text_muted)
+                    .underline(cx.theme.text_muted),
             );
         }
     }
@@ -783,12 +846,22 @@ impl Flow {
             element = element.span_boxes(boxes);
         }
         if !links.is_empty() {
-            for (range, target) in links {
-                element = element.link(Link::new(range, format!("vault:{target}")));
+            for (range, id) in links {
+                let link = if let Some(url) = id.strip_prefix("url:") {
+                    Link::new(range, id.clone()).href(url)
+                } else {
+                    Link::new(range, id)
+                };
+                element = element.link(link);
             }
-            element = element.on_link(|state: &mut State, id: &str, _: &mut Tx| {
-                if let Some(target) = id.strip_prefix("vault:") {
-                    state.open_wikilink(target);
+            element = element.on_link(|state: &mut State, id: &str, tx: &mut Tx| {
+                if let Some(url) = id.strip_prefix("url:") {
+                    let _ = tx.open_url(url);
+                } else if let Some(rest) = id.strip_prefix("vault:") {
+                    let (target, heading) = rest
+                        .split_once('\u{1f}')
+                        .map_or((rest, None), |(target, heading)| (target, Some(heading)));
+                    state.open_wikilink(target, heading, tx);
                 }
             });
         }
@@ -796,8 +869,13 @@ impl Flow {
     }
 }
 
-fn flow(theme: &Theme, state: &State, inlines: &[Inline], code_size: f32) -> Flow {
+fn flow(theme: &Theme, state: &State, source: &str, inlines: &[Inline], code_size: f32) -> Flow {
     let mut flow = Flow::new();
-    flow.push_inlines(theme, state, inlines, code_size);
+    let cx = InlineCtx {
+        theme,
+        state,
+        source,
+    };
+    flow.push_inlines(&cx, inlines, code_size);
     flow
 }
