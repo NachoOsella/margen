@@ -113,6 +113,31 @@ git -C /home/nacho/Documents/Margen merge --ff-only feat/<name>
 - The deepseek provider rate-limits (429) around 10 concurrent agents. Launch agents in batches of 3-4.
 - Several branches landed with conflicts because they lived too long. Merge small, frequent pieces.
 
+## Wave: 2026-11-30 evening (parallel lanes)
+
+Landed since the stop note. `main` reached `a501ab8` with the editor, Spanish/English UI, embeds, trash pruning, parallel index build and instant motion.
+
+Editor and writing:
+- U6 live preview editing with autosave (`210901c`). Notes open in edit mode by default.
+- Autosave livelock fixed (`eabe4cb`): a failed save retried on every poll, which hangs the app on a read-only note or vault.
+- Trash pruning, empty and restore with hold markers for displaced originals (`8a87e56`).
+
+Navigation and reading:
+- Wikilink navigation in the reading view with hover preview and a create prompt (`70688b2`, `79ee05a`).
+- Images, PDF and audio cards, and transclusions (`a501ab8`).
+- Tabs: menu dismiss, disabled history commands, overflow test (`702cae1`).
+
+Infrastructure:
+- Index builds on several threads: 986 ms to 370 ms on a 10k-note vault (`015db06`, `8c0f217`).
+- Motion policy: content swaps are instant, hover and popovers fade in under 120 ms (`6ae5774`).
+- Status bar: backlinks, properties, words and characters; the character count now matches Obsidian's UTF-16 rule (`fd08d18`).
+- English and Spanish message catalog with a `language` setting (`93b27ce` to `9b9beaa`).
+
+Process notes:
+- One `margen-cargo` entry point wraps cargo in a global `flock`, a hard timeout and a per-worktree target directory. A target directory shared between worktrees mixes artifacts and produces false failures and false greens.
+- Headless runs must use a copy of the fixture vault: the editor writes, and one run toggled a checkbox in `fixtures/sample-vault`.
+- The deepseek provider allows about three concurrent agents per model. `claude-code/claude-sonnet-5-5` (high) is the overflow lane.
+
 ## Parallel workflow
 
 Each implementer works in its own git worktree and branch so agents never share an index or working tree.
@@ -142,14 +167,14 @@ Status: `[ ]` pending, `[~]` in progress, `[x]` done and reviewed.
 - [x] U3. File explorer: tree, folder toggles, active file highlight, toolbar icons, vault footer
 - [x] U4. Tabs and view header: tab strip, breadcrumb, back/forward, reading-mode toggle
 - [x] U5. Reading view: headings, paragraphs, lists, quotes, inline code, tables, links
-- [~] U6. Editor: Markdown source editing with live preview styling and autosave
-- [x] U7. Properties panel for frontmatter (read-only, in the reading view)
+- [x] U6. Editor: Markdown source editing with live preview styling and autosave
+- [~] U7. Properties: read-only in the reading view, editing in progress
 - [ ] U8. Status bar: backlinks, properties, words, characters
 
 ### Navigation and productivity
 - [x] N1. Quick switcher (Ctrl+O) and command palette (Ctrl+P)
 - [x] N2. Split panes and navigation history
-- [ ] N3. Wikilink navigation and autocomplete
+- [~] N3. Wikilink navigation (reading view done, autocomplete pending)
 - [~] N4. Backlinks, tags, and search side panels (unmerged branches)
 - [ ] N5. Daily notes
 - [ ] N6. File watcher reflects external edits
