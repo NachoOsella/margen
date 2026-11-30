@@ -97,7 +97,9 @@ impl Modifiers {
 /// A key on the keyboard, named the way a hotkey writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
-    /// A character key: a letter, a digit or punctuation. Letters are stored lowercase.
+    /// A character key: a letter, a digit or punctuation.
+    ///
+    /// Build one with [`Key::character`] so its case fold matches a parsed hotkey.
     Character(char),
     Tab,
     Enter,
@@ -118,25 +120,64 @@ pub enum Key {
     Function(u8),
 }
 
-fn lowercase(character: char) -> char {
-    // `to_lowercase` can expand to several characters (for example `İ`); a key is one character,
-    // so those keep their original form instead of losing information.
+fn single_lowercase(character: char) -> Option<char> {
     let mut lower = character.to_lowercase();
     match (lower.next(), lower.next()) {
-        (Some(single), None) => single,
-        _ => character,
+        (Some(single), None) => Some(single),
+        _ => None,
     }
 }
 
-fn uppercase(character: char) -> char {
+fn single_uppercase(character: char) -> Option<char> {
     let mut upper = character.to_uppercase();
     match (upper.next(), upper.next()) {
-        (Some(single), None) => single,
+        (Some(single), None) => Some(single),
+        _ => None,
+    }
+}
+
+/// Folds a character to lowercase only when the fold survives a display round trip.
+///
+/// For example `K` becomes `k`, but `ı` (dotless i) keeps its form: it uppercases to `I`, which
+/// lowercases to `i`, so folding would make the saved hotkey and the parsed one disagree.
+fn fold_character(character: char) -> char {
+    let Some(lower) = single_lowercase(character) else {
+        return character;
+    };
+    let Some(upper) = single_uppercase(lower) else {
+        return character;
+    };
+    if single_lowercase(upper) == Some(lower) {
+        lower
+    } else {
+        character
+    }
+}
+
+/// The character printed for a key, chosen so that parsing the output gives the key back.
+fn display_character(character: char) -> char {
+    match single_uppercase(character) {
+        Some(upper) if Key::character(upper) == Key::Character(character) => upper,
         _ => character,
     }
 }
 
 impl Key {
+    /// A character key, folded to lowercase only when the fold displays back unchanged.
+    ///
+    /// A parsed hotkey stores `k` for `K`. Build keys that come from a platform event with this
+    /// function, or pass them to [`Chord::new`], so they compare equal to the parsed binding.
+    pub fn character(character: char) -> Self {
+        Self::Character(fold_character(character))
+    }
+
+    fn normalized(self) -> Self {
+        match self {
+            Self::Character(character) => Self::character(character),
+            other => other,
+        }
+    }
+
     fn parse(token: &str) -> Option<Self> {
         let lower = token.to_ascii_lowercase();
         let named = match lower.as_str() {
@@ -168,7 +209,7 @@ impl Key {
         }
         let mut characters = token.chars();
         match (characters.next(), characters.next()) {
-            (Some(character), None) => Some(Self::Character(lowercase(character))),
+            (Some(character), None) => Some(Self::character(character)),
             _ => None,
         }
     }
@@ -177,7 +218,7 @@ impl Key {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Character(character) => write!(f, "{}", uppercase(*character)),
+            Self::Character(character) => write!(f, "{}", display_character(*character)),
             Self::Tab => f.write_str("Tab"),
             Self::Enter => f.write_str("Enter"),
             Self::Escape => f.write_str("Escape"),
@@ -209,9 +250,15 @@ pub struct Chord {
 }
 
 impl Chord {
-    /// A chord from its parts, for a view that turns a key event into a binding.
+    /// A chord from its parts, normalizing the key the same way parsing does.
+    ///
+    /// A view that turns a key event into a binding passes `Key::Character('K')` here and gets
+    /// the same chord as `Ctrl+K` from a file.
     pub fn new(key: Key, modifiers: Modifiers) -> Self {
-        Self { modifiers, key }
+        Self {
+            modifiers,
+            key: key.normalized(),
+        }
     }
 
     /// Parses a chord exactly as written. `Mod` stays symbolic.
@@ -242,11 +289,10 @@ impl Chord {
         if modifier_text.is_empty() && input != key_text {
             return Err(ChordError::EmptyToken);
         }
-        Ok(Self {
-            modifiers: parse_modifiers(modifier_text)?,
-            key: Key::parse(key_text)
-                .ok_or_else(|| ChordError::UnknownToken(key_text.to_owned()))?,
-        })
+        Ok(Self::new(
+            Key::parse(key_text).ok_or_else(|| ChordError::UnknownToken(key_text.to_owned()))?,
+            parse_modifiers(modifier_text)?,
+        ))
     }
 
     /// The key that is pressed.

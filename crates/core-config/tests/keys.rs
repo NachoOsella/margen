@@ -343,3 +343,78 @@ fn builds_a_chord_from_its_parts() {
     assert_eq!(built, chord("Ctrl+K"));
     assert_eq!(built.to_string(), "Ctrl+K");
 }
+
+#[test]
+fn folds_only_characters_that_round_trip() {
+    assert_eq!(Key::character('K'), Key::Character('k'));
+    assert_eq!(Key::character('Ñ'), Key::Character('ñ'));
+    assert_eq!(Key::character('k'), Key::Character('k'));
+    // `ı` uppercases to `I`, which lowercases to `i`: folding would not survive a save.
+    assert_eq!(Key::character('ı'), Key::Character('ı'));
+    // `İ` lowercases to two characters, so it keeps its form.
+    assert_eq!(Key::character('İ'), Key::Character('İ'));
+    assert_eq!(Key::character('5'), Key::Character('5'));
+}
+
+#[test]
+fn event_chords_normalize_their_key() {
+    let parsed = chord("Ctrl+K");
+    let event = Chord::new(
+        Key::Character('K'),
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(event, parsed);
+    assert!(event.matches(&parsed, other()));
+    assert!(event.matches(&parsed, mac()));
+
+    let event = Chord::new(
+        Key::Character('ı'),
+        Modifiers {
+            primary: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(event, chord("Mod+ı"));
+    assert_eq!(event.to_string(), "Mod+ı");
+}
+
+#[test]
+fn display_round_trips_every_printed_chord() {
+    for input in [
+        "Mod+ı",
+        "Mod+İ",
+        "Mod+ß",
+        "Mod+ẞ",
+        "Ctrl+Ñ",
+        "Alt+ǅ",
+        "Ctrl+K",
+        "Ctrl++",
+        "F5",
+        "PgDn",
+        "Mod+Alt+Left",
+        "Ctrl+,",
+    ] {
+        let parsed = chord(input);
+        let printed = parsed.to_string();
+        let reparsed = Chord::parse(&printed)
+            .unwrap_or_else(|error| panic!("`{printed}` from `{input}`: {error}"));
+        assert_eq!(reparsed, parsed, "`{input}` printed as `{printed}`");
+    }
+}
+
+#[test]
+fn dotless_i_survives_a_settings_round_trip() {
+    let hotkey = sequence("Mod+ı");
+    let mut settings = Settings::default();
+    settings.hotkeys.bind("editor:demo", vec![hotkey.clone()]);
+
+    let text = settings.to_toml().expect("settings serialize");
+    assert!(text.contains("Mod+ı"), "{text}");
+
+    let loaded = Settings::parse(&text, other()).expect("written settings parse");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.value.hotkeys.bindings_for("editor:demo"), [hotkey]);
+}
