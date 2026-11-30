@@ -1,0 +1,122 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use time::OffsetDateTime;
+
+use crate::CardId;
+use crate::scheduler::CardState;
+
+/// New cards a session shows when the caller does not ask for another number, as in the PRD.
+pub const DEFAULT_NEW_PER_DAY: usize = 20;
+
+/// Which cards a session may show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueConfig {
+    /// How many unseen cards the session introduces.
+    pub new_limit: usize,
+    /// When set, the session shows only these cards. The app resolves a subject, exam or note
+    /// filter to card ids before asking.
+    pub filter: Option<BTreeSet<CardId>>,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            new_limit: DEFAULT_NEW_PER_DAY,
+            filter: None,
+        }
+    }
+}
+
+impl QueueConfig {
+    /// The same config with another new-card limit.
+    pub fn with_new_limit(mut self, new_limit: usize) -> Self {
+        self.new_limit = new_limit;
+        self
+    }
+
+    /// The same config restricted to `ids`.
+    pub fn with_filter(mut self, ids: impl IntoIterator<Item = CardId>) -> Self {
+        self.filter = Some(ids.into_iter().collect());
+        self
+    }
+}
+
+/// Today's session: the cards that are due and a slice of the ones never seen.
+///
+/// ```
+/// use core_review::{DailyQueue, QueueConfig};
+/// use std::collections::BTreeMap;
+/// use time::macros::datetime;
+///
+/// let cards = ["A.md#^c-1".to_string(), "B.md#^c-2".to_string()];
+/// let queue = DailyQueue::build(
+///     &cards,
+///     &BTreeMap::new(),
+///     datetime!(2025-01-01 09:00 UTC),
+///     &QueueConfig::default(),
+/// );
+/// assert!(queue.due.is_empty());
+/// assert_eq!(queue.new, cards);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DailyQueue {
+    /// Reviewed cards that are due, most overdue first, then by id.
+    pub due: Vec<CardId>,
+    /// Cards with no review, at most [`QueueConfig::new_limit`], by id.
+    pub new: Vec<CardId>,
+}
+
+impl DailyQueue {
+    /// Build the session for `now` from every card the vault knows and the states rebuilt from
+    /// the log.
+    ///
+    /// `cards` is the session's scope; a state for a card outside it is ignored. Duplicate ids and
+    /// ids missing from `states` are handled: the former appear once, the latter are new.
+    pub fn build(
+        cards: &[CardId],
+        states: &BTreeMap<CardId, CardState>,
+        now: OffsetDateTime,
+        config: &QueueConfig,
+    ) -> Self {
+        let mut due = Vec::new();
+        let mut new = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        for id in cards {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if config
+                .filter
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(id))
+            {
+                continue;
+            }
+            match states.get(id) {
+                Some(state) if state.due <= now => due.push((state.due, id.clone())),
+                Some(_) => {}
+                None => new.push(id.clone()),
+            }
+        }
+
+        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        new.sort();
+        new.truncate(config.new_limit);
+
+        Self {
+            due: due.into_iter().map(|(_, id)| id).collect(),
+            new,
+        }
+    }
+
+    /// How many cards the session shows.
+    pub fn len(&self) -> usize {
+        self.due.len() + self.new.len()
+    }
+
+    /// Whether the session has nothing to show.
+    pub fn is_empty(&self) -> bool {
+        self.due.is_empty() && self.new.is_empty()
+    }
+}

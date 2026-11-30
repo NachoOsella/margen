@@ -1,0 +1,108 @@
+//! FSRS-5 scheduling, the append-only review log and exam plans for Margen.
+//!
+//! The crate is pure logic: it never reads the system clock and never touches the filesystem.
+//! Callers pass the timestamp of each review and the bytes of `.app/study/reviews.jsonl`; this
+//! crate decides when a card is next due, merges two devices' logs, rebuilds every card from
+//! them and plans the run-up to an exam. Builds for native and `wasm32-unknown-unknown` alike.
+//!
+//! ```
+//! use core_review::{
+//!     DailyQueue, ExamPlan, PlanConfig, QueueConfig, Rating, Record, ReviewLog, Scheduler,
+//! };
+//! use std::collections::BTreeMap;
+//! use time::macros::{date, datetime};
+//!
+//! let scheduler = Scheduler::new();
+//! let mut log = ReviewLog::new();
+//! log.push(Record::new(
+//!     "Pitches.md#^c-3f9a",
+//!     datetime!(2025-01-01 09:00 UTC),
+//!     Rating::Good,
+//!     "laptop",
+//! ));
+//!
+//! let states = log.rebuild(&scheduler);
+//! let card = "Pitches.md#^c-3f9a".to_string();
+//! let queue = DailyQueue::build(
+//!     &[card],
+//!     &states,
+//!     datetime!(2025-01-04 10:00 UTC),
+//!     &QueueConfig::default(),
+//! );
+//! assert_eq!(queue.due, ["Pitches.md#^c-3f9a"]);
+//! assert!(queue.new.is_empty());
+//!
+//! let exam = ExamPlan::new(
+//!     &[],
+//!     &BTreeMap::new(),
+//!     date!(2025-01-01),
+//!     date!(2025-01-08),
+//!     PlanConfig::default(),
+//! );
+//! assert!(exam.warning().is_none());
+//! ```
+//!
+//! # Scheduler
+//!
+//! [`Scheduler`] implements FSRS-5 with the published default weights and a desired retention of
+//! 90%. It is deterministic: the same state, rating and timestamp always produce the same next
+//! state, because memory decays by whole elapsed days and intervals are rounded to whole days.
+//! There is no optimizer and no fuzzing in the MVP.
+//!
+//! Three simplifications, so the log and the daily queue stay readable:
+//!
+//! - No intraday learning steps. Anki reviews a new card after one minute and again after ten;
+//!   that needs sub-day scheduling and a queue that polls. Here the first rating schedules the
+//!   card with FSRS's initial stability, so a card rated Again is due tomorrow and one rated Easy
+//!   in about two weeks. Same-day reviews still apply FSRS's short-term stability update, which
+//!   is what a review seconds after another one means.
+//! - Every state is review state. There is no separated learning or relearning phase: an Again
+//!   on a mature card updates stability and difficulty through the lapse branch and the next
+//!   interval restarts from that lower stability.
+//! - Intervals are capped at 100 years, as in Anki.
+//!
+//! # Review log
+//!
+//! [`Record`] is one line of `.app/study/reviews.jsonl`:
+//!
+//! ```json
+//! {"card_id":"Pitches.md#^c-3f9a","ts":"2025-01-01T09:00:00Z","rating":3,"device":"laptop","elapsed_ms":4200}
+//! ```
+//!
+//! [`ReviewLog`] holds those records in one canonical order and merges logs from two devices
+//! without dropping or rewriting a record. [`ReviewLog::rebuild`] replays the log into
+//! [`CardState`]s, so the schedule is derived data and the log is the source of truth.
+//!
+//! Reading and appending the file go through the vault's storage, not this crate: the app reads
+//! the bytes, calls [`ReviewLog::parse`], appends one [`Record::to_jsonl`] line per review and
+//! writes the merged log back after a sync. The merge keeps every record, so rewriting the file
+//! in canonical order never loses or edits history.
+//!
+//! # Clock
+//!
+//! Nothing in this crate calls `OffsetDateTime::now_utc()` or `now_local()`. The caller captures
+//! the timestamp of a review once, writes it to the log and passes it here, so tests and replay
+//! are exact.
+
+mod log;
+mod plan;
+mod queue;
+mod rating;
+mod record;
+mod scheduler;
+
+pub use log::{Conflict, LineProblem, ReviewLog};
+pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig};
+pub use queue::{DEFAULT_NEW_PER_DAY, DailyQueue, QueueConfig};
+pub use rating::Rating;
+pub use record::Record;
+pub use scheduler::{CardState, DEFAULT_RETENTION, MAX_INTERVAL_DAYS, Scheduler};
+
+/// Stable identifier of a flashcard, such as `Pitches.md#^c-3f9a`.
+///
+/// The id names the source note and the block reference the card lives on, so editing a card's
+/// text keeps its history. This crate never interprets the id.
+pub type CardId = String;
+
+/// Review log path, relative to the vault root. The file syncs with the notes.
+pub const REVIEWS_PATH: &str = ".app/study/reviews.jsonl";

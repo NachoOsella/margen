@@ -1,0 +1,17 @@
+[package]
+name = "core-review"
+description = "FSRS-5 scheduling, the append-only review log and exam plans for Margen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# All three are pure Rust and build for `wasm32-unknown-unknown`. `time` supplies the UTC
+# timestamps the log stores and formats; nothing here reads the system clock. `time` needs only
+# `formatting` and `parsing` for RFC 3339, not its `clock` or `serde` support.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing"] }
+
+[dev-dependencies]
+time = { version = "0.3.55", features = ["macros"] }

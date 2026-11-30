@@ -13,6 +13,7 @@ core-config = { path = "crates/core-config" }
 core-github = { path = "crates/core-github" }
 core-index = { path = "crates/core-index" }
 core-markdown = { path = "crates/core-markdown" }
+core-review = { path = "crates/core-review" }
 core-vault = { path = "crates/core-vault" }
 
 # Rune is pre-release and has no API compatibility policy: pin one `dev` revision for the UI.
