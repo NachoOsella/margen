@@ -1,0 +1,117 @@
+name: CI
+
+# Build, lint and test the workspace on Linux. Margen Web and its Pages deploy live in a
+# separate workflow.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Linux libraries for Rune
+        run: |
+          # Rune documents these development packages as build-time requirements on Linux.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native
+          cache-on-failure: true
+      - name: Lint the workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Linux libraries for Rune
+        run: |
+          # Rune documents these development packages as build-time requirements on Linux.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native
+          cache-on-failure: true
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+
+  wasm:
+    name: Wasm core
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm
+          cache-on-failure: true
+      - name: Check every crates/core-* for wasm32
+        run: |
+          # The package list comes from the manifest paths, so core-sync and core-study join the
+          # check as soon as they exist.
+          flags=$(python3 -c 'import json, subprocess; packages = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))["packages"]; print(" ".join("-p " + p["name"] for p in sorted(packages, key=lambda p: p["name"]) if "/crates/core-" in p["manifest_path"].replace("\\", "/")))')
+          if [ -z "$flags" ]; then
+            echo "no crates/core-* package found" >&2
+            exit 1
+          fi
+          echo "wasm32 check:$flags"
+          cargo check --locked --target wasm32-unknown-unknown $flags
+
+  app:
+    name: Build app
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Linux libraries for Rune
+        run: |
+          # Rune documents these development packages as build-time requirements on Linux.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native
+          cache-on-failure: true
+      - name: Build margen
+        run: cargo build -p margen --locked
