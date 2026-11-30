@@ -18,6 +18,11 @@ pub struct Document {
     /// Wikilinks and embeds inside frontmatter values, in property order, with spans inside the
     /// value. Keys and YAML comments are not scanned. [`crate::link_occurrences`] adds the body.
     pub frontmatter_links: Vec<LinkOccurrence>,
+    /// Byte ranges of inline code, inline formulas and display formulas, in document order, each
+    /// covering its delimiters. Their content is literal: no tags, links or card syntax inside
+    /// them. Inlines do not carry spans, so a caller that scans the source for its own syntax skips
+    /// these ranges rather than searching the parser's normalized text.
+    pub verbatim: Vec<Range<usize>>,
 }
 
 impl Document {

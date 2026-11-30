@@ -38,6 +38,7 @@ pub(crate) fn document(source: &str) -> Document {
         source,
         position: 0,
         slugs: Vec::new(),
+        verbatim: Vec::new(),
     };
     let blocks = builder.blocks(None);
 
@@ -46,6 +47,7 @@ pub(crate) fn document(source: &str) -> Document {
         blocks,
         frontmatter: frontmatter_span,
         frontmatter_links,
+        verbatim: builder.verbatim,
     }
 }
 
@@ -97,6 +99,8 @@ struct Builder<'a> {
     position: usize,
     /// Heading slugs already used in this note, so repeated headings get distinct ids.
     slugs: Vec<String>,
+    /// Ranges of inline code and formulas, in document order.
+    verbatim: Vec<Range<usize>>,
 }
 
 impl<'a> Builder<'a> {
@@ -104,6 +108,11 @@ impl<'a> Builder<'a> {
         self.events
             .get(self.position)
             .map(|(event, range)| (event, range))
+    }
+
+    /// The source range of the event at the cursor.
+    fn range(&self) -> Range<usize> {
+        self.events[self.position].1.clone()
     }
 
     fn peek_event(&self) -> Option<&'a Event<'static>> {
@@ -401,6 +410,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Event::Code(code) => {
+                self.verbatim.push(self.range());
                 out.push(Inline::Code(code.to_string()));
                 self.position += 1;
             }
@@ -409,6 +419,7 @@ impl<'a> Builder<'a> {
                 self.position += 1;
             }
             Event::InlineMath(math) => {
+                self.verbatim.push(self.range());
                 out.push(Inline::Math {
                     text: math.to_string(),
                     display: false,
@@ -416,6 +427,7 @@ impl<'a> Builder<'a> {
                 self.position += 1;
             }
             Event::DisplayMath(math) => {
+                self.verbatim.push(self.range());
                 out.push(Inline::Math {
                     text: math_block(math),
                     display: true,

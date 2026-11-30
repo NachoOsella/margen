@@ -1040,3 +1040,43 @@ fn empty_source_parses_to_an_empty_document() {
     assert!(document.blocks.is_empty());
     assert_eq!(document.plain_text(), "");
 }
+
+#[test]
+fn reports_code_and_formula_spans_in_document_order() {
+    let source = "Use `a::b` with $x$ and `c`.\n";
+    let document = parse(source);
+    let slices: Vec<&str> = document
+        .verbatim
+        .iter()
+        .map(|span| &source[span.clone()])
+        .collect();
+
+    assert_eq!(slices, ["`a::b`", "$x$", "`c`"]);
+    assert!(document.verbatim.is_empty() || document.verbatim[0].start == 4);
+}
+
+#[test]
+fn a_code_span_that_wraps_lines_is_one_span() {
+    let source = "Before\n\n`a\nb`\n\nAfter\n";
+    let document = parse(source);
+    let slices: Vec<&str> = document
+        .verbatim
+        .iter()
+        .map(|span| &source[span.clone()])
+        .collect();
+
+    assert_eq!(slices, ["`a\nb`"]);
+}
+
+#[test]
+fn a_display_formula_span_covers_its_fences() {
+    let source = "$$\na::b\n$$\n";
+    let document = parse(source);
+    let slices: Vec<&str> = document
+        .verbatim
+        .iter()
+        .map(|span| &source[span.clone()])
+        .collect();
+
+    assert_eq!(slices, ["$$\na::b\n$$"]);
+}
