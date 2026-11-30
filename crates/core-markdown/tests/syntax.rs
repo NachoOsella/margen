@@ -1,0 +1,394 @@
+//! Syntax the sample vault does not exercise, kept close to the rules the PRD states.
+
+use core_markdown::{
+    Alignment, BlockKind, Callout, Inline, PropertyValue, TaskState, char_count, headings,
+    outgoing_links, parse, slugify, tags, word_count,
+};
+
+fn callouts(document: &core_markdown::Document) -> Vec<&Callout> {
+    document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::Callout(callout) => Some(callout),
+            _ => None,
+        })
+        .collect()
+}
+
+fn paragraph(document: &core_markdown::Document, index: usize) -> &[Inline] {
+    match &document.blocks[index].kind {
+        BlockKind::Paragraph(inlines) => inlines,
+        other => panic!("expected a paragraph, got {other:?}"),
+    }
+}
+
+#[test]
+fn wikilinks_carry_target_heading_alias_and_embed() {
+    let document =
+        parse("[[Target]] [[Note#Heading]] [[Note|Alias]] ![[picture.png]] [[#Local]]\n");
+    let links: Vec<(&str, Option<&str>, Option<&str>, bool)> = paragraph(&document, 0)
+        .iter()
+        .filter_map(|inline| match inline {
+            Inline::WikiLink {
+                target,
+                heading,
+                alias,
+                embed,
+            } => Some((
+                target.as_str(),
+                heading.as_deref(),
+                alias.as_deref(),
+                *embed,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("Target", None, None, false),
+            ("Note", Some("Heading"), None, false),
+            ("Note", None, Some("Alias"), false),
+            ("picture.png", None, None, true),
+            ("", Some("Local"), None, false),
+        ]
+    );
+}
+
+#[test]
+fn wikilinks_survive_an_escaped_pipe_in_a_table_cell() {
+    let document = parse("| Note |\n| --- |\n| [[Target\\|Alias]] |\n");
+    let BlockKind::Table(table) = &document.blocks[0].kind else {
+        panic!("expected a table");
+    };
+    assert_eq!(
+        table.rows[0][0],
+        [Inline::WikiLink {
+            target: "Target".to_string(),
+            heading: None,
+            alias: Some("Alias".to_string()),
+            embed: false,
+        }]
+    );
+}
+
+#[test]
+fn tags_need_a_word_boundary_and_a_non_numeric_name() {
+    let document =
+        parse("#draft #area/work #release-2026 (#paren) #2026 foo#bar ##double #tag/sub/\n");
+    assert_eq!(
+        tags(&document),
+        ["draft", "area/work", "release-2026", "paren"]
+    );
+}
+
+#[test]
+fn tags_stay_out_of_code_and_headings() {
+    let source = "# Heading with #notatag\n\nText with `#code` and #realtag.\n\n```sh\n#nottag and [[not/a/link]]\n```\n";
+    let document = parse(source);
+
+    assert_eq!(tags(&document), ["realtag"]);
+    assert!(outgoing_links(&document).is_empty());
+    let BlockKind::CodeBlock(code) = &document.blocks[2].kind else {
+        panic!("expected a code block");
+    };
+    assert_eq!(code.lang.as_deref(), Some("sh"));
+    assert_eq!(code.text, "#nottag and [[not/a/link]]");
+}
+
+#[test]
+fn callouts_read_type_fold_marker_and_title() {
+    let source = "> [!note] Review frame\n> Body\n\n> [!warning]-\n> Body\n\n> [!TIP]+ Extra\n> Body\n\n> [!custom-type] Custom\n> Body\n\n> regular quote\n\n> [!not a type]\n> Body\n";
+    let document = parse(source);
+    let callouts = callouts(&document);
+
+    assert_eq!(callouts.len(), 4);
+    assert_eq!(callouts[0].kind, "note");
+    assert_eq!(callouts[0].title_text(), "Review frame");
+    assert_eq!(callouts[0].folded, None);
+    assert_eq!(callouts[0].blocks.len(), 1);
+
+    assert_eq!(callouts[1].kind, "warning");
+    assert_eq!(callouts[1].title_text(), "Warning");
+    assert_eq!(callouts[1].folded, Some(true));
+
+    assert_eq!(callouts[2].kind, "tip");
+    assert_eq!(callouts[2].title_text(), "Extra");
+    assert_eq!(callouts[2].folded, Some(false));
+
+    assert_eq!(callouts[3].kind, "custom-type");
+    assert_eq!(callouts[3].title_text(), "Custom");
+
+    let quotes = document
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::Quote(_)))
+        .count();
+    assert_eq!(quotes, 2);
+}
+
+#[test]
+fn a_callout_title_keeps_its_links_and_spacing() {
+    let document = parse("> [!note] See [[Other note]] now\n> Body\n");
+    let callout = callouts(&document)[0];
+
+    assert_eq!(
+        callout.title,
+        [
+            Inline::Text("See ".to_string()),
+            Inline::WikiLink {
+                target: "Other note".to_string(),
+                heading: None,
+                alias: None,
+                embed: false,
+            },
+            Inline::Text(" now".to_string()),
+        ]
+    );
+    assert_eq!(callout.title_text(), "See Other note now");
+    assert_eq!(outgoing_links(&document), ["Other note"]);
+}
+
+#[test]
+fn frontmatter_maps_yaml_values() {
+    let source = "---\ntitle: Note\ncount: 3\nratio: 0.5\ndone: true\nempty:\nnothing: null\nday: 2026-07-11\nstamp: 2026-07-11T10:00:00Z\ntags:\n  - one\n  - 2\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document.property("title"),
+        Some(&PropertyValue::Text("Note".to_string()))
+    );
+    assert_eq!(
+        document.property("count"),
+        Some(&PropertyValue::Number(3.0))
+    );
+    assert_eq!(document.property("count").unwrap().text(), "3");
+    assert_eq!(
+        document.property("ratio"),
+        Some(&PropertyValue::Number(0.5))
+    );
+    assert_eq!(document.property("done"), Some(&PropertyValue::Bool(true)));
+    assert_eq!(document.property("empty"), Some(&PropertyValue::Empty));
+    assert_eq!(document.property("nothing"), Some(&PropertyValue::Empty));
+    assert_eq!(
+        document.property("day"),
+        Some(&PropertyValue::Date("2026-07-11".to_string()))
+    );
+    assert_eq!(
+        document.property("stamp"),
+        Some(&PropertyValue::Text("2026-07-11T10:00:00Z".to_string()))
+    );
+    assert_eq!(
+        document.property("tags"),
+        Some(&PropertyValue::List(vec![
+            "one".to_string(),
+            "2".to_string()
+        ]))
+    );
+    assert_eq!(document.body(source), "Body\n");
+}
+
+#[test]
+fn frontmatter_needs_a_closing_delimiter_and_valid_yaml() {
+    let unterminated = parse("---\ntitle: Note\n\nBody\n");
+    assert_eq!(unterminated.frontmatter, None);
+    assert!(unterminated.properties.is_empty());
+
+    let source = "---\ntitle: [unclosed\n---\nBody\n";
+    let invalid = parse(source);
+    assert!(invalid.properties.is_empty());
+    let span = invalid.frontmatter.clone().expect("span");
+    assert_eq!(&source[span], "---\ntitle: [unclosed\n---\n");
+    assert_eq!(invalid.body(source), "Body\n");
+
+    let empty = parse("---\n---\nBody\n");
+    assert!(empty.properties.is_empty());
+    assert_eq!(empty.frontmatter.clone().unwrap(), 0..8);
+}
+
+#[test]
+fn task_markers_work_in_tight_and_loose_lists() {
+    let document = parse(
+        "- [x] tight\n- [ ] also tight\n\nBetween the lists.\n\n- [ ] loose\n\n- [x] also loose\n",
+    );
+    let lists: Vec<&core_markdown::List> = document
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            BlockKind::List(list) => Some(list),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(lists.len(), 2);
+    assert_eq!(
+        lists[0]
+            .items
+            .iter()
+            .map(|item| item.task)
+            .collect::<Vec<_>>(),
+        [Some(TaskState::Checked), Some(TaskState::Unchecked)]
+    );
+    assert_eq!(
+        lists[1]
+            .items
+            .iter()
+            .map(|item| item.task)
+            .collect::<Vec<_>>(),
+        [Some(TaskState::Unchecked), Some(TaskState::Checked)]
+    );
+    // The marker never leaks into the item text.
+    for item in &lists[0].items {
+        let BlockKind::Paragraph(inlines) = &item.blocks[0].kind else {
+            panic!("expected a paragraph");
+        };
+        assert!(matches!(inlines[0], Inline::Text(_)));
+    }
+}
+
+#[test]
+fn tables_keep_their_column_alignment() {
+    let document = parse("| a | b | c | d |\n| :-- | :-: | --: | --- |\n| 1 | 2 | 3 | 4 |\n");
+    let BlockKind::Table(table) = &document.blocks[0].kind else {
+        panic!("expected a table");
+    };
+    assert_eq!(
+        table.alignments,
+        [
+            Alignment::Left,
+            Alignment::Center,
+            Alignment::Right,
+            Alignment::None
+        ]
+    );
+}
+
+#[test]
+fn repeated_headings_get_distinct_ids() {
+    let document = parse("# Same\n\n# Same\n\n## Same\n");
+    let ids: Vec<&str> = headings(&document)
+        .iter()
+        .map(|heading| heading.id.as_str())
+        .collect();
+    assert_eq!(ids, ["same", "same-1", "same-2"]);
+    assert_eq!(slugify("Writing / Pitches"), "writing-pitches");
+}
+
+#[test]
+fn block_spans_cover_the_source_text() {
+    let source = "# Title\n\nParagraph *emphasised* text.\n\n- one\n- two\n";
+    let document = parse(source);
+
+    assert_eq!(&source[document.blocks[0].span.clone()], "# Title\n");
+    assert_eq!(
+        &source[document.blocks[1].span.clone()],
+        "Paragraph *emphasised* text.\n"
+    );
+    assert_eq!(&source[document.blocks[2].span.clone()], "- one\n- two\n");
+}
+
+#[test]
+fn inline_formatting_nests_and_links_keep_their_url() {
+    let document = parse(
+        "**bold *and italic* text** and ~~gone~~ and `code` and [link](https://example.com)\n",
+    );
+    let inlines = paragraph(&document, 0);
+
+    let Inline::Strong(strong) = &inlines[0] else {
+        panic!("expected strong emphasis");
+    };
+    assert!(matches!(strong[1], Inline::Emphasis(_)));
+    assert!(inlines.contains(&Inline::Strike(vec![Inline::Text("gone".to_string())])));
+    assert!(inlines.contains(&Inline::Code("code".to_string())));
+    assert_eq!(
+        inlines.last(),
+        Some(&Inline::Link {
+            url: "https://example.com".to_string(),
+            children: vec![Inline::Text("link".to_string())],
+        })
+    );
+}
+
+#[test]
+fn breaks_images_and_html_keep_their_kind() {
+    let document = parse("one\ntwo\n\nthree  \nfour\n\n![alt text](image.png)\n\n<div>raw</div>\n");
+    assert_eq!(
+        paragraph(&document, 0),
+        [
+            Inline::Text("one".to_string()),
+            Inline::SoftBreak,
+            Inline::Text("two".to_string()),
+        ]
+    );
+    assert_eq!(
+        paragraph(&document, 1),
+        [
+            Inline::Text("three".to_string()),
+            Inline::LineBreak,
+            Inline::Text("four".to_string()),
+        ]
+    );
+    assert_eq!(
+        paragraph(&document, 2),
+        [Inline::Image {
+            src: "image.png".to_string(),
+            alt: "alt text".to_string(),
+        }]
+    );
+    assert_eq!(
+        document.blocks[3].kind,
+        BlockKind::Html("<div>raw</div>".to_string())
+    );
+
+    let inline_html = parse("Inline <b>markup</b> here.\n");
+    assert!(
+        paragraph(&inline_html, 0).contains(&Inline::Html("<b>".to_string())),
+        "inline HTML stays in the paragraph"
+    );
+}
+
+#[test]
+fn counts_match_the_status_bar() {
+    assert_eq!(word_count(""), 0);
+    assert_eq!(word_count("one two\n three"), 3);
+    assert_eq!(word_count("日本語のノート"), 7);
+    assert_eq!(char_count("a b\nc"), 5);
+}
+
+#[test]
+fn malformed_markdown_parses_without_panicking() {
+    for source in [
+        "[[",
+        "[[|]]",
+        "[[a|b|c]]",
+        "> [!note]",
+        "> [!note]-",
+        "**bold",
+        "| a |",
+        "| --- |",
+        "```",
+        "---\n",
+        "---\r\ntitle: Note\r\n---\r\nBody",
+        "#",
+        "> \n> \n",
+        "\u{0}\u{1}",
+        "[^]",
+        "![]()",
+    ] {
+        let document = parse(source);
+        let _ = outgoing_links(&document);
+        let _ = tags(&document);
+        let _ = headings(&document);
+        let _ = document.plain_text();
+    }
+}
+
+#[test]
+fn empty_source_parses_to_an_empty_document() {
+    let document = parse("");
+    assert_eq!(document.frontmatter, None);
+    assert!(document.properties.is_empty());
+    assert!(document.blocks.is_empty());
+    assert_eq!(document.plain_text(), "");
+}
