@@ -5,7 +5,7 @@ A working vault for writing, product research, and the steady upkeep of a few lo
 - [[index/SKILL|SKILL]] explains how the dashboards get rebuilt.
 - [[index/config|Config]] holds the thresholds those dashboards read.
 
-Folders:
+## Folders
 
 - `Pitches`: writing in progress.
 - `Notes`: product and craft notes by area.

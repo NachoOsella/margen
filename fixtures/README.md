@@ -18,8 +18,11 @@ files Obsidian would. All content is fictional.
 - Note titles come from file names, as in Obsidian with inline titles on.
   Notes only carry an `# H1` where it differs from the file name: the `index`
   dashboards, whose display titles are spaced out (see `active-projects`).
-- `Assets/.gitkeep` keeps the otherwise empty folder in version control and is
-  not an Obsidian note.
+- `Assets/margen-diagram.png` is a generated 320x180 placeholder, embedded by
+  the kitchen sink note. `Assets` holds only attachments.
+- `System & Maintenance/Markdown kitchen sink.md` exercises the harder
+  Markdown: three level lists, a heading link, an aliased link, a footnote,
+  inline and block math, a collapsible callout, and an image embed.
 - The `categories` property of the pitch notes is `[[Pitches]]`, which resolves
   to `References/Pitches.md`, the category note. `References` is collapsed in
   the reference, so the visible tree does not change.
