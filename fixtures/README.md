@@ -1,0 +1,24 @@
+# Fixtures
+
+Synthetic data used for development, tests, and visual comparison against
+[docs/reference/obsidian-dark.png](../docs/reference/obsidian-dark.png).
+
+## sample-vault
+
+A plain Markdown vault with no `.obsidian` folder, so every tool reads the same
+files Obsidian would. All content is fictional.
+
+- The file tree mirrors the reference screenshot: `Assets`, `Daily`, `index`,
+  `Journal`, `Notes/UX`, `Personal & Identity`, `Pitches`, `References`,
+  `System & Maintenance`, plus `Welcome.md`.
+- `index/active-projects.md` and `Pitches/Local LLMs make note-taking private
+  again.md` are the two notes open in the reference. Their text matches it.
+- Note titles come from file names, as in Obsidian with inline titles on.
+  Notes only carry an `# H1` where it differs from the file name: the `index`
+  dashboards, whose display titles are spaced out (see `active-projects`).
+- `Assets/.gitkeep` keeps the otherwise empty folder in version control and is
+  not an Obsidian note.
+- The `categories` property of the pitch notes is `[[Pitches]]`, which points at
+  a folder and stays unresolved on purpose, exactly as in the reference.
+
+Do not load this vault as a user vault in a release build.
