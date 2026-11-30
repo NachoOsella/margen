@@ -101,9 +101,9 @@ pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<
 
 /// Sends [`HttpRequest`]s and returns [`HttpResponse`]s.
 ///
-/// The crate ships [`ReqwestHttp`](crate::ReqwestHttp) for native builds behind the `reqwest`
-/// feature. Margen Web implements the trait over the browser's `fetch`, and tests implement it
-/// over a scripted response queue, so nothing else in the crate knows which transport runs.
+/// The crate ships `ReqwestHttp` for native builds behind the `reqwest` feature. Margen Web
+/// implements the trait over the browser's `fetch`, and tests implement it over a scripted
+/// response queue, so nothing else in the crate knows which transport runs.
 ///
 /// A non-success status is a response, not an error: the client maps it to a typed
 /// [`GithubError`](crate::GithubError). `request` only fails when no response arrives.

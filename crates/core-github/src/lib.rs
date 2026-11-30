@@ -39,7 +39,7 @@
 //!
 //! # Transport
 //!
-//! Native builds enable the `reqwest` feature for [`ReqwestHttp`], which uses rustls and no
+//! Native builds enable the `reqwest` feature for `ReqwestHttp`, which uses rustls and no
 //! OpenSSL. The wasm build compiles the client without any transport so the app can supply
 //! `fetch`; only the transport is feature-gated, not the API.
 

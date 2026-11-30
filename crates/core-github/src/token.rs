@@ -2,7 +2,7 @@ use std::fmt;
 
 /// A GitHub credential: an OAuth access token or a fine-grained personal access token.
 ///
-/// The value is only reachable through [`Token::expose`]. [`Debug`] and [`Display`] print
+/// The value is only reachable through [`Token::expose`]. `Debug` and `Display` print
 /// `<redacted>`, so a token can travel through logs, errors and `{:?}` without leaking.
 ///
 /// ```
