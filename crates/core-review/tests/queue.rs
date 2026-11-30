@@ -13,13 +13,11 @@ fn reviewed(
 ) -> BTreeMap<String, core_review::CardState> {
     let mut log = ReviewLog::new();
     for (index, card) in cards.iter().enumerate() {
-        log.push(Record::new(
-            *card,
-            ts,
-            rating,
-            "laptop",
-            format!("id-{index}"),
-        ));
+        log.push(
+            Record::new(*card, ts, rating, "laptop", format!("id-{index}"))
+                .expect("a review this decade"),
+        )
+        .expect("accepted");
     }
     log.rebuild(&Scheduler::new())
 }
@@ -27,20 +25,28 @@ fn reviewed(
 #[test]
 fn shows_due_cards_most_overdue_first() {
     let mut log = ReviewLog::new();
-    log.push(Record::new(
-        "Old.md#^c-1",
-        datetime!(2025-01-01 09:00 UTC),
-        Rating::Good,
-        "laptop",
-        "aa",
-    ));
-    log.push(Record::new(
-        "New.md#^c-2",
-        datetime!(2025-01-05 09:00 UTC),
-        Rating::Again,
-        "laptop",
-        "bb",
-    ));
+    log.push(
+        Record::new(
+            "Old.md#^c-1",
+            datetime!(2025-01-01 09:00 UTC),
+            Rating::Good,
+            "laptop",
+            "aa",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
+    log.push(
+        Record::new(
+            "New.md#^c-2",
+            datetime!(2025-01-05 09:00 UTC),
+            Rating::Again,
+            "laptop",
+            "bb",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
     let states = log.rebuild(&Scheduler::new());
 
     let queue = DailyQueue::build(
@@ -184,20 +190,28 @@ fn a_filter_restricts_the_session_to_given_cards() {
 #[test]
 fn handles_duplicate_ids_and_states_outside_the_scope() {
     let mut log = ReviewLog::new();
-    log.push(Record::new(
-        "A.md#^c-1",
-        datetime!(2025-01-01 09:00 UTC),
-        Rating::Good,
-        "laptop",
-        "aa",
-    ));
-    log.push(Record::new(
-        "Gone.md#^c-9",
-        datetime!(2025-01-01 09:00 UTC),
-        Rating::Good,
-        "laptop",
-        "bb",
-    ));
+    log.push(
+        Record::new(
+            "A.md#^c-1",
+            datetime!(2025-01-01 09:00 UTC),
+            Rating::Good,
+            "laptop",
+            "aa",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
+    log.push(
+        Record::new(
+            "Gone.md#^c-9",
+            datetime!(2025-01-01 09:00 UTC),
+            Rating::Good,
+            "laptop",
+            "bb",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
     let states = log.rebuild(&Scheduler::new());
 
     let queue = DailyQueue::build(

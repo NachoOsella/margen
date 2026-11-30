@@ -17,6 +17,7 @@ fn record(card: &str, ts: OffsetDateTime, rating: Rating, device: &str) -> Recor
         device,
         format!("{card}-{device}-{rating:?}"),
     )
+    .expect("a review this decade")
 }
 
 #[test]
@@ -27,27 +28,36 @@ fn writes_one_canonical_line_per_review() {
         Rating::Good,
         "laptop",
         "9f2c4b1e8a7d6350c1b2a3d4e5f60718",
-    );
+    )
+    .expect("a review this decade");
     assert_eq!(
-        plain.to_jsonl(),
+        plain.to_jsonl().expect("serializes"),
         "{\"card_id\":\"Note.md#^c-1\",\"ts\":\"2025-01-01T09:00:00Z\",\"rating\":3,\"device\":\"laptop\",\"id\":\"9f2c4b1e8a7d6350c1b2a3d4e5f60718\"}\n"
     );
 
     let timed = plain.clone().with_elapsed_ms(4_200);
     assert_eq!(
-        timed.to_jsonl(),
+        timed.to_jsonl().expect("serializes"),
         "{\"card_id\":\"Note.md#^c-1\",\"ts\":\"2025-01-01T09:00:00Z\",\"rating\":3,\"device\":\"laptop\",\"elapsed_ms\":4200,\"id\":\"9f2c4b1e8a7d6350c1b2a3d4e5f60718\"}\n"
     );
 
     let mut log = ReviewLog::new();
-    log.push(plain);
-    log.push(timed);
+    log.push(plain).expect("accepted");
+    log.push(timed).expect("accepted");
     assert_eq!(
         log.to_jsonl(),
         format!(
             "{}{}",
-            log.records().next().expect("first").to_jsonl(),
-            log.records().nth(1).expect("second").to_jsonl()
+            log.records()
+                .next()
+                .expect("first")
+                .to_jsonl()
+                .expect("serializes"),
+            log.records()
+                .nth(1)
+                .expect("second")
+                .to_jsonl()
+                .expect("serializes")
         )
     );
 }
@@ -60,7 +70,8 @@ fn round_trips_a_log_file() {
         datetime!(2025-01-01 09:00 UTC),
         Rating::Again,
         "laptop",
-    ));
+    ))
+    .expect("accepted");
     log.push(
         record(
             "A.md#^c-1",
@@ -69,7 +80,8 @@ fn round_trips_a_log_file() {
             "phone",
         )
         .with_elapsed_ms(9_000),
-    );
+    )
+    .expect("accepted");
 
     let written = log.to_jsonl();
     let (parsed, problems) = ReviewLog::parse(&written);
@@ -141,37 +153,86 @@ fn reads_another_offset_as_the_same_utc_instant() {
     assert_eq!(ts.offset(), time::UtcOffset::UTC);
 }
 
-#[test]
-fn rejects_an_offset_that_utc_cannot_express_without_panicking() {
-    // Converting this instant to UTC would leave `time`'s range. The line is kept untouched and
-    // the records around it still load.
-    let text = format!(
-        "{}\n{}\n{}\n",
-        review("A.md#^c-1", "2025-01-01T09:00:00Z", 3, "laptop", "aa"),
-        review("A.md#^c-2", "9999-12-31T23:00:00-02:00", 3, "laptop", "bb"),
-        review("A.md#^c-3", "2025-01-03T09:00:00Z", 3, "laptop", "cc"),
-    );
-    let (log, problems) = ReviewLog::parse(&text);
-
-    assert_eq!(log.len(), 2);
-    assert_eq!(problems.len(), 1);
-    assert_eq!(problems[0].line, 2);
-    assert!(log.to_jsonl().contains("9999-12-31T23:00:00-02:00"));
-    assert_eq!(
-        log.records()
-            .map(|record| record.card_id.as_str())
-            .collect::<Vec<_>>(),
-        ["A.md#^c-1", "A.md#^c-3"]
-    );
+/// A record line with a timestamp this build must reject.
+fn outside_range(card: &str, ts: &str) -> String {
+    format!(
+        "{{\"card_id\":\"{card}\",\"ts\":\"{ts}\",\"rating\":3,\"device\":\"laptop\",\"id\":\"bb\"}}"
+    )
 }
 
 #[test]
-fn a_boundary_timestamp_from_the_clock_still_writes_a_line() {
-    let ts = OffsetDateTime::parse("9999-12-31T23:00:00-02:00", &Rfc3339).expect("valid RFC 3339");
-    let record = Record::new("A.md#^c-1", ts, Rating::Good, "laptop", "aa");
+fn rejects_timestamps_outside_1970_through_9999_in_utc() {
+    // The first instant is year 10000 in UTC, the second year -1: both are outside the range.
+    for raw in ["9999-12-31T23:00:00-02:00", "0000-01-01T00:00:00+01:00"] {
+        let ts = OffsetDateTime::parse(raw, &Rfc3339).expect("valid RFC 3339");
 
-    assert_eq!(record.ts, ts, "the offset is kept when UTC cannot hold it");
-    assert!(record.to_jsonl().contains("9999-12-31T23:00:00-02:00"));
+        let error = Record::new("A.md#^c-1", ts, Rating::Good, "laptop", "aa")
+            .expect_err("outside the accepted range");
+        assert_eq!(error.ts, ts, "{raw}");
+        assert!(error.to_string().contains("1970 through 9999"), "{error}");
+
+        // A record built by hand cannot be written or pushed either.
+        let hand_built = Record {
+            card_id: "A.md#^c-1".to_string(),
+            ts,
+            rating: Rating::Good,
+            device: "laptop".to_string(),
+            elapsed_ms: None,
+            id: "aa".to_string(),
+        };
+        assert!(hand_built.to_jsonl().is_err(), "{raw}");
+        let mut log = ReviewLog::new();
+        assert!(log.push(hand_built).is_err(), "{raw}");
+        assert!(log.is_empty());
+
+        // The parser keeps the line untouched and the records around it still load.
+        let text = format!(
+            "{}\n{}\n{}\n",
+            review("A.md#^c-1", "2025-01-01T09:00:00Z", 3, "laptop", "aa"),
+            outside_range("A.md#^c-2", raw),
+            review("A.md#^c-3", "2025-01-03T09:00:00Z", 3, "laptop", "cc"),
+        );
+        let (log, problems) = ReviewLog::parse(&text);
+
+        assert_eq!(log.len(), 2, "{raw}");
+        assert_eq!(problems.len(), 1, "{raw}");
+        assert_eq!(problems[0].line, 2, "{raw}");
+        assert_eq!(
+            log.unparsed().collect::<Vec<_>>(),
+            [outside_range("A.md#^c-2", raw)]
+        );
+        assert!(log.to_jsonl().contains(raw), "{raw}");
+
+        // Replay skips it without panicking.
+        let states = log.rebuild(&Scheduler::new());
+        assert_eq!(states.len(), 2, "{raw}");
+        assert!(!states.contains_key("A.md#^c-2"), "{raw}");
+    }
+}
+
+#[test]
+fn accepts_the_first_and_last_review_year() {
+    for raw in ["1970-01-01T00:00:00Z", "9999-12-31T23:59:59Z"] {
+        let ts = OffsetDateTime::parse(raw, &Rfc3339).expect("valid RFC 3339");
+        let record = Record::new("A.md#^c-1", ts, Rating::Good, "laptop", "aa").expect(raw);
+
+        assert_eq!(record.ts.offset(), time::UtcOffset::UTC, "{raw}");
+        assert!(
+            record.to_jsonl().expect("serializes").contains(raw),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn converts_an_accepted_offset_to_utc() {
+    let text = review("A.md#^c-1", "1970-01-01T01:00:00+01:00", 3, "phone", "aa");
+    let (log, problems) = ReviewLog::parse(&text);
+
+    assert!(problems.is_empty(), "{problems:?}");
+    let ts = log.records().next().expect("one record").ts;
+    assert_eq!(ts, datetime!(1970-01-01 00:00:00 UTC));
+    assert_eq!(ts.offset(), time::UtcOffset::UTC);
 }
 
 #[test]
@@ -230,19 +291,22 @@ fn rebuilds_one_state_per_card_and_leaves_new_cards_out() {
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
         "laptop",
-    ));
+    ))
+    .expect("accepted");
     log.push(record(
         "A.md#^c-1",
         datetime!(2025-01-04 09:00 UTC),
         Rating::Good,
         "laptop",
-    ));
+    ))
+    .expect("accepted");
     log.push(record(
         "B.md#^c-2",
         datetime!(2025-01-02 09:00 UTC),
         Rating::Again,
         "phone",
-    ));
+    ))
+    .expect("accepted");
 
     let states = log.rebuild(&scheduler);
 

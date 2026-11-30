@@ -14,13 +14,17 @@
 //!
 //! let scheduler = Scheduler::new();
 //! let mut log = ReviewLog::new();
-//! log.push(Record::new(
-//!     "Pitches.md#^c-3f9a",
-//!     datetime!(2025-01-01 09:00 UTC),
-//!     Rating::Good,
-//!     "laptop",
-//!     "9f2c4b1e8a7d6350c1b2a3d4e5f60718",
-//! ));
+//! log.push(
+//!     Record::new(
+//!         "Pitches.md#^c-3f9a",
+//!         datetime!(2025-01-01 09:00 UTC),
+//!         Rating::Good,
+//!         "laptop",
+//!         "9f2c4b1e8a7d6350c1b2a3d4e5f60718",
+//!     )
+//!     .unwrap(),
+//! )
+//! .unwrap();
 //!
 //! let states = log.rebuild(&scheduler);
 //! let card = "Pitches.md#^c-3f9a".to_string();
@@ -73,7 +77,8 @@
 //!
 //! `id` is a random 128-bit value the app generates once per review, so a retry and the same
 //! review on another device are one event. Records written before ids existed omit it and are
-//! identified by their whole content instead.
+//! identified by their whole content instead. Timestamps are UTC from 1970 through 9999: `Record`
+//! rejects anything else, and the parser keeps such a line as an unparsed line instead.
 //!
 //! [`ReviewLog`] holds every line of the file, parsed or not, with its original bytes, and merges
 //! logs from two devices without dropping or rewriting a line. Unknown fields and malformed lines
@@ -102,7 +107,7 @@ pub use log::{Conflict, LineProblem, ReviewLog};
 pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, PlanStatus};
 pub use queue::{DEFAULT_NEW_PER_DAY, DailyQueue, QueueConfig};
 pub use rating::Rating;
-pub use record::Record;
+pub use record::{MAX_REVIEW_YEAR, MIN_REVIEW_YEAR, Record, TimestampError};
 pub use scheduler::{
     CardState, DEFAULT_RETENTION, MAX_INTERVAL_DAYS, MAX_STABILITY_DAYS, MIN_STABILITY_DAYS,
     Scheduler,

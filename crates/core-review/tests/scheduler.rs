@@ -1,6 +1,7 @@
 use core_review::{
     CardState, MAX_INTERVAL_DAYS, MAX_STABILITY_DAYS, MIN_STABILITY_DAYS, Rating, Scheduler,
 };
+use time::format_description::well_known::Rfc3339;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -248,4 +249,26 @@ fn repeated_failures_never_push_stability_below_the_floor() {
     let final_state = state.expect("200 reviews");
     assert_eq!(final_state.reps, 200);
     assert_eq!(final_state.lapses, 199);
+}
+
+#[test]
+fn a_review_at_the_end_of_the_clock_does_not_panic() {
+    let scheduler = Scheduler::new();
+    let last = datetime!(9999-12-31 23:59:59 UTC);
+    let state = scheduler.review(None, Rating::Easy, last);
+
+    assert_eq!(state.last_review, last);
+    assert!(
+        state.due > last,
+        "the due date saturates at the last instant"
+    );
+    assert_eq!(state.interval_days(), 0);
+
+    // A timestamp whose UTC form leaves `time`'s range is not a stored record, but the scheduler
+    // still has to answer instead of panicking.
+    let boundary =
+        OffsetDateTime::parse("9999-12-31T23:00:00-02:00", &Rfc3339).expect("valid RFC 3339");
+    let state = scheduler.review(Some(&state), Rating::Good, boundary);
+    assert_eq!(state.last_review, boundary);
+    assert!(state.retrievability(boundary) <= 1.0);
 }

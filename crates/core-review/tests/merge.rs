@@ -15,6 +15,7 @@ fn laptop_again() -> Record {
         "laptop",
         "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
     )
+    .expect("a review this decade")
 }
 
 fn phone_good() -> Record {
@@ -25,12 +26,13 @@ fn phone_good() -> Record {
         "phone",
         "1f2e3d4c5b6a79880716253443526170",
     )
+    .expect("a review this decade")
 }
 
 fn log_of(records: impl IntoIterator<Item = Record>) -> ReviewLog {
     let mut log = ReviewLog::new();
     for record in records {
-        log.push(record);
+        log.push(record).expect("a review this decade");
     }
     log
 }
@@ -82,7 +84,8 @@ fn merging_is_associative() {
         Rating::Good,
         "tablet",
         "aa",
-    )]);
+    )
+    .expect("a review this decade")]);
 
     let mut left = a.clone();
     left.merge(&b);
@@ -117,7 +120,10 @@ fn a_retried_review_stays_one_review() {
     // A device that retries a failed sync writes the same id and fields again.
     let retry = phone_good();
     let mut device = log_of([phone_good()]);
-    assert!(!device.push(retry.clone()), "the retry is the same event");
+    assert!(
+        !device.push(retry.clone()).expect("accepted"),
+        "the retry is the same event"
+    );
 
     let mut merged = device.clone();
     merged.merge(&log_of([retry]));
@@ -125,32 +131,37 @@ fn a_retried_review_stays_one_review() {
 }
 
 #[test]
-fn the_same_review_with_different_bytes_keeps_one_line() {
-    // One device wrote an extra field this version does not model; it is the same review.
-    let shorter = line("A.md#^c-1", "2025-01-01T09:00:00Z", 3, "laptop", "aa", "");
-    let longer = line(
+fn a_line_with_an_unknown_field_is_kept_and_replays_once() {
+    // One device wrote a field this version does not model. The bytes differ but the review is the
+    // same: persistence keeps both lines, replay counts one review.
+    let plain = line("A.md#^c-1", "2025-01-01T09:00:00Z", 3, "laptop", "aa", "");
+    let with_future = line(
         "A.md#^c-1",
         "2025-01-01T09:00:00Z",
         3,
         "laptop",
         "aa",
-        ",\"future\":1",
+        ",\"future\":42",
     );
 
-    let forward = parse(&format!("{longer}\n{shorter}\n"));
-    let backward = parse(&format!("{shorter}\n{longer}\n"));
+    let mut forward = parse(&format!("{plain}\n"));
+    forward.merge(&parse(&format!("{with_future}\n")));
+    let mut backward = parse(&format!("{with_future}\n"));
+    backward.merge(&parse(&format!("{plain}\n")));
 
-    assert_eq!(
-        forward.len(),
-        1,
-        "a retry with other bytes is still one review"
-    );
-    assert_eq!(forward, backward, "both devices keep the same bytes");
-    assert_eq!(
-        forward.to_jsonl(),
-        format!("{longer}\n"),
-        "the smaller bytes win, here the line with the field this version does not model"
-    );
+    assert_eq!(forward, backward, "merge order does not change the lines");
+    assert_eq!(forward.len(), 2, "neither line is dropped");
+    let written = forward.to_jsonl();
+    assert!(written.contains(&plain));
+    assert!(written.contains(&with_future));
+    assert_eq!(forward.conflicts(), [], "the known fields agree");
+
+    let states = forward.rebuild(&Scheduler::new());
+    assert_eq!(states["A.md#^c-1"].reps, 1, "one review, not two");
+
+    let mut twice = forward.clone();
+    twice.merge(&forward);
+    assert_eq!(twice, forward, "merging with itself adds nothing");
 }
 
 #[test]
@@ -162,28 +173,32 @@ fn keeps_records_in_timestamp_order() {
             Rating::Good,
             "laptop",
             "aa",
-        ),
+        )
+        .expect("a review this decade"),
         Record::new(
             "A.md#^c-1",
             datetime!(2025-01-02 09:00 UTC),
             Rating::Good,
             "laptop",
             "bb",
-        ),
+        )
+        .expect("a review this decade"),
         Record::new(
             "A.md#^c-1",
             datetime!(2025-01-01 09:00 UTC),
             Rating::Good,
             "tablet",
             "cc",
-        ),
+        )
+        .expect("a review this decade"),
         Record::new(
             "A.md#^c-1",
             datetime!(2025-01-01 09:00 UTC),
             Rating::Good,
             "laptop",
             "dd",
-        ),
+        )
+        .expect("a review this decade"),
     ]);
 
     let order: Vec<_> = log
@@ -251,14 +266,16 @@ fn two_devices_reviewing_seconds_apart_are_two_events() {
         Rating::Good,
         "laptop",
         "aa",
-    );
+    )
+    .expect("a review this decade");
     let phone = Record::new(
         "A.md#^c-1",
         datetime!(2025-01-01 09:00:01 UTC),
         Rating::Again,
         "phone",
         "bb",
-    );
+    )
+    .expect("a review this decade");
 
     let mut merged = log_of([laptop]);
     merged.merge(&log_of([phone]));

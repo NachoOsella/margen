@@ -1,9 +1,38 @@
 use std::cmp::Ordering;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 
 use crate::rating::Rating;
+
+/// Earliest year a review can be recorded in, after converting to UTC.
+pub const MIN_REVIEW_YEAR: i32 = 1970;
+
+/// Latest year a review can be recorded in, after converting to UTC.
+pub const MAX_REVIEW_YEAR: i32 = 9999;
+
+/// A review timestamp outside [`MIN_REVIEW_YEAR`] through [`MAX_REVIEW_YEAR`] in UTC.
+///
+/// The range keeps every stored timestamp inside what RFC 3339 can write and what day arithmetic
+/// can add an interval to, so no later step has to guess or panic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimestampError {
+    /// The instant as it was given, before the UTC conversion.
+    pub ts: OffsetDateTime,
+}
+
+impl fmt::Display for TimestampError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the review time {} is outside {MIN_REVIEW_YEAR} through {MAX_REVIEW_YEAR} in UTC",
+            self.ts
+        )
+    }
+}
+
+impl std::error::Error for TimestampError {}
 
 /// One review, as stored in one line of `.app/study/reviews.jsonl`.
 ///
@@ -18,22 +47,26 @@ use crate::rating::Rating;
 ///     "laptop",
 ///     "9f2c4b1e8a7d6350c1b2a3d4e5f60718",
 /// )
+/// .expect("a review this year")
 /// .with_elapsed_ms(4_200);
 /// assert_eq!(
-///     record.to_jsonl(),
+///     record.to_jsonl().expect("serializes"),
 ///     "{\"card_id\":\"Pitches.md#^c-3f9a\",\"ts\":\"2025-01-01T09:00:00Z\",\"rating\":3,\"device\":\"laptop\",\"elapsed_ms\":4200,\"id\":\"9f2c4b1e8a7d6350c1b2a3d4e5f60718\"}\n",
 /// );
 /// ```
 ///
-/// `ts` is UTC; a record read with another offset is converted when UTC can express it. `elapsed_ms`
-/// is optional: a quick review or a mock exam may not measure how long the card was on screen, and
-/// `null` is not the same as zero milliseconds.
+/// `ts` is UTC, from [`MIN_REVIEW_YEAR`] through [`MAX_REVIEW_YEAR`], whatever offset it was given
+/// with. Both [`Record::new`] and [`Record::to_jsonl`] reject anything else instead of adjusting
+/// it, so a stored timestamp always means the instant it printed.
+///
+/// `elapsed_ms` is optional: a quick review or a mock exam may not measure how long the card was
+/// on screen, and `null` is not the same as zero milliseconds.
 ///
 /// # Identity
 ///
 /// A review is identified by [`Record::id`], a random value the caller generates once per review.
 /// The id is what makes a merge safe: two devices retrying the same review write the same id, and
-/// two records that share an id but differ in any other field are a collision that the log keeps
+/// two records that share an id but differ in any known field are a collision that the log keeps
 /// and reports. Records written before ids existed carry an empty id; for those the identity stays
 /// `(card_id, ts, device, rating, elapsed_ms)`, which can never collide.
 ///
@@ -62,6 +95,9 @@ pub struct Record {
 impl Record {
     /// A record without a measured duration.
     ///
+    /// Fails when `ts`, converted to UTC, falls outside [`MIN_REVIEW_YEAR`] through
+    /// [`MAX_REVIEW_YEAR`].
+    ///
     /// `id` is the review's random identity. The app generates it once, with the same randomness
     /// it already needs, for example 128 bits from `getrandom` (the `wasm_js` backend in the
     /// browser) or from the timestamp, a counter and the device name; the crate only stores it.
@@ -72,17 +108,15 @@ impl Record {
         rating: Rating,
         device: impl Into<String>,
         id: impl Into<String>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, TimestampError> {
+        Ok(Self {
             card_id: card_id.into(),
-            // A timestamp at the very end of `time`'s range cannot move into UTC; keep its offset
-            // rather than panicking, which keeps every review the clock can produce storable.
-            ts: ts.checked_to_offset(UtcOffset::UTC).unwrap_or(ts),
+            ts: utc::accepted(ts).ok_or(TimestampError { ts })?,
             rating,
             device: device.into(),
             elapsed_ms: None,
             id: id.into(),
-        }
+        })
     }
 
     /// The same record with the time the card was on screen.
@@ -95,8 +129,9 @@ impl Record {
     ///
     /// Two devices cannot review the same card at the same instant, so a repeated id is either a
     /// retry of one review or a clock collision. [`ReviewLog::merge`](crate::ReviewLog::merge)
-    /// drops the retry and reports the collision as a [`Conflict`](crate::Conflict). A legacy
-    /// record has no id; its identity is the whole record, so a legacy record can never collide.
+    /// keeps both lines and [`ReviewLog::conflicts`](crate::ReviewLog::conflicts) reports the
+    /// collision. A legacy record has no id; its identity is the whole record, so a legacy record
+    /// can never collide.
     pub fn review_id(&self) -> Option<&str> {
         if self.id.is_empty() {
             None
@@ -107,15 +142,14 @@ impl Record {
 
     /// The line this record occupies in the log, ending with a newline.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If the timestamp's year falls outside RFC 3339's four digits. A review timestamp comes from
-    /// the device clock; only a hand-built record reaches this.
-    pub fn to_jsonl(&self) -> String {
-        let mut line =
-            serde_json::to_string(self).expect("a review record always serializes as JSON");
+    /// When the timestamp is outside the accepted range, which only a record built by hand can be:
+    /// [`Record::new`] rejects those.
+    pub fn to_jsonl(&self) -> Result<String, TimestampError> {
+        let mut line = serde_json::to_string(self).map_err(|_| TimestampError { ts: self.ts })?;
         line.push('\n');
-        line
+        Ok(line)
     }
 }
 
@@ -153,11 +187,23 @@ mod utc {
     use time::UtcOffset;
     use time::format_description::well_known::Rfc3339;
 
+    use super::{MAX_REVIEW_YEAR, MIN_REVIEW_YEAR};
+
+    /// The instant in UTC when it lies in the accepted range.
+    pub(super) fn accepted(ts: OffsetDateTime) -> Option<OffsetDateTime> {
+        let utc = ts.checked_to_offset(UtcOffset::UTC)?;
+        (MIN_REVIEW_YEAR..=MAX_REVIEW_YEAR)
+            .contains(&utc.year())
+            .then_some(utc)
+    }
+
     pub fn serialize<S: Serializer>(ts: &OffsetDateTime, serializer: S) -> Result<S::Ok, S::Error> {
-        // The UTC form of a timestamp at the end of `time`'s range needs a day `time` cannot
-        // express. Keeping the caller's offset writes a line a reader can still parse.
-        let ts = ts.checked_to_offset(UtcOffset::UTC).unwrap_or(*ts);
-        let formatted = ts.format(&Rfc3339).map_err(serde::ser::Error::custom)?;
+        let utc = accepted(*ts).ok_or_else(|| {
+            serde::ser::Error::custom(format!(
+                "{ts} is outside {MIN_REVIEW_YEAR} through {MAX_REVIEW_YEAR} in UTC"
+            ))
+        })?;
+        let formatted = utc.format(&Rfc3339).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&formatted)
     }
 
@@ -166,10 +212,10 @@ mod utc {
     ) -> Result<OffsetDateTime, D::Error> {
         let raw = String::deserialize(deserializer)?;
         let parsed = OffsetDateTime::parse(&raw, &Rfc3339).map_err(serde::de::Error::custom)?;
-        // An offset can push a boundary timestamp past the range UTC can express. Rejecting the
-        // line keeps it in the log untouched instead of panicking on a corrupt or hostile file.
-        parsed
-            .checked_to_offset(UtcOffset::UTC)
-            .ok_or_else(|| serde::de::Error::custom(format!("{raw} is outside the range of UTC")))
+        accepted(parsed).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "{raw} is outside {MIN_REVIEW_YEAR} through {MAX_REVIEW_YEAR} in UTC"
+            ))
+        })
     }
 }

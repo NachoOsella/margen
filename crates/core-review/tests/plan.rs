@@ -55,20 +55,28 @@ fn a_plan_inside_the_daily_limit_has_no_warning() {
 #[test]
 fn counts_only_the_cards_that_were_never_reviewed() {
     let mut log = ReviewLog::new();
-    log.push(Record::new(
-        "Note000.md#^c-1",
-        datetime!(2024-12-01 09:00 UTC),
-        Rating::Good,
-        "laptop",
-        "aa",
-    ));
-    log.push(Record::new(
-        "Note001.md#^c-1",
-        datetime!(2024-12-02 09:00 UTC),
-        Rating::Again,
-        "phone",
-        "bb",
-    ));
+    log.push(
+        Record::new(
+            "Note000.md#^c-1",
+            datetime!(2024-12-01 09:00 UTC),
+            Rating::Good,
+            "laptop",
+            "aa",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
+    log.push(
+        Record::new(
+            "Note001.md#^c-1",
+            datetime!(2024-12-02 09:00 UTC),
+            Rating::Again,
+            "phone",
+            "bb",
+        )
+        .expect("a review this decade"),
+    )
+    .expect("accepted");
     let states = log.rebuild(&Scheduler::new());
 
     let plan = ExamPlan::new(

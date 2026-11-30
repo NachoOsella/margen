@@ -1,4 +1,4 @@
-use time::{Duration, OffsetDateTime, UtcOffset};
+use time::{Date, Duration, OffsetDateTime, Time, UtcOffset};
 
 use crate::rating::Rating;
 
@@ -133,13 +133,17 @@ impl Scheduler {
     /// `previous` is `None` for a card's first review. A review timestamped before the previous
     /// one is treated as a same-day review, so an out-of-order record still has a defined effect.
     /// The result depends only on its arguments, so replaying a log twice gives the same schedule.
+    ///
+    /// Nothing here panics: a timestamp at the very end of `time`'s range keeps its own offset,
+    /// and a due date that would leave the range saturates at the last representable instant. The
+    /// review log cannot hold either case, because records are checked before they are stored.
     pub fn review(
         &self,
         previous: Option<&CardState>,
         rating: Rating,
         now: OffsetDateTime,
     ) -> CardState {
-        let now = now.to_offset(UtcOffset::UTC);
+        let now = now.checked_to_offset(UtcOffset::UTC).unwrap_or(now);
         let (stability, difficulty) = match previous {
             None => (initial_stability(rating), initial_difficulty(rating)),
             Some(state) => {
@@ -166,9 +170,12 @@ impl Scheduler {
             difficulty,
             reps: previous.map_or(1, |state| state.reps + 1),
             lapses: previous.map_or(0, |state| state.lapses + u32::from(rating == Rating::Again)),
-            // A timestamp at the end of `time`'s range cannot be extended, which only a corrupt
-            // record or clock can produce. Keep the card due now instead of panicking.
-            due: now.checked_add(interval).unwrap_or(now),
+            // A review in the last century `time` can express cannot add its interval. The card
+            // becomes due at the last representable instant rather than at a date in the past or a
+            // panic; no stored record can reach this, since reviews start in 1970.
+            due: now
+                .checked_add(interval)
+                .unwrap_or_else(|| OffsetDateTime::new_utc(Date::MAX, Time::MAX)),
             last_review: now,
         }
     }
