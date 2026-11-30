@@ -38,5 +38,10 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c
 [profile.dev]
 debug = "line-tables-only"
 
+# Rune's springs, layout and renderer at opt-level 0 spend several times the CPU per frame, which
+# reads as slow, choppy motion in `cargo run`. Optimise dependencies once (they change rarely and
+# stay cached) and keep the workspace crates unoptimised for fast rebuilds. `cargo run --release
+# -p margen` is still the number that matches what users feel.
 [profile.dev.package."*"]
+opt-level = 2
 debug = false
