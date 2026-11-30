@@ -1,15 +1,19 @@
-//! App-level vault operations for Margen: loading a vault into the index, folding changes made
-//! outside the app back into it, and renaming notes and folders.
+//! App-level vault operations for Margen: loading a vault into the index, applying changes made
+//! outside the app, renames with link rewriting, daily notes, templates and attachments.
 //!
-//! The crate composes [`core_vault::Storage`], [`core_index::Index`] and [`core_config::Settings`].
-//! It keeps Rune out and builds for `wasm32-unknown-unknown`; the native file watcher arrives with
-//! its own module.
+//! The crate composes [`core_vault::Storage`], [`core_index::Index`], [`core_config::Settings`]
+//! and the Markdown parser behind [`core_index`]. It keeps Rune out and builds for
+//! `wasm32-unknown-unknown`; the native file watcher arrives with its own module.
 //!
 //! ```
-//! use core_workspace::Timestamp;
+//! use core_workspace::{Timestamp, render_template};
 //!
 //! let now = Timestamp::from_unix_seconds(0);
 //! assert_eq!(now.format_date("dddd, MMMM D, YYYY"), "Thursday, January 1, 1970");
+//! assert_eq!(
+//!     render_template("{{date}} · {{title}}", "Note", now),
+//!     "1970-01-01 · Note"
+//! );
 //! ```
 //!
 //! # What the workspace owns
@@ -22,25 +26,29 @@
 //!
 //! # Changes and renames
 //!
-//! [`Workspace::apply`] folds [`Change`]s reported by another window or the watcher into the cache
-//! and the index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
+//! [`Workspace::apply`] folds [`Change`]s reported by another window into the cache and the
+//! index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
 //! the source spans in [`core_index::Index::inbound_occurrences`], so headings and aliases stay
 //! untouched and only the target text changes.
 //!
 //! # Clock
 //!
-//! Operations that need the date take a [`Timestamp`] instead of reading the system clock, so the
-//! caller decides what "today" is and tests stay deterministic.
+//! Daily notes and template variables take a [`Timestamp`] instead of reading the system clock,
+//! so the caller decides what "today" is and tests stay deterministic.
 
 mod change;
 mod clock;
 mod error;
 mod links;
+mod ops;
 mod rename;
+mod template;
 mod workspace;
 
 pub use change::Change;
 pub use clock::Timestamp;
 pub use error::{Result, WorkspaceError};
+pub use ops::DailyNote;
 pub use rename::RenameReport;
+pub use template::render_template;
 pub use workspace::Workspace;
