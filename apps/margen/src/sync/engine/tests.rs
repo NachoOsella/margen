@@ -217,6 +217,31 @@ fn a_cancelled_commit_never_records_the_downloads_it_skipped() {
 }
 
 #[test]
+fn a_public_repository_is_refused_until_this_vault_confirms_it() {
+    let root = temp_vault("public");
+    write(&root, "Notes/Today.md", "private thoughts\n");
+    let fake = Fake::default();
+    fake.make_public();
+
+    let refused = run_sync(&fake, &root).expect_err("a public repository is refused");
+    assert!(
+        matches!(refused, SyncFailure::PublicRepository(_)),
+        "{refused:?}"
+    );
+    assert!(fake.files().is_empty(), "nothing was uploaded");
+    assert_eq!(fake.commit_count(), 0);
+
+    confirm_public(&root, "o/vault").expect("the confirmation is written");
+    run_sync(&fake, &root).expect("a confirmed repository syncs");
+    assert!(fake.files().contains_key("Notes/Today.md"));
+
+    // The confirmation names one repository: another public one is still refused.
+    let other = Repo::parse("o/other").unwrap();
+    assert!(!public_confirmed(&root, &other));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn a_note_both_sides_edited_differently_is_merged_when_the_lines_do_not_overlap() {
     let root = temp_vault("merge");
     write(&root, "Plan.md", "one\ntwo\nthree\n");
@@ -514,6 +539,7 @@ struct Remote {
     /// Every ref read after this count answers a branch that moved.
     move_after: Option<usize>,
     truncate: bool,
+    public: bool,
     /// A file to create on the given ref read: it appears after the plan, before the writes.
     create_on_read: Option<(usize, PathBuf)>,
     calls: Vec<String>,
@@ -563,6 +589,10 @@ impl Fake {
         remote.create_on_read = Some((remote.ref_reads + 2, path));
     }
 
+    fn make_public(&self) {
+        self.inner.lock().unwrap().public = true;
+    }
+
     fn truncate(&self) {
         self.inner.lock().unwrap().truncate = true;
     }
@@ -587,7 +617,7 @@ impl Fake {
                 json!({
                     "name": "vault",
                     "full_name": "o/vault",
-                    "private": true,
+                    "private": !remote.public,
                     "default_branch": "main",
                     "permissions": {"admin": false, "push": true, "pull": true},
                 }),

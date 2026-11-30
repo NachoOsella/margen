@@ -588,3 +588,34 @@ fn a_failed_token_write_leaves_the_panel_signed_out_with_the_error() {
     assert!(!ui.error.as_deref().unwrap().contains("gho_new_token_value"));
     assert!(ui.request_sync().is_empty());
 }
+
+#[test]
+fn a_public_repository_waits_for_confirmation_then_syncs() {
+    let mut ui = linked();
+    ui.request_sync();
+    let effects = ui.apply(Event::PublicRepository("margen/notes".to_owned()));
+    assert_eq!(effects, vec![Effect::Scan]);
+    assert_eq!(ui.phase, Phase::Failed);
+    assert!(ui.error.is_some());
+    assert_eq!(
+        ui.confirm_public(),
+        vec![Effect::ConfirmPublic("margen/notes".to_owned())]
+    );
+
+    let effects = ui.apply(Event::PublicConfirmed(Ok(())));
+    assert!(
+        matches!(effects.as_slice(), [Effect::Sync(_)]),
+        "{effects:?}"
+    );
+    assert_eq!(ui.phase, Phase::Running);
+    assert_eq!(ui.public_repository, None);
+}
+
+#[test]
+fn a_failed_confirmation_does_not_start_a_sync() {
+    let mut ui = linked();
+    ui.apply(Event::PublicRepository("margen/notes".to_owned()));
+    let effects = ui.apply(Event::PublicConfirmed(Err("disk full".to_owned())));
+    assert!(effects.is_empty());
+    assert!(ui.error.is_some());
+}

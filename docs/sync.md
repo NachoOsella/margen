@@ -20,7 +20,9 @@ The sync panel lists the account, the last sync, the local changes waiting to be
 
 ## Push and pull
 
-1. The desktop file watcher records pending changes and the last synced blob hash in `.app/local/sync-state.json`. The state is device-local and records the repository and branch; changing either invalidates the baseline. Base contents live in `.app/cache/`; neither reserved folder syncs.
+1. The desktop file watcher records pending changes and the last synced blob hash in `.app/local/sync-state.json`. The state is device-local and records the repository and branch; changing either invalidates the baseline. Base contents live in `.app/cache/`; neither reserved folder syncs. The reserved folders are matched at any depth, so a linked vault nested inside another one cannot upload its own credential. Plain Git does not honour these exclusions: if the vault is also a Git repository, add `.app/local/` and `.app/cache/` to its `.gitignore`.
+
+- A public repository is refused by default, because notes are private. The panel offers an explicit confirmation per repository, stored in `.app/local/public-repositories.txt`.
 2. A push starts after 30 seconds without edits, when closing the app, or on manual command. The delay is configurable. Send one commit per batch through the [Git Data API](https://docs.github.com/en/rest/git): create blobs, create the tree, create the commit, then update the ref. Mark the batch as synced only when GitHub accepts the ref update.
 3. Update the [ref](https://docs.github.com/en/rest/git/refs#update-a-reference) without forcing it. If another device advanced the branch and GitHub rejects the update, read the ref again and reconcile before retrying.
 4. Poll the ref every 60 seconds while the app has focus. If GitHub returns an ETag, reuse it with `If-None-Match`. An authenticated `304` does not count toward the primary rate limit. When the ref changes, compare trees and fetch only the blobs you need.

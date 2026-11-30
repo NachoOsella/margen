@@ -146,6 +146,10 @@ pub enum Event {
     Synced(Box<SyncSummary>),
     /// A sync stopped.
     SyncFailed(String),
+    /// A sync stopped because the repository is public and not yet confirmed.
+    PublicRepository(String),
+    /// The confirmation to upload to a public repository was written.
+    PublicConfirmed(Result<(), String>),
 }
 
 /// Work the shell starts after [`SyncUi::apply`] returns.
@@ -170,6 +174,8 @@ pub enum Effect {
     Scan,
     /// Run one sync session.
     Sync(GithubCredential),
+    /// Remember that this vault may upload to the named public repository.
+    ConfirmPublic(String),
 }
 
 /// The sync panel's state.
@@ -186,6 +192,8 @@ pub struct SyncUi {
     pub error: Option<String>,
     /// The last result line.
     pub notice: Option<String>,
+    /// The public repository waiting for the person's confirmation.
+    pub public_repository: Option<String>,
     /// Conflict copies from the last sync.
     pub copies: Vec<String>,
     /// The code the person types at [`SyncUi::verification_uri`].
@@ -235,6 +243,7 @@ impl SyncUi {
             pending: Pending::Unknown,
             error: None,
             notice: None,
+            public_repository: None,
             copies: Vec::new(),
             user_code: None,
             verification_uri: None,
@@ -264,6 +273,7 @@ impl SyncUi {
         self.error = None;
         self.notice = None;
         self.copies.clear();
+        self.public_repository = None;
         if !persist {
             self.phase = Phase::SignedOut;
             return;
@@ -427,6 +437,25 @@ impl SyncUi {
                 }
                 effects
             }
+            Event::PublicRepository(repository) => {
+                self.phase = Phase::Failed;
+                self.public_repository = Some(repository);
+                self.notice = None;
+                self.error = Some(
+                    "The repository is public, so anyone could read these notes. Nothing was sent."
+                        .to_owned(),
+                );
+                self.pending = Pending::Counting;
+                vec![Effect::Scan]
+            }
+            Event::PublicConfirmed(Ok(())) => {
+                self.public_repository = None;
+                self.request_sync()
+            }
+            Event::PublicConfirmed(Err(message)) => {
+                self.fail(message);
+                vec![]
+            }
             Event::SyncFailed(message) => {
                 self.phase = Phase::Failed;
                 self.fail(message);
@@ -547,9 +576,20 @@ impl SyncUi {
             return vec![];
         }
         self.phase = Phase::Running;
+        self.public_repository = None;
         self.error = None;
         self.notice = Some("Syncing".to_owned());
         vec![Effect::Sync(self.credential.clone())]
+    }
+
+    /// The person confirmed uploading to the public repository the last sync refused.
+    pub fn confirm_public(&mut self) -> Vec<Effect> {
+        match &self.public_repository {
+            Some(repository) if !self.phase.is_running() => {
+                vec![Effect::ConfirmPublic(repository.clone())]
+            }
+            _ => vec![],
+        }
     }
 
     /// Removes the credential. Refused while a sync runs.
@@ -807,6 +847,7 @@ impl State {
             Effect::Forget => spawn_forget(worker, root),
             Effect::Scan => spawn_scan(worker, root, self.sync_ui.credential.clone()),
             Effect::Sync(credential) => spawn_sync(worker, root, credential),
+            Effect::ConfirmPublic(repository) => spawn_confirm_public(worker, root, repository),
         }
     }
 }
@@ -897,11 +938,9 @@ fn poll_task(client_id: String, code: DeviceCode) -> Result<TokenPoll, String> {
     }
 }
 
-fn sync_task(run: &engine::Run, token: Token) -> Result<SyncSummary, String> {
-    match blocking(engine::sync(http()?, token, run))? {
-        Ok(summary) => Ok(summary),
-        Err(failure) => Err(failure.to_string()),
-    }
+fn sync_task(run: &engine::Run, token: Token) -> Result<SyncSummary, engine::SyncFailure> {
+    let http = http().map_err(engine::SyncFailure::Local)?;
+    blocking(engine::sync(http, token, run)).map_err(engine::SyncFailure::Local)?
 }
 
 /// Redacts a task-thread message with the token that produced it.
@@ -1054,12 +1093,28 @@ fn spawn_sync(worker: Worker, root: PathBuf, credential: GithubCredential) {
     let result = rune::task::spawn("margen-sync-run", move || {
         let event = match sync_task(&run, token) {
             Ok(summary) => Event::Synced(Box::new(summary)),
-            Err(message) => Event::SyncFailed(redact_with(&credential, message)),
+            Err(engine::SyncFailure::PublicRepository(repository)) => {
+                Event::PublicRepository(repository)
+            }
+            Err(failure) => Event::SyncFailed(redact_with(&credential, failure.to_string())),
         };
         task.deliver(event);
     });
     if let Err(error) = result {
         worker.deliver(Event::SyncFailed(error.to_string()));
+    }
+}
+
+fn spawn_confirm_public(worker: Worker, root: PathBuf, repository: String) {
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-confirm", move || {
+        task.deliver(Event::PublicConfirmed(engine::confirm_public(
+            &root,
+            &repository,
+        )));
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::PublicConfirmed(Err(error.to_string())));
     }
 }
 

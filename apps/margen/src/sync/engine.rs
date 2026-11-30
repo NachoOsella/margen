@@ -133,6 +133,8 @@ pub enum SyncFailure {
     Refused(String),
     /// The comparison itself failed, for example on an unreadable sync state.
     Plan(String),
+    /// The repository is public and this vault has not confirmed uploading notes to it.
+    PublicRepository(String),
 }
 
 impl fmt::Display for SyncFailure {
@@ -142,6 +144,10 @@ impl fmt::Display for SyncFailure {
             Self::Github(message) => write!(f, "GitHub: {message}"),
             Self::Refused(message) => f.write_str(message),
             Self::Plan(message) => write!(f, "could not compare the vault: {message}"),
+            Self::PublicRepository(repo) => write!(
+                f,
+                "{repo} is a public repository, so anyone could read these notes; nothing was sent"
+            ),
         }
     }
 }
@@ -245,6 +251,30 @@ pub fn write_credential(root: &Path, credential: &GithubCredential) -> Result<()
     block_on(fs.write_atomic(&path, text.as_bytes()))
         .map_err(|error| format!("{GITHUB_CREDENTIAL_PATH} cannot be written: {error}"))?;
     restrict_to_owner(root)
+}
+
+/// Where the repositories this device may upload to although they are public are listed.
+pub const PUBLIC_CONFIRMATION_PATH: &str = ".app/local/public-repositories.txt";
+
+/// Whether the person confirmed `repo` for this vault. A public repository is refused until then.
+fn public_confirmed(root: &Path, repo: &Repo) -> bool {
+    let slug = repo.to_string().to_ascii_lowercase();
+    std::fs::read_to_string(root.join(PUBLIC_CONFIRMATION_PATH))
+        .is_ok_and(|text| text.lines().any(|line| line.trim() == slug))
+}
+
+/// Records the person's confirmation to upload this vault to a public repository.
+pub fn confirm_public(root: &Path, repo: &str) -> Result<(), String> {
+    let fs = LocalFs::open(root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let path = VaultPath::new(PUBLIC_CONFIRMATION_PATH).expect("the confirmation path is valid");
+    let mut text = block_on(fs.read_to_string(&path)).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&repo.to_ascii_lowercase());
+    text.push('\n');
+    block_on(fs.write_atomic(&path, text.as_bytes()))
+        .map_err(|error| format!("{PUBLIC_CONFIRMATION_PATH} cannot be written: {error}"))
 }
 
 /// Removes the credential file, leaving the vault's notes untouched.
@@ -487,6 +517,9 @@ pub async fn sync<H: HttpClient>(
             "the account cannot push to {}",
             run.repo
         )));
+    }
+    if !info.private && !public_confirmed(root, &run.repo) {
+        return Err(SyncFailure::PublicRepository(run.repo.to_string()));
     }
     let head = remote_head(&client, run, &info.default_branch).await?;
     let commit = client.get_commit(&run.repo, &head).await?;

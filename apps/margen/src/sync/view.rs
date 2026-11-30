@@ -245,6 +245,21 @@ fn connected(theme: &Theme, state: &State) -> El {
         body = body.child(info_row(theme, "sync:notice", "Result", notice.clone()));
     }
     body = body.child(target_fields(theme, state));
+    if let Some(repository) = &ui.public_repository {
+        body = body.child(
+            secondary(
+                theme,
+                &format!("Upload to public {repository} anyway"),
+                !running,
+                |state: &mut State, _: &mut Tx| {
+                    for effect in state.sync_ui.confirm_public() {
+                        state.run_sync_effect(effect);
+                    }
+                },
+            )
+            .key("sync:confirm-public"),
+        );
+    }
     body = body.child(
         row()
             .w_full()
