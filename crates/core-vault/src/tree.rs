@@ -137,8 +137,9 @@ fn child_path(parent: &str, name: &str) -> VaultPath {
     VaultPath::new(&raw).expect("segments came from a valid vault path")
 }
 
-/// Case-insensitive natural comparison: digit runs compare by value, everything else by
-/// lowercase character. Ties fall back to the exact bytes so the order is deterministic.
+/// Case-insensitive natural comparison: digit runs compare by value, then by the length of the
+/// run (leading zeros), everything else by lowercase character. The exact bytes break a tie only
+/// after the whole name compares equal, which keeps the order total and transitive.
 fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut a_index, mut b_index) = (0, 0);
     while a_index < a.len() && b_index < b.len() {
@@ -150,11 +151,12 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
         if a_char.is_ascii_digit() && b_char.is_ascii_digit() {
             let a_digits = digit_run(a_rest);
             let b_digits = digit_run(b_rest);
-            let ordering = compare_numbers(a_digits, b_digits);
+            let ordering = compare_numbers(a_digits, b_digits)
+                .then_with(|| a_digits.len().cmp(&b_digits.len()));
             if ordering != Ordering::Equal {
                 return ordering;
             }
-            // Numerically equal runs can differ in leading zeros; keep comparing after them.
+            // Equal value and length means the runs are identical, so both can be skipped.
             a_index += a_digits.len();
             b_index += b_digits.len();
         } else {
@@ -292,7 +294,83 @@ mod tests {
         assert_eq!(natural_cmp("Note 2", "Note 10"), Ordering::Less);
         assert_eq!(natural_cmp("Note 10", "Note 2"), Ordering::Greater);
         assert_eq!(natural_cmp("2026-08-10", "2026-08-11"), Ordering::Less);
-        // Numerically equal digit runs fall back to the exact bytes, so the order is stable.
-        assert_eq!(natural_cmp("a02", "a2"), Ordering::Greater);
+        // Equal values still order by the run length, so leading zeros never form a cycle.
+        assert_eq!(natural_cmp("a2", "a02"), Ordering::Less);
+    }
+
+    #[test]
+    fn natural_order_is_total_and_transitive() {
+        let names = [
+            "",
+            "0",
+            "00",
+            "01",
+            "1",
+            "2",
+            "10",
+            "a",
+            "A",
+            "a0",
+            "a00",
+            "a000",
+            "a0000",
+            "a0aaa",
+            "a0b",
+            "a0z",
+            "a1",
+            "a01",
+            "a001",
+            "a1b",
+            "a10",
+            "a2",
+            "a02",
+            "a000b",
+            "a0bbb",
+            "a-b",
+            "a b",
+            "aΩ",
+            "apple",
+            "Banana",
+            "Note 2",
+            "Note 10",
+            "note 02",
+            "2026-08-10",
+            "2026-08-11",
+            "z",
+            "Z",
+        ];
+
+        for a in names {
+            for b in names {
+                assert_eq!(
+                    natural_cmp(a, b),
+                    natural_cmp(b, a).reverse(),
+                    "antisymmetry failed for {a:?} and {b:?}"
+                );
+            }
+        }
+
+        for a in names {
+            for b in names {
+                for c in names {
+                    if natural_cmp(a, b) != Ordering::Greater
+                        && natural_cmp(b, c) != Ordering::Greater
+                    {
+                        assert_ne!(
+                            natural_cmp(a, c),
+                            Ordering::Greater,
+                            "transitivity failed: {a:?} <= {b:?} <= {c:?}"
+                        );
+                    }
+                    if natural_cmp(a, b) == Ordering::Less && natural_cmp(b, c) == Ordering::Less {
+                        assert_eq!(
+                            natural_cmp(a, c),
+                            Ordering::Less,
+                            "strict transitivity failed: {a:?} < {b:?} < {c:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
