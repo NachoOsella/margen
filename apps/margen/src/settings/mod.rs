@@ -537,7 +537,7 @@ mod tests {
     use super::*;
 
     fn sample_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+        crate::fixture::root()
     }
 
     fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {

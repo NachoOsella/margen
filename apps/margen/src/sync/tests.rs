@@ -480,7 +480,7 @@ fn the_headless_run_never_reaches_the_network_or_the_credential_file() {
 }
 
 fn sample_vault() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+    crate::fixture::root()
 }
 
 fn runtime(state: State) -> Runtime<State> {

@@ -7,7 +7,7 @@ use core_markdown::parse;
 use rune::{Caret, Env, Key, KeyEvent, Mods, PointerButton, Runtime};
 
 fn sample_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+    crate::fixture::root()
 }
 
 fn shell(note: Option<&str>, size: (f32, f32)) -> Runtime<State> {
@@ -307,11 +307,9 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         "only the open note's ancestors open"
     );
     assert!(texts(&rt).iter().any(|text| text == "PDF"));
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text.contains("2026-07-13\nLegend:"))
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text.contains("2026-07-13\nLegend:")));
 
     let elements = rt.elements();
     let title = elements
@@ -591,10 +589,9 @@ fn the_split_scene_puts_active_projects_left_and_the_pitch_right() {
             .is_some(),
         "link keys include the pane id"
     );
-    assert!(
-        rt.find(&external_link(0, 0, "https://ollama.com"))
-            .is_none()
-    );
+    assert!(rt
+        .find(&external_link(0, 0, "https://ollama.com"))
+        .is_none());
 }
 
 #[test]
@@ -625,11 +622,9 @@ fn pitches_note_renders_properties_links_and_the_body() {
         tab_element.label.as_deref(),
         Some("Local LLMs make note-taking private again")
     );
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text.contains("For three years the smartest features"))
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text.contains("For three years the smartest features")));
     let (x, y) = rt
         .find(&external_link(0, 0, "https://ollama.com"))
         .expect("external links are activatable");
@@ -641,32 +636,22 @@ fn pitches_note_renders_properties_links_and_the_body() {
 #[test]
 fn kitchen_sink_renders_every_reading_construct() {
     let kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
-    assert!(
-        kitchen
-            .find(&pane_key(0, "embed-margen-diagram.png"))
-            .is_some()
-    );
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text == "Collapsed by default")
-    );
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text.contains("Write the raw note in the daily file"))
-    );
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text.contains("One line per observation"))
-    );
+    assert!(kitchen
+        .find(&pane_key(0, "embed-margen-diagram.png"))
+        .is_some());
+    assert!(texts(&kitchen)
+        .iter()
+        .any(|text| text == "Collapsed by default"));
+    assert!(texts(&kitchen)
+        .iter()
+        .any(|text| text.contains("Write the raw note in the daily file")));
+    assert!(texts(&kitchen)
+        .iter()
+        .any(|text| text.contains("One line per observation")));
     assert!(texts(&kitchen).iter().any(|text| text.contains("E = mc^2")));
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text.contains("\\int_0^1"))
-    );
+    assert!(texts(&kitchen)
+        .iter()
+        .any(|text| text.contains("\\int_0^1")));
     assert!(
         kitchen
             .elements()
@@ -674,11 +659,9 @@ fn kitchen_sink_renders_every_reading_construct() {
             .any(|element| element.role == "checkbox"),
         "task items render checkboxes"
     );
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text.contains("rg -l '^status:"))
-    );
+    assert!(texts(&kitchen)
+        .iter()
+        .any(|text| text.contains("rg -l '^status:")));
 }
 
 #[test]
@@ -687,22 +670,18 @@ fn callout_titles_keep_their_inline_links() {
     let rt = timed(source);
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_heading(0, 1, "", "Lists")).is_some());
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text.contains("See Welcome and Lists"))
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text.contains("See Welcome and Lists")));
 }
 
 #[test]
 fn mixed_property_links_render_as_inline_links() {
     let source = "---\nrelated: \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
     let rt = timed(source);
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text.contains("Welcome and only B"))
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text.contains("Welcome and only B")));
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
@@ -711,11 +690,9 @@ fn mixed_property_links_render_as_inline_links() {
 fn list_property_items_keep_mixed_inline_links() {
     let source = "---\nrelated:\n  - \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
     let rt = timed(source);
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text.contains("Welcome and only B"))
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text.contains("Welcome and only B")));
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
@@ -805,40 +782,28 @@ fn relative_markdown_links_open_vault_notes() {
         [Odd](obsidian://open?vault=Margen)";
     let inspect = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
     assert!(inspect.find(&exact_link(0, 0, "Welcome.md")).is_some());
-    assert!(
-        inspect
-            .find(&exact_link(
-                0,
-                1,
-                "Pitches/Local LLMs make note-taking private again.md"
-            ))
-            .is_some()
-    );
-    assert!(
-        inspect
-            .find(&exact_heading(0, 2, "Welcome.md", "Folders"))
-            .is_some()
-    );
-    assert!(
-        inspect
-            .find(&external_link(0, 3, "https://ollama.com"))
-            .is_some()
-    );
-    assert!(
-        inspect
-            .find(&external_link(0, 4, "mailto:notes@example.com"))
-            .is_some()
-    );
-    assert!(
-        inspect
-            .find(&missing_link(0, 5, "obsidian://open?vault=Margen"))
-            .is_some()
-    );
-    assert!(
-        inspect
-            .find(&external_link(0, 5, "obsidian://open?vault=Margen"))
-            .is_none()
-    );
+    assert!(inspect
+        .find(&exact_link(
+            0,
+            1,
+            "Pitches/Local LLMs make note-taking private again.md"
+        ))
+        .is_some());
+    assert!(inspect
+        .find(&exact_heading(0, 2, "Welcome.md", "Folders"))
+        .is_some());
+    assert!(inspect
+        .find(&external_link(0, 3, "https://ollama.com"))
+        .is_some());
+    assert!(inspect
+        .find(&external_link(0, 4, "mailto:notes@example.com"))
+        .is_some());
+    assert!(inspect
+        .find(&missing_link(0, 5, "obsidian://open?vault=Margen"))
+        .is_some());
+    assert!(inspect
+        .find(&external_link(0, 5, "obsidian://open?vault=Margen"))
+        .is_none());
 
     let open = |key: &str| {
         let mut rt = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
@@ -866,10 +831,9 @@ fn standard_markdown_links_use_exact_vault_paths_and_raw_delimiters() {
     index_mut(&mut state).upsert(VaultPath::new("A?B.md").unwrap(), "");
     let mut rt = runtime(state, (900.0, 700.0));
 
-    assert!(
-        rt.find(&exact_link(0, 0, "Archive/Folder/Local.md"))
-            .is_none()
-    );
+    assert!(rt
+        .find(&exact_link(0, 0, "Archive/Folder/Local.md"))
+        .is_none());
     assert!(rt.find(&exact_link(0, 0, "Folder/Local.md")).is_none());
     assert!(rt.find(&exact_link(0, 1, "A?B.md")).is_some());
     let missing = missing_link(0, 0, "./Folder/Local.md");
@@ -914,11 +878,9 @@ fn clicking_a_wikilink_opens_the_target_note() {
         active_path(&rt),
         "Pitches/Self-hosting is a design problem.md"
     );
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text == "Self-hosting is a design problem")
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text == "Self-hosting is a design problem"));
 }
 
 #[test]
@@ -1019,8 +981,8 @@ fn page_down_scrolls_the_focused_note_while_the_tree_stays_put() {
 
 #[test]
 fn background_loader_builds_the_tree_and_index_and_wakes_the_window() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     let mut state = State::open(vec![sample_root()], false);
@@ -1535,11 +1497,9 @@ fn an_empty_switcher_offers_to_create_the_query() {
     shortcut(&mut rt, Key::Command('o'));
     type_text(&mut rt, "zzz");
     assert!(texts(&rt).iter().any(|text| text == "No notes found."));
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text == "Enter to create \"zzz\"")
-    );
+    assert!(texts(&rt)
+        .iter()
+        .any(|text| text == "Enter to create \"zzz\""));
     press(&mut rt, Key::Enter);
     assert!(!rt.state.palette.is_open());
     assert_eq!(
@@ -1968,6 +1928,20 @@ fn command_key(rt: &mut Runtime<State>, character: char, shift: bool) {
 
 fn settle_save(rt: &mut Runtime<State>) {
     rt.frame(0.31);
+}
+
+#[test]
+fn opening_and_closing_a_note_without_typing_writes_nothing() {
+    let (mut rt, file) = live_vault("---\ntitle: x\n---\nHello");
+    focus_editor(&mut rt);
+    rt.frame(1.0);
+    rt.frame(2.0);
+    assert!(!rt.state.panes[0].tabs[0].editor.dirty);
+    rt.state.flush_tabs_blocking();
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the note"),
+        "---\ntitle: x\n---\nHello"
+    );
 }
 
 #[test]

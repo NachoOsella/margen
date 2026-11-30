@@ -2249,6 +2249,8 @@ fn main() {
 }
 
 #[cfg(test)]
+mod fixture;
+#[cfg(test)]
 mod perf;
 #[cfg(test)]
 mod tests;

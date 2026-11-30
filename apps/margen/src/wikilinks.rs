@@ -6,7 +6,7 @@
 
 use core_index::Index;
 use core_vault::{LocalFs, Storage, VaultError, VaultPath};
-use rune::{Align, Color, El, Shadow, Side, Tx, col, el, row, text};
+use rune::{col, el, row, text, Align, Color, El, Shadow, Side, Tx};
 
 use crate::theme::{self, Theme};
 use crate::vault::block_on;
@@ -595,13 +595,7 @@ mod ui_tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     fn demo() -> Runtime<State> {
-        let mut state = State::open(
-            vec![
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/sample-vault"),
-            ],
-            true,
-        );
+        let mut state = State::open(vec![crate::fixture::root()], true);
         scene(&mut state);
         let mut rt = Runtime::new(state, crate::view, (1200.0, 700.0), Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
@@ -626,14 +620,12 @@ mod ui_tests {
         rt.frame(0.0);
         assert!(rt.find("wikilink-preview").is_some());
         let preview = rt.state.wikilinks.preview.as_ref().unwrap();
-        assert!(
-            preview
-                .lines
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|line| line.starts_with("For three years"))
-        );
+        assert!(preview
+            .lines
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("For three years")));
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
@@ -697,12 +689,11 @@ mod ui_tests {
             rt.state.active_path(),
             Some("Pitches/Local LLMs make note-taking private again.md")
         );
-        assert!(
-            rt.state
-                .notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Nope"))
-        );
+        assert!(rt
+            .state
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Nope")));
         assert!(rt.find("note-notice").is_some());
     }
 }
