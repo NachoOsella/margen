@@ -1,0 +1,13 @@
+[package]
+name = "core-study"
+description = "Flashcards extracted from Markdown notes and spaced repetition for Margen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Both crates are pure Rust and build for `wasm32-unknown-unknown`.
+core-markdown = { workspace = true }
+core-vault = { workspace = true }
+# No random source: ids come from a hash of the note path and the card text, so extraction is
+# deterministic and the same source always produces the same ids.
