@@ -524,15 +524,16 @@ fn apply_save_message(state: &mut State, message: SaveMessage, tx: Option<&mut T
         SaveResult::Conflict => {
             tab.editor.conflict = true;
             tab.editor.save_due = None;
-            state.show_notice(format!(
-                "{path} changed on disk. Margen kept your version and did not overwrite it."
-            ));
+            state.show_notice(crate::i18n::fill(crate::i18n::Msg::SaveConflict, &path));
             true
         }
         SaveResult::Failed(error) => {
             tab.editor.save_due = None;
             let _ = tx;
-            state.show_notice(format!("Could not save {path}: {error}"));
+            state.show_notice(format!(
+                "{}: {error}",
+                crate::i18n::fill(crate::i18n::Msg::CouldNotSave, &path)
+            ));
             true
         }
     }

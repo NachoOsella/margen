@@ -314,7 +314,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     icon_button(
                         theme,
                         &pane_key(pane_index, "reading-mode"),
-                        t(Msg::ToggleReadingViewButton),
+                        t(Msg::ToggleReadingView),
                         &icons::BOOK_OPEN,
                     )
                     .size(24.0, 24.0)

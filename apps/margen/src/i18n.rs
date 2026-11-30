@@ -83,6 +83,7 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::COMMAND_PALETTE => Msg::OpenCommandPalette,
         ids::NEW_NOTE => Msg::CreateNewNote,
         ids::SETTINGS => Msg::OpenSettings,
+        ids::TOGGLE_READING_VIEW => Msg::ToggleReadingView,
         ids::NEW_TAB => Msg::NewTab,
         ids::CLOSE_TAB => Msg::CloseCurrentTab,
         ids::NEXT_TAB => Msg::NextTab,
@@ -163,7 +164,6 @@ catalog! {
     Back => "Back", "Atrás";
     Forward => "Forward", "Adelante";
     ReadingView => "Reading view", "Vista de lectura";
-    ToggleReadingViewButton => "Toggle reading view", "Alternar la vista de lectura";
     MoreOptions => "More options", "Más opciones";
     PaneOptions => "Pane options", "Opciones del panel";
     SplitRight => "Split right", "Dividir a la derecha";
@@ -206,6 +206,10 @@ catalog! {
     NavigateForward => "Navigate forward", "Ir adelante";
     CreateNotice => "Creating notes lands with core-workspace",
         "Crear notas llegará con core-workspace";
+
+    SaveConflict => "{} changed on disk. Margen kept your version and did not overwrite it.",
+        "{} cambió en el disco. Margen conservó tu versión y no la sobrescribió.";
+    CouldNotSave => "Could not save {}", "No se pudo guardar {}";
 
     // Reading view
     Properties => "Properties", "Propiedades";
