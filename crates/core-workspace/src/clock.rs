@@ -96,13 +96,22 @@ impl Timestamp {
     /// Formats the date with the moment tokens daily notes and templates use.
     ///
     /// Supported tokens: `YYYY`, `YY`, `MMMM`, `MMM`, `MM`, `M`, `DD`, `D`, `dddd` and `ddd`.
-    /// Everything else, including text such as `Q`, is copied as written. This is the subset of
+    /// Text between brackets, such as `[Daily]`, is copied verbatim. Everything else, including
+    /// an unknown token such as `Q`, is copied as written, as moment does. This is the subset of
     /// moment formatting that daily notes and templates need, not a full moment implementation.
     pub fn format_date(self, format: &str) -> String {
         let civil = self.civil();
         let mut formatted = String::with_capacity(format.len() + 8);
         let mut rest = format;
         while let Some(character) = rest.chars().next() {
+            if character == '[' {
+                let after = &rest[1..];
+                if let Some(end) = after.find(']') {
+                    formatted.push_str(&after[..end]);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
             let mut matched = false;
             for token in DATE_TOKENS {
                 if rest.starts_with(token) {
@@ -251,6 +260,14 @@ mod tests {
         assert_eq!(at(0).format_date("YYYY QQQ D"), "1970 QQQ 1");
         assert_eq!(at(0).format_date("YYYY年MM月DD日"), "1970年01月01日");
         assert_eq!(at(0).format_date(""), "");
+    }
+
+    #[test]
+    fn copies_bracketed_text_verbatim() {
+        assert_eq!(at(0).format_date("[Daily]/YYYY-MM-DD"), "Daily/1970-01-01");
+        assert_eq!(at(981_173_106).format_date("[YYYY] YYYY"), "YYYY 2001");
+        assert_eq!(at(0).format_date("[unclosed"), "[unclosed");
+        assert_eq!(at(0).format_date("[]YYYY"), "1970");
     }
 
     #[test]
