@@ -1059,11 +1059,15 @@ impl Flow {
                 self.links.push((start..end, id));
             }
         } else {
+            // A link to a note that does not exist: dimmed, and clickable to offer creating it.
             self.spans.push(
                 Span::new(start, end)
                     .color(cx.theme.text_muted)
-                    .underline(cx.theme.text_muted),
+                    .underline(cx.theme.text_muted)
+                    .italic(),
             );
+            let id = self.link_id("vault", target, heading);
+            self.links.push((start..end, id));
         }
     }
 
@@ -1135,17 +1139,16 @@ impl Flow {
                         let (target, heading) = rest
                             .split_once('\u{1f}')
                             .map_or((rest, None), |(target, heading)| (target, Some(heading)));
-                        state.open_wikilink(
-                            pane,
-                            target,
-                            heading,
-                            tx,
-                            tx.mods().cmd || tx.mods().ctrl,
-                        );
+                        state.activate_wikilink(pane, target, heading, tx);
                     }
                     _ => {}
                 }
             });
+            element = element.on_link_hover(
+                |state: &mut State, id: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx| {
+                    state.link_hover(id, rect, tx);
+                },
+            );
         }
         element
     }

@@ -24,6 +24,7 @@ mod table;
 mod theme;
 mod vault;
 mod widgets;
+mod wikilinks;
 mod workspace;
 
 use std::collections::HashSet;
@@ -146,6 +147,7 @@ pub struct State {
     pub settings: settings::SettingsUi,
     pub commands: Vec<Command>,
     pub palette: Palette,
+    pub wikilinks: wikilinks::Links,
     hotkeys: Hotkeys,
     /// Notes opened, most recent first, for the switcher's empty query.
     recent: Vec<String>,
@@ -195,6 +197,7 @@ impl State {
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
+            wikilinks: wikilinks::Links::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -241,6 +244,7 @@ impl State {
             settings: settings::SettingsUi::new(),
             commands: command_registry(),
             palette: Palette::new(),
+            wikilinks: wikilinks::Links::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
             recent: Vec::new(),
             revision: 0,
@@ -806,7 +810,9 @@ impl State {
                 }
             }
             if let Some(heading) = heading {
-                self.reveal_heading(pane, heading, tx);
+                if !self.reveal_heading(pane, heading, tx) {
+                    self.heading_not_found(pane, heading, tx);
+                }
             } else if let Some(scroll) = restore_scroll {
                 tx.scroll_to_instant(pane_viewport(pane), 0.0, scroll);
             }
@@ -954,9 +960,11 @@ impl State {
     }
 
     fn apply_view(&mut self, pane: usize, view: PendingView, tx: &mut Tx) {
-        if let Some(heading) = view.heading
-            && self.reveal_heading(pane, &heading, tx)
-        {
+        if let Some(heading) = view.heading {
+            if self.reveal_heading(pane, &heading, tx) {
+                return;
+            }
+            self.heading_not_found(pane, &heading, tx);
             return;
         }
         if let Some(scroll) = view.scroll {
@@ -1180,6 +1188,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.palette.is_open() {
         shell = shell.child(palette::view(&theme, state));
     }
+    if let Some(layer) = wikilinks::overlay(&theme, state) {
+        shell = shell.child(layer);
+    }
     let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
     root = root.child(shell);
     if state.settings.open {
@@ -1200,6 +1211,9 @@ fn command_registry() -> Vec<Command> {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if wikilinks::on_key(state, event, tx) {
+        return true;
+    }
     // Escape clears a started hotkey sequence before it reaches the shell, unless a modal is
     // open: then the modal dismisses and clears the sequence itself.
     if event.key == Key::Escape && !state.palette.is_open() && state.hotkeys.clear() {
@@ -1448,6 +1462,11 @@ fn main() {
             ("pitches", scene_pitches),
             ("kitchen-sink", scene_kitchen_sink),
             ("split", scene_split),
+            ("wikilinks", wikilinks::scene),
+            ("wikilinks-create", |state| {
+                wikilinks::scene(state);
+                state.wikilinks.create = Some("Ghost note".to_owned());
+            }),
             ("settings", scene_settings),
             ("settings-light", scene_settings_light),
             ("settings-es", scene_settings_spanish),
