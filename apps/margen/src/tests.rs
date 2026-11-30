@@ -1978,6 +1978,29 @@ fn typing_inserts_text_and_autosave_writes_the_file() {
 }
 
 #[test]
+fn a_failed_save_is_not_retried_until_the_next_edit() {
+    let (mut rt, file) = live_vault("Hello\n");
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 5);
+    // A directory in place of the note makes every write fail.
+    std::fs::remove_file(&file).expect("the note is removed");
+    std::fs::create_dir(&file).expect("a directory takes its place");
+    type_text(&mut rt, "!");
+    settle_save(&mut rt);
+    let editor = &rt.state.panes[0].tabs[0].editor;
+    assert!(editor.dirty, "the failed save keeps the buffer dirty");
+    assert!(
+        rt.state.editor_due_saves(1.0e9).0.is_empty(),
+        "a failed save must not be due again without an edit"
+    );
+    type_text(&mut rt, "?");
+    assert!(
+        !rt.state.editor_due_saves(1.0e9).0.is_empty(),
+        "typing makes the tab due again"
+    );
+}
+
+#[test]
 fn enter_continues_a_list() {
     let (mut rt, _) = live_vault("- one\n");
     focus_editor(&mut rt);

@@ -54,6 +54,8 @@ pub struct EditorTab {
     /// Request id of the save in flight, or 0.
     in_flight: u64,
     save_due: Option<f64>,
+    /// The last save failed. Autosave waits for the next edit instead of retrying every poll.
+    save_failed: bool,
     prefix: String,
     buffer: Buffer,
     decorator: RefCell<Decorator>,
@@ -74,6 +76,7 @@ impl EditorTab {
             revision: 0,
             in_flight: 0,
             save_due: None,
+            save_failed: false,
             prefix: String::new(),
             buffer: Buffer::new(""),
             decorator: RefCell::new(Decorator::new()),
@@ -103,6 +106,7 @@ impl EditorTab {
         self.revision = 0;
         self.in_flight = 0;
         self.save_due = None;
+        self.save_failed = false;
         self.words = word_count(body);
         self.chars = char_count(body);
     }
@@ -134,6 +138,7 @@ impl EditorTab {
             words,
             chars,
             save_due,
+            save_failed,
             ..
         } = self;
         let new = &text.text;
@@ -165,6 +170,7 @@ impl EditorTab {
         *words = word_count(new);
         *chars = char_count(new);
         *save_due = Some(now + SAVE_DEBOUNCE);
+        *save_failed = false;
     }
 
     /// Runs a Markdown command from `core_editor` and applies the result as one undo step.
@@ -482,7 +488,11 @@ impl State {
         for pane in &self.panes {
             for tab in &pane.tabs {
                 let editor = &tab.editor;
-                if !editor.dirty || editor.conflict || editor.in_flight != 0 {
+                if !editor.dirty
+                    || editor.conflict
+                    || editor.save_failed
+                    || editor.in_flight != 0
+                {
                     continue;
                 }
                 match editor.save_due {
@@ -529,6 +539,7 @@ fn apply_save_message(state: &mut State, message: SaveMessage, tx: Option<&mut T
         }
         SaveResult::Failed(error) => {
             tab.editor.save_due = None;
+            tab.editor.save_failed = true;
             let _ = tx;
             state.show_notice(format!(
                 "{}: {error}",
