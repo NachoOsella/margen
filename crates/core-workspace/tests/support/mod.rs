@@ -37,8 +37,10 @@ pub fn path(value: &str) -> VaultPath {
 pub struct MemoryStorage {
     files: Rc<RefCell<BTreeMap<String, Vec<u8>>>>,
     folders: Rc<RefCell<BTreeSet<String>>>,
-    /// Paths whose next `write_atomic` fails, to exercise partial-failure reporting.
+    /// Paths whose next write fails, to exercise partial-failure reporting.
     fail_writes: Rc<RefCell<BTreeSet<String>>>,
+    /// Paths whose next `replace_if` reports `Changed`, to exercise conflict handling.
+    force_changed: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl MemoryStorage {
@@ -95,6 +97,11 @@ impl MemoryStorage {
     /// Makes the next write to `path` fail with an I/O error.
     pub fn fail_next_write(&self, path: &str) {
         self.fail_writes.borrow_mut().insert(path.to_owned());
+    }
+
+    /// Makes the next `replace_if` on `path` report that the file changed.
+    pub fn force_next_replace(&self, path: &str) {
+        self.force_changed.borrow_mut().insert(path.to_owned());
     }
 
     pub fn file(&self, path: &str) -> Option<String> {
@@ -163,6 +170,12 @@ impl Storage for MemoryStorage {
         expected: &[u8],
         contents: &[u8],
     ) -> Result<ReplaceOutcome> {
+        if self.fail_writes.borrow_mut().remove(path.as_str()) {
+            return Err(VaultError::Io(io::Error::other("injected write failure")));
+        }
+        if self.force_changed.borrow_mut().remove(path.as_str()) {
+            return Ok(ReplaceOutcome::Changed);
+        }
         let mut files = self.files.borrow_mut();
         match files.get(path.as_str()) {
             Some(current) if current == expected => {}

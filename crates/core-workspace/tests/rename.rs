@@ -365,15 +365,15 @@ fn rename_refuses_a_plain_frontmatter_target_that_needs_quoting() {
         );
     let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
 
-    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("Unsafe/New .md")));
+    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("-Unsafe/New.md")));
 
     assert!(matches!(
         result,
         Err(WorkspaceError::UnsafeLinkTarget { .. })
     ));
     assert!(storage.contains("Notes/Old.md"));
-    assert!(!storage.contains("Unsafe/New .md"));
-    assert!(!storage.contains("Unsafe"));
+    assert!(!storage.contains("-Unsafe/New.md"));
+    assert!(!storage.contains("-Unsafe"));
     assert_eq!(
         storage.file("Source.md").unwrap(),
         "---\nrelated: see [[Notes/Old]]\n---\n\nBody.\n"
@@ -429,4 +429,121 @@ fn rename_repoints_dot_slash_links_when_a_note_changes_folder() {
     assert_eq!(storage.file("B/One.md").unwrap(), "See [[A/Sibling]].\n");
     assert!(report.rewritten.contains(&path("B/One.md")));
     assert_eq!(workspace.index().backlink_count(&path("A/Sibling.md")), 1);
+}
+
+#[test]
+fn rename_uses_an_explicit_md_extension_when_the_stem_ends_with_md() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Report.md", "Existing report.\n")
+        .with_file("Daily/One.md", "See [[Old]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    block_on(workspace.rename(&path("Old.md"), &path("Report.md.md"))).unwrap();
+
+    assert_eq!(
+        storage.file("Daily/One.md").unwrap(),
+        "See [[Report.md.md]].\n"
+    );
+    assert_eq!(workspace.index().backlink_count(&path("Report.md.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("Report.md")), 0);
+    assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn rename_uses_an_explicit_md_extension_in_a_folder() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("A/Report.md", "Existing report.\n")
+        .with_file("Daily/One.md", "See [[Old]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    block_on(workspace.rename(&path("Old.md"), &path("A/Report.md.md"))).unwrap();
+
+    assert_eq!(
+        storage.file("Daily/One.md").unwrap(),
+        "See [[Report.md.md]].\n"
+    );
+    assert_eq!(workspace.index().backlink_count(&path("A/Report.md.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("A/Report.md")), 0);
+}
+
+#[test]
+fn rename_keeps_an_exact_md_link_pointing_at_an_existing_note() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("Report.md", "Existing report.\n")
+        .with_file("Daily/One.md", "See [[Report.md]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let report = block_on(workspace.rename(&path("Old.md"), &path("Report.md.md"))).unwrap();
+
+    assert!(report.rewritten.is_empty());
+    assert_eq!(
+        storage.file("Daily/One.md").unwrap(),
+        "See [[Report.md]].\n"
+    );
+    assert_eq!(workspace.index().backlink_count(&path("Report.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("Report.md.md")), 0);
+}
+
+#[test]
+fn rename_does_not_steal_a_md_suffixed_name() {
+    let storage = MemoryStorage::new()
+        .with_file("Old.md", "Body.\n")
+        .with_file("A/Report.md.md", "Nested report.\n")
+        .with_file("Daily/One.md", "See [[Report.md.md]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    block_on(workspace.rename(&path("Old.md"), &path("Report.md.md"))).unwrap();
+
+    assert_eq!(workspace.index().backlink_count(&path("A/Report.md.md")), 1);
+    assert_eq!(workspace.index().backlink_count(&path("Report.md.md")), 0);
+    assert!(workspace.index().unresolved_links().is_empty());
+}
+
+#[test]
+fn rename_refuses_a_target_that_breaks_its_link_syntax() {
+    let storage = MemoryStorage::new()
+        .with_file("Notes/Old.md", "Body.\n")
+        .with_file("Daily/One.md", "See [[Notes/Old]].\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    let result = block_on(workspace.rename(&path("Notes/Old.md"), &path("Notes/New].md")));
+
+    assert!(matches!(
+        result,
+        Err(WorkspaceError::UnsafeLinkTarget { .. })
+    ));
+    assert!(storage.contains("Notes/Old.md"));
+    assert!(!storage.contains("Notes/New].md"));
+    assert_eq!(
+        storage.file("Daily/One.md").unwrap(),
+        "See [[Notes/Old]].\n"
+    );
+}
+
+#[test]
+fn rename_escapes_a_frontmatter_link_under_a_quoted_key() {
+    let storage = MemoryStorage::new()
+        .with_file("Notes/Old.md", "Body.\n")
+        .with_file(
+            "Source.md",
+            "---\n\"key: thing\": \"[[Notes/Old]]\"\n---\n\nBody.\n",
+        );
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    block_on(workspace.rename(&path("Notes/Old.md"), &path("Notes/New \"quote\".md"))).unwrap();
+
+    assert_eq!(
+        storage.file("Source.md").unwrap(),
+        "---\n\"key: thing\": \"[[Notes/New \\\"quote\\\"]]\"\n---\n\nBody.\n"
+    );
+    assert_eq!(
+        workspace
+            .index()
+            .backlink_count(&path("Notes/New \"quote\".md")),
+        1
+    );
+    assert!(workspace.index().unresolved_links().is_empty());
 }

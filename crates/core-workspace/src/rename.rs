@@ -1,14 +1,14 @@
-//! User renames and moves, with inbound link rewriting.
+//! User renames and moves, with link rewriting.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_index::LinkOccurrence;
-use core_vault::{Storage, VaultError, VaultPath};
+use core_markdown::ScalarStyle;
+use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::error::{Result, WorkspaceError};
 use crate::links::{
-    ScalarStyle, escape_yaml_target, scalar_style, target_for, target_range, target_stem,
-    unsafe_wikilink_reason,
+    escape_yaml_target, name_forms, target_for, target_range, unsafe_wikilink_reason,
 };
 use crate::workspace::{Workspace, rebase};
 
@@ -29,8 +29,8 @@ pub struct RenameReport {
 
 /// Rewrites that were planned but not applied yet.
 ///
-/// Entries carry the hash of the source they were prepared from, so applying a plan never
-/// replaces a file that changed in the meantime.
+/// Entries carry the exact source they were prepared from, so applying a plan never replaces a
+/// file that changed in the meantime.
 #[derive(Clone, Debug, Default)]
 pub struct RewritePlan {
     rewrites: Vec<PendingRewrite>,
@@ -56,23 +56,8 @@ impl RewritePlan {
 #[derive(Clone, Debug)]
 struct PendingRewrite {
     path: VaultPath,
-    expected: SourceHash,
+    expected: String,
     contents: String,
-}
-
-/// Non-cryptographic FNV-1a hash of a note's bytes, used to detect external edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SourceHash(u64);
-
-impl SourceHash {
-    fn of(bytes: &[u8]) -> Self {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Self(hash)
-    }
 }
 
 /// What [`Workspace::apply_rewrites`] did.
@@ -93,28 +78,31 @@ impl<S: Storage> Workspace<S> {
     ///
     /// Only the target text of a link changes, so headings, aliases and the rest of the line stay
     /// as written. A name stays a name while it resolves to the intended note from the linking
-    /// note; otherwise the shortest path that resolves is used. A target written with a slash
-    /// keeps a slash-qualified form unless the note moves to the vault root, where only the file
-    /// name can name it. A written `.md` suffix is kept.
+    /// note; otherwise the shortest path that resolves is used. When the stem itself contains
+    /// `.md`, an explicit `.md` is tried, then the full path. A target written with a slash keeps
+    /// a slash-qualified form unless the note moves to the vault root, where only the file name
+    /// can name it. A written `.md` suffix is kept.
     ///
     /// Link targets are compared before and after the move. Links that keep pointing at the same
     /// note are left untouched, links in moved notes are rewritten when their target would
     /// resolve elsewhere, and a link is never allowed to switch to a renamed note that now shares
-    /// its name.
+    /// its name. Every replacement is checked against the index and the rewritten note is parsed
+    /// again; if a link no longer parses to the intended target, the rename is refused.
     ///
     /// Before the move, every note that may need rewriting is read from the storage and compared
     /// with the source the index holds. Notes that changed or disappeared are reported in
     /// [`RenameReport::conflicts`] and never overwritten. The index moves before the storage so a
     /// target that cannot be written safely (a wikilink with `]]`, `|`, `#` or `^`, or a plain
     /// YAML value that would need quoting) fails with [`WorkspaceError::UnsafeLinkTarget`] before
-    /// the storage move. Each rewritten note is written atomically; a write failure does not undo
-    /// the move and is reported with a retry plan in [`RenameReport::retry`].
+    /// the storage move. Each rewritten note is written atomically with
+    /// [`Storage::replace_if`]; a write failure does not undo the move and is reported with a
+    /// retry plan in [`RenameReport::retry`].
     ///
     /// # Errors
     ///
     /// Fails when `from` does not exist, `to` already exists, `to` lies inside `from`, a file
     /// changes between Markdown and another extension, the storage refuses a read or the move, or
-    /// a rewritten target cannot be represented safely.
+    /// a rewritten target cannot be represented or verified safely.
     pub async fn rename(&mut self, from: &VaultPath, to: &VaultPath) -> Result<RenameReport> {
         if from == to {
             return Ok(RenameReport::default());
@@ -165,14 +153,14 @@ impl<S: Storage> Workspace<S> {
             .filter(|(old, _, is_dir)| !is_dir && self.index.contains(old))
             .map(|(old, _, _)| old.clone())
             .collect();
-        let new_stems: BTreeSet<String> = moved
+        let new_names: BTreeSet<String> = moved
             .iter()
             .filter(|(_, new, is_dir)| !is_dir && new.is_markdown())
-            .map(|(_, new, _)| target_stem(new.file_name()))
+            .flat_map(|(_, new, _)| name_forms(new.file_name()))
             .collect();
 
         // Link resolutions before the move, for every note with links, plus the notes whose links
-        // could change when a moved note takes their target's name.
+        // could change when a moved note takes a name they resolve to.
         let mut links: BTreeMap<VaultPath, Vec<(LinkOccurrence, Option<VaultPath>)>> =
             BTreeMap::new();
         let mut candidates = BTreeSet::new();
@@ -186,7 +174,11 @@ impl<S: Storage> Workspace<S> {
                 {
                     candidates.insert(note.path.clone());
                 }
-                if destination.is_some() && new_stems.contains(&target_stem(&occurrence.target)) {
+                if destination.is_some()
+                    && name_forms(&occurrence.target)
+                        .iter()
+                        .any(|form| new_names.contains(form))
+                {
                     candidates.insert(note.path.clone());
                 }
                 records.push((occurrence.clone(), destination));
@@ -235,10 +227,14 @@ impl<S: Storage> Workspace<S> {
                 .get(source_old)
                 .cloned()
                 .unwrap_or_else(|| source_old.clone());
-            let frontmatter = core_markdown::parse(text).frontmatter;
+            let mut expected_targets: Vec<String> = records
+                .iter()
+                .map(|(occurrence, _)| occurrence.target.clone())
+                .collect();
             let mut edits = Vec::new();
+            let mut changed = false;
 
-            for (occurrence, destination) in records {
+            for (index, (occurrence, destination)) in records.iter().enumerate() {
                 let Some(destination) = destination else {
                     continue;
                 };
@@ -246,6 +242,7 @@ impl<S: Storage> Workspace<S> {
                 if self.index.resolve(&source, &occurrence.target) == Some(expected) {
                     continue;
                 }
+                changed = true;
 
                 let raw = target_for(&self.index, &source, expected, &occurrence.target);
                 if let Some(reason) = unsafe_wikilink_reason(&raw) {
@@ -256,32 +253,29 @@ impl<S: Storage> Workspace<S> {
                     });
                     break;
                 }
-                let value_start = occurrence.span.start;
-                let style = match &frontmatter {
-                    Some(block)
-                        if value_start >= block.start && occurrence.span.end <= block.end =>
-                    {
-                        scalar_style(text, block, value_start)
-                    }
-                    _ => ScalarStyle::Plain,
-                };
-                let replacement = match &frontmatter {
-                    Some(block)
-                        if value_start >= block.start && occurrence.span.end <= block.end =>
-                    {
-                        match escape_yaml_target(&raw, style) {
-                            Some(escaped) => escaped,
-                            None => {
-                                unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
-                                    path: source.clone(),
-                                    target: raw,
-                                    reason: "the frontmatter value would need quoting its YAML style does not allow",
-                                });
-                                break;
-                            }
+                if self.index.resolve(&source, &raw) != Some(expected) {
+                    unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                        path: source.clone(),
+                        target: raw,
+                        reason: "the rewritten target does not resolve to the intended note",
+                    });
+                    break;
+                }
+
+                let style = occurrence.style.unwrap_or(ScalarStyle::Plain);
+                let replacement = match occurrence.style {
+                    Some(style) => match escape_yaml_target(&raw, style) {
+                        Some(escaped) => escaped,
+                        None => {
+                            unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                                path: source.clone(),
+                                target: raw,
+                                reason: "the frontmatter value would need quoting its YAML style does not allow",
+                            });
+                            break;
                         }
-                    }
-                    _ => raw.clone(),
+                    },
+                    None => raw.clone(),
                 };
                 if raw == occurrence.target && replacement == occurrence.target {
                     continue;
@@ -289,10 +283,19 @@ impl<S: Storage> Workspace<S> {
                 let Some(range) = target_range(text, occurrence, style) else {
                     continue;
                 };
+                expected_targets[index] = raw;
                 edits.push((range, replacement));
             }
 
             if unsafe_target.is_some() {
+                break;
+            }
+            if changed && edits.is_empty() {
+                unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                    path: source.clone(),
+                    target: String::new(),
+                    reason: "the rewritten target has no writable span",
+                });
                 break;
             }
             if edits.is_empty() {
@@ -304,9 +307,53 @@ impl<S: Storage> Workspace<S> {
             for (range, replacement) in edits.iter().rev() {
                 updated.replace_range(range.clone(), replacement);
             }
+
+            // Parse the planned source again: a target can close the link early or need YAML
+            // quoting that the scalar style cannot give it. The planned note is only accepted
+            // when it parses back to the same links with the intended targets.
+            let reparsed = core_markdown::link_occurrences(&core_markdown::parse(&updated));
+            if let Some(problem) = reparsed
+                .iter()
+                .enumerate()
+                .find(|(index, occurrence)| {
+                    expected_targets.get(*index) != Some(&occurrence.target)
+                })
+                .map(|(index, occurrence)| {
+                    expected_targets
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| occurrence.target.clone())
+                })
+                .or_else(|| (reparsed.len() != expected_targets.len()).then(String::new))
+            {
+                unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                    path: source.clone(),
+                    target: problem,
+                    reason: "the rewritten note does not parse its links as intended",
+                });
+                break;
+            }
+            for (occurrence, (_, destination)) in reparsed.iter().zip(records) {
+                let Some(destination) = destination else {
+                    continue;
+                };
+                let expected = mapping.get(destination).unwrap_or(destination);
+                if self.index.resolve(&source, &occurrence.target) != Some(expected) {
+                    unsafe_target = Some(WorkspaceError::UnsafeLinkTarget {
+                        path: source.clone(),
+                        target: occurrence.target.clone(),
+                        reason: "the rewritten link does not resolve to the intended note",
+                    });
+                    break;
+                }
+            }
+            if unsafe_target.is_some() {
+                break;
+            }
+
             plan.rewrites.push(PendingRewrite {
                 path: source,
-                expected: SourceHash::of(text.as_bytes()),
+                expected: text.clone(),
                 contents: updated,
             });
         }
@@ -348,40 +395,28 @@ impl<S: Storage> Workspace<S> {
 
     /// Applies a plan produced by [`Workspace::rename`], skipping files that changed since.
     ///
-    /// Every note is read again and compared with the hash the plan was built from. A note that
-    /// is gone or differs is reported in [`RewriteReport::conflicts`] and left untouched; a note
-    /// the storage refuses to write is reported in [`RewriteReport::failed`] and kept in
-    /// [`RewriteReport::retry`].
+    /// Every note is compared with the source the plan was built from through
+    /// [`Storage::replace_if`]. A note that is gone or differs is reported in
+    /// [`RewriteReport::conflicts`] and left untouched; a note the storage refuses to write is
+    /// reported in [`RewriteReport::failed`] and kept in [`RewriteReport::retry`].
     pub async fn apply_rewrites(&mut self, plan: RewritePlan) -> RewriteReport {
         let mut report = RewriteReport::default();
         for rewrite in plan.rewrites {
-            let bytes = match self.storage.read(&rewrite.path).await {
-                Ok(bytes) => bytes,
-                Err(VaultError::NotFound { .. }) => {
-                    report.conflicts.push(rewrite.path);
-                    continue;
-                }
-                Err(error) => {
-                    report.failed.push((rewrite.path.clone(), error.into()));
-                    report.retry.rewrites.push(rewrite);
-                    continue;
-                }
-            };
-            if SourceHash::of(&bytes) != rewrite.expected {
-                report.conflicts.push(rewrite.path);
-                continue;
-            }
-
             match self
                 .storage
-                .write_atomic(&rewrite.path, rewrite.contents.as_bytes())
+                .replace_if(
+                    &rewrite.path,
+                    rewrite.expected.as_bytes(),
+                    rewrite.contents.as_bytes(),
+                )
                 .await
             {
-                Ok(()) => {
+                Ok(ReplaceOutcome::Replaced) => {
                     self.index.upsert(rewrite.path.clone(), &rewrite.contents);
                     self.insert_path(&rewrite.path, false);
                     report.rewritten.push(rewrite.path);
                 }
+                Ok(ReplaceOutcome::Changed) => report.conflicts.push(rewrite.path),
                 Err(error) => {
                     report.failed.push((rewrite.path.clone(), error.into()));
                     report.retry.rewrites.push(rewrite);

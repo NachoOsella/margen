@@ -1,11 +1,13 @@
 //! Rewriting the target text of wikilinks when a note moves.
 //!
-//! A link occurrence keeps its heading, alias and the span of the whole `[[...]]`. A rename edits
-//! only the bytes of the target, so the rest of the link stays exactly as the user wrote it.
+//! A link occurrence keeps its heading, alias, source span and, for frontmatter, the YAML scalar
+//! style it was written in. A rename edits only the bytes of the target, so the rest of the link
+//! stays exactly as the user wrote it.
 
 use std::ops::Range;
 
 use core_index::{Index, LinkOccurrence};
+use core_markdown::ScalarStyle;
 use core_vault::VaultPath;
 
 /// The byte range of the raw target inside a link occurrence's source span.
@@ -67,39 +69,45 @@ pub(crate) fn target_range(
 ///
 /// The user's style decides the shape: a plain name stays a name while the new stem resolves to
 /// the moved note from `source`, and a target written with a slash keeps a slash-qualified form,
-/// using the shortest suffix that resolves. When neither works, the full path is used; a note at
-/// the vault root can only be named by its file name. A written `.md` suffix is kept as it was.
+/// using the shortest suffix that resolves. When the stem itself contains `.md`, the plain name
+/// can name another note; an explicit `.md` is tried next, then the full path. Every candidate is
+/// checked with [`Index::resolve`] so the returned text names the destination, not a lookalike.
+/// A note at the vault root can only be named by its file name.
 pub(crate) fn target_for(
     index: &Index,
     source: &VaultPath,
     destination: &VaultPath,
     original: &str,
 ) -> String {
-    let extension = markdown_extension(original);
+    let extension = markdown_extension(original).unwrap_or_default();
     let stem = note_stem(destination);
-    let name = format!("{stem}{}", extension.unwrap_or_default());
+    let name = format!("{stem}{extension}");
     let path_style = original.contains('/');
 
-    if !path_style && index.resolve(source, &name) == Some(destination) {
-        return name;
+    let mut candidates = Vec::new();
+    if !path_style {
+        candidates.push(name);
     }
-
     let segments: Vec<&str> = destination.as_str().split('/').collect();
     for count in 2..=segments.len() {
-        let suffix = segments[segments.len() - count..].join("/");
-        let (prefix, _) = suffix
-            .rsplit_once('/')
-            .expect("a suffix of two or more segments has a folder");
-        let candidate = format!("{prefix}/{stem}{}", extension.unwrap_or_default());
-        if index.resolve(source, &candidate) == Some(destination) {
-            return candidate;
-        }
+        let folder = segments[segments.len() - count..segments.len() - 1].join("/");
+        candidates.push(format!("{folder}/{stem}{extension}"));
     }
 
-    if index.resolve(source, &name) == Some(destination) {
-        return name;
+    let explicit: Vec<String> = candidates.iter().map(|name| format!("{name}.md")).collect();
+    let full = destination.as_str().to_owned();
+    for candidate in candidates
+        .iter()
+        .chain(&explicit)
+        .chain(std::iter::once(&full))
+    {
+        if index.resolve(source, candidate) == Some(destination) {
+            return candidate.clone();
+        }
     }
-    full_path_target(destination, extension)
+    // The full path as written is an exact path key, so it resolves to the destination. Keep it
+    // as the last resort even if an inconsistent index says otherwise.
+    full
 }
 
 /// The `.md` suffix a target was written with, keeping its case.
@@ -118,32 +126,24 @@ fn note_stem(path: &VaultPath) -> &str {
     }
 }
 
-/// The last resort: the destination as a vault path, with the suffix style the link used.
-fn full_path_target(destination: &VaultPath, extension: Option<&str>) -> String {
-    let path = destination.as_str();
-    if destination.is_markdown() && extension.is_none() {
-        path[..path.len() - 3].to_owned()
-    } else {
-        path.to_owned()
+/// The names a link target and a resolver can match: its basename and the basename without one
+/// `.md`, both lowercase. These mirror the name keys the index resolves by, so a note named
+/// `Report.md.md` is found through `Report.md` as well as `Report.md.md`.
+pub(crate) fn name_forms(target: &str) -> Vec<String> {
+    let basename = target.rsplit('/').next().unwrap_or(target);
+    let mut forms = vec![basename.to_lowercase()];
+    if let Some(stem) = strip_one_markdown(basename) {
+        forms.push(stem.to_lowercase());
     }
+    forms
 }
 
-/// A target's file stem, lowercase and without one `.md`, for spotting name collisions.
-pub(crate) fn target_stem(target: &str) -> String {
-    let name = target
-        .rsplit('/')
-        .next()
-        .unwrap_or(target)
-        .trim_end_matches('\\');
-    let stem = if name
-        .get(name.len().saturating_sub(3)..)
-        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".md"))
-    {
-        &name[..name.len() - 3]
-    } else {
-        name
-    };
-    stem.to_lowercase()
+/// The name without one trailing `.md`, keeping the case of the rest.
+fn strip_one_markdown(name: &str) -> Option<&str> {
+    let suffix = name.get(name.len().checked_sub(3)?..)?;
+    suffix
+        .eq_ignore_ascii_case(".md")
+        .then(|| &name[..name.len() - 3])
 }
 
 /// Why a rewritten target cannot appear inside a wikilink.
@@ -163,90 +163,6 @@ pub(crate) fn unsafe_wikilink_reason(target: &str) -> Option<&'static str> {
     }
 }
 
-/// The YAML scalar style around a frontmatter link, as far as rewriting needs to know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarStyle {
-    Plain,
-    SingleQuoted,
-    DoubleQuoted,
-    /// A style this scanner cannot pin down; escaping is refused when it would be needed.
-    Unknown,
-}
-
-/// Finds the style of the frontmatter scalar that holds the link at `position`.
-///
-/// The scan looks at the value after the mapping key or sequence indicator on the link's line and,
-/// for multi-line scalars, on the lines above it. Block scalars are not scanned by the Markdown
-/// parser, so this only needs to recognize plain, single-quoted and double-quoted values.
-pub(crate) fn scalar_style(
-    source: &str,
-    frontmatter: &Range<usize>,
-    position: usize,
-) -> ScalarStyle {
-    if position < frontmatter.start || position >= frontmatter.end {
-        return ScalarStyle::Unknown;
-    }
-
-    let mut line_start = source[..position]
-        .rfind('\n')
-        .map_or(frontmatter.start, |index| index + 1)
-        .max(frontmatter.start);
-    let mut line_end = position;
-    loop {
-        let link_on_line = line_end == position;
-        if let Some(style) = style_from_prefix(&source[line_start..line_end], link_on_line) {
-            return style;
-        }
-        if line_start <= frontmatter.start {
-            return ScalarStyle::Unknown;
-        }
-        line_start = previous_line_start(source, line_start, frontmatter.start);
-        line_end = source[line_start..]
-            .find('\n')
-            .map_or(source.len(), |index| line_start + index);
-    }
-}
-
-/// The scalar style a line prefix announces, or `None` when the line continues a scalar.
-fn style_from_prefix(prefix: &str, link_on_line: bool) -> Option<ScalarStyle> {
-    let trimmed = prefix.trim_start();
-    let value = if let Some(rest) = trimmed.strip_prefix("- ") {
-        rest
-    } else if let Some((_, rest)) = prefix.split_once(':') {
-        rest
-    } else {
-        return None;
-    };
-
-    let first = value.chars().find(|character| !character.is_whitespace());
-    Some(match first {
-        Some('\'') => ScalarStyle::SingleQuoted,
-        Some('"') => ScalarStyle::DoubleQuoted,
-        Some('[' | '{') => ScalarStyle::Unknown,
-        // A tag, anchor or alias hides where the quoted value starts; do not guess its style.
-        Some('!' | '&' | '*') => ScalarStyle::Unknown,
-        Some(_) => ScalarStyle::Plain,
-        // The link is the first thing after the key or indicator, so the value is plain.
-        None if link_on_line => ScalarStyle::Plain,
-        // A key whose value starts on a later line: do not read the previous property's style.
-        None if prefix.contains(':') || prefix.trim_start().starts_with("- ") => {
-            ScalarStyle::Unknown
-        }
-        None => return None,
-    })
-}
-
-/// The start of the line before `line_start`, never above `floor`.
-fn previous_line_start(source: &str, line_start: usize, floor: usize) -> usize {
-    if line_start <= floor {
-        return floor;
-    }
-    let before_newline = line_start.saturating_sub(1).max(floor);
-    source[floor..before_newline]
-        .rfind('\n')
-        .map_or(floor, |index| floor + index + 1)
-}
-
 /// Escapes a target for its YAML scalar, or `None` when the style cannot hold it safely.
 pub(crate) fn escape_yaml_target(target: &str, style: ScalarStyle) -> Option<String> {
     match style {
@@ -262,12 +178,9 @@ pub(crate) fn escape_yaml_target(target: &str, style: ScalarStyle) -> Option<Str
             }
             Some(escaped)
         }
+        // Block scalars take the target as text; quotes and backslashes need no escaping.
+        ScalarStyle::Literal | ScalarStyle::Folded => Some(target.to_owned()),
         ScalarStyle::Plain => (!plain_needs_quotes(target)).then(|| target.to_owned()),
-        // Flow collections and tagged values are not recognized as plain, single or double
-        // quoted. Write only what is safe in every one of those forms.
-        ScalarStyle::Unknown => (!target.contains(['\'', '"', '\\'])
-            && !plain_needs_quotes(target))
-        .then(|| target.to_owned()),
     }
 }
 
@@ -334,10 +247,11 @@ mod tests {
         let document = core_markdown::parse(source);
         let occurrence = &document.frontmatter_links[0];
 
-        let range = target_range(source, occurrence, ScalarStyle::DoubleQuoted).unwrap();
+        let range = target_range(source, occurrence, occurrence.style.unwrap()).unwrap();
 
         assert_eq!(&source[range], "Notes/It's \\\"new\\\"");
         assert_eq!(occurrence.target, "Notes/It's \"new\"");
+        assert_eq!(occurrence.style, Some(ScalarStyle::DoubleQuoted));
     }
 
     #[test]
@@ -354,21 +268,66 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_name_when_the_new_stem_resolves() {
-        let index = index(&[("Archive/Note.md", ""), ("Daily/One.md", "[[Note]]")]);
+    fn matches_name_keys_with_and_without_the_extension() {
+        assert_eq!(name_forms("Notes/New.md"), ["new.md", "new"]);
+        assert_eq!(name_forms("Report.md.md"), ["report.md.md", "report.md"]);
+        assert_eq!(name_forms("./New"), ["new"]);
+        assert_eq!(name_forms("../Other.MD"), ["other.md", "other"]);
+        assert_eq!(name_forms("Plain"), ["plain"]);
+    }
+
+    #[test]
+    fn refuses_targets_that_break_wikilink_syntax() {
+        assert!(unsafe_wikilink_reason("Notes/New").is_none());
+        for target in ["A]]B", "A|B", "A#B", "A^B", "A\nB"] {
+            assert!(
+                unsafe_wikilink_reason(target).is_some(),
+                "{target:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_targets_for_the_yaml_scalar_style() {
         assert_eq!(
-            target_for(
-                &index,
-                &path("Daily/One.md"),
-                &path("Archive/Note.md"),
-                "Note"
-            ),
-            "Note"
+            escape_yaml_target("It's here", ScalarStyle::SingleQuoted).unwrap(),
+            "It''s here"
+        );
+        assert_eq!(
+            escape_yaml_target("A \"quote\" and \\", ScalarStyle::DoubleQuoted).unwrap(),
+            "A \\\"quote\\\" and \\\\"
+        );
+        assert_eq!(
+            escape_yaml_target("Notes/New", ScalarStyle::Plain).unwrap(),
+            "Notes/New"
+        );
+        assert_eq!(
+            escape_yaml_target("It's here", ScalarStyle::Plain).unwrap(),
+            "It's here"
+        );
+        assert_eq!(escape_yaml_target("-Draft", ScalarStyle::Plain), None);
+        assert_eq!(
+            escape_yaml_target("A \"quote\"", ScalarStyle::Literal).unwrap(),
+            "A \"quote\""
         );
     }
 
     #[test]
-    fn expands_to_the_shortest_path_when_the_stem_is_ambiguous() {
+    fn uses_an_explicit_extension_when_the_stem_ends_with_md() {
+        let index = index(&[
+            ("Report.md", ""),
+            ("Report.md.md", ""),
+            ("Daily/One.md", "[[Old]]"),
+        ]);
+
+        assert_eq!(
+            target_for(&index, &path("Daily/One.md"), &path("Report.md.md"), "Old"),
+            "Report.md.md"
+        );
+    }
+
+    #[test]
+    fn uses_the_shortest_path_that_resolves() {
         let index = index(&[
             ("Work/Deep/Note.md", ""),
             ("Personal/Note.md", ""),
@@ -404,19 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_the_full_path() {
-        let index = index(&[
-            ("A/One.md", ""),
-            ("B/One.md", ""),
-            ("Daily/One.md", "[[One]]"),
-        ]);
-        assert_eq!(
-            target_for(&index, &path("Daily/One.md"), &path("B/One.md"), "One"),
-            "B/One"
-        );
-    }
-
-    #[test]
     fn keeps_a_same_folder_link_a_name() {
         let index = index(&[
             ("Notes/Note.md", ""),
@@ -431,86 +377,6 @@ mod tests {
                 "Note"
             ),
             "Note"
-        );
-    }
-
-    #[test]
-    fn strips_the_extension_for_collision_checks() {
-        assert_eq!(target_stem("Notes/New.md"), "new");
-        assert_eq!(target_stem("./New"), "new");
-        assert_eq!(target_stem("Notes/New.MD"), "new");
-        assert_eq!(target_stem("../Other"), "other");
-        assert_eq!(target_stem("Plain"), "plain");
-    }
-
-    #[test]
-    fn refuses_targets_that_break_wikilink_syntax() {
-        assert!(unsafe_wikilink_reason("Notes/New").is_none());
-        for target in ["A]]B", "A|B", "A#B", "A^B", "A\nB"] {
-            assert!(
-                unsafe_wikilink_reason(target).is_some(),
-                "{target:?} should be refused"
-            );
-        }
-    }
-
-    #[test]
-    fn escapes_targets_for_the_yaml_scalar_style() {
-        assert_eq!(
-            escape_yaml_target("It's here", ScalarStyle::SingleQuoted).unwrap(),
-            "It''s here"
-        );
-        assert_eq!(
-            escape_yaml_target("A \"quote\" and \\", ScalarStyle::DoubleQuoted).unwrap(),
-            "A \\\"quote\\\" and \\\\"
-        );
-        assert_eq!(
-            escape_yaml_target("Notes/New", ScalarStyle::Plain).unwrap(),
-            "Notes/New"
-        );
-        assert_eq!(
-            escape_yaml_target("It's here", ScalarStyle::Plain).unwrap(),
-            "It's here"
-        );
-        assert_eq!(escape_yaml_target("-Draft", ScalarStyle::Plain), None);
-        assert_eq!(
-            escape_yaml_target("A \"quote\"", ScalarStyle::Unknown),
-            None
-        );
-        assert_eq!(
-            escape_yaml_target("Notes/New", ScalarStyle::Unknown).unwrap(),
-            "Notes/New"
-        );
-        assert_eq!(escape_yaml_target("-Draft", ScalarStyle::Unknown), None);
-    }
-
-    #[test]
-    fn detects_scalar_styles_from_the_opening_line() {
-        let source = r#"---
-a: "[[X]]"
-b: '[[X]]'
-c: [[X]]
-d:
-  - "[[X]]"
-e: "first
-  [[X]]"
-f: !!str "[[X]]"
----
-"#;
-        let styles: Vec<ScalarStyle> = source
-            .match_indices("[[X]]")
-            .map(|(index, _)| scalar_style(source, &(0..source.len()), index))
-            .collect();
-        assert_eq!(
-            styles,
-            [
-                ScalarStyle::DoubleQuoted,
-                ScalarStyle::SingleQuoted,
-                ScalarStyle::Plain,
-                ScalarStyle::DoubleQuoted,
-                ScalarStyle::DoubleQuoted,
-                ScalarStyle::Unknown,
-            ]
         );
     }
 }
