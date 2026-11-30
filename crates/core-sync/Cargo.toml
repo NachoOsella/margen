@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 core-vault = { workspace = true }
-# `ignore` is the gitignore matcher used by ripgrep. It, and `sha1`, are pure Rust and were
-# checked against `wasm32-unknown-unknown`.
+# `diffy` provides the line-based diff3 merge and `ignore` is the gitignore matcher used by
+# ripgrep. Both, and `sha1`, are pure Rust and were checked against `wasm32-unknown-unknown`.
+diffy = "0.4"
 ignore = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

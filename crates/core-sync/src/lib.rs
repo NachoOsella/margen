@@ -1,10 +1,22 @@
 //! Sync logic for a Markdown vault connected to a GitHub repository.
 //!
-//! The crate is the Rune-free, network-free half of `core-sync`. It keeps the last synced blob
-//! of each path, applies `.syncignore`, and classifies what changed locally and remotely. Merge
-//! and plan building are added on top of this foundation. Reading and writing files, calling
+//! The crate is the Rune-free, network-free half of `core-sync`. It compares a local listing and
+//! a remote tree with the last synced blob of each path, merges notes that changed on both sides,
+//! and returns a [`SyncPlan`] the platform code applies. Reading and writing files, calling
 //! GitHub, storing credentials, and the device clock stay outside; the crate builds for native
 //! and `wasm32-unknown-unknown`.
+//!
+//! The pieces, in the order a sync uses them:
+//!
+//! - [`SyncState`] keeps the last synced git blob SHA per path in `.app/sync-state.json`.
+//! - [`SyncIgnore`] applies `.syncignore` with `.gitignore` rules, plus the built-in
+//!   `.app/cache/` exclusion.
+//! - [`detect_changes`] classifies every path as unchanged, added, modified, deleted, or
+//!   [`ChangeKind::BothModified`] when both sides changed it.
+//! - [`merge3`] merges text over the last synced version. A conflict falls back to
+//!   [`conflict_copy_path`], which preserves the remote version next to the note.
+//! - [`plan_changes`] turns the comparison into uploads, downloads, deletions, and conflict
+//!   copies, warning instead of uploading a file over 50 MiB.
 //!
 //! ```
 //! use std::collections::BTreeMap;
@@ -35,12 +47,21 @@
 
 mod blob;
 mod change;
+mod conflict;
 mod error;
 mod ignore;
+mod merge;
+mod plan;
 mod state;
 
 pub use blob::{BlobCache, blob_sha};
 pub use change::{Change, ChangeKind, classify, detect_changes};
+pub use conflict::conflict_copy_path;
 pub use error::{Result, SyncError};
 pub use ignore::{SYNCIGNORE_PATH, SyncIgnore};
+pub use merge::{MergeResult, merge3};
+pub use plan::{
+    ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, PlanInput, Side, SyncPlan, Upload,
+    Warning, plan_changes,
+};
 pub use state::{SYNC_STATE_PATH, SyncState};
