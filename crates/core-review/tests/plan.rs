@@ -1,5 +1,6 @@
 use core_review::{
-    EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, Rating, Record, ReviewLog, Scheduler,
+    EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, PlanStatus, Rating, Record, ReviewLog,
+    Scheduler,
 };
 use std::collections::BTreeMap;
 use time::Duration;
@@ -11,16 +12,20 @@ fn cards(count: usize) -> Vec<String> {
         .collect()
 }
 
+fn plan(cards: &[String], today: time::Date, exam: time::Date, config: PlanConfig) -> ExamPlan {
+    ExamPlan::new(cards, &BTreeMap::new(), today, exam, config)
+}
+
 #[test]
 fn warns_when_the_new_cards_do_not_fit_the_deadline() {
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(340),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 07),
         PlanConfig::default(),
     );
 
+    assert_eq!(plan.status(), PlanStatus::Ahead);
     assert_eq!(plan.days_left(), 6);
     assert_eq!(plan.new_cards, 340);
     assert_eq!(plan.new_cards_per_day(), 57);
@@ -33,14 +38,14 @@ fn warns_when_the_new_cards_do_not_fit_the_deadline() {
 
 #[test]
 fn a_plan_inside_the_daily_limit_has_no_warning() {
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(100),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 11),
         PlanConfig::default(),
     );
 
+    assert_eq!(plan.status(), PlanStatus::Ahead);
     assert_eq!(plan.days_left(), 10);
     assert_eq!(plan.new_cards_per_day(), 10);
     assert!(plan.is_feasible());
@@ -49,21 +54,22 @@ fn a_plan_inside_the_daily_limit_has_no_warning() {
 
 #[test]
 fn counts_only_the_cards_that_were_never_reviewed() {
-    let scheduler = Scheduler::new();
     let mut log = ReviewLog::new();
     log.push(Record::new(
         "Note000.md#^c-1",
         datetime!(2024-12-01 09:00 UTC),
         Rating::Good,
         "laptop",
+        "aa",
     ));
     log.push(Record::new(
         "Note001.md#^c-1",
         datetime!(2024-12-02 09:00 UTC),
         Rating::Again,
         "phone",
+        "bb",
     ));
-    let states = log.rebuild(&scheduler);
+    let states = log.rebuild(&Scheduler::new());
 
     let plan = ExamPlan::new(
         &cards(10),
@@ -100,15 +106,15 @@ fn counts_a_card_once_when_the_scope_repeats_it() {
 }
 
 #[test]
-fn an_exam_today_is_one_day_of_work() {
-    let plan = ExamPlan::new(
+fn an_exam_today_is_its_own_state() {
+    let plan = plan(
         &cards(30),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 01),
         PlanConfig::default(),
     );
 
+    assert_eq!(plan.status(), PlanStatus::Today);
     assert_eq!(plan.days_left(), 0);
     assert_eq!(plan.new_cards_per_day(), 30);
     assert!(!plan.is_feasible());
@@ -119,25 +125,43 @@ fn an_exam_today_is_one_day_of_work() {
 }
 
 #[test]
-fn a_past_exam_is_never_negative() {
-    let plan = ExamPlan::new(
+fn an_exam_today_with_nothing_left_is_feasible() {
+    let plan = plan(
+        &[],
+        date!(2025 - 01 - 01),
+        date!(2025 - 01 - 01),
+        PlanConfig::default(),
+    );
+
+    assert_eq!(plan.status(), PlanStatus::Today);
+    assert!(plan.is_feasible());
+    assert_eq!(plan.warning(), None);
+}
+
+#[test]
+fn a_past_exam_is_never_feasible_and_says_so() {
+    let plan = plan(
         &cards(5),
-        &BTreeMap::new(),
         date!(2025 - 01 - 10),
         date!(2025 - 01 - 01),
         PlanConfig::default(),
     );
 
+    assert_eq!(plan.status(), PlanStatus::Past);
     assert_eq!(plan.days_left(), 0);
     assert_eq!(plan.new_cards_per_day(), 5);
+    assert!(!plan.is_feasible(), "there is no day left to plan for");
+    assert_eq!(
+        plan.warning().as_deref(),
+        Some("The exam was on 2025-01-01")
+    );
     assert_eq!(plan.retention_on(date!(2025 - 01 - 10)), 0.9);
 }
 
 #[test]
 fn an_empty_scope_needs_nothing() {
-    let plan = ExamPlan::new(
+    let plan = plan(
         &[],
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 02),
         PlanConfig::default(),
@@ -151,9 +175,8 @@ fn an_empty_scope_needs_nothing() {
 
 #[test]
 fn raises_the_retention_target_in_the_final_week() {
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(10),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 15),
         PlanConfig::default(),
@@ -175,9 +198,8 @@ fn keeps_the_configured_base_retention_until_the_final_week() {
         base_retention: 0.85,
         daily_new_limit: 5,
     };
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(10),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 20),
         config,
@@ -190,14 +212,30 @@ fn keeps_the_configured_base_retention_until_the_final_week() {
 }
 
 #[test]
+fn a_higher_configured_retention_is_not_lowered_in_the_final_week() {
+    let config = PlanConfig {
+        base_retention: 0.97,
+        daily_new_limit: 20,
+    };
+    let plan = plan(
+        &cards(10),
+        date!(2025 - 01 - 01),
+        date!(2025 - 01 - 20),
+        config,
+    );
+
+    assert_eq!(plan.retention_on(date!(2025 - 01 - 20)), 0.97);
+    assert_eq!(plan.retention_on(date!(2025 - 01 - 02)), 0.97);
+}
+
+#[test]
 fn a_tighter_daily_limit_makes_a_plan_infeasible() {
     let config = PlanConfig {
         base_retention: 0.9,
         daily_new_limit: 4,
     };
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(100),
-        &BTreeMap::new(),
         date!(2025 - 01 - 01),
         date!(2025 - 01 - 11),
         config,
@@ -209,9 +247,8 @@ fn a_tighter_daily_limit_makes_a_plan_infeasible() {
 
 #[test]
 fn the_plan_dates_are_whole_days_not_instants() {
-    let plan = ExamPlan::new(
+    let plan = plan(
         &cards(6),
-        &BTreeMap::new(),
         date!(2025 - 03 - 01),
         date!(2025 - 03 - 07),
         PlanConfig::default(),

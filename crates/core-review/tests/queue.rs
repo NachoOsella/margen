@@ -6,28 +6,47 @@ fn ids(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
+fn reviewed(
+    cards: &[&str],
+    ts: time::OffsetDateTime,
+    rating: Rating,
+) -> BTreeMap<String, core_review::CardState> {
+    let mut log = ReviewLog::new();
+    for (index, card) in cards.iter().enumerate() {
+        log.push(Record::new(
+            *card,
+            ts,
+            rating,
+            "laptop",
+            format!("id-{index}"),
+        ));
+    }
+    log.rebuild(&Scheduler::new())
+}
+
 #[test]
 fn shows_due_cards_most_overdue_first() {
-    let scheduler = Scheduler::new();
     let mut log = ReviewLog::new();
     log.push(Record::new(
         "Old.md#^c-1",
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
         "laptop",
+        "aa",
     ));
     log.push(Record::new(
         "New.md#^c-2",
         datetime!(2025-01-05 09:00 UTC),
         Rating::Again,
         "laptop",
+        "bb",
     ));
-    let states = log.rebuild(&scheduler);
+    let states = log.rebuild(&Scheduler::new());
 
     let queue = DailyQueue::build(
         &ids(&["New.md#^c-2", "Old.md#^c-1"]),
         &states,
-        datetime!(2025-01-10 09:00 UTC),
+        datetime!(2025-01-11 00:00 UTC),
         &QueueConfig::default(),
     );
 
@@ -37,25 +56,58 @@ fn shows_due_cards_most_overdue_first() {
 }
 
 #[test]
-fn a_card_that_is_not_due_yet_stays_out() {
-    let scheduler = Scheduler::new();
-    let mut log = ReviewLog::new();
-    log.push(Record::new(
-        "A.md#^c-1",
+fn a_card_due_later_today_is_in_todays_session() {
+    let states = reviewed(
+        &["Late.md#^c-1"],
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
-        "laptop",
-    ));
-    let states = log.rebuild(&scheduler);
+    );
+    // Good schedules the card three days out, at 09:00.
+    assert_eq!(states["Late.md#^c-1"].due, datetime!(2025-01-04 09:00 UTC));
+
+    let morning = DailyQueue::build(
+        &ids(&["Late.md#^c-1"]),
+        &states,
+        datetime!(2025-01-05 00:00 UTC),
+        &QueueConfig::default(),
+    );
+    assert_eq!(
+        morning.due,
+        ids(&["Late.md#^c-1"]),
+        "the session opened before the due time"
+    );
+
+    let yesterday = DailyQueue::build(
+        &ids(&["Late.md#^c-1"]),
+        &states,
+        datetime!(2025-01-04 00:00 UTC),
+        &QueueConfig::default(),
+    );
+    assert!(
+        yesterday.due.is_empty(),
+        "the due time is after that day ended"
+    );
+}
+
+#[test]
+fn the_day_cutoff_is_exclusive() {
+    let states = reviewed(
+        &["A.md#^c-1"],
+        datetime!(2025-01-01 09:00 UTC),
+        Rating::Good,
+    );
+    assert_eq!(states["A.md#^c-1"].due, datetime!(2025-01-04 09:00 UTC));
 
     let queue = DailyQueue::build(
         &ids(&["A.md#^c-1"]),
         &states,
-        datetime!(2025-01-02 09:00 UTC),
+        datetime!(2025-01-04 09:00 UTC),
         &QueueConfig::default(),
     );
-
-    assert!(queue.is_empty());
+    assert!(
+        queue.due.is_empty(),
+        "a card due at the cutoff is not in the day"
+    );
 }
 
 #[test]
@@ -66,7 +118,7 @@ fn limits_new_cards_to_twenty_by_default() {
     let queue = DailyQueue::build(
         &cards,
         &BTreeMap::new(),
-        datetime!(2025-01-01 09:00 UTC),
+        datetime!(2025-01-02 00:00 UTC),
         &QueueConfig::default(),
     );
 
@@ -83,7 +135,7 @@ fn a_call_can_ask_for_another_new_card_limit() {
     let queue = DailyQueue::build(
         &cards,
         &BTreeMap::new(),
-        datetime!(2025-01-01 09:00 UTC),
+        datetime!(2025-01-02 00:00 UTC),
         &QueueConfig::default().with_new_limit(3),
     );
 
@@ -95,7 +147,7 @@ fn a_call_can_ask_for_another_new_card_limit() {
     let none = DailyQueue::build(
         &cards,
         &BTreeMap::new(),
-        datetime!(2025-01-01 09:00 UTC),
+        datetime!(2025-01-02 00:00 UTC),
         &QueueConfig::default().with_new_limit(0),
     );
     assert!(none.is_empty());
@@ -103,26 +155,17 @@ fn a_call_can_ask_for_another_new_card_limit() {
 
 #[test]
 fn a_filter_restricts_the_session_to_given_cards() {
-    let scheduler = Scheduler::new();
-    let mut log = ReviewLog::new();
-    for card in ["Pitches.md#^c-1", "Intervals.md#^c-2", "Scales.md#^c-3"] {
-        log.push(Record::new(
-            card,
-            datetime!(2025-01-01 09:00 UTC),
-            Rating::Good,
-            "laptop",
-        ));
-    }
-    let states = log.rebuild(&scheduler);
-    let cards = ids(&["Pitches.md#^c-1", "Intervals.md#^c-2", "Scales.md#^c-3"]);
+    let cards = ["Pitches.md#^c-1", "Intervals.md#^c-2", "Scales.md#^c-3"];
+    let states = reviewed(&cards, datetime!(2025-01-01 09:00 UTC), Rating::Good);
+    let scope = ids(&cards);
     let filter: BTreeSet<String> = ids(&["Pitches.md#^c-1", "Intervals.md#^c-2"])
         .into_iter()
         .collect();
 
     let queue = DailyQueue::build(
-        &cards,
+        &scope,
         &states,
-        datetime!(2025-01-10 09:00 UTC),
+        datetime!(2025-01-11 00:00 UTC),
         &QueueConfig::default().with_filter(filter),
     );
     // Both are due at the same instant, so the id breaks the tie.
@@ -130,9 +173,9 @@ fn a_filter_restricts_the_session_to_given_cards() {
 
     let elsewhere = BTreeSet::from(["Other.md#^c-9".to_string()]);
     let empty = DailyQueue::build(
-        &cards,
+        &scope,
         &states,
-        datetime!(2025-01-10 09:00 UTC),
+        datetime!(2025-01-11 00:00 UTC),
         &QueueConfig::default().with_filter(elsewhere),
     );
     assert!(empty.is_empty());
@@ -140,26 +183,27 @@ fn a_filter_restricts_the_session_to_given_cards() {
 
 #[test]
 fn handles_duplicate_ids_and_states_outside_the_scope() {
-    let scheduler = Scheduler::new();
     let mut log = ReviewLog::new();
     log.push(Record::new(
         "A.md#^c-1",
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
         "laptop",
+        "aa",
     ));
     log.push(Record::new(
         "Gone.md#^c-9",
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
         "laptop",
+        "bb",
     ));
-    let states = log.rebuild(&scheduler);
+    let states = log.rebuild(&Scheduler::new());
 
     let queue = DailyQueue::build(
         &ids(&["A.md#^c-1", "A.md#^c-1"]),
         &states,
-        datetime!(2025-01-10 09:00 UTC),
+        datetime!(2025-01-11 00:00 UTC),
         &QueueConfig::default(),
     );
 
@@ -169,20 +213,16 @@ fn handles_duplicate_ids_and_states_outside_the_scope() {
 
 #[test]
 fn separates_due_cards_from_new_ones_in_one_session() {
-    let scheduler = Scheduler::new();
-    let mut log = ReviewLog::new();
-    log.push(Record::new(
-        "Seen.md#^c-1",
+    let states = reviewed(
+        &["Seen.md#^c-1"],
         datetime!(2025-01-01 09:00 UTC),
         Rating::Good,
-        "laptop",
-    ));
-    let states = log.rebuild(&scheduler);
+    );
 
     let queue = DailyQueue::build(
         &ids(&["Seen.md#^c-1", "Fresh.md#^c-2"]),
         &states,
-        datetime!(2025-01-10 09:00 UTC),
+        datetime!(2025-01-11 00:00 UTC),
         &QueueConfig::default(),
     );
 

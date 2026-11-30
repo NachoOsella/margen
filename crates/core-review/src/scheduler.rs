@@ -8,6 +8,14 @@ pub const DEFAULT_RETENTION: f64 = 0.9;
 /// Longest interval the scheduler hands out, in days. Anki uses the same cap.
 pub const MAX_INTERVAL_DAYS: u32 = 36500;
 
+/// Smallest stability, in days, that FSRS keeps. Below it a card is considered forgotten; without
+/// the floor a long run of Again reviews drives stability toward zero and the forgetting curve
+/// divides by it.
+pub const MIN_STABILITY_DAYS: f64 = 0.01;
+
+/// Largest stability, in days, that FSRS keeps.
+pub const MAX_STABILITY_DAYS: f64 = MAX_INTERVAL_DAYS as f64;
+
 /// The forgetting curve's decay. FSRS-5 fixes it; FSRS-6 learns it from the review history.
 const DECAY: f64 = -0.5;
 
@@ -151,6 +159,7 @@ impl Scheduler {
             }
         };
 
+        let stability = stability.clamp(MIN_STABILITY_DAYS, MAX_STABILITY_DAYS);
         let interval = Duration::days(i64::from(self.interval_days(stability)));
         CardState {
             stability,

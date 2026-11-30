@@ -19,6 +19,7 @@
 //!     datetime!(2025-01-01 09:00 UTC),
 //!     Rating::Good,
 //!     "laptop",
+//!     "9f2c4b1e8a7d6350c1b2a3d4e5f60718",
 //! ));
 //!
 //! let states = log.rebuild(&scheduler);
@@ -26,7 +27,7 @@
 //! let queue = DailyQueue::build(
 //!     &[card],
 //!     &states,
-//!     datetime!(2025-01-04 10:00 UTC),
+//!     datetime!(2025-01-05 00:00 UTC),
 //!     &QueueConfig::default(),
 //! );
 //! assert_eq!(queue.due, ["Pitches.md#^c-3f9a"]);
@@ -59,19 +60,25 @@
 //! - Every state is review state. There is no separated learning or relearning phase: an Again
 //!   on a mature card updates stability and difficulty through the lapse branch and the next
 //!   interval restarts from that lower stability.
-//! - Intervals are capped at 100 years, as in Anki.
+//! - Every stability stays within FSRS's bounds, 0.01 to 36500 days, so a long run of Again
+//!   reviews cannot drive it to zero, and intervals are capped at 100 years, as in Anki.
 //!
 //! # Review log
 //!
 //! [`Record`] is one line of `.app/study/reviews.jsonl`:
 //!
 //! ```json
-//! {"card_id":"Pitches.md#^c-3f9a","ts":"2025-01-01T09:00:00Z","rating":3,"device":"laptop","elapsed_ms":4200}
+//! {"card_id":"Pitches.md#^c-3f9a","ts":"2025-01-01T09:00:00Z","rating":3,"device":"laptop","elapsed_ms":4200,"id":"9f2c4b1e8a7d6350c1b2a3d4e5f60718"}
 //! ```
 //!
-//! [`ReviewLog`] holds those records in one canonical order and merges logs from two devices
-//! without dropping or rewriting a record. [`ReviewLog::rebuild`] replays the log into
-//! [`CardState`]s, so the schedule is derived data and the log is the source of truth.
+//! `id` is a random 128-bit value the app generates once per review, so a retry and the same
+//! review on another device are one event. Records written before ids existed omit it and are
+//! identified by their whole content instead.
+//!
+//! [`ReviewLog`] holds every line of the file, parsed or not, with its original bytes, and merges
+//! logs from two devices without dropping or rewriting a line. Unknown fields and malformed lines
+//! therefore survive a sync. [`ReviewLog::rebuild`] replays the log into [`CardState`]s, so the
+//! schedule is derived data and the log is the source of truth.
 //!
 //! Reading and appending the file go through the vault's storage, not this crate: the app reads
 //! the bytes, calls [`ReviewLog::parse`], appends one [`Record::to_jsonl`] line per review and
@@ -92,11 +99,14 @@ mod record;
 mod scheduler;
 
 pub use log::{Conflict, LineProblem, ReviewLog};
-pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig};
+pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, PlanStatus};
 pub use queue::{DEFAULT_NEW_PER_DAY, DailyQueue, QueueConfig};
 pub use rating::Rating;
 pub use record::Record;
-pub use scheduler::{CardState, DEFAULT_RETENTION, MAX_INTERVAL_DAYS, Scheduler};
+pub use scheduler::{
+    CardState, DEFAULT_RETENTION, MAX_INTERVAL_DAYS, MAX_STABILITY_DAYS, MIN_STABILITY_DAYS,
+    Scheduler,
+};
 
 /// Stable identifier of a flashcard, such as `Pitches.md#^c-3f9a`.
 ///

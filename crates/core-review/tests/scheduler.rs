@@ -1,4 +1,6 @@
-use core_review::{CardState, MAX_INTERVAL_DAYS, Rating, Scheduler};
+use core_review::{
+    CardState, MAX_INTERVAL_DAYS, MAX_STABILITY_DAYS, MIN_STABILITY_DAYS, Rating, Scheduler,
+};
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
 
@@ -218,4 +220,32 @@ fn difficulty_stays_between_one_and_ten_over_a_long_history() {
         assert!(next.stability > 0.0);
         state = Some(next);
     }
+}
+
+#[test]
+fn repeated_failures_never_push_stability_below_the_floor() {
+    let scheduler = Scheduler::new();
+    let mut state: Option<CardState> = None;
+    let mut ts = datetime!(2025-01-01 09:00 UTC);
+
+    for review in 0..200 {
+        ts += Duration::days(1);
+        let next = scheduler.review(state.as_ref(), Rating::Again, ts);
+        assert!(
+            next.stability >= MIN_STABILITY_DAYS,
+            "stability {} after {review} failures",
+            next.stability
+        );
+        assert!(next.stability <= MAX_STABILITY_DAYS);
+        assert_eq!(next.interval_days(), 1);
+        assert!(
+            (0.0..=1.0).contains(&next.retrievability(ts + Duration::days(30))),
+            "retrievability stays a probability"
+        );
+        state = Some(next);
+    }
+
+    let final_state = state.expect("200 reviews");
+    assert_eq!(final_state.reps, 200);
+    assert_eq!(final_state.lapses, 199);
 }

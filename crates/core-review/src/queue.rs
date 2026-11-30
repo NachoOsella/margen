@@ -52,7 +52,7 @@ impl QueueConfig {
 /// let queue = DailyQueue::build(
 ///     &cards,
 ///     &BTreeMap::new(),
-///     datetime!(2025-01-01 09:00 UTC),
+///     datetime!(2025-01-02 00:00 UTC),
 ///     &QueueConfig::default(),
 /// );
 /// assert!(queue.due.is_empty());
@@ -60,22 +60,26 @@ impl QueueConfig {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DailyQueue {
-    /// Reviewed cards that are due, most overdue first, then by id.
+    /// Reviewed cards due before the day ended, most overdue first, then by id.
     pub due: Vec<CardId>,
     /// Cards with no review, at most [`QueueConfig::new_limit`], by id.
     pub new: Vec<CardId>,
 }
 
 impl DailyQueue {
-    /// Build the session for `now` from every card the vault knows and the states rebuilt from
-    /// the log.
+    /// Build a day's session from every card the vault knows and the states rebuilt from the log.
+    ///
+    /// `day_end` is the exclusive end of the day, computed by the caller from the user's local
+    /// date: the start of tomorrow in the user's timezone, not `now`. A card due at 23:00 belongs
+    /// in today's session even if the session opens at 09:00, so the cutoff is the day, not the
+    /// instant. A card due before `day_end` is due.
     ///
     /// `cards` is the session's scope; a state for a card outside it is ignored. Duplicate ids and
     /// ids missing from `states` are handled: the former appear once, the latter are new.
     pub fn build(
         cards: &[CardId],
         states: &BTreeMap<CardId, CardState>,
-        now: OffsetDateTime,
+        day_end: OffsetDateTime,
         config: &QueueConfig,
     ) -> Self {
         let mut due = Vec::new();
@@ -94,7 +98,7 @@ impl DailyQueue {
                 continue;
             }
             match states.get(id) {
-                Some(state) if state.due <= now => due.push((state.due, id.clone())),
+                Some(state) if state.due < day_end => due.push((state.due, id.clone())),
                 Some(_) => {}
                 None => new.push(id.clone()),
             }
