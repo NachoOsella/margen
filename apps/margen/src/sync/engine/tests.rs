@@ -176,6 +176,46 @@ fn a_conflict_keeps_both_versions_and_pushes_the_local_one() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A conflict whose copy cannot be created cancels the remote commit. The downloads that run
+/// skipped must not be recorded as synced, or the next run reads the stale file as a local edit.
+#[test]
+fn a_cancelled_commit_never_records_the_downloads_it_skipped() {
+    let root = temp_vault("cancel");
+    write(&root, "A.md", "a one\n");
+    write(&root, "B.md", "b one\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    fake.set_remote("A.md", "a two\n");
+    fake.set_remote("C.md", "c new\n");
+    fake.set_remote("B.md", "b theirs\n");
+    write(&root, "B.md", "b ours\n");
+    // Something takes the conflict copy path after the plan chose it.
+    let copy = root.join(format!("B (conflict {}).md", date_string(NOW)));
+    fake.create_on_guard(copy.clone());
+
+    let first = run_sync(&fake, &root).expect("the first run reports the skip");
+    let remote_a = fake.files().get("A.md").cloned();
+    assert_eq!(
+        remote_a.as_deref(),
+        Some(b"a two\n".as_slice()),
+        "{first:?}"
+    );
+
+    // The next run, with the obstacle gone, must download A and C and keep the remote intact.
+    std::fs::remove_file(&copy).ok();
+    run_sync(&fake, &root).expect("the second run succeeds");
+    let remote = fake.files();
+    assert_eq!(
+        remote.get("A.md").map(Vec::as_slice),
+        Some(b"a two\n".as_slice())
+    );
+    assert!(remote.contains_key("C.md"), "C stays on the remote");
+    assert_eq!(read(&root, "A.md").as_deref(), Some("a two\n"));
+    assert_eq!(read(&root, "C.md").as_deref(), Some("c new\n"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn a_note_both_sides_edited_differently_is_merged_when_the_lines_do_not_overlap() {
     let root = temp_vault("merge");
@@ -457,7 +497,7 @@ fn relative_times_read_the_way_the_panel_shows_them() {
 
 /// A scripted GitHub: the Git Data routes the client calls, over an in-memory branch.
 #[derive(Clone, Default)]
-struct Fake {
+pub(crate) struct Fake {
     inner: Arc<Mutex<Remote>>,
 }
 
@@ -474,6 +514,8 @@ struct Remote {
     /// Every ref read after this count answers a branch that moved.
     move_after: Option<usize>,
     truncate: bool,
+    /// A file to create on the given ref read: it appears after the plan, before the writes.
+    create_on_read: Option<(usize, PathBuf)>,
     calls: Vec<String>,
 }
 
@@ -515,6 +557,12 @@ impl Fake {
         remote.move_after = Some(remote.ref_reads + 1);
     }
 
+    /// Creates `path` during the guard's ref read of the next run, after the local scan.
+    fn create_on_guard(&self, path: PathBuf) {
+        let mut remote = self.inner.lock().unwrap();
+        remote.create_on_read = Some((remote.ref_reads + 2, path));
+    }
+
     fn truncate(&self) {
         self.inner.lock().unwrap().truncate = true;
     }
@@ -524,6 +572,9 @@ impl Fake {
         remote
             .calls
             .push(format!("{} {}", request.method, request.url));
+        if request.method == Method::Get && request.url == "https://api.github.com/user" {
+            return reply(200, json!({"login": "octocat", "id": 1}));
+        }
         let Some(path) = request
             .url
             .strip_prefix("https://api.github.com/repos/o/vault")
@@ -543,6 +594,11 @@ impl Fake {
             ),
             (Method::Get, "/git/ref/heads/main") => {
                 remote.ref_reads += 1;
+                if let Some((at, path)) = remote.create_on_read.clone()
+                    && at == remote.ref_reads
+                {
+                    std::fs::write(path, "occupied\n").expect("the intervening file");
+                }
                 if remote
                     .move_after
                     .is_some_and(|limit| remote.ref_reads > limit)

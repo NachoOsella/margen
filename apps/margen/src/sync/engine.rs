@@ -960,11 +960,19 @@ fn apply_state(
     snapshot: &Snapshot,
     written: &mut BTreeMap<VaultPath, Vec<u8>>,
 ) {
+    // A download that did not happen (skipped by a cancelled remote commit, or failed) must leave
+    // its entry alone, so the next run downloads it instead of reading the stale file as an edit.
+    let skipped_downloads: BTreeSet<VaultPath> = plan
+        .downloads
+        .iter()
+        .filter(|download| !written.contains_key(&download.path))
+        .map(|download| download.path.clone())
+        .collect();
     for update in &plan.state_updates {
         let path = match update {
             StateUpdate::Set { path, .. } | StateUpdate::Remove { path } => path,
         };
-        if blocked.state_paths.contains(path) {
+        if blocked.state_paths.contains(path) || skipped_downloads.contains(path) {
             continue;
         }
         match update {
@@ -1128,4 +1136,4 @@ pub fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
