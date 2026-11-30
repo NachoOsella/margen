@@ -289,6 +289,12 @@ fn reports_duplicate_ids_in_a_note() {
 
     assert_eq!(update.source, source);
     assert_eq!(update.duplicates, ["c-3f9a"]);
+
+    // The first card written for the id keeps it; the second would share its history, so it is
+    // reported rather than extracted.
+    let cards = extract(source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].front, "Q");
 }
 
 #[test]
@@ -328,4 +334,47 @@ fn leaves_a_note_without_cards_alone() {
         assert!(update.duplicates.is_empty());
     }
     assert!(used.is_empty());
+}
+
+#[test]
+fn an_id_inside_indented_code_is_not_an_id() {
+    let source = "#flashcards\n\n    ^c-3f9a\n    Q :: A\n\nReal :: card\n";
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    assert!(update.source.contains("    ^c-3f9a\n    Q :: A\n"));
+    assert!(update.duplicates.is_empty());
+    let last = update.source.lines().last().expect("the card line");
+    trailing(last);
+    assert_eq!(extract(&update.source, &locks()).len(), 1);
+}
+
+#[test]
+fn puts_the_id_after_a_setext_heading_without_changing_it() {
+    use core_markdown::{headings, parse};
+
+    let source = "#flashcards/headings\n\nOsmosis\n=======\nWater crossing a membrane.\n";
+    let before: Vec<(String, String)> = headings(&parse(source))
+        .iter()
+        .map(|heading| (heading.text(), heading.id.clone()))
+        .collect();
+    let update = insert_missing_ids(source, &locks(), &mut HashSet::new());
+
+    let lines: Vec<&str> = update.source.lines().collect();
+    assert_eq!(lines[2], "Osmosis");
+    assert_eq!(lines[3], "=======");
+    let id = own(lines[4]);
+
+    let after: Vec<(String, String)> = headings(&parse(&update.source))
+        .iter()
+        .map(|heading| (heading.text(), heading.id.clone()))
+        .collect();
+    assert_eq!(before, after);
+
+    let cards = extract(&update.source, &locks());
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].front, "Osmosis");
+    assert_eq!(cards[0].back, "Water crossing a membrane.");
+    assert_eq!(cards[0].id.as_deref(), Some(&id[1..]));
+    let again = insert_missing_ids(&update.source, &locks(), &mut HashSet::new());
+    assert_eq!(again.source, update.source);
 }

@@ -1,8 +1,8 @@
 //! What each line of a note is, and where its code, formulas and ids sit.
 //!
 //! The parser reports byte spans for blocks and for inline code and math, so this module only maps
-//! them onto lines. Card extraction then works on lines without guessing where a fence or a formula
-//! starts.
+//! them onto lines. Card extraction then reads and writes ids only where the parse says the bytes
+//! are text, never inside a fence, an indented code block, an HTML block or a formula.
 
 use std::ops::Range;
 
@@ -22,6 +22,9 @@ pub(crate) struct Entry {
     /// The last line of the block, inclusive.
     pub(crate) end: usize,
     pub(crate) kind: LineKind,
+    /// Whether the block sits directly in the note. A heading card only comes from a top-level
+    /// heading, so a heading inside a list or a quote is content rather than a section.
+    pub(crate) top: bool,
 }
 
 /// The line map of a note: what each line is, its innermost block, its masked spans and its id.
@@ -32,6 +35,10 @@ pub(crate) struct Outline {
     entries: Vec<Entry>,
     /// Inline code and formulas in each line, in source order.
     masked: Vec<Vec<Range<usize>>>,
+    /// Spans an id must never break: code blocks, HTML blocks and frontmatter.
+    excluded: Vec<Range<usize>>,
+    /// Inline code and formula spans, in document order.
+    literals: Vec<Range<usize>>,
     ids: Vec<Option<String>>,
 }
 
@@ -42,28 +49,40 @@ impl Outline {
             owner: vec![None; lines.len()],
             entries: Vec::new(),
             masked: vec![Vec::new(); lines.len()],
+            excluded: Vec::new(),
+            literals: Vec::new(),
             ids: vec![None; lines.len()],
         };
         if lines.is_empty() {
             return outline;
         }
         if let Some(frontmatter) = &document.frontmatter {
+            outline.excluded.push(frontmatter.clone());
             outline.add(
                 lines,
                 frontmatter.clone(),
                 LineKind::Opaque,
                 LineKind::Opaque,
+                true,
             );
         }
-        outline.visit(lines, &document.blocks, 0, false);
+        outline.visit(lines, &document.blocks, 0, false, true);
         for span in &document.verbatim {
+            outline.literals.push(span.clone());
             outline.mask(lines, span.clone());
         }
-        // Code, HTML and tables hold text, not cards: their lines never carry a card id.
-        for (index, kind) in outline.kinds.iter().enumerate() {
-            if *kind != LineKind::Opaque {
-                let content = lines.content(index);
-                outline.ids[index] = trailing_id(&source[content]).map(|(_, id)| id.to_string());
+        // Code, HTML and tables hold text, not cards: their lines never carry a card id, and an id
+        // inside inline code or a formula is that code, not an id.
+        for index in 0..lines.len() {
+            if outline.kinds[index] == LineKind::Opaque {
+                continue;
+            }
+            let content = lines.content(index);
+            let Some((at, id)) = trailing_id(&source[content.clone()]) else {
+                continue;
+            };
+            if !outline.masked_at(index, content.start + at) {
+                outline.ids[index] = Some(id.to_string());
             }
         }
         outline
@@ -86,23 +105,51 @@ impl Outline {
         &self.masked[line]
     }
 
+    /// Whether the byte at `offset` of `line` is inside inline code or a formula.
+    pub(crate) fn masked_at(&self, line: usize, offset: usize) -> bool {
+        self.masked[line]
+            .iter()
+            .any(|mask| mask.start <= offset && offset < mask.end)
+    }
+
+    /// Spans an id must not be written into: code blocks, HTML blocks and frontmatter.
+    pub(crate) fn excluded(&self) -> &[Range<usize>] {
+        &self.excluded
+    }
+
+    /// Inline code and formula spans, in document order.
+    pub(crate) fn literals(&self) -> &[Range<usize>] {
+        &self.literals
+    }
+
     /// Every id the note carries, in line order.
     pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
         self.ids.iter().filter_map(|id| id.as_deref())
     }
 
-    fn visit(&mut self, lines: &Lines, blocks: &[Block], depth: usize, in_list: bool) {
+    fn visit(&mut self, lines: &Lines, blocks: &[Block], depth: usize, in_list: bool, top: bool) {
         if depth > MAX_DEPTH {
             return;
         }
         for block in blocks {
             match &block.kind {
-                BlockKind::CodeBlock(_) | BlockKind::Html(_) | BlockKind::Table(_) => {
+                BlockKind::CodeBlock(_) | BlockKind::Html(_) => {
+                    self.excluded.push(block.span.clone());
                     self.add(
                         lines,
                         block.span.clone(),
                         LineKind::Opaque,
                         LineKind::Opaque,
+                        top,
+                    );
+                }
+                BlockKind::Table(_) => {
+                    self.add(
+                        lines,
+                        block.span.clone(),
+                        LineKind::Opaque,
+                        LineKind::Opaque,
+                        top,
                     );
                 }
                 BlockKind::Paragraph(inlines) => {
@@ -113,7 +160,7 @@ impl Outline {
                     } else {
                         LineKind::Text
                     };
-                    self.add(lines, block.span.clone(), kind, kind);
+                    self.add(lines, block.span.clone(), kind, kind, top);
                 }
                 BlockKind::Heading(_) => {
                     self.add(
@@ -121,19 +168,20 @@ impl Outline {
                         block.span.clone(),
                         LineKind::Heading,
                         LineKind::Underline,
+                        top,
                     );
                 }
                 BlockKind::List(list) => {
                     for item in &list.items {
-                        self.visit(lines, &item.blocks, depth + 1, true);
+                        self.visit(lines, &item.blocks, depth + 1, true, false);
                     }
                 }
-                BlockKind::Quote(inner) => self.visit(lines, inner, depth + 1, in_list),
+                BlockKind::Quote(inner) => self.visit(lines, inner, depth + 1, in_list, false),
                 BlockKind::Callout(callout) => {
-                    self.visit(lines, &callout.blocks, depth + 1, in_list);
+                    self.visit(lines, &callout.blocks, depth + 1, in_list, false);
                 }
                 BlockKind::FootnoteDefinition(footnote) => {
-                    self.visit(lines, &footnote.blocks, depth + 1, in_list);
+                    self.visit(lines, &footnote.blocks, depth + 1, in_list, false);
                 }
                 _ => {}
             }
@@ -148,6 +196,7 @@ impl Outline {
         span: Range<usize>,
         first: LineKind,
         rest: LineKind,
+        top: bool,
     ) -> Option<usize> {
         if span.start >= span.end {
             return None;
@@ -159,6 +208,7 @@ impl Outline {
             start,
             end,
             kind: first,
+            top,
         });
         for line in start..=end {
             self.owner[line] = Some(index);

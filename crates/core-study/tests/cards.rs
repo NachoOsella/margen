@@ -364,13 +364,10 @@ fn a_code_span_does_not_split_the_front() {
 }
 
 #[test]
-fn a_multiline_code_span_is_masked() {
-    let source = "#flashcards\n\n`a\n:: b` is code :: real\n";
-    let cards = cards(source);
-
-    assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0].front, ":: b` is code");
-    assert_eq!(cards[0].back, "real");
+fn a_card_inside_a_multiline_code_span_is_skipped() {
+    // The card's line is inside a code span that wraps lines. Reading it would risk writing an id
+    // into the code, so the whole card is dropped instead.
+    assert!(cards("#flashcards\n\n`a\n:: b` is code :: real\n").is_empty());
 }
 
 #[test]
@@ -417,4 +414,31 @@ fn the_note_path_travels_with_every_card() {
 
     assert_eq!(cards[0].note, note);
     assert_eq!(cards[0].note.as_str(), "Study/Networks/TCP.md");
+}
+
+#[test]
+fn a_card_whose_answer_crosses_a_multiline_code_span_is_skipped() {
+    let source = "#flashcards\n\nQuestion\n?\n`a\nb`\n";
+
+    assert!(cards(source).is_empty());
+}
+
+#[test]
+fn frontmatter_tags_turn_on_cards() {
+    for source in [
+        "---\ntags:\n  - flashcards\n---\n\nMutex :: A lock\n",
+        "---\ntags: \"#flashcards/biology\"\n---\n\nOsmosis :: Water crossing a membrane\n",
+        "---\ntags: flashcards\n---\n\nMutex :: A lock\n",
+        "---\ntags: [biology, flashcards]\n---\n\nMutex :: A lock\n",
+    ] {
+        assert_eq!(cards(source).len(), 1, "{source:?} should hold one card");
+    }
+
+    let headings = "---\ntags: [flashcards/headings]\n---\n\n# Locks\nA mutex is a lock.\n";
+    let found = cards(headings);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, CardKind::Heading);
+
+    let unrelated = "---\ntags: [biology]\n---\n\nMutex :: A lock\n";
+    assert!(cards(unrelated).is_empty());
 }

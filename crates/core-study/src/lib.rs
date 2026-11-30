@@ -79,7 +79,8 @@ pub struct IdUpdate {
     /// The note, with an id on every card and no other byte changed.
     pub source: String,
     /// Ids that more than one card claims: written on several lines of this note, or already in
-    /// the caller's set. They are kept as they are and reported, never rewritten.
+    /// the caller's set. They are reported and never shared: the first card keeps the id and the
+    /// duplicate is left out of the extraction until the note is fixed.
     pub duplicates: Vec<String>,
 }
 
@@ -93,9 +94,11 @@ pub struct IdUpdate {
 /// code or a formula.
 ///
 /// Ids already on the note are kept wherever a card can read them, so editing a card never resets
-/// its history. All of them are reserved before any new id is chosen, together with the ids in
-/// `used`, which holds the ids of the rest of the vault; pass the same set to every note so two
-/// notes never share an id. A note whose cards all have ids is returned unchanged.
+/// its history. Ids are read only from text the parse does not report as code, a formula or
+/// frontmatter, and a card whose lines cross a code span that wraps lines is left out rather than
+/// risk an id inside the code. All existing ids are reserved before any new id is chosen, together
+/// with the ids in `used`, which holds the ids of the rest of the vault; pass the same set to every
+/// note so two notes never share an id. A note whose cards all have ids is returned unchanged.
 ///
 /// # Example
 ///
@@ -115,11 +118,11 @@ pub struct IdUpdate {
 /// ```
 pub fn insert_missing_ids(source: &str, note: &VaultPath, used: &mut HashSet<String>) -> IdUpdate {
     let scan = scan::scan(source, note);
-    let mut duplicates: Vec<String> = Vec::new();
+    let mut duplicates: Vec<String> = scan.duplicates.clone();
     let mut seen: HashSet<&str> = HashSet::new();
     for id in &scan.ids {
         let repeated = used.contains(id.as_str()) || !seen.insert(id.as_str());
-        if repeated && !duplicates.iter().any(|duplicate| duplicate == id) {
+        if repeated && !duplicates.contains(id) {
             duplicates.push(id.clone());
         }
     }

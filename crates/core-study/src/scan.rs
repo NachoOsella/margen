@@ -1,16 +1,20 @@
 //! Find the card blocks a note holds.
 //!
 //! Like the upstream Spaced Repetition plugin, only a note tagged `#flashcards` (or a nested tag
-//! such as `#flashcards/biology`) holds cards. Heading cards are a Margen extension behind
-//! `#flashcards/headings`, and they add to the explicit cards instead of replacing them.
+//! such as `#flashcards/biology`, in the body or in frontmatter) holds cards. Heading cards are a
+//! Margen extension behind `#flashcards/headings`, and they add to the explicit cards instead of
+//! replacing them.
 //!
 //! A block is the group of lines that shares one id: a single line for the line, reversed and cloze
 //! formats, the question and answer lines of a multiline card, and a heading with its section. The
-//! id is written once per block, either at the end of a line or on a line of its own.
+//! id is written once per block, either at the end of a line or on a line of its own, and only
+//! where the parse says the bytes are text. Every id line has one owner, the card that ends nearest
+//! before it, so two cards never share an id.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
-use core_markdown::{BlockKind, Document};
+use core_markdown::{BlockKind, Document, PropertyValue};
 use core_vault::VaultPath;
 
 use crate::blocks::Outline;
@@ -39,11 +43,20 @@ pub(crate) struct Found {
     pub(crate) cards: Vec<Card>,
 }
 
-/// The card blocks of a note and every id it already carries.
+impl Found {
+    /// The last line the block covers.
+    fn last_line(&self) -> usize {
+        self.cards[0].lines.end.saturating_sub(1)
+    }
+}
+
+/// The card blocks of a note, the ids it already carries, and the ids two cards claimed.
 pub(crate) struct Scan {
     pub(crate) blocks: Vec<Found>,
     /// Ids written in the note, in line order, whether or not they sit on a card.
     pub(crate) ids: Vec<String>,
+    /// Ids that more than one card claimed. They are reported and never shared.
+    pub(crate) duplicates: Vec<String>,
 }
 
 /// Where an id goes for a block.
@@ -55,6 +68,18 @@ enum Place {
     OwnLine(usize),
     /// On a line of its own after a blank line, so a table, list or quote cannot absorb it.
     OwnBlock(usize),
+}
+
+/// The card syntax a line holds.
+enum Syntax {
+    /// `a ::: b`
+    Reversed,
+    /// `a :: b`
+    Line,
+    /// A line holding only `?`, which claims the lines around it.
+    Marker,
+    /// The `==blanks==` on the line.
+    Cloze(Vec<Range<usize>>),
 }
 
 /// The tags that turn on card detection in a note.
@@ -75,20 +100,51 @@ impl Tags {
             labels: Vec::new(),
         };
         for tag in core_markdown::tags(document) {
-            let name = tag.to_ascii_lowercase();
-            if name == "flashcards" || name.starts_with("flashcards/") {
-                tags.cards = true;
-                tags.labels.push(format!("#{tag}"));
+            tags.add(tag);
+        }
+        for (key, value) in &document.properties {
+            if !key.eq_ignore_ascii_case("tags") && !key.eq_ignore_ascii_case("tag") {
+                continue;
             }
-            if name == "flashcards/headings" || name.starts_with("flashcards/headings/") {
-                tags.headings = true;
+            for tag in property_tags(value) {
+                tags.add(&tag);
             }
         }
         tags
     }
+
+    fn add(&mut self, tag: &str) {
+        let name = tag.trim().trim_start_matches('#').to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+        if name == "flashcards" || name.starts_with("flashcards/") {
+            self.cards = true;
+            let label = format!("#{name}");
+            if !self.labels.contains(&label) {
+                self.labels.push(label);
+            }
+        }
+        if name == "flashcards/headings" || name.starts_with("flashcards/headings/") {
+            self.headings = true;
+        }
+    }
 }
 
-/// The card blocks of `source`, in document order, and every id the note already carries.
+/// The tags in a frontmatter value: a list, or a string that may hold several comma-separated tags.
+fn property_tags(value: &PropertyValue) -> Vec<String> {
+    match value {
+        PropertyValue::Text(text) => text
+            .split(',')
+            .map(|tag| tag.trim().to_string())
+            .filter(|tag| !tag.is_empty())
+            .collect(),
+        PropertyValue::List(items) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The card blocks of `source`, in document order.
 pub(crate) fn scan(source: &str, note: &VaultPath) -> Scan {
     let document = core_markdown::parse(source);
     let lines = Lines::new(source);
@@ -109,8 +165,70 @@ pub(crate) fn scan(source: &str, note: &VaultPath) -> Scan {
             blocks.sort_by_key(|block| block.cards[0].lines.start);
         }
     }
+    let (blocks, duplicates) = resolve(blocks);
     let ids = context.outline.ids().map(str::to_string).collect();
-    Scan { blocks, ids }
+    Scan {
+        blocks,
+        ids,
+        duplicates,
+    }
+}
+
+/// Keep one owner for each id and each insertion point.
+///
+/// The first card written for an id keeps it. A later card that found the same id would share its
+/// review history, so it is reported as a duplicate and left out of the extraction. Two cards whose
+/// ids would be written at the same offset cannot both hold one either: the one that ends closest
+/// before the position keeps it.
+fn resolve(blocks: Vec<Found>) -> (Vec<Found>, Vec<String>) {
+    let mut duplicates: Vec<String> = Vec::new();
+    let mut drop = vec![false; blocks.len()];
+    let mut owners: HashMap<&str, usize> = HashMap::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let Some(id) = block.id.as_deref() else {
+            continue;
+        };
+        match owners.get(id).copied() {
+            None => {
+                owners.insert(id, index);
+            }
+            Some(_) => {
+                if !duplicates.iter().any(|duplicate| duplicate == id) {
+                    duplicates.push(id.to_string());
+                }
+                drop[index] = true;
+            }
+        }
+    }
+
+    let mut placed: HashMap<usize, usize> = HashMap::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if drop[index] || block.id.is_some() {
+            continue;
+        }
+        let offset = block.insert.offset;
+        match placed.get(&offset).copied() {
+            None => {
+                placed.insert(offset, index);
+            }
+            Some(current) => {
+                if block.last_line() > blocks[current].last_line() {
+                    placed.insert(offset, index);
+                    drop[current] = true;
+                } else {
+                    drop[index] = true;
+                }
+            }
+        }
+    }
+
+    let mut kept = Vec::new();
+    for (index, block) in blocks.into_iter().enumerate() {
+        if !drop[index] {
+            kept.push(block);
+        }
+    }
+    (kept, duplicates)
 }
 
 struct Context<'a> {
@@ -128,13 +246,17 @@ impl<'a> Context<'a> {
         // Code and tables keep their text whole: a `^c-` sequence inside them is not an id.
         let (range, id) = match (kind, trailing_id(&self.source[content.clone()])) {
             (LineKind::Opaque, _) | (_, None) => (content, None),
-            // The id is a separate word, so the text ends at the space before it.
             (_, Some((at, id))) => {
-                let end = content.start
-                    + self.source[content.start..content.start + at]
-                        .trim_end()
-                        .len();
-                (content.start..end, Some(id.to_string()))
+                let position = content.start + at;
+                if self.outline.masked_at(index, position) {
+                    // An id inside inline code or a formula is that code, not an id.
+                    (content, None)
+                } else {
+                    // The id is a separate word, so the text ends at the space before it.
+                    let text = &self.source[content.start..position];
+                    let end = content.start + text.trim_end().len();
+                    (content.start..end, Some(id.to_string()))
+                }
             }
         };
         let mut visible = Vec::new();
@@ -185,19 +307,26 @@ impl<'a> Context<'a> {
             return false;
         }
         let start = text.len() - text.trim_start().len();
-        let marker = self.lines.content(index).start + start;
-        let marker = marker..marker + 1;
-        !self
-            .outline
-            .masked(index)
-            .iter()
-            .any(|mask| mask.start < marker.end && mask.end > marker.start)
+        let position = self.lines.content(index).start + start;
+        !self.outline.masked_at(index, position)
+    }
+
+    /// An id on a line of its own, outside code.
+    fn own_line_id(&self, index: usize) -> Option<String> {
+        if index >= self.lines.len() || !self.outline.kind(index).is_text() {
+            return None;
+        }
+        let text = self.line_text(index);
+        let id = own_line_id(text)?;
+        let start = text.len() - text.trim_start().len();
+        let position = self.lines.content(index).start + start;
+        (!self.outline.masked_at(index, position)).then(|| id.to_string())
     }
 
     /// A line holding nothing but a block id, which is how a card is marked when an inline id
-    /// would be unsafe. An id written inside code is code, not an id.
+    /// would be unsafe.
     fn is_id_line(&self, index: usize) -> bool {
-        self.outline.kind(index) != LineKind::Opaque && own_line_id(self.line_text(index)).is_some()
+        self.own_line_id(index).is_some()
     }
 
     /// A line whose last character is a Markdown hard break, which an id would end.
@@ -206,11 +335,26 @@ impl<'a> Context<'a> {
         text.ends_with("  ") || text.trim_end().ends_with('\\')
     }
 
-    fn own_line_id(&self, index: usize) -> Option<String> {
-        if index >= self.lines.len() {
+    /// The card syntax a line holds, if any.
+    fn syntax(&self, index: usize, view: &LineView) -> Option<Syntax> {
+        if !view.kind.is_text() || view.is_blank(self.source) {
             return None;
         }
-        own_line_id(self.line_text(index)).map(str::to_string)
+        if view.first_position(self.source, ":::").is_some() {
+            return Some(Syntax::Reversed);
+        }
+        if view.first_position(self.source, "::").is_some() {
+            return Some(Syntax::Line);
+        }
+        if self.is_marker(index) {
+            return Some(Syntax::Marker);
+        }
+        let spans = cloze_spans(self.source, view);
+        (!spans.is_empty()).then_some(Syntax::Cloze(spans))
+    }
+
+    fn line_starts_card(&self, index: usize) -> bool {
+        self.syntax(index, &self.view(index)).is_some()
     }
 
     /// The line formats. A line holds at most one block: `:::` wins over `::`, which wins over a
@@ -225,11 +369,17 @@ impl<'a> Context<'a> {
                 continue;
             }
             let view = self.view(index);
-            if !view.kind.is_text() || view.is_blank(self.source) {
+            let Some(syntax) = self.syntax(index, &view) else {
                 index += 1;
                 continue;
-            }
-            let Some(block) = self.line_block(index, &view, &consumed) else {
+            };
+            let block = match syntax {
+                Syntax::Reversed => self.reversed(index, &view),
+                Syntax::Line => self.single(index, &view),
+                Syntax::Marker => self.multiline(index, &consumed),
+                Syntax::Cloze(spans) => self.cloze(index, &view, spans),
+            };
+            let Some(block) = block else {
                 index += 1;
                 continue;
             };
@@ -240,19 +390,6 @@ impl<'a> Context<'a> {
             index += 1;
         }
         found
-    }
-
-    fn line_block(&self, index: usize, view: &LineView, consumed: &[bool]) -> Option<Found> {
-        if view.first_position(self.source, ":::").is_some() {
-            return self.reversed(index, view);
-        }
-        if view.first_position(self.source, "::").is_some() {
-            return self.single(index, view);
-        }
-        if self.is_marker(index) {
-            return self.multiline(index, consumed);
-        }
-        self.cloze(index, view)
     }
 
     fn single(&self, index: usize, view: &LineView) -> Option<Found> {
@@ -273,7 +410,7 @@ impl<'a> Context<'a> {
         )];
         let place = self.line_place(index);
         let id = self.discover(place);
-        Some(self.found(id, place, lines, cards))
+        self.block(id, place, lines, cards)
     }
 
     fn reversed(&self, index: usize, view: &LineView) -> Option<Found> {
@@ -304,12 +441,12 @@ impl<'a> Context<'a> {
         ];
         let place = self.line_place(index);
         let id = self.discover(place);
-        Some(self.found(id, place, lines, cards))
+        self.block(id, place, lines, cards)
     }
 
     /// A multiline card takes the lines above the `?` as its question and the blocks below as its
-    /// answer, up to the next blank line. Blocks stay whole, so a fenced answer keeps its internal
-    /// blank lines.
+    /// answer, up to the next blank line, heading or card. Blocks stay whole, so a fenced answer
+    /// keeps its internal blank lines.
     fn multiline(&self, index: usize, consumed: &[bool]) -> Option<Found> {
         let mut start = index;
         while start > 0 {
@@ -324,12 +461,13 @@ impl<'a> Context<'a> {
             let Some(entry) = self.outline.entry(previous) else {
                 break;
             };
-            if entry.kind == LineKind::Heading || entry.kind == LineKind::Underline {
+            if entry.top && (entry.kind == LineKind::Heading || entry.kind == LineKind::Underline) {
                 break;
             }
             start = entry.start.min(previous);
         }
         let mut end = index + 1;
+        let mut first = true;
         while end < self.lines.len() {
             if self.is_blank(end) || self.is_id_line(end) {
                 break;
@@ -337,6 +475,13 @@ impl<'a> Context<'a> {
             let Some(entry) = self.outline.entry(end) else {
                 break;
             };
+            if entry.top && (entry.kind == LineKind::Heading || entry.kind == LineKind::Underline) {
+                break;
+            }
+            if !first && (entry.start..=entry.end).any(|line| self.line_starts_card(line)) {
+                break;
+            }
+            first = false;
             end = entry.end + 1;
         }
         if start == index || end == index + 1 {
@@ -349,7 +494,7 @@ impl<'a> Context<'a> {
         }
         let last = (index + 1..end)
             .rev()
-            .find(|line| !self.is_underline(*line))?;
+            .find(|line| !self.is_underline(*line) && !self.is_id_line(*line))?;
         let place = self.answer_place(last);
         let mut lines = start..end;
         let id = self
@@ -360,14 +505,10 @@ impl<'a> Context<'a> {
             lines.end -= 1;
         }
         let cards = vec![self.card(CardKind::Multiline, front, back, lines.clone())];
-        Some(self.found(id, place, lines, cards))
+        self.block(id, place, lines, cards)
     }
 
-    fn cloze(&self, index: usize, view: &LineView) -> Option<Found> {
-        let spans = cloze_spans(self.source, view);
-        if spans.is_empty() {
-            return None;
-        }
+    fn cloze(&self, index: usize, view: &LineView, spans: Vec<Range<usize>>) -> Option<Found> {
         let lines = index..index + 1;
         let back = render_cloze(self.source, &view.range, &spans, None);
         let mut seen: Vec<String> = Vec::new();
@@ -393,7 +534,7 @@ impl<'a> Context<'a> {
         }
         let place = self.line_place(index);
         let id = self.discover(place);
-        Some(self.found(id, place, lines, cards))
+        self.block(id, place, lines, cards)
     }
 
     /// A note tagged `#flashcards/headings`: every heading is a question and its section the
@@ -423,7 +564,10 @@ impl<'a> Context<'a> {
             if front.is_empty() {
                 continue;
             }
-            let section: Vec<usize> = (line + 1..next)
+            // A setext heading ends on its underline, and an id before the underline would break
+            // the heading. ATX headings end on the line itself.
+            let heading_end = self.outline.entry(line).map_or(line, |entry| entry.end);
+            let section: Vec<usize> = (heading_end + 1..next)
                 .filter(|index| !self.is_declaration(*index))
                 .collect();
             let Some(first) = section.iter().position(|index| !self.is_blank(*index)) else {
@@ -445,10 +589,12 @@ impl<'a> Context<'a> {
                 continue;
             }
             let lines = line..section[last] + 1;
-            let place = Place::OwnLine(line);
-            let id = self.own_line_id(line + 1);
+            let place = Place::OwnLine(heading_end);
+            let id = self.own_line_id(heading_end + 1);
             let cards = vec![self.card(CardKind::Heading, front, back, lines.clone())];
-            found.push(self.found(id, place, lines, cards));
+            if let Some(block) = self.block(id, place, lines, cards) {
+                found.push(block);
+            }
         }
         found
     }
@@ -503,8 +649,8 @@ impl<'a> Context<'a> {
     fn discover_answer_id(&self, marker: usize, lines: &Range<usize>) -> Option<String> {
         let end = lines.end.min(self.lines.len());
         for line in marker + 1..end {
-            if self.is_id_line(line) {
-                return self.own_line_id(line);
+            if let Some(id) = self.own_line_id(line) {
+                return Some(id);
             }
             if self.outline.kind(line).is_text()
                 && let Some(id) = &self.view(line).id
@@ -567,22 +713,51 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn found(
+    /// A card is dropped when its lines cross an inline code span that wraps lines, and when its
+    /// id would land inside code: writing there would corrupt the note.
+    fn block(
         &self,
         id: Option<String>,
         place: Place,
         lines: Range<usize>,
-        mut cards: Vec<Card>,
-    ) -> Found {
+        cards: Vec<Card>,
+    ) -> Option<Found> {
+        if self.crosses_literal(&lines) {
+            return None;
+        }
+        let insert = self.insertion(place);
+        if id.is_none() && !self.insertion_safe(insert.offset) {
+            return None;
+        }
+        let mut cards = cards;
         for card in &mut cards {
             card.id = id.clone();
         }
-        Found {
+        Some(Found {
             id,
-            insert: self.insertion(place),
+            insert,
             seed: self.seed(&lines),
             cards,
-        }
+        })
+    }
+
+    /// Whether an inline code span or formula that wraps lines crosses `range`.
+    fn crosses_literal(&self, range: &Range<usize>) -> bool {
+        self.outline.literals().iter().any(|span| {
+            let start = self.lines.line_of(span.start);
+            let end = self.lines.line_of(span.end.saturating_sub(1));
+            start != end && start < range.end && end >= range.start
+        })
+    }
+
+    /// Whether an id may be written at `offset` without splitting code, HTML or frontmatter.
+    fn insertion_safe(&self, offset: usize) -> bool {
+        !self
+            .outline
+            .excluded()
+            .iter()
+            .chain(self.outline.literals().iter())
+            .any(|span| span.start < offset && offset < span.end)
     }
 
     fn seed(&self, lines: &Range<usize>) -> String {
@@ -606,5 +781,65 @@ impl<'a> Context<'a> {
             cloze_hash: None,
             reversed: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(lines: Range<usize>, id: Option<&str>, offset: usize) -> Found {
+        Found {
+            id: id.map(str::to_string),
+            insert: Insertion {
+                offset,
+                before: " ".to_string(),
+                after: String::new(),
+            },
+            seed: String::new(),
+            cards: vec![Card {
+                id: None,
+                note: VaultPath::new("Notes/Test.md").expect("the test path is valid"),
+                kind: CardKind::Line,
+                front: String::new(),
+                back: String::new(),
+                lines,
+                cloze: None,
+                cloze_hash: None,
+                reversed: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn keeps_the_first_card_written_for_an_id() {
+        let blocks = vec![
+            found(2..3, Some("c-1f2e"), 10),
+            found(4..5, Some("c-1f2e"), 20),
+        ];
+        let (kept, duplicates) = resolve(blocks);
+
+        assert_eq!(duplicates, ["c-1f2e"]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].cards[0].lines, 2..3);
+    }
+
+    #[test]
+    fn keeps_one_card_per_insertion_point() {
+        let blocks = vec![found(2..3, None, 10), found(4..5, None, 10)];
+        let (kept, duplicates) = resolve(blocks);
+
+        assert!(duplicates.is_empty());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].cards[0].lines, 4..5);
+    }
+
+    #[test]
+    fn keeps_cards_that_do_not_compete() {
+        let blocks = vec![found(2..3, Some("c-1f2e"), 10), found(4..5, None, 20)];
+        let (kept, duplicates) = resolve(blocks);
+
+        assert!(duplicates.is_empty());
+        assert_eq!(kept.len(), 2);
     }
 }
