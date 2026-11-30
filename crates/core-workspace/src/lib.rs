@@ -1,5 +1,5 @@
-//! App-level vault operations for Margen: loading a vault into the index and folding changes made
-//! outside the app back into it.
+//! App-level vault operations for Margen: loading a vault into the index, folding changes made
+//! outside the app back into it, and renaming notes and folders.
 //!
 //! The crate composes [`core_vault::Storage`], [`core_index::Index`] and [`core_config::Settings`].
 //! It keeps Rune out and builds for `wasm32-unknown-unknown`; the native file watcher arrives with
@@ -20,10 +20,12 @@
 //! - A path cache of every file and folder, so unique names and existence checks do not hit the
 //!   storage on each call.
 //!
-//! # Changes
+//! # Changes and renames
 //!
 //! [`Workspace::apply`] folds [`Change`]s reported by another window or the watcher into the cache
-//! and the index. Note sources are re-read; attachment contents are not.
+//! and the index. [`Workspace::rename`] moves a note or folder and rewrites inbound links using
+//! the source spans in [`core_index::Index::inbound_occurrences`], so headings and aliases stay
+//! untouched and only the target text changes.
 //!
 //! # Clock
 //!
@@ -33,9 +35,12 @@
 mod change;
 mod clock;
 mod error;
+mod links;
+mod rename;
 mod workspace;
 
 pub use change::Change;
 pub use clock::Timestamp;
 pub use error::{Result, WorkspaceError};
+pub use rename::RenameReport;
 pub use workspace::Workspace;

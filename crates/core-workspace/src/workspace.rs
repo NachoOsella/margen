@@ -1,6 +1,7 @@
 //! The workspace: the vault, its index and settings as one app-level object.
 //!
-//! App operations share the fields of this type, which stays private to the crate.
+//! App operations are split by concern into sibling modules: renames live in
+//! [`crate::rename`]. They share the fields of this type, which stays private to the crate.
 
 use std::collections::BTreeMap;
 
@@ -120,6 +121,20 @@ impl<S: Storage> Workspace<S> {
                 Change::Deleted(path) => self.forget(path),
                 Change::Renamed { from, to } => self.relocate(from, to),
             }
+        }
+        Ok(())
+    }
+
+    /// Rejects a parent that exists and is not a folder.
+    pub(crate) fn check_folder(&self, folder: Option<&VaultPath>) -> Result<()> {
+        if let Some(folder) = folder
+            && self.entries.get(folder) == Some(&false)
+        {
+            return Err(VaultError::InvalidPath {
+                path: folder.as_str().to_owned(),
+                reason: "not a folder",
+            }
+            .into());
         }
         Ok(())
     }
