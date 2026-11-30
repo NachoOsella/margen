@@ -528,7 +528,7 @@ fn close_button(theme: &Theme) -> El {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use core_config::{KeySequence, ThemeMode};
