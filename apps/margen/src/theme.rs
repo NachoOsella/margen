@@ -24,6 +24,8 @@ pub struct Theme {
     pub item_active: Color,
     pub item_hover: Color,
     pub tab_active: Color,
+    /// Inline code behind slightly smaller monospace text.
+    pub code_bg: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -44,12 +46,36 @@ impl Theme {
             item_active: hex("#363636"),
             item_hover: hex("#2a2a2a"),
             tab_active: hex("#1e1e1e"),
+            code_bg: hex("#2a2a2a"),
         }
     }
 }
 
 /// Obsidian's readable line width, with the note centered inside wider panes.
 pub const READABLE_WIDTH: f32 = 700.0;
+
+/// Layout dimensions shared by the shell views. Keeping them here keeps the ribbon, explorer,
+/// tabs and status box in one scale when they change.
+pub const RIBBON_WIDTH: f32 = 44.0;
+pub const RIBBON_BUTTON: f32 = 32.0;
+pub const RIBBON_GAP: f32 = 6.0;
+pub const SIDEBAR_WIDTH: f32 = 260.0;
+pub const SIDEBAR_HEADER_HEIGHT: f32 = 40.0;
+pub const SIDEBAR_TOOLBAR_HEIGHT: f32 = 30.0;
+pub const SIDEBAR_FOOTER_HEIGHT: f32 = 30.0;
+pub const BUTTON_SIZE: f32 = 28.0;
+pub const ICON_SIZE: f32 = 16.0;
+pub const TOOLBAR_BUTTON_SIZE: f32 = 26.0;
+pub const TREE_ROW_HEIGHT: f32 = 24.0;
+pub const TREE_ROW_RADIUS: f32 = 4.0;
+pub const TREE_ICON: f32 = 12.0;
+pub const TREE_INDENT: f32 = 16.0;
+pub const TAB_STRIP_HEIGHT: f32 = 40.0;
+pub const VIEW_HEADER_HEIGHT: f32 = 40.0;
+pub const TAB_WIDTH: f32 = 160.0;
+pub const TAB_RADIUS: f32 = 6.0;
+pub const STATUS_HEIGHT: f32 = 24.0;
+pub const STATUS_RADIUS: f32 = 6.0;
 
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
@@ -84,4 +110,8 @@ pub fn quote() -> TextStyle {
 
 pub fn table(weight: f32) -> TextStyle {
     TextStyle::new(TABLE_SIZE, weight).lh(TABLE_LINE)
+}
+
+pub fn status() -> TextStyle {
+    TextStyle::new(12.0, 400.0).lh(16.0)
 }
