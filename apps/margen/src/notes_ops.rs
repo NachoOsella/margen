@@ -143,6 +143,8 @@ pub struct Notes {
     /// Tabs whose autosave is paused while a rename or delete runs on the worker, so no save can
     /// write to the path that is being moved or trashed.
     held: Vec<u64>,
+    /// Commands sent to the worker whose answer has not been applied yet.
+    inflight: usize,
 }
 
 impl Notes {
@@ -199,10 +201,15 @@ impl Notes {
         Ok(())
     }
 
-    fn send(&self, op: Op) -> bool {
-        self.jobs
+    fn send(&mut self, op: Op) -> bool {
+        let sent = self
+            .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(Job::Op(op)).is_ok())
+            .is_some_and(|jobs| jobs.send(Job::Op(op)).is_ok());
+        if sent {
+            self.inflight += 1;
+        }
+        sent
     }
 
     /// Sends a watcher batch as if the file watcher had reported it. For headless tests, which
@@ -665,7 +672,10 @@ impl State {
                 }
             }
             NotesMessage::Notice(notice) => self.notice = Some(notice),
-            NotesMessage::Done(result) => self.apply_op(*result, tx),
+            NotesMessage::Done(result) => {
+                self.notes.inflight = self.notes.inflight.saturating_sub(1);
+                self.apply_op(*result, tx);
+            }
             NotesMessage::External(external) => {
                 self.adopt_refresh(external.refresh);
                 self.apply_external(&external.changes);
@@ -1201,7 +1211,8 @@ impl State {
     /// Sends a watcher batch and applies its result, as the file watcher would.
     pub(crate) fn notes_external(&mut self, changes: Vec<Change>, tx: &mut Tx) {
         assert!(self.notes.feed(changes), "the notes worker runs");
-        self.await_notes(tx, |message| matches!(message, NotesMessage::External(_)));
+        let before = self.revision;
+        self.await_notes(tx, |state| state.revision != before);
     }
 
     /// Opens the delete confirmation for `path`, as the explorer menu does.
@@ -1214,23 +1225,23 @@ impl State {
 
     /// Applies notes messages until the next finished command.
     pub(crate) fn notes_settle(&mut self, tx: &mut Tx) {
-        self.await_notes(tx, |message| matches!(message, NotesMessage::Done(_)));
+        // A poll may already have applied the answer; wait only for commands still out.
+        self.await_notes(tx, |state| {
+            state.notes.inflight == 0 && state.notes.queued.is_none()
+        });
     }
 
-    fn await_notes(&mut self, tx: &mut Tx, done: impl Fn(&NotesMessage) -> bool) {
+    fn await_notes(&mut self, tx: &mut Tx, done: impl Fn(&State) -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             if self.notes.queued.is_some() {
                 self.release_queued(tx);
             }
+            if done(self) {
+                return;
+            }
             match self.notes.receive(Duration::from_millis(50)) {
-                Some(message) => {
-                    let finished = done(&message);
-                    self.apply_notes_message(message, tx);
-                    if finished {
-                        return;
-                    }
-                }
+                Some(message) => self.apply_notes_message(message, tx),
                 None => assert!(
                     std::time::Instant::now() < deadline,
                     "the notes worker answers within thirty seconds"
