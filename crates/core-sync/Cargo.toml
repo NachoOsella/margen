@@ -1,0 +1,15 @@
+[package]
+name = "core-sync"
+description = "Sync state, change detection, three-way merge, ignore rules and plans for Margen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-vault = { workspace = true }
+# `ignore` is the gitignore matcher used by ripgrep. It, and `sha1`, are pure Rust and were
+# checked against `wasm32-unknown-unknown`.
+ignore = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
