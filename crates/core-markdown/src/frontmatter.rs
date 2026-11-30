@@ -6,9 +6,10 @@
 //! comments, flow collections and block scalars are told apart by the parser, not by text
 //! heuristics. A block that does not parse yields neither properties nor links.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
-use saphyr_parser::{Event, Parser, ScalarStyle, Span, SpannedEventReceiver};
+use saphyr_parser::{Event, Parser, ScalarStyle, Span, SpannedEventReceiver, Tag};
 
 use crate::model::{LinkOccurrence, PropertyValue};
 
@@ -76,6 +77,7 @@ fn parse_yaml(
         yaml_start: yaml_span.start,
         byte_offsets: char_offsets(yaml),
         frames: Vec::new(),
+        anchors: HashMap::new(),
         root: None,
         links: Vec::new(),
     };
@@ -93,8 +95,9 @@ fn char_offsets(text: &str) -> Vec<usize> {
     offsets
 }
 
-/// The YAML value tree, built from parser events. It only exists to fill the property model and to
-/// know which scalars are values; links are read straight from the events.
+/// The YAML value tree, built from parser events. It exists to fill the property model and to
+/// resolve aliases; links come from the raw source spans.
+#[derive(Clone)]
 enum Yaml {
     Null,
     Bool(bool),
@@ -110,49 +113,86 @@ struct Receiver<'a> {
     yaml_start: usize,
     byte_offsets: Vec<usize>,
     frames: Vec<Frame>,
+    /// Completed nodes by anchor id, so `*alias` can repeat a value.
+    anchors: HashMap<usize, Yaml>,
     root: Option<Yaml>,
     links: Vec<LinkOccurrence>,
 }
 
 enum Frame {
-    Sequence(Vec<Yaml>),
+    Sequence {
+        items: Vec<Yaml>,
+        anchor: usize,
+        /// The collection is part of a mapping key, so nothing inside it is a value.
+        in_key: bool,
+    },
     Mapping {
         entries: Vec<(Yaml, Yaml)>,
         key: Option<Yaml>,
         expecting_key: bool,
+        anchor: usize,
+        in_key: bool,
     },
 }
 
 impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
     fn on_event(&mut self, event: Event<'input>, span: Span) {
         match event {
-            Event::Scalar(value, style, _, _) => {
+            Event::Scalar(value, style, anchor, tag) => {
                 let span = self.absolute(span);
-                let resolved = resolve(&value, style);
-                // Only scalars in value position are values: a mapping key never holds a link.
-                if let (true, Yaml::String(text)) = (self.expecting_value(), &resolved) {
-                    scalar_links(self.source, text, style, &span, &mut self.links);
+                let resolved = resolve(&value, style, tag.as_deref());
+                if !self.next_node_is_key() && matches!(resolved, Yaml::String(_)) {
+                    scan_scalar(self.source, style, &span, &mut self.links);
+                }
+                if anchor != 0 {
+                    self.anchors.insert(anchor, resolved.clone());
                 }
                 self.attach(resolved);
             }
-            Event::SequenceStart(..) => self.frames.push(Frame::Sequence(Vec::new())),
+            Event::SequenceStart(anchor, _) => {
+                let in_key = self.next_node_is_key();
+                self.frames.push(Frame::Sequence {
+                    items: Vec::new(),
+                    anchor,
+                    in_key,
+                });
+            }
             Event::SequenceEnd => {
-                if let Some(Frame::Sequence(items)) = self.frames.pop() {
-                    self.attach(Yaml::Sequence(items));
+                if let Some(Frame::Sequence { items, anchor, .. }) = self.frames.pop() {
+                    let value = Yaml::Sequence(items);
+                    if anchor != 0 {
+                        self.anchors.insert(anchor, value.clone());
+                    }
+                    self.attach(value);
                 }
             }
-            Event::MappingStart(..) => self.frames.push(Frame::Mapping {
-                entries: Vec::new(),
-                key: None,
-                expecting_key: true,
-            }),
+            Event::MappingStart(anchor, _) => {
+                let in_key = self.next_node_is_key();
+                self.frames.push(Frame::Mapping {
+                    entries: Vec::new(),
+                    key: None,
+                    expecting_key: true,
+                    anchor,
+                    in_key,
+                });
+            }
             Event::MappingEnd => {
-                if let Some(Frame::Mapping { entries, .. }) = self.frames.pop() {
-                    self.attach(Yaml::Mapping(entries));
+                if let Some(Frame::Mapping {
+                    entries, anchor, ..
+                }) = self.frames.pop()
+                {
+                    let value = Yaml::Mapping(entries);
+                    if anchor != 0 {
+                        self.anchors.insert(anchor, value.clone());
+                    }
+                    self.attach(value);
                 }
             }
-            // An alias cannot be resolved without the anchored node; it takes the empty value.
-            Event::Alias(_) => self.attach(Yaml::Null),
+            // YAML only allows backward references, so the anchored node is already known.
+            Event::Alias(anchor) => {
+                let value = self.anchors.get(&anchor).cloned().unwrap_or(Yaml::Null);
+                self.attach(value);
+            }
             Event::Nothing
             | Event::StreamStart
             | Event::StreamEnd
@@ -176,21 +216,28 @@ impl Receiver<'_> {
             .unwrap_or_else(|| self.byte_offsets[self.byte_offsets.len() - 1])
     }
 
-    fn expecting_value(&self) -> bool {
+    /// Whether the next node is a mapping key, including when it sits inside a collection that is
+    /// itself a key (`? [a, {b: c}]`).
+    fn next_node_is_key(&self) -> bool {
         match self.frames.last() {
-            Some(Frame::Sequence(_)) => true,
-            Some(Frame::Mapping { expecting_key, .. }) => !expecting_key,
+            Some(Frame::Sequence { in_key, .. }) => *in_key,
+            Some(Frame::Mapping {
+                expecting_key,
+                in_key,
+                ..
+            }) => *in_key || *expecting_key,
             None => false,
         }
     }
 
     fn attach(&mut self, value: Yaml) {
         match self.frames.last_mut() {
-            Some(Frame::Sequence(items)) => items.push(value),
+            Some(Frame::Sequence { items, .. }) => items.push(value),
             Some(Frame::Mapping {
                 entries,
                 key,
                 expecting_key,
+                ..
             }) => {
                 if *expecting_key {
                     *key = Some(value);
@@ -205,99 +252,182 @@ impl Receiver<'_> {
     }
 }
 
-/// Read the storage type of a scalar the way the property panel expects it. Quoted scalars are
-/// always text; plain scalars resolve to null, booleans and numbers first.
-fn resolve(value: &str, style: ScalarStyle) -> Yaml {
+/// Resolve a scalar the way `serde_yaml_ng` did, so notes keep the property types they had: an
+/// explicit core-schema tag wins, then plain scalars resolve null, booleans, integers and floats,
+/// and everything else is text. Integers accept the `0x`/`0o`/`0b` prefixes and a decimal with
+/// leading zeros stays text (`0012`), as before.
+fn resolve(value: &str, style: ScalarStyle, tag: Option<&Tag>) -> Yaml {
+    if let Some(suffix) = tag
+        .filter(|tag| tag.is_yaml_core_schema())
+        .map(|tag| tag.suffix.as_str())
+    {
+        match suffix {
+            "null" => return Yaml::Null,
+            "bool" => {
+                return parse_bool(value)
+                    .map_or_else(|| Yaml::String(value.to_string()), Yaml::Bool);
+            }
+            "int" => {
+                return parse_int(value).map_or_else(
+                    || Yaml::String(value.to_string()),
+                    |integer| Yaml::Number(integer as f64),
+                );
+            }
+            "float" => {
+                return parse_float(value)
+                    .map_or_else(|| Yaml::String(value.to_string()), Yaml::Number);
+            }
+            "str" => return Yaml::String(value.to_string()),
+            _ => {}
+        }
+    }
     if style != ScalarStyle::Plain {
         return Yaml::String(value.to_string());
     }
+    if value.is_empty() || parse_null(value) {
+        return Yaml::Null;
+    }
+    if let Some(boolean) = parse_bool(value) {
+        return Yaml::Bool(boolean);
+    }
+    if let Some(integer) = parse_int(value) {
+        return Yaml::Number(integer as f64);
+    }
+    if !digits_but_not_number(value)
+        && let Some(float) = parse_float(value)
+    {
+        return Yaml::Number(float);
+    }
+    Yaml::String(value.to_string())
+}
+
+fn parse_null(value: &str) -> bool {
+    matches!(value, "" | "null" | "Null" | "NULL" | "~")
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
     match value {
-        "" | "~" | "null" | "Null" | "NULL" => Yaml::Null,
-        "true" | "True" | "TRUE" => Yaml::Bool(true),
-        "false" | "False" | "FALSE" => Yaml::Bool(false),
-        _ => match number(value) {
-            Some(number) => Yaml::Number(number),
-            None => Yaml::String(value.to_string()),
+        "true" | "True" | "TRUE" => Some(true),
+        "false" | "False" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
+/// Leading zeros followed by digits stay text, as they did before: `0012` is not an integer.
+fn digits_but_not_number(value: &str) -> bool {
+    let value = value.strip_prefix(['-', '+']).unwrap_or(value);
+    value.len() > 1
+        && value.starts_with('0')
+        && value[1..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn parse_int(value: &str) -> Option<i64> {
+    let unsigned = value.strip_prefix('+').unwrap_or(value);
+    let (negative, digits) = match unsigned.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, unsigned),
+    };
+    let (radix, digits) = if let Some(digits) = digits.strip_prefix("0x") {
+        (16, digits)
+    } else if let Some(digits) = digits.strip_prefix("0o") {
+        (8, digits)
+    } else if let Some(digits) = digits.strip_prefix("0b") {
+        (2, digits)
+    } else {
+        (10, digits)
+    };
+    if digits.starts_with(['+', '-']) {
+        return None;
+    }
+    if radix == 10 && digits_but_not_number(digits) {
+        return None;
+    }
+    let parsed = i64::from_str_radix(digits, radix).ok()?;
+    Some(if negative { -parsed } else { parsed })
+}
+
+fn parse_float(value: &str) -> Option<f64> {
+    let unsigned = match value.strip_prefix('+') {
+        Some(unsigned) if unsigned.starts_with(['+', '-']) => return None,
+        Some(unsigned) => unsigned,
+        None => value,
+    };
+    match unsigned {
+        ".inf" | ".Inf" | ".INF" => Some(f64::INFINITY),
+        _ => match value {
+            "-.inf" | "-.Inf" | "-.INF" => Some(f64::NEG_INFINITY),
+            ".nan" | ".NaN" | ".NAN" => Some(f64::NAN),
+            _ => {
+                let float = unsigned.parse::<f64>().ok()?;
+                float.is_finite().then_some(float)
+            }
         },
     }
 }
 
-fn number(value: &str) -> Option<f64> {
-    if let Ok(integer) = value.parse::<i64>() {
-        return Some(integer as f64);
-    }
-    // `f64` also accepts `inf` and `nan`; YAML spells those with a dot, so keep the numeric
-    // characters only.
-    let numeric = value.chars().all(|character| {
-        character.is_ascii_digit() || matches!(character, '+' | '-' | '.' | 'e' | 'E')
-    });
-    if numeric {
-        value.parse::<f64>().ok()
-    } else {
-        None
-    }
-}
-
-/// Wikilinks in one scalar value.
+/// Wikilinks in the source text of a string scalar.
 ///
-/// Plain and single-line quoted scalars appear verbatim in the source, so their offsets map
-/// exactly. Literal block scalars are scanned line by line. Where decoding changes the text
-/// (folded blocks, escaped quotes, multi-line plain scalars), the scalar's whole source span is
-/// used instead, which still points at the value the link came from.
-fn scalar_links(
+/// A wikilink needs no YAML escaping, so the raw source is the authority: quotes, tags and anchors
+/// around the value do not matter, and a block style only puts its header on the first line (a
+/// comment there is not content). YAML comments after a scalar stay outside the scalar's span. A
+/// link cannot span a line break, so matches that cross one are ignored.
+fn scan_scalar(
     source: &str,
-    value: &str,
     style: ScalarStyle,
     span: &Range<usize>,
     links: &mut Vec<LinkOccurrence>,
 ) {
+    let Some(raw) = source.get(span.clone()) else {
+        return;
+    };
     match style {
-        ScalarStyle::Plain => match trimmed(source, span) {
-            Some((raw, base)) if raw == value => scan_text(value, base, links),
-            _ => scan_whole(value, span, links),
-        },
+        ScalarStyle::Plain => scan_text(raw, span.start, links),
         ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted => {
             let quote = if style == ScalarStyle::SingleQuoted {
                 '\''
             } else {
                 '"'
             };
-            let unquoted = trimmed(source, span).and_then(|(raw, base)| {
-                let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
-                Some((inner, base + quote.len_utf8()))
-            });
-            match unquoted {
-                Some((inner, base)) if inner == value => scan_text(value, base, links),
-                _ => scan_whole(value, span, links),
+            if let Some(content) = quoted_content(raw, quote) {
+                scan_text(&raw[content.clone()], span.start + content.start, links);
             }
         }
-        ScalarStyle::Literal => scan_literal(source, span, links),
-        ScalarStyle::Folded => scan_whole(value, span, links),
-    }
-}
-
-/// The text a scalar event covers, without the whitespace its token span may include, and where
-/// that text starts.
-fn trimmed<'a>(source: &'a str, span: &Range<usize>) -> Option<(&'a str, usize)> {
-    let raw = source.get(span.clone())?;
-    let leading = raw.len() - raw.trim_start().len();
-    Some((raw.trim(), span.start + leading))
-}
-
-/// A literal block keeps its content lines verbatim; only the style header line is not content.
-fn scan_literal(source: &str, span: &Range<usize>, links: &mut Vec<LinkOccurrence>) {
-    let Some(block) = source.get(span.clone()) else {
-        return;
-    };
-    let mut offset = 0;
-    for (index, line) in block.split_inclusive('\n').enumerate() {
-        let line_start = span.start + offset;
-        offset += line.len();
-        if index == 0 {
-            continue;
+        ScalarStyle::Literal | ScalarStyle::Folded => {
+            if let Some(newline) = raw.find('\n') {
+                let content = newline + 1;
+                scan_text(&raw[content..], span.start + content, links);
+            }
         }
-        scan_text(line, line_start, links);
     }
+}
+
+/// The content between the quotes of a quoted scalar, relative to the scalar's source text. The
+/// span the parser reports also covers a tag or anchor before the opening quote and any comment
+/// after the closing quote, so the quotes are matched here instead of trusting the span.
+fn quoted_content(text: &str, quote: char) -> Option<Range<usize>> {
+    let open = text.find(quote)?;
+    let mut characters = text[open + 1..].char_indices();
+    let mut escaped = false;
+    while let Some((offset, character)) = characters.next() {
+        let position = open + 1 + offset;
+        if quote == '"' {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                return Some(open + 1..position);
+            }
+        } else if character == '\'' {
+            // A doubled quote is the single-quote escape; otherwise this closes the scalar.
+            if matches!(characters.clone().next(), Some((_, '\''))) {
+                characters.next();
+            } else {
+                return Some(open + 1..position);
+            }
+        }
+    }
+    None
 }
 
 fn scan_text(text: &str, base: usize, links: &mut Vec<LinkOccurrence>) {
@@ -309,6 +439,10 @@ fn scan_text(text: &str, base: usize, links: &mut Vec<LinkOccurrence>) {
         };
         let inner_end = open + 2 + close;
         let end = inner_end + 2;
+        if text[open..end].contains(['\n', '\r']) {
+            index = open + 2;
+            continue;
+        }
         let embed = text[..open].ends_with('!');
         let start = if embed { open - 1 } else { open };
         push_link(
@@ -318,15 +452,6 @@ fn scan_text(text: &str, base: usize, links: &mut Vec<LinkOccurrence>) {
             links,
         );
         index = end;
-    }
-}
-
-/// Scan a decoded scalar and point every link at the scalar's whole source span.
-fn scan_whole(value: &str, span: &Range<usize>, links: &mut Vec<LinkOccurrence>) {
-    let first = links.len();
-    scan_text(value, 0, links);
-    for link in &mut links[first..] {
-        link.span = span.clone();
     }
 }
 

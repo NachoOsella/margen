@@ -292,9 +292,27 @@ fn frontmatter_invalid_yaml_has_no_links() {
 }
 
 #[test]
-fn frontmatter_scalars_that_need_decoding_use_the_whole_span() {
-    let source =
-        "---\nfolded: >\n  see [[There]]\nescaped: \"say \\\"[[Quoted]]\\\"\"\n---\nBody\n";
+fn frontmatter_scalars_that_need_decoding_get_exact_spans() {
+    let source = "---\nfolded: >\n  see [[There]]\nescaped: \"say \\\"[[Quoted]]\\\"\"\nplain: first [[One]]\n  second [[Two]]\nsingle: 'it''s [[Single]]'\ncommented: \"[[Kept]]\" # [[Dropped]]\n---\nBody\n";
+    let document = parse(source);
+
+    let expected = [
+        "[[There]]",
+        "[[Quoted]]",
+        "[[One]]",
+        "[[Two]]",
+        "[[Single]]",
+        "[[Kept]]",
+    ];
+    assert_eq!(document.frontmatter_links.len(), expected.len());
+    for (occurrence, raw) in document.frontmatter_links.iter().zip(expected) {
+        assert_eq!(&source[occurrence.span.clone()], raw);
+    }
+}
+
+#[test]
+fn frontmatter_complex_keys_do_not_leak_links() {
+    let source = "---\n? [\"[[KeyPart]]\", {imp: \"[[AlsoKey]]\"}]\n: \"[[Value]]\"\n---\nBody\n";
     let document = parse(source);
 
     let targets: Vec<&str> = document
@@ -302,14 +320,74 @@ fn frontmatter_scalars_that_need_decoding_use_the_whole_span() {
         .iter()
         .map(|occurrence| occurrence.target.as_str())
         .collect();
-    assert_eq!(targets, ["There", "Quoted"]);
-    for occurrence in &document.frontmatter_links {
-        let span = &source[occurrence.span.clone()];
-        assert!(
-            span.starts_with('>') || span.starts_with('"'),
-            "a decoded scalar falls back to its own span, got {span:?}"
-        );
-    }
+    assert_eq!(targets, ["Value"]);
+    assert_eq!(
+        &source[document.frontmatter_links[0].span.clone()],
+        "[[Value]]"
+    );
+}
+
+#[test]
+fn frontmatter_aliases_resolve_to_the_anchored_value() {
+    let source = "---\nitems: &items [\"[[One]]\", \"[[Two]]\"]\ntags: *items\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document.property("tags"),
+        Some(&PropertyValue::List(vec![
+            "[[One]]".to_string(),
+            "[[Two]]".to_string()
+        ]))
+    );
+    assert_eq!(
+        document
+            .frontmatter_links
+            .iter()
+            .map(|occurrence| occurrence.target.as_str())
+            .collect::<Vec<_>>(),
+        ["One", "Two"]
+    );
+}
+
+#[test]
+fn frontmatter_explicit_tags_win_over_the_scalar_text() {
+    let source = "---\ntext: !!str true\nnumber: !!int \"42\"\nflag: !!bool \"false\"\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document.property("text"),
+        Some(&PropertyValue::Text("true".to_string()))
+    );
+    assert_eq!(
+        document.property("number"),
+        Some(&PropertyValue::Number(42.0))
+    );
+    assert_eq!(document.property("flag"), Some(&PropertyValue::Bool(false)));
+}
+
+#[test]
+fn frontmatter_scalar_typing_matches_the_previous_parser() {
+    let source = "---\npadded: 0012\nhex: 0x2a\noctal: 0o17\nbinary: 0b101\nfloat: 1.5\nzero: 0\n---\nBody\n";
+    let document = parse(source);
+
+    assert_eq!(
+        document.property("padded"),
+        Some(&PropertyValue::Text("0012".to_string()))
+    );
+    assert_eq!(document.property("hex"), Some(&PropertyValue::Number(42.0)));
+    assert_eq!(
+        document.property("octal"),
+        Some(&PropertyValue::Number(15.0))
+    );
+    assert_eq!(
+        document.property("binary"),
+        Some(&PropertyValue::Number(5.0))
+    );
+    assert_eq!(
+        document.property("float"),
+        Some(&PropertyValue::Number(1.5))
+    );
+    assert_eq!(document.property("zero"), Some(&PropertyValue::Number(0.0)));
 }
 
 #[test]
