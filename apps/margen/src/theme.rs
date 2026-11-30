@@ -48,6 +48,9 @@ pub struct Theme {
     pub input_bg: Color,
     /// Invalid input, such as a search query that does not parse.
     pub text_error: Color,
+    /// Graph view: dots for notes and the hairlines between them.
+    pub graph_node: Color,
+    pub graph_edge: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -89,6 +92,8 @@ impl Theme {
             search_match: hex("#f0c674").alpha(0.30),
             input_bg: if dark { hex("#2a2a2a") } else { hex("#f4f4f5") },
             text_error: hex("#e93147"),
+            graph_node: hex("#8a8a8a"),
+            graph_edge: if dark { hex("#3a3a3a") } else { hex("#d0d0d0") },
         }
     }
 
@@ -203,10 +208,18 @@ pub const PALETTE_FOOTER_HEIGHT: f32 = 34.0;
 
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
+/// Small UI labels: panel headers, count badges and graph labels.
+pub const UI_SMALL_SIZE: f32 = 11.0;
+pub const UI_SMALL_LINE: f32 = 15.0;
 pub const H1_SIZE: f32 = 26.0;
 pub const H2_SIZE: f32 = 22.0;
 pub const TABLE_SIZE: f32 = 13.0;
 pub const TABLE_LINE: f32 = 18.0;
+
+/// Small UI text: panel headers and graph labels.
+pub fn ui_small(weight: f32) -> TextStyle {
+    TextStyle::new(UI_SMALL_SIZE, weight).lh(UI_SMALL_LINE)
+}
 
 /// The inline note title above the document.
 pub fn inline_title() -> TextStyle {
