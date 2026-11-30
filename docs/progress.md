@@ -24,10 +24,10 @@ Conventional Commits, one logical change per commit:
 
 | Branch | Feature | State and what is missing |
 | --- | --- | --- |
-| `feat/editor_ui` (11 commits) | U6 live preview editing with autosave | Conflicts in `Cargo.toml`, `main.rs`, `reading.rs`, `tests.rs`. Not reviewed. Must call `take_marker_edit` / `decorate_after_marker_edit` from `core-editor` for the fast ordered-list path. Highest priority. |
+| `feat/editor_ui` (11 commits) | U6 live preview editing with autosave | Conflicts in `Cargo.toml`, `main.rs`, `reading.rs`, `tests.rs`. Not reviewed. Based on `feat/editor_core` (`c333fff`), not `main`. Rune text fields cannot hide ranges, so concealed markers render faint and keep their space. Bullets and checkboxes show as source text. Rune's `TextEdit` history is the only undo history. Autosave conflicts show a notice but write no conflict copy. Keystroke cost on a 10k-line note not measured. Ctrl+E should use `commands::TOGGLE_READING_VIEW`. Must call `take_marker_edit` / `decorate_after_marker_edit` from `core-editor` for the fast ordered-list path. Highest priority. |
 | `feat/rightpanel` (8 commits) | N4 right sidebar: backlinks, outgoing links, tags, outline | Conflicts in `main.rs`, `theme.rs`. Review fixes implemented, not re-reviewed. Build after the last rebase unverified. Unlinked mentions is an inert header. Cache key is index revision + path. |
 | `feat/searchpanel` (2 commits) | N4b sidebar search view | Conflicts in `main.rs`, `sidebar.rs`, `tests.rs`, `theme.rs`. It already failed to build after the previous rebase (3 errors). Line destination is not tab-owned. Matches inside long quotes land on the quote. |
-| `feat/resize` (2 commits) | Draggable splitters and persisted panel sizes | Conflicts in `main.rs`, `tests.rs`. Not reviewed. |
+| `feat/resize` (2 commits) | Draggable splitters and persisted panel sizes | Conflicts in `main.rs`, `tests.rs`. Not reviewed. Right sidebar divider not wired (reuse `splitter::vertical`). Collapse-by-drag not implemented. Device file persists only sidebar width, collapsed state and split ratio. |
 | `feat/graph_view` (2 commits) | Graph view | Conflict in `theme.rs` (add `graph_node`/`graph_edge` to `Theme::from_config`, use `theme.ui(..)`). Not reviewed. Only the search and orphans filters exist. `Mod+G` is not wired to the palette. |
 | `feat/searchpanel-old` | Stale copy from a rebase | Delete. |
 
