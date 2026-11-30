@@ -82,6 +82,8 @@ fn parse_yaml(
         root: None,
         links: Vec::new(),
         nodes: 0,
+        bytes: 0,
+        byte_budget: yaml.len().saturating_mul(8).max(MIN_BYTE_BUDGET),
         overflow: false,
     };
     let mut parser = Parser::new_from_str(yaml);
@@ -111,9 +113,14 @@ enum Yaml {
 }
 
 /// Aliases expand into copies of their anchored value, so a small YAML document can describe an
-/// enormous tree. The budget counts every node the receiver builds, expanded copies included; a
-/// document that exceeds it is treated as invalid YAML, as `serde_yaml_ng` rejected such input.
+/// enormous tree or repeat a large string. Two budgets bound what a block materializes: nodes and
+/// text bytes. A document over either budget is treated as invalid YAML, as `serde_yaml_ng`
+/// rejected such input.
 const NODE_BUDGET: usize = 10_000;
+
+/// Text may grow to eight times the block, with this floor so small notes can still carry a
+/// reasonable value.
+const MIN_BYTE_BUDGET: usize = 1024 * 1024;
 
 struct Receiver<'a> {
     source: &'a str,
@@ -127,7 +134,11 @@ struct Receiver<'a> {
     links: Vec<LinkOccurrence>,
     /// Nodes built so far, alias copies included.
     nodes: usize,
-    /// Set when the document asked for more nodes than the budget allows.
+    /// Text bytes materialized so far, alias copies included.
+    bytes: usize,
+    /// Ceiling for [`Receiver::bytes`], derived from the block size.
+    byte_budget: usize,
+    /// Set when the document asked for more nodes or bytes than the budgets allow.
     overflow: bool,
 }
 
@@ -162,7 +173,11 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                 if anchor != 0 {
                     self.anchors.insert(anchor, resolved.clone());
                 }
-                if self.charge(1) {
+                let bytes = match &resolved {
+                    Yaml::String(text) => text.len(),
+                    _ => 0,
+                };
+                if self.charge(1, bytes) {
                     self.attach(resolved);
                 }
             }
@@ -180,7 +195,7 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                     if anchor != 0 {
                         self.anchors.insert(anchor, value.clone());
                     }
-                    if self.charge(1) {
+                    if self.charge(1, 0) {
                         self.attach(value);
                     }
                 }
@@ -204,16 +219,17 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                     if anchor != 0 {
                         self.anchors.insert(anchor, value.clone());
                     }
-                    if self.charge(1) {
+                    if self.charge(1, 0) {
                         self.attach(value);
                     }
                 }
             }
             // YAML only allows backward references, so the anchored node is already known. Charge
-            // the copy before making it: this is what stops `*a` chains from multiplying nodes.
+            // the copy, nodes and text bytes, before making it: this is what stops `*a` chains and
+            // large aliased strings from multiplying what the block materializes.
             Event::Alias(anchor) => {
-                let weight = self.anchors.get(&anchor).map_or(1, node_count);
-                if !self.charge(weight) {
+                let (nodes, bytes) = self.anchors.get(&anchor).map_or((1, 0), measure);
+                if !self.charge(nodes, bytes) {
                     return;
                 }
                 let value = self.anchors.get(&anchor).cloned().unwrap_or(Yaml::Null);
@@ -229,11 +245,12 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
 }
 
 impl Receiver<'_> {
-    /// Account for `nodes` more nodes. Returns `false` once the document is over budget, which
-    /// makes the whole block invalid.
-    fn charge(&mut self, nodes: usize) -> bool {
+    /// Account for `nodes` more nodes and `bytes` more text. Returns `false` once the document is
+    /// over budget, which makes the whole block invalid.
+    fn charge(&mut self, nodes: usize, bytes: usize) -> bool {
         self.nodes = self.nodes.saturating_add(nodes);
-        if self.nodes > NODE_BUDGET {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.nodes > NODE_BUDGET || self.bytes > self.byte_budget {
             self.overflow = true;
         }
         !self.overflow
@@ -288,13 +305,16 @@ impl Receiver<'_> {
     }
 }
 
-/// Nodes in a subtree, counted without recursion so a deep tree cannot overflow the stack.
-fn node_count(value: &Yaml) -> usize {
-    let mut count = 0;
+/// Nodes and text bytes in a subtree, measured without recursion so a deep tree cannot overflow
+/// the stack.
+fn measure(value: &Yaml) -> (usize, usize) {
+    let mut nodes = 0;
+    let mut bytes = 0;
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        count += 1;
+        nodes += 1;
         match value {
+            Yaml::String(text) => bytes += text.len(),
             Yaml::Sequence(items) => pending.extend(items.iter()),
             Yaml::Mapping(entries) => {
                 for (key, value) in entries {
@@ -302,10 +322,10 @@ fn node_count(value: &Yaml) -> usize {
                     pending.push(value);
                 }
             }
-            Yaml::Null | Yaml::Bool(_) | Yaml::Number(_) | Yaml::String(_) => {}
+            Yaml::Null | Yaml::Bool(_) | Yaml::Number(_) => {}
         }
     }
-    count
+    (nodes, bytes)
 }
 
 /// Resolve a scalar the way `serde_yaml_ng` did, so notes keep the property types they had: an

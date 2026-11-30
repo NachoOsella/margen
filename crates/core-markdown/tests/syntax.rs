@@ -390,6 +390,29 @@ fn frontmatter_alias_bombs_are_rejected() {
 }
 
 #[test]
+fn frontmatter_large_aliased_strings_are_rejected() {
+    let payload = "x".repeat(64 * 1024);
+    let mut source = format!("---\nbig: &big \"{payload}\"\n");
+    for copy in 0..20 {
+        source.push_str(&format!("copy{copy}: *big\n"));
+    }
+    source.push_str("---\nBody with [[Body link]].\n");
+    let document = parse(&source);
+
+    assert!(
+        document.properties.is_empty(),
+        "a copied string bomb is not valid frontmatter"
+    );
+    assert!(document.frontmatter_links.is_empty());
+    assert!(document.frontmatter.is_some());
+    assert_eq!(outgoing_links(&document), ["Body link"]);
+
+    // Two copies stay under the byte budget, so a large value still resolves.
+    let source = format!("---\nbig: &big \"{payload}\"\ncopy: *big\n---\nBody\n");
+    assert_eq!(parse(&source).properties.len(), 2);
+}
+
+#[test]
 fn frontmatter_aliases_resolve_to_the_anchored_value() {
     let source = "---\nitems: &items [\"[[One]]\", \"[[Two]]\"]\ntags: *items\n---\nBody\n";
     let document = parse(source);
