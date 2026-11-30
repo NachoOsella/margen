@@ -7,11 +7,11 @@
 
 #![forbid(unsafe_code)]
 
+mod graph;
 mod commands;
 mod device;
 mod editor_view;
 mod embeds;
-mod graph;
 mod hotkeys;
 mod i18n;
 mod icons;
