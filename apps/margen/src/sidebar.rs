@@ -1,254 +1,37 @@
 //! The left sidebar: view tabs, explorer actions, the vault tree and the vault footer.
 
+use std::collections::HashSet;
+
 use rune::{Color, Current, El, ScrollSpec, col, el, icon, row, spacer, text};
 
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::widgets::icon_button;
+use crate::tree::{Kind, Node};
+use crate::widgets::{icon_button, placeholder_button};
 
-/// Collapsed by default, as in the reference.
-pub const DEFAULT_COLLAPSED: &[&str] = &[
-    "assets",
-    "daily",
-    "journal",
-    "personal",
-    "references",
-    "system",
-];
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Folder,
-    File,
-    Pdf,
-}
-
-struct Entry {
-    key: &'static str,
-    name: &'static str,
-    kind: Kind,
-    children: &'static [Entry],
-}
-
-const UX: &[Entry] = &[
-    Entry {
-        key: "ux-accessibility",
-        name: "Accessibility is a floor not a ceiling",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "ux-affordances",
-        name: "Affordances tell users what is possible",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "ux-heuristics",
-        name: "Heuristics are guardrails not rules",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "ux-hierarchy",
-        name: "Hierarchy is a promise about what matters",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "ux-research",
-        name: "Research replaces guessing with witnesses",
-        kind: Kind::File,
-        children: &[],
-    },
-];
-
-const NOTES: &[Entry] = &[Entry {
-    key: "notes-ux",
-    name: "UX",
-    kind: Kind::Folder,
-    children: UX,
-}];
-
-const INDEX: &[Entry] = &[
-    Entry {
-        key: "index-active-projects",
-        name: "active-projects",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-by-area",
-        name: "by-area",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-config",
-        name: "config",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-orphans",
-        name: "orphans",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-skill",
-        name: "SKILL",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-stalled",
-        name: "stalled",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "index-this-week",
-        name: "this-week",
-        kind: Kind::File,
-        children: &[],
-    },
-];
-
-const PITCHES: &[Entry] = &[
-    Entry {
-        key: "pitches-local-llms",
-        name: "Local LLMs make note-taking private again",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "pitches-open-source",
-        name: "Open source design tools grew up in 2026",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "pitches-self-hosting",
-        name: "Self-hosting is a design problem",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "pitches-productivity",
-        name: "The productivity workflow after infinite context",
-        kind: Kind::File,
-        children: &[],
-    },
-    Entry {
-        key: "pitches-designers",
-        name: "Why designers should ship their own tools",
-        kind: Kind::File,
-        children: &[],
-    },
-];
-
-const TREE: &[Entry] = &[
-    Entry {
-        key: "assets",
-        name: "Assets",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "daily",
-        name: "Daily",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "index",
-        name: "index",
-        kind: Kind::Folder,
-        children: INDEX,
-    },
-    Entry {
-        key: "journal",
-        name: "Journal",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "notes",
-        name: "Notes",
-        kind: Kind::Folder,
-        children: NOTES,
-    },
-    Entry {
-        key: "personal",
-        name: "Personal & Identity",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "pitches",
-        name: "Pitches",
-        kind: Kind::Folder,
-        children: PITCHES,
-    },
-    Entry {
-        key: "references",
-        name: "References",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "system",
-        name: "System & Maintenance",
-        kind: Kind::Folder,
-        children: &[],
-    },
-    Entry {
-        key: "junk-skeuomorphism",
-        name: "JUNK_skeuomorphism-2018",
-        kind: Kind::Pdf,
-        children: &[],
-    },
-    Entry {
-        key: "ref-color-theory",
-        name: "REF_color-theory-fundamentals",
-        kind: Kind::Pdf,
-        children: &[],
-    },
-    Entry {
-        key: "ref-ja-principles",
-        name: "REF_ja-principles",
-        kind: Kind::Pdf,
-        children: &[],
-    },
-    Entry {
-        key: "welcome",
-        name: "Welcome",
-        kind: Kind::File,
-        children: &[],
-    },
-];
-
-const ACTIVE_FILE: &str = "index-active-projects";
-
-pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) -> El {
+pub fn view(
+    theme: &Theme,
+    roots: &'static [Node],
+    active: &'static str,
+    collapsed: &HashSet<&'static str>,
+) -> El {
     let header = row()
-        .h(40.0)
+        .h(theme::SIDEBAR_HEADER_HEIGHT)
         .w_full()
         .px(6.0)
         .items_center()
         .child(
-            icon_button(theme, "sidebar-files", "Files", &icons::FILES)
+            placeholder_button(theme, "sidebar-files", "Files", &icons::FILES)
                 .fill(theme.item_active)
                 .hover_fill(theme.border),
         )
-        .child(icon_button(
+        .child(placeholder_button(
             theme,
             "sidebar-search",
             "Search",
             &icons::SEARCH,
         ))
-        .child(icon_button(
+        .child(placeholder_button(
             theme,
             "sidebar-bookmarks",
             "Bookmarks",
@@ -256,49 +39,58 @@ pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) 
         ))
         .child(spacer())
         .child(
-            icon_button(theme, "sidebar-toggle", "Collapse sidebar", &icons::SIDEBAR)
-                .on_press(|s: &mut crate::State| s.sidebar_open = false),
+            icon_button(theme, "sidebar-toggle", "Collapse sidebar", &icons::SIDEBAR).on_press_tx(
+                |s: &mut crate::State, tx: &mut rune::Tx| {
+                    s.sidebar_open = false;
+                    tx.focus("sidebar-rail-toggle", tx.focus_visible());
+                },
+            ),
         );
 
     let toolbar = row()
-        .h(30.0)
+        .h(theme::SIDEBAR_TOOLBAR_HEIGHT)
         .w_full()
         .px(8.0)
         .gap(2.0)
         .items_center()
         .justify_center()
         .child(
-            icon_button(theme, "explorer-new-note", "New note", &icons::NEW_NOTE).size(26.0, 26.0),
+            placeholder_button(theme, "explorer-new-note", "New note", &icons::NEW_NOTE)
+                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         )
         .child(
-            icon_button(
+            placeholder_button(
                 theme,
                 "explorer-new-folder",
                 "New folder",
                 &icons::NEW_FOLDER,
             )
-            .size(26.0, 26.0),
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         )
-        .child(icon_button(theme, "explorer-sort", "Sort files", &icons::SORT).size(26.0, 26.0))
         .child(
-            icon_button(theme, "explorer-collapse", "Collapse all", &icons::COLLAPSE)
-                .size(26.0, 26.0),
+            placeholder_button(theme, "explorer-sort", "Sort files", &icons::SORT)
+                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+        )
+        .child(
+            placeholder_button(theme, "explorer-collapse", "Collapse all", &icons::COLLAPSE)
+                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
         );
 
     let mut tree = col()
         .key("file-tree")
         .role("tree")
         .label("Vault files")
+        .focus_group()
         .w_full();
-    for entry in TREE {
-        tree.push_child(entry_row(theme, collapsed, entry, 0));
+    for entry in roots {
+        tree.push_child(entry_row(theme, collapsed, active, entry, 0));
         if entry.kind == Kind::Folder && !collapsed.contains(entry.key) {
-            tree.extend_children(children(theme, collapsed, entry.children, 1));
+            tree.extend_children(children(theme, collapsed, active, entry.children, 1));
         }
     }
 
     let footer = row()
-        .h(40.0)
+        .h(theme::SIDEBAR_FOOTER_HEIGHT)
         .w_full()
         .px(12.0)
         .items_center()
@@ -307,11 +99,10 @@ pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) 
             el().key("vault-switcher")
                 .role("button")
                 .label("Switch vault")
-                .focusable(true)
+                .disabled(true)
                 .size(18.0, 18.0)
                 .radius(3.0)
                 .center()
-                .hover_fill(theme.item_hover)
                 .child(icon(&icons::CHEVRON_DOWN, 12.0).color(theme.text_faint)),
         )
         .child(
@@ -320,12 +111,18 @@ pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) 
                 .color(theme.text_muted),
         )
         .child(spacer())
-        .child(icon_button(theme, "help", "Help", &icons::HELP).size(24.0, 24.0))
-        .child(icon_button(theme, "settings", "Settings", &icons::SETTINGS).size(24.0, 24.0));
+        .child(
+            placeholder_button(theme, "help", "Help", &icons::HELP)
+                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
+        )
+        .child(
+            placeholder_button(theme, "settings", "Settings", &icons::SETTINGS)
+                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
+        );
 
     col()
         .key("sidebar")
-        .w(260.0)
+        .w(theme::SIDEBAR_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
@@ -337,7 +134,6 @@ pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) 
                 .min_h(0.0)
                 .w_full()
                 .px(4.0)
-                .pt(2.0)
                 .scroll(ScrollSpec::default())
                 .child(tree),
         )
@@ -346,15 +142,22 @@ pub fn view(theme: &Theme, collapsed: &std::collections::HashSet<&'static str>) 
 
 fn children(
     theme: &Theme,
-    collapsed: &std::collections::HashSet<&'static str>,
-    entries: &'static [Entry],
+    collapsed: &HashSet<&'static str>,
+    active: &'static str,
+    entries: &'static [Node],
     depth: usize,
 ) -> Vec<El> {
     let mut rows = Vec::new();
     for entry in entries {
-        rows.push(entry_row(theme, collapsed, entry, depth));
+        rows.push(entry_row(theme, collapsed, active, entry, depth));
         if entry.kind == Kind::Folder && !collapsed.contains(entry.key) {
-            rows.extend(children(theme, collapsed, entry.children, depth + 1));
+            rows.extend(children(
+                theme,
+                collapsed,
+                active,
+                entry.children,
+                depth + 1,
+            ));
         }
     }
     rows
@@ -362,14 +165,15 @@ fn children(
 
 fn entry_row(
     theme: &Theme,
-    collapsed: &std::collections::HashSet<&'static str>,
-    entry: &'static Entry,
+    collapsed: &HashSet<&'static str>,
+    active: &'static str,
+    entry: &'static Node,
     depth: usize,
 ) -> El {
     let folder = entry.kind == Kind::Folder;
     let open = folder && !collapsed.contains(entry.key);
-    let active = entry.key == ACTIVE_FILE;
-    let indent = depth as f32 * 16.0;
+    let selected = entry.key == active;
+    let indent = depth as f32 * theme::TREE_INDENT;
 
     let mut content = row().h_full().grow(1.0).min_w(0.0).items_center().gap(2.0);
     content = content.child(match entry.kind {
@@ -379,15 +183,15 @@ fn entry_row(
             } else {
                 &icons::CHEVRON_RIGHT
             },
-            12.0,
+            theme::TREE_ICON,
         )
         .color(theme.text_faint),
-        _ => el().w(12.0).h(12.0),
+        _ => el().w(theme::TREE_ICON).h(theme::TREE_ICON),
     });
     content = content.child(
         text(entry.name)
             .font(theme::ui(400.0))
-            .color(if active {
+            .color(if selected {
                 theme.text_normal
             } else {
                 theme.text_muted
@@ -416,9 +220,9 @@ fn entry_row(
         .focusable(true)
         .level(depth as u32 + 1)
         .w_full()
-        .h(22.0)
-        .radius(4.0)
-        .fill(if active {
+        .h(theme::TREE_ROW_HEIGHT)
+        .radius(theme::TREE_ROW_RADIUS)
+        .fill(if selected {
             theme.item_active
         } else {
             Color::TRANSPARENT
@@ -432,15 +236,18 @@ fn entry_row(
             }
         });
     }
-    if active {
-        row = row.current(Current::Page);
+    if selected {
+        row = row.current(Current::Page).focus_selected(true);
     }
     for level in 0..depth {
         row = row.child(
-            el().absolute(6.0 + level as f32 * 16.0, 0.0)
-                .w(1.0)
-                .h_full()
-                .fill(theme.border),
+            el().absolute(
+                theme::TREE_ICON / 2.0 + level as f32 * theme::TREE_INDENT,
+                0.0,
+            )
+            .w(1.0)
+            .h_full()
+            .fill(theme.border),
         );
     }
     row.child(content.ml(indent))

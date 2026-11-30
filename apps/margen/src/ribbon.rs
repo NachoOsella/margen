@@ -3,21 +3,20 @@
 use rune::{El, col};
 
 use crate::icons;
-use crate::theme::Theme;
-use crate::widgets::icon_button;
+use crate::theme::{self, Theme};
+use crate::widgets::{icon_button, placeholder_button};
 
 pub fn view(theme: &Theme, sidebar_open: bool) -> El {
-    let ribbon = col()
+    col()
         .key("ribbon")
         .role("toolbar")
         .label("Ribbon")
-        .w(44.0)
+        .w(theme::RIBBON_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
         .py(4.0)
-        .gap(6.0)
-        .items_center();
-    ribbon
+        .gap(theme::RIBBON_GAP)
+        .items_center()
         .child(
             icon_button(
                 theme,
@@ -29,18 +28,39 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
                 },
                 &icons::SIDEBAR,
             )
-            .size(32.0, 32.0)
-            .on_press(|s: &mut crate::State| s.sidebar_open = !s.sidebar_open),
+            .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+            .on_press_tx(|s: &mut crate::State, tx: &mut rune::Tx| {
+                s.sidebar_open = !s.sidebar_open;
+                let target = if s.sidebar_open {
+                    "sidebar-toggle"
+                } else {
+                    "sidebar-rail-toggle"
+                };
+                tx.focus(target, tx.focus_visible());
+            }),
         )
         .child(
-            icon_button(theme, "ribbon-new-note", "New note", &icons::FILE_PLUS).size(32.0, 32.0),
+            placeholder_button(theme, "ribbon-new-note", "New note", &icons::FILE_PLUS)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
-        .child(icon_button(theme, "ribbon-search", "Search", &icons::SEARCH).size(32.0, 32.0))
-        .child(icon_button(theme, "ribbon-graph", "Graph view", &icons::GRAPH).size(32.0, 32.0))
-        .child(icon_button(theme, "ribbon-canvas", "Canvas", &icons::LAYOUT_GRID).size(32.0, 32.0))
-        .child(icon_button(theme, "ribbon-daily", "Daily notes", &icons::CALENDAR).size(32.0, 32.0))
         .child(
-            icon_button(theme, "ribbon-command", "Command palette", &icons::TERMINAL)
-                .size(32.0, 32.0),
+            placeholder_button(theme, "ribbon-search", "Search", &icons::SEARCH)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+        )
+        .child(
+            placeholder_button(theme, "ribbon-graph", "Graph view", &icons::GRAPH)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+        )
+        .child(
+            placeholder_button(theme, "ribbon-canvas", "Canvas", &icons::LAYOUT_GRID)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+        )
+        .child(
+            placeholder_button(theme, "ribbon-daily", "Daily notes", &icons::CALENDAR)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
+        )
+        .child(
+            placeholder_button(theme, "ribbon-command", "Command palette", &icons::TERMINAL)
+                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON),
         )
 }

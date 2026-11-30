@@ -3,12 +3,12 @@
 //! The note is hardcoded as Rune elements for now. The Markdown parser and the editor replace it
 //! once the vault is wired.
 
-use rune::{Color, Current, El, ScrollSpec, Span, col, el, rich, row, text};
+use rune::{Color, El, ScrollSpec, Span, col, el, icon, rich, row, spacer, text};
 
 use crate::icons;
 use crate::statusbar;
 use crate::theme::{self, READABLE_WIDTH, Theme};
-use crate::widgets::icon_button;
+use crate::widgets::placeholder_button;
 
 const PARAGRAPH: &str = "Work with forward momentum. A file lands here if it has an active status: in frontmatter (drafting, outlining, writing, in-progress, pitched) or it lives in a work-in-progress folder and was modified inside the stalled window.";
 const LEGEND: &str = "Legend: △ = flagged in stalled.md too (declared active but untouched past the cutoff). None this pass.";
@@ -29,25 +29,54 @@ pub fn view(theme: &Theme) -> El {
 fn tab_strip(theme: &Theme) -> El {
     row()
         .key("tab-strip")
-        .role("tablist")
-        .label("Open notes")
         .w_full()
-        .h(40.0)
+        .h(theme::TAB_STRIP_HEIGHT)
+        .pr(10.0)
         .fill(theme.bg_secondary)
+        .items_center()
+        .child(
+            row()
+                .key("tab-list")
+                .role("tablist")
+                .label("Open notes")
+                .h_full()
+                .items_center()
+                .focus_group()
+                .child(active_tab(theme)),
+        )
+        .child(
+            placeholder_button(theme, "new-tab", "New tab", &icons::PLUS)
+                .size(28.0, 28.0)
+                .ml(4.0),
+        )
+        .child(spacer())
+        .child(
+            el().key("tab-list-menu")
+                .size(24.0, 24.0)
+                .center()
+                .child(icon(&icons::CHEVRON_DOWN, 16.0).color(theme.text_faint)),
+        )
+}
+
+fn active_tab(theme: &Theme) -> El {
+    row()
+        .key("tab-active-projects-frame")
+        .w(theme::TAB_WIDTH)
+        .h_full()
+        .corners([theme::TAB_RADIUS, theme::TAB_RADIUS, 0.0, 0.0])
+        .fill(theme.tab_active)
+        .items_center()
         .child(
             row()
                 .key("tab-active-projects")
                 .role("tab")
                 .label("active-projects")
                 .focusable(true)
-                .current(Current::Page)
-                .w(160.0)
+                .focus_selected(true)
+                .controls("note-viewport")
+                .grow(1.0)
                 .h_full()
-                .corners([8.0, 8.0, 0.0, 0.0])
-                .fill(theme.tab_active)
                 .pl(14.0)
-                .pr(8.0)
-                .gap(6.0)
                 .items_center()
                 .child(
                     text("active-projects")
@@ -55,24 +84,19 @@ fn tab_strip(theme: &Theme) -> El {
                         .color(theme.text_normal)
                         .grow(1.0)
                         .truncate(),
-                )
-                .child(
-                    el().key("tab-close")
-                        .role("button")
-                        .label("Close active-projects")
-                        .focusable(true)
-                        .size(20.0, 20.0)
-                        .radius(3.0)
-                        .center()
-                        .fill(Color::TRANSPARENT)
-                        .hover_fill(theme.item_hover)
-                        .child(rune::icon(&icons::CLOSE, 14.0).color(theme.text_faint)),
                 ),
         )
         .child(
-            icon_button(theme, "new-tab", "New tab", &icons::PLUS)
-                .size(28.0, 28.0)
-                .ml(4.0),
+            el().key("tab-close")
+                .role("button")
+                .label("Close active-projects")
+                .disabled(true)
+                .size(20.0, 20.0)
+                .radius(3.0)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .mr(8.0)
+                .child(icon(&icons::CLOSE, 14.0).color(theme.text_faint)),
         )
 }
 
@@ -81,7 +105,7 @@ fn view_header(theme: &Theme) -> El {
     row()
         .key("view-header")
         .w_full()
-        .h(40.0)
+        .h(theme::VIEW_HEADER_HEIGHT)
         .px(4.0)
         .fill(theme.bg_primary)
         .items_center()
@@ -90,9 +114,12 @@ fn view_header(theme: &Theme) -> El {
                 .w(110.0)
                 .gap(2.0)
                 .items_center()
-                .child(icon_button(theme, "nav-back", "Back", &icons::ARROW_LEFT).size(24.0, 24.0))
                 .child(
-                    icon_button(theme, "nav-forward", "Forward", &icons::ARROW_RIGHT)
+                    placeholder_button(theme, "nav-back", "Back", &icons::ARROW_LEFT)
+                        .size(24.0, 24.0),
+                )
+                .child(
+                    placeholder_button(theme, "nav-forward", "Forward", &icons::ARROW_RIGHT)
                         .size(24.0, 24.0),
                 ),
         )
@@ -113,11 +140,12 @@ fn view_header(theme: &Theme) -> El {
                 .items_center()
                 .justify_end()
                 .child(
-                    icon_button(theme, "reading-mode", "Reading view", &icons::BOOK_OPEN)
+                    placeholder_button(theme, "reading-mode", "Reading view", &icons::BOOK_OPEN)
                         .size(24.0, 24.0),
                 )
                 .child(
-                    icon_button(theme, "view-more", "More options", &icons::MORE).size(24.0, 24.0),
+                    placeholder_button(theme, "view-more", "More options", &icons::MORE)
+                        .size(24.0, 24.0),
                 ),
         )
 }
@@ -125,6 +153,11 @@ fn view_header(theme: &Theme) -> El {
 fn note(theme: &Theme) -> El {
     col()
         .key("note-viewport")
+        .role("tabpanel")
+        .label("active-projects")
+        .labelled_by("tab-active-projects")
+        .focusable(true)
+        .focus_ring(1.0, -1.0, theme.accent)
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -154,7 +187,7 @@ fn note_content(theme: &Theme) -> El {
             text("Active Projects")
                 .font(theme::h1())
                 .color(theme.text_normal)
-                .mt(10.0),
+                .mt(18.0),
         )
         .child(
             rich(
@@ -169,12 +202,14 @@ fn note_content(theme: &Theme) -> El {
                         "in-progress",
                         "pitched",
                     ],
+                    14.5,
                     theme,
                 ),
             )
             .font(theme::note(400.0))
             .color(theme.text_normal)
             .w_full()
+            .span_radius(4.0)
             .mt(8.0),
         );
 
@@ -197,10 +232,11 @@ fn note_content(theme: &Theme) -> El {
                             .w_full(),
                     )
                     .child(
-                        rich(LEGEND, code_spans(LEGEND, &["stalled.md"], theme))
+                        rich(LEGEND, code_spans(LEGEND, &["stalled.md"], 13.5, theme))
                             .font(theme::quote())
                             .color(theme.text_muted)
-                            .w_full(),
+                            .w_full()
+                            .span_radius(4.0),
                     ),
             ),
     );
@@ -298,90 +334,55 @@ const DAILY: &[(&str, &str)] = &[
 ];
 
 fn pitches_table(theme: &Theme) -> El {
-    let widths = [0.24, 0.13, 0.15, 0.14, 0.34];
     let headers = ["Note", "Status", "Publication", "Last touched", "Notes"];
-    let mut table = col()
-        .key("pitches-table")
-        .w_full()
-        .border(1.0, theme.border)
-        .fill(theme.bg_primary);
-
-    let mut head = row().w_full();
-    for (i, label) in headers.iter().enumerate() {
-        head = head.child(cell(
-            theme,
-            widths[i],
-            i + 1 != headers.len(),
-            true,
-            text(*label)
-                .font(theme::table(500.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        ));
-    }
-    table = table.child(head);
-
-    for (r, pitch) in PITCHES.iter().enumerate() {
-        let last = r + 1 == PITCHES.len();
-        let mut line = row().w_full();
-        line = line.child(cell(
-            theme,
-            widths[0],
-            true,
-            last,
-            link_text(pitch.note, pitch.note, theme).font(theme::table(400.0)),
-        ));
-        line = line.child(cell(
-            theme,
-            widths[1],
-            true,
-            last,
-            text(pitch.status)
-                .font(theme::table(400.0))
-                .color(theme.text_muted)
-                .w_full()
-                .truncate(),
-        ));
-        line = line.child(cell(
-            theme,
-            widths[2],
-            true,
-            last,
-            text(pitch.publication)
-                .font(theme::table(400.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        ));
-        line = line.child(cell(
-            theme,
-            widths[3],
-            true,
-            last,
-            text(pitch.date)
-                .font(theme::table(400.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        ));
-        line = line.child(cell(
-            theme,
-            widths[4],
-            false,
-            last,
-            marked_text(pitch.notes, pitch.links, pitch.codes, theme).font(theme::table(400.0)),
-        ));
-        table = table.child(line);
-    }
-    table
+    let widths = [0.24, 0.13, 0.15, 0.14, 0.34];
+    let rows = PITCHES
+        .iter()
+        .map(|pitch| {
+            vec![
+                link_text(theme, pitch.note, pitch.note).font(theme::table(400.0)),
+                muted_text(theme, pitch.status),
+                muted_text(theme, pitch.publication),
+                muted_text(theme, pitch.date),
+                marked_text(theme, pitch.notes, pitch.links, pitch.codes, 11.5)
+                    .font(theme::table(400.0)),
+            ]
+        })
+        .collect();
+    table(theme, "pitches-table", &headers, &widths, rows)
 }
 
 fn daily_table(theme: &Theme) -> El {
-    let widths = [0.35, 0.18, 0.47];
     let headers = ["Note", "Last touched", "Notes"];
+    let widths = [0.35, 0.18, 0.47];
+    let rows = DAILY
+        .iter()
+        .map(|(note, body)| {
+            vec![
+                link_text(theme, note, note).font(theme::table(400.0)),
+                muted_text(theme, note),
+                text(*body)
+                    .font(theme::table(400.0))
+                    .color(theme.text_normal)
+                    .w_full()
+                    .wrap(),
+            ]
+        })
+        .collect();
+    table(theme, "daily-table", &headers, &widths, rows)
+}
+
+/// Renders a bordered table. The container draws the outer frame; cells draw only the interior
+/// column rules and the rules between rows.
+fn table(
+    theme: &Theme,
+    key: &'static str,
+    headers: &[&str],
+    widths: &[f32],
+    rows: Vec<Vec<El>>,
+) -> El {
     let mut table = col()
-        .key("daily-table")
+        .key(key)
         .w_full()
         .border(1.0, theme.border)
         .fill(theme.bg_primary);
@@ -402,38 +403,13 @@ fn daily_table(theme: &Theme) -> El {
     }
     table = table.child(head);
 
-    for (r, (note, body)) in DAILY.iter().enumerate() {
-        let last = r + 1 == DAILY.len();
+    let row_count = rows.len();
+    for (r, cells) in rows.into_iter().enumerate() {
+        let last = r + 1 == row_count;
         let mut line = row().w_full();
-        line = line
-            .child(cell(
-                theme,
-                widths[0],
-                true,
-                last,
-                link_text(note, note, theme).font(theme::table(400.0)),
-            ))
-            .child(cell(
-                theme,
-                widths[1],
-                true,
-                last,
-                text(*note)
-                    .font(theme::table(400.0))
-                    .color(theme.text_muted)
-                    .w_full()
-                    .wrap(),
-            ))
-            .child(cell(
-                theme,
-                widths[2],
-                false,
-                last,
-                text(*body)
-                    .font(theme::table(400.0))
-                    .color(theme.text_normal)
-                    .w_full(),
-            ));
+        for (i, child) in cells.into_iter().enumerate() {
+            line = line.child(cell(theme, widths[i], i + 1 != widths.len(), !last, child));
+        }
         table = table.child(line);
     }
     table
@@ -441,6 +417,7 @@ fn daily_table(theme: &Theme) -> El {
 
 fn cell(theme: &Theme, width: f32, right: bool, bottom: bool, child: El) -> El {
     el().w_frac(width)
+        .min_w(0.0)
         .px(9.0)
         .py(6.0)
         .border_sides(
@@ -455,15 +432,24 @@ fn cell(theme: &Theme, width: f32, right: bool, bottom: bool, child: El) -> El {
         .child(child)
 }
 
-fn code_spans(content: &str, needles: &[&str], theme: &Theme) -> Vec<Span> {
+fn muted_text(theme: &Theme, content: &str) -> El {
+    text(content)
+        .font(theme::table(400.0))
+        .color(theme.text_muted)
+        .w_full()
+        .wrap()
+}
+
+fn code_spans(content: &str, needles: &[&str], size: f32, theme: &Theme) -> Vec<Span> {
     let mut spans = Vec::new();
     for needle in needles {
         if let Some(start) = content.find(needle) {
             spans.push(
                 Span::new(start, start + needle.len())
                     .mono()
-                    .color(theme.link)
-                    .bg(theme.item_hover, 2.0),
+                    .size(size)
+                    .color(theme.text_normal)
+                    .bg(theme.code_bg, size * 0.1),
             );
         }
     }
@@ -471,7 +457,7 @@ fn code_spans(content: &str, needles: &[&str], theme: &Theme) -> Vec<Span> {
     spans
 }
 
-fn link_text(content: &str, link: &str, theme: &Theme) -> El {
+fn link_text(theme: &Theme, content: &str, link: &str) -> El {
     let spans = content
         .find(link)
         .map(|start| {
@@ -485,7 +471,7 @@ fn link_text(content: &str, link: &str, theme: &Theme) -> El {
     rich(content, spans).w_full().color(theme.link)
 }
 
-fn marked_text(content: &str, links: &[&str], codes: &[&str], theme: &Theme) -> El {
+fn marked_text(theme: &Theme, content: &str, links: &[&str], codes: &[&str], code_size: f32) -> El {
     let mut spans = Vec::new();
     for link in links {
         if let Some(start) = content.find(link) {
@@ -501,11 +487,15 @@ fn marked_text(content: &str, links: &[&str], codes: &[&str], theme: &Theme) -> 
             spans.push(
                 Span::new(start, start + code.len())
                     .mono()
-                    .color(theme.link)
-                    .bg(theme.item_hover, 2.0),
+                    .size(code_size)
+                    .color(theme.text_normal)
+                    .bg(theme.code_bg, code_size * 0.1),
             );
         }
     }
     spans.sort_by_key(|span| span.start);
-    rich(content, spans).w_full().color(theme.text_normal)
+    rich(content, spans)
+        .w_full()
+        .color(theme.text_normal)
+        .span_radius(4.0)
 }
