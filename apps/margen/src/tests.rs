@@ -2472,7 +2472,9 @@ const EIGHT_NOTES: [&str; 8] = [
     "Daily/2026-08-10.md",
 ];
 
-fn assert_active_tab_in_view(rt: &Runtime<State>, what: &str) {
+fn assert_active_tab_in_view(rt: &mut Runtime<State>, what: &str) {
+    rt.frame(1.0 / 60.0);
+    assert!(frames_to_rest(rt) < 60, "{what}: scrolling settles");
     let tablist = rt.presented(&pane_key(0, "tab-list")).expect("tab list").0;
     let rect = rt
         .presented(&active_tab_key(&rt.state, 0))
@@ -2489,25 +2491,21 @@ fn the_active_tab_stays_visible_while_opening_cycling_and_closing_many_tabs() {
     let mut rt = shell(None, (900.0, 600.0));
     for path in EIGHT_NOTES {
         rt.update(|state, tx| state.open_path(path, true, tx));
-        settle(&mut rt);
-        assert_active_tab_in_view(&rt, "after opening");
+        assert_active_tab_in_view(&mut rt, "after opening");
     }
     assert!(rt.state.panes[0].tabs.len() >= 8);
     for _ in 0..10 {
         ctrl_tab(&mut rt, false);
-        settle(&mut rt);
-        assert_active_tab_in_view(&rt, "after Ctrl+Tab");
+        assert_active_tab_in_view(&mut rt, "after Ctrl+Tab");
     }
     ctrl_tab(&mut rt, true);
-    settle(&mut rt);
-    assert_active_tab_in_view(&rt, "after Ctrl+Shift+Tab");
+    assert_active_tab_in_view(&mut rt, "after Ctrl+Shift+Tab");
     while rt.state.panes[0].tabs.len() > 2 {
         let before = rt.state.panes[0].tabs.len();
         let active = rt.state.panes[0].active;
         rt.update(|state, tx| state.close_tab(0, active, tx));
-        settle(&mut rt);
+        assert_active_tab_in_view(&mut rt, "after closing");
         assert_eq!(rt.state.panes[0].tabs.len(), before - 1);
-        assert_active_tab_in_view(&rt, "after closing");
     }
 }
 
