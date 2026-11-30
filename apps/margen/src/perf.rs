@@ -51,22 +51,21 @@ fn perf_startup_phases() {
         .filter(VaultPath::is_markdown)
         .collect();
     let start = Instant::now();
-    let sources: Vec<String> = paths
+    let sources: Vec<(VaultPath, String)> = paths
         .iter()
-        .filter_map(|path| block_on(fs.read_to_string(path)).ok())
+        .filter_map(|path| Some((path.clone(), block_on(fs.read_to_string(path)).ok()?)))
         .collect();
     let read = ms(start);
 
     let start = Instant::now();
     let mut index = Index::new();
-    for (path, source) in paths.iter().zip(&sources) {
+    for (path, source) in &sources {
         index.upsert(path.clone(), source);
     }
     let build_seq = ms(start);
     drop(index);
     let start = Instant::now();
-    let items = paths.iter().cloned().zip(sources.iter().cloned()).collect();
-    let index = Index::from_sources(items);
+    let index = Index::from_sources(sources);
     drop(index);
     let build = ms(start);
 
@@ -90,8 +89,10 @@ fn perf_startup_phases() {
         loaded.index.len()
     );
 
-    // Guard: the sequential build took about 1 s on 10k notes; a regression to that cost fails.
-    if paths.len() >= 5_000 {
-        assert!(total < 800.0, "load_vault took {total:.0} ms");
-    }
+    // Guard independent of disk speed: the batched build must not cost more than twice the
+    // sequential parse measured in the same run, even on a single-core host.
+    assert!(
+        build <= build_seq * 2.0 + 5.0,
+        "from_sources took {build:.0} ms against {build_seq:.0} ms sequential"
+    );
 }

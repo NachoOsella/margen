@@ -67,21 +67,41 @@ fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
             .map(|(path, source)| Note::build(path, &source))
             .collect();
     }
-    let chunk = items.len().div_ceil(threads);
+    build_chunked(&items, items.len().div_ceil(threads), |_| true)
+}
+
+fn build_part(part: &[(VaultPath, String)]) -> Vec<Note> {
+    part.iter()
+        .map(|(path, source)| Note::build(path.clone(), source))
+        .collect()
+}
+
+/// Parses `items` in chunks of `chunk`, one thread per chunk, keeping chunk order. A chunk whose
+/// thread cannot be created (`allow_spawn` false, or the OS refuses) is parsed on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn build_chunked(
+    items: &[(VaultPath, String)],
+    chunk: usize,
+    allow_spawn: impl Fn(usize) -> bool,
+) -> Vec<Note> {
     std::thread::scope(|scope| {
-        let workers: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|(path, source)| Note::build(path.clone(), source))
-                        .collect::<Vec<_>>()
+        let mut pending = Vec::new();
+        for (number, part) in items.chunks(chunk).enumerate() {
+            let handle = allow_spawn(number)
+                .then(|| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || build_part(part))
+                        .ok()
                 })
-            })
-            .collect();
-        workers
+                .flatten();
+            pending.push((part, handle));
+        }
+        pending
             .into_iter()
-            .flat_map(|worker| worker.join().expect("a note build does not panic"))
+            .flat_map(|(part, handle)| match handle {
+                Some(handle) => handle.join().expect("a note build does not panic"),
+                None => build_part(part),
+            })
             .collect()
     })
 }
@@ -374,6 +394,22 @@ mod tests {
 #[cfg(test)]
 mod from_sources_tests {
     use super::*;
+
+    #[test]
+    fn failed_thread_creation_falls_back_in_order() {
+        let items: Vec<(VaultPath, String)> = (0..50)
+            .map(|n| {
+                (
+                    VaultPath::new(&format!("N{n:02}.md")).unwrap(),
+                    format!("# {n}\n"),
+                )
+            })
+            .collect();
+        let notes = build_chunked(&items, 7, |chunk| chunk % 2 == 0);
+        let paths: Vec<_> = notes.iter().map(|note| note.path.as_str()).collect();
+        let expected: Vec<_> = items.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, expected);
+    }
 
     #[test]
     fn matches_sequential_upserts() {
