@@ -4,3 +4,11 @@ description = "Backlink, tag, fuzzy file and full-text indexes for Margen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+core-markdown = { workspace = true }
+core-vault = { workspace = true }
+# Both dependencies are pure Rust and build for `wasm32-unknown-unknown`. `nucleo-matcher` scores
+# the quick switcher; `regex` backs the `/pattern/` search operator.
+nucleo-matcher = "0.3.1"
+regex = "1.13.2"

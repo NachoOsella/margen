@@ -1,4 +1,289 @@
-//! Indexes: backlinks, tags, quick-switcher file matching and full-text search.
+//! Backlinks, tags, quick-switcher matching and full-text search over a vault's Markdown.
 //!
-//! Every index is derived from the vault's Markdown and can be rebuilt, so indexing never
-//! becomes the source of truth and runs off the rendering path.
+//! Every index is derived from the notes and can be rebuilt at any time, so indexing never becomes
+//! the source of truth. The crate keeps Rune out and builds for `wasm32-unknown-unknown`; the
+//! fuzzy matcher and the regex engine are pure Rust.
+//!
+//! ```
+//! use core_index::Index;
+//! use core_vault::VaultPath;
+//!
+//! let mut index = Index::new();
+//! let note = VaultPath::new("Pitches/Example.md").unwrap();
+//! index.upsert(note.clone(), "See [[Other]] and #draft.\n");
+//!
+//! assert_eq!(index.note(&note).unwrap().tags, ["draft"]);
+//! assert!(index.backlinks(&note).is_empty());
+//! assert_eq!(index.unresolved_links()[0].target, "Other");
+//! ```
+//!
+//! What the index reads from a note:
+//!
+//! - The title is the file name without `.md`.
+//! - `aliases` in frontmatter feeds the quick switcher.
+//! - Tags come from the body and from frontmatter `tags` or `tag` values, without the leading `#`.
+//! - Wikilinks and embeds come from the body and from wikilinks written in frontmatter values,
+//!   such as `categories: ["[[Pitches]]"]`.
+//! - The source is kept twice: once as written for snippets, once case-folded for matching. The
+//!   folded copy has the same byte layout, so every reported range slices the original.
+//!
+//! Indexes are in memory and rebuilt from the vault. [`Index::upsert`], [`Index::remove`] and
+//! [`Index::rename`] are cheap; work that depends on which notes exist happens when a panel asks
+//! for [`Index::backlinks`], [`Index::tags`], [`Index::quick_switch`] or [`Index::search`].
+//!
+//! Search combines terms with AND. It understands bare words, `"exact phrases"`, `/regex/`,
+//! `tag:#tag`, `path:folder` and `file:name`.
+
+mod fold;
+mod links;
+mod note;
+mod paths;
+mod quick;
+mod search;
+mod tags;
+mod text;
+
+pub use links::{Backlink, UnresolvedLink};
+pub use note::{Heading, Note, OutgoingLink};
+pub use quick::QuickMatch;
+pub use search::{QueryError, SearchHit, Snippet};
+pub use tags::TagCount;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use core_vault::VaultPath;
+
+use crate::fold::fold;
+use crate::paths::{PathIndex, target_stem};
+
+/// In-memory index over the notes of one vault.
+#[derive(Debug, Default)]
+pub struct Index {
+    /// Notes by path, so iteration and results are stable between runs.
+    pub(crate) notes: BTreeMap<VaultPath, Note>,
+    pub(crate) paths: PathIndex,
+    /// Folded link target -> the notes that hold that target.
+    pub(crate) sources_by_target: HashMap<String, BTreeSet<VaultPath>>,
+    /// Folded file stem -> the folded targets that can resolve to it.
+    pub(crate) targets_by_stem: HashMap<String, BTreeSet<String>>,
+}
+
+impl Index {
+    /// An empty index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of notes in the index.
+    pub fn len(&self) -> usize {
+        self.notes.len()
+    }
+
+    /// Whether the index holds no notes.
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
+    /// Whether a note is indexed under `path`.
+    pub fn contains(&self, path: &VaultPath) -> bool {
+        self.notes.contains_key(path)
+    }
+
+    /// The indexed record for `path`.
+    pub fn note(&self, path: &VaultPath) -> Option<&Note> {
+        self.notes.get(path)
+    }
+
+    /// Notes in path order.
+    pub fn notes(&self) -> impl Iterator<Item = &Note> {
+        self.notes.values()
+    }
+
+    /// Paths of the indexed notes, in order.
+    pub fn paths(&self) -> impl Iterator<Item = &VaultPath> {
+        self.notes.keys()
+    }
+
+    /// Resolve a wikilink target as written, without its heading and alias.
+    ///
+    /// An exact vault path wins, with or without `.md`. Otherwise the target matches a file stem,
+    /// and the shortest path wins when several notes share it.
+    pub fn resolve(&self, target: &str) -> Option<&VaultPath> {
+        self.paths.resolve(target)
+    }
+
+    /// Add a note, or replace the record of an existing path.
+    ///
+    /// `source` is the whole Markdown file, frontmatter included.
+    pub fn upsert(&mut self, path: VaultPath, source: &str) {
+        let note = Note::build(path.clone(), source);
+        if let Some(previous) = self.notes.remove(&path) {
+            self.paths.remove(&path);
+            self.detach_links(&path, &previous);
+        }
+        self.paths.insert(&path);
+        self.attach_links(&path, &note);
+        self.notes.insert(path, note);
+    }
+
+    /// Remove a note. Returns whether it was indexed.
+    ///
+    /// Links that pointed at it stay in the other notes and become unresolved.
+    pub fn remove(&mut self, path: &VaultPath) -> bool {
+        let Some(note) = self.notes.remove(path) else {
+            return false;
+        };
+        self.paths.remove(path);
+        self.detach_links(path, &note);
+        true
+    }
+
+    /// Move a note from one path to another, replacing the destination when it exists.
+    ///
+    /// Link targets are not rewritten: they resolve against the new paths, so links that named
+    /// the old file by path become unresolved while stem matches keep working.
+    pub fn rename(&mut self, from: &VaultPath, to: VaultPath) -> bool {
+        if &to == from {
+            return self.notes.contains_key(from);
+        }
+        let Some(mut note) = self.notes.remove(from) else {
+            return false;
+        };
+        self.paths.remove(from);
+        self.detach_links(from, &note);
+        if let Some(replaced) = self.notes.remove(&to) {
+            self.paths.remove(&to);
+            self.detach_links(&to, &replaced);
+        }
+        note.path = to.clone();
+        self.paths.insert(&to);
+        self.attach_links(&to, &note);
+        self.notes.insert(to, note);
+        true
+    }
+
+    fn attach_links(&mut self, path: &VaultPath, note: &Note) {
+        for link in &note.links {
+            let target = fold(&link.target);
+            if target.is_empty() {
+                continue;
+            }
+            self.sources_by_target
+                .entry(target.clone())
+                .or_default()
+                .insert(path.clone());
+            self.targets_by_stem
+                .entry(target_stem(&target))
+                .or_default()
+                .insert(target);
+        }
+    }
+
+    fn detach_links(&mut self, path: &VaultPath, note: &Note) {
+        for link in &note.links {
+            let target = fold(&link.target);
+            if target.is_empty() {
+                continue;
+            }
+            let empty = match self.sources_by_target.get_mut(&target) {
+                Some(sources) => {
+                    sources.remove(path);
+                    sources.is_empty()
+                }
+                None => false,
+            };
+            if !empty {
+                continue;
+            }
+            self.sources_by_target.remove(&target);
+            let stem = target_stem(&target);
+            let unused = match self.targets_by_stem.get_mut(&stem) {
+                Some(targets) => {
+                    targets.remove(&target);
+                    targets.is_empty()
+                }
+                None => false,
+            };
+            if unused {
+                self.targets_by_stem.remove(&stem);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(value: &str) -> VaultPath {
+        VaultPath::new(value).unwrap()
+    }
+
+    #[test]
+    fn upsert_replaces_the_record_and_its_links() {
+        let mut index = Index::new();
+        index.upsert(path("Note.md"), "See [[First]] and #one.\n");
+        index.upsert(path("First.md"), "");
+        index.upsert(path("Second.md"), "");
+        assert_eq!(index.backlinks(&path("First.md")).len(), 1);
+
+        index.upsert(path("Note.md"), "See [[Second]] and #two.\n");
+        assert!(index.backlinks(&path("First.md")).is_empty());
+        assert_eq!(index.backlinks(&path("Second.md")).len(), 1);
+        assert!(index.unresolved_links().is_empty());
+        assert_eq!(index.note(&path("Note.md")).unwrap().tags, ["two"]);
+        assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn remove_drops_the_note_and_leaves_links_unresolved() {
+        let mut index = Index::new();
+        index.upsert(path("Note.md"), "See [[Gone]].\n");
+        index.upsert(path("Gone.md"), "#gone\n");
+
+        assert!(index.remove(&path("Gone.md")));
+        assert!(!index.remove(&path("Gone.md")));
+        assert!(!index.contains(&path("Gone.md")));
+        assert_eq!(index.unresolved_links().len(), 1);
+        assert!(index.tags().is_empty());
+    }
+
+    #[test]
+    fn rename_keeps_links_that_match_the_stem() {
+        let mut index = Index::new();
+        index.upsert(path("Pitches/Note.md"), "Body.\n");
+        index.upsert(path("Daily/One.md"), "See [[Note]].\n");
+        assert_eq!(index.backlinks(&path("Pitches/Note.md")).len(), 1);
+
+        assert!(index.rename(&path("Pitches/Note.md"), path("Archive/Note.md")));
+        assert!(!index.contains(&path("Pitches/Note.md")));
+        assert_eq!(index.backlinks(&path("Archive/Note.md")).len(), 1);
+        assert!(index.backlinks(&path("Pitches/Note.md")).is_empty());
+        assert_eq!(
+            index.note(&path("Archive/Note.md")).unwrap().path.as_str(),
+            "Archive/Note.md"
+        );
+    }
+
+    #[test]
+    fn rename_to_a_new_stem_makes_links_unresolved() {
+        let mut index = Index::new();
+        index.upsert(path("Notes/Old.md"), "Body.\n");
+        index.upsert(path("Daily/One.md"), "See [[Old]] and [[Notes/Old]].\n");
+
+        assert!(index.rename(&path("Notes/Old.md"), path("Notes/New.md")));
+        assert_eq!(index.unresolved_links().len(), 2);
+        assert_eq!(index.resolve("Old"), None);
+    }
+
+    #[test]
+    fn rename_into_an_existing_path_replaces_it() {
+        let mut index = Index::new();
+        index.upsert(path("One.md"), "one\n");
+        index.upsert(path("Two.md"), "two\n");
+        assert!(index.rename(&path("One.md"), path("Two.md")));
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.note(&path("Two.md")).unwrap().source(), "one\n");
+        assert!(!index.rename(&path("Missing.md"), path("Three.md")));
+    }
+}
