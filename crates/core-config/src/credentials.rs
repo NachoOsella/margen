@@ -87,8 +87,11 @@ impl GithubCredential {
     /// that is not TOML, or a field of the wrong type, is an error: the caller reports it instead
     /// of overwriting a file it could not read.
     pub fn parse(source: &str) -> Result<Self> {
-        let file: CredentialFile =
-            toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
+        // The TOML error quotes the offending source line, which can be the token line, so the
+        // message is fixed instead of forwarded.
+        let file: CredentialFile = toml::from_str(source).map_err(|_| {
+            ConfigError::Parse("the file is not valid; fix or remove it".to_owned())
+        })?;
         Ok(Self {
             repository: file.repository,
             branch: if file.branch.is_empty() {
@@ -185,6 +188,13 @@ mod tests {
         let debug = format!("{credential:?}");
         assert!(!debug.contains("gho_secret_value"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn a_parse_error_never_quotes_the_token_line() {
+        let error = GithubCredential::parse("token = gho_secret_value_unquoted\n")
+            .expect_err("an unquoted value is not TOML");
+        assert!(!error.to_string().contains("gho_secret_value"), "{error}");
     }
 
     #[test]
