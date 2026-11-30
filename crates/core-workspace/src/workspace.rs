@@ -99,8 +99,9 @@ impl<S: Storage> Workspace<S> {
     /// Updates the cache and the index with changes made outside the app.
     ///
     /// Created and modified notes are read again; a missing file counts as deleted. Renaming a
-    /// folder is enough: every entry below it moves with it. Attachments are tracked by path only,
-    /// so their contents are never read.
+    /// folder is enough: every entry below it moves with it, and every moved note is read again so
+    /// an edit that came with the move is not lost. Attachments are tracked by path only, so their
+    /// contents are never read. [`Change::Rescan`] reconciles the whole vault.
     ///
     /// # Errors
     ///
@@ -120,8 +121,59 @@ impl<S: Storage> Workspace<S> {
                 Change::Modified(path) if path.is_markdown() => self.reload(path).await?,
                 Change::Modified(_) => {}
                 Change::Deleted(path) => self.forget(path),
-                Change::Renamed { from, to } => self.relocate(from, to),
+                Change::Renamed { from, to } => self.relocate(from, to).await?,
+                Change::Rescan => self.rescan().await?,
             }
+        }
+        Ok(())
+    }
+
+    /// Lists the vault again and reconciles the cache, the index and the note contents.
+    ///
+    /// Notes that disappeared leave the index and notes that appeared are read. Every listed note
+    /// is read again because the storage does not promise change timestamps the index can trust.
+    /// Use this after the watcher reports [`Change::Rescan`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot list the vault or read a note.
+    pub async fn rescan(&mut self) -> Result<()> {
+        let entries: BTreeMap<VaultPath, bool> = self
+            .storage
+            .list()
+            .await?
+            .into_iter()
+            .map(|entry| (entry.path, entry.is_dir))
+            .collect();
+        let gone: Vec<VaultPath> = self
+            .index
+            .paths()
+            .filter(|path| !entries.contains_key(*path))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.index.remove(&path);
+        }
+        self.entries = entries;
+
+        let stale: Vec<VaultPath> = self
+            .index
+            .paths()
+            .filter(|path| !path.is_markdown() || self.entries.get(*path) != Some(&false))
+            .cloned()
+            .collect();
+        for path in stale {
+            self.index.remove(&path);
+        }
+
+        let notes: Vec<VaultPath> = self
+            .entries
+            .iter()
+            .filter(|(path, is_dir)| !**is_dir && path.is_markdown())
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in notes {
+            self.reload(&path).await?;
         }
         Ok(())
     }
@@ -141,10 +193,16 @@ impl<S: Storage> Workspace<S> {
     }
 
     /// Reads a note again and updates the index, treating a missing file as deleted.
-    async fn reload(&mut self, path: &VaultPath) -> Result<()> {
-        match self.storage.read_to_string(path).await {
-            Ok(source) => {
-                self.index.upsert(path.clone(), &source);
+    pub(crate) async fn reload(&mut self, path: &VaultPath) -> Result<()> {
+        match self.storage.read(path).await {
+            Ok(bytes) => {
+                if let Ok(source) = String::from_utf8(bytes) {
+                    self.index.upsert(path.clone(), &source);
+                } else {
+                    // A note that is not UTF-8 cannot be indexed; one that was indexed before is
+                    // dropped so the index never serves stale text.
+                    self.index.remove(path);
+                }
                 self.insert_path(path, false);
                 Ok(())
             }
@@ -196,18 +254,34 @@ impl<S: Storage> Workspace<S> {
 
     /// Applies a rename reported by the watcher or another window.
     ///
-    /// The index follows the new paths without touching note sources: an external move is not an
-    /// app-level rename, so links are not rewritten.
-    fn relocate(&mut self, from: &VaultPath, to: &VaultPath) {
+    /// Every moved note is read from its destination, so a type change such as `Raw.txt` becoming
+    /// `Raw.md` indexes as a new note and an edit saved together with the move is not lost. The
+    /// index never copies a renamed note's old source.
+    async fn relocate(&mut self, from: &VaultPath, to: &VaultPath) -> Result<()> {
         if from == to {
-            return;
+            return Ok(());
         }
         let moved = self.moved_entries(from, to);
         if moved.is_empty() {
-            self.index.rename(from, to.clone());
-            return;
+            self.forget(from);
+            if to.is_markdown() {
+                self.reload(to).await?;
+            } else {
+                self.insert_path(to, false);
+            }
+            return Ok(());
         }
-        self.apply_move(&moved);
+
+        self.forget(from);
+        for (_, destination, is_dir) in &moved {
+            self.insert_path(destination, *is_dir);
+        }
+        for (_, destination, is_dir) in &moved {
+            if !is_dir && destination.is_markdown() {
+                self.reload(destination).await?;
+            }
+        }
+        Ok(())
     }
 
     /// The paths the move covers: cached entries first, then notes only the index knows.
@@ -232,14 +306,29 @@ impl<S: Storage> Workspace<S> {
         moved
     }
 
-    /// Applies a computed move to the cache and the index.
-    pub(crate) fn apply_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
+    /// Moves note paths in the index. Used before a storage move so link targets can be planned
+    /// against the new paths; pair it with [`Self::index_rollback`] when the move is refused.
+    pub(crate) fn index_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
         for (from, to, is_dir) in moved {
-            self.entries.remove(from);
-            self.insert_path(to, *is_dir);
             if !is_dir {
                 self.index.rename(from, to.clone());
             }
+        }
+    }
+
+    /// Applies a computed move to the cache and the index.
+    pub(crate) fn apply_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
+        self.index_move(moved);
+        self.entry_move(moved);
+    }
+
+    /// Moves the cached entries of a successful move.
+    pub(crate) fn entry_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
+        for (from, _, _) in moved {
+            self.entries.remove(from);
+        }
+        for (_, to, is_dir) in moved {
+            self.insert_path(to, *is_dir);
         }
     }
 }

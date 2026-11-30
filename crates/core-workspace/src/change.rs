@@ -18,4 +18,9 @@ pub enum Change {
     Deleted(VaultPath),
     /// A file or folder that moved.
     Renamed { from: VaultPath, to: VaultPath },
+    /// The watcher lost events or the backend asked for a rescan.
+    ///
+    /// The workspace lists the vault again, drops entries that disappeared and re-reads notes,
+    /// because the storage does not promise change timestamps it can trust.
+    Rescan,
 }

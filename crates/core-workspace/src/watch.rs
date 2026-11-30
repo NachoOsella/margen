@@ -3,13 +3,17 @@
 //! The watcher is desktop-only and lives behind `cfg(not(target_arch = "wasm32"))`. It watches the
 //! vault folder recursively, ignores hidden entries (`.app/`, `.trash/`, `.git/` and every other
 //! dot-prefixed name, which [`core_vault::Storage`] never lists) and temporary save files, and
-//! reports one debounced batch of [`Change`]s.
+//! reports debounced batches of [`Change`]s.
 //!
 //! Atomic saves write a temporary file and rename it over the note. The temporary file never
 //! reaches a batch, so a save becomes a single [`Change::Modified`], or [`Change::Created`] for a
-//! new note. A rename is paired with its source and reported as [`Change::Renamed`], folder renames
-//! included; the workspace applies the whole batch in one call. New folders are tracked but not
-//! reported: their files arrive as creation events, and an empty folder needs no index work.
+//! new note. A rename is paired with its source through the backend's tracker, so unrelated moves
+//! never pair up; folder renames are included. A backend error or a lost-event notification asks
+//! the workspace for a full rescan. A new folder is walked so a populated directory moved into
+//! the vault reports every file inside it.
+//!
+//! A batch waits for the vault to go quiet, but never longer than
+//! [`WatchOptions::max_batch_latency`], so continuous writes still reach the index.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -18,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_vault::VaultPath;
 use notify::event::{EventKind, ModifyKind, RenameMode};
@@ -36,19 +40,24 @@ pub struct WatchOptions {
     ///
     /// Editors write a note in several steps; a longer window folds them into one batch.
     pub debounce: Duration,
+    /// The longest a batch waits while events keep arriving.
+    ///
+    /// A continuous stream of writes would otherwise postpone the batch until the vault is quiet.
+    pub max_batch_latency: Duration,
 }
 
 impl Default for WatchOptions {
     fn default() -> Self {
         Self {
             debounce: Duration::from_millis(300),
+            max_batch_latency: Duration::from_millis(500),
         }
     }
 }
 
 /// A running vault watcher.
 ///
-/// Dropping it stops the background thread. The thread stops within one debounce window.
+/// Dropping it stops the background thread. The thread stops within one batch wait.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -58,8 +67,8 @@ impl Watcher {
     /// Starts watching `root` recursively.
     ///
     /// The returned channel receives non-empty batches of changes. The receiver can be polled with
-    /// [`Receiver::recv_timeout`] or moved to the UI thread. Backend errors from `notify` are
-    /// dropped; a caller that needs to recover rebuilds the workspace from the storage.
+    /// [`Receiver::recv_timeout`] or moved to the UI thread. Backend errors are reported as
+    /// [`Change::Rescan`] in the next batch, because events may have been lost.
     ///
     /// # Errors
     ///
@@ -93,22 +102,51 @@ impl Watcher {
                 let _watcher = watcher;
                 let mut pending = Pending::default();
                 let mut known = known;
+                let mut deadline: Option<Instant> = None;
+
                 loop {
-                    match event_receiver.recv_timeout(options.debounce) {
-                        Ok(Ok(event)) => pending.record(event, &root),
-                        Ok(Err(_)) => {}
+                    let wait = deadline.map_or(options.debounce, |deadline| {
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(options.debounce)
+                    });
+                    match event_receiver.recv_timeout(wait) {
+                        Ok(Ok(event)) => {
+                            pending.record(event, &root);
+                            if deadline.is_none() {
+                                deadline = Some(Instant::now() + options.max_batch_latency);
+                            }
+                        }
+                        Ok(Err(_)) => {
+                            // Events may have been lost; the next batch asks for a full rescan.
+                            pending.rescan = true;
+                            if deadline.is_none() {
+                                deadline = Some(Instant::now() + options.max_batch_latency);
+                            }
+                        }
                         Err(RecvTimeoutError::Timeout) => {
                             if flush(&mut pending, &mut known, &root, &change_sender).is_err() {
                                 break;
                             }
+                            deadline = None;
                         }
                         Err(RecvTimeoutError::Disconnected) => {
+                            // The backend stopped delivering events; the last batch asks for a
+                            // full rescan so the workspace does not stay stale.
+                            pending.rescan = true;
                             let _ = flush(&mut pending, &mut known, &root, &change_sender);
                             break;
                         }
                     }
+
                     if thread_stop.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        if flush(&mut pending, &mut known, &root, &change_sender).is_err() {
+                            break;
+                        }
+                        deadline = None;
                     }
                 }
             })
@@ -133,17 +171,17 @@ impl Drop for Watcher {
     }
 }
 
-/// Events collected since the last quiet period.
+/// Events collected since the last batch.
 #[derive(Default)]
 struct Pending {
     /// Paths whose final state decides between created, modified and deleted.
     touched: BTreeSet<PathBuf>,
-    /// Rename sources waiting for a destination, for backends without a rename tracker.
-    sources: VecDeque<PathBuf>,
     /// Rename sources keyed by the backend's tracker, so unrelated moves never pair up.
     tracked_sources: BTreeMap<usize, VecDeque<PathBuf>>,
-    /// Paired rename source and destination.
-    pairs: Vec<(PathBuf, PathBuf)>,
+    /// Paired rename source and destination, deduplicated.
+    pairs: BTreeSet<(PathBuf, PathBuf)>,
+    /// A backend error means events may be missing; ask the workspace to relist.
+    rescan: bool,
 }
 
 impl Pending {
@@ -161,34 +199,33 @@ impl Pending {
         match event.kind {
             EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
                 if let [from, to] = paths.as_slice() {
-                    self.pairs.push((from.clone(), to.clone()));
+                    self.pairs.insert((from.clone(), to.clone()));
                 } else {
                     self.touched.extend(paths);
                 }
             }
-            EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-                for path in paths {
-                    match tracker {
-                        Some(tracker) => self
-                            .tracked_sources
-                            .entry(tracker)
-                            .or_default()
-                            .push_back(path),
-                        None => self.sources.push_back(path),
-                    }
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)) => match tracker {
+                Some(tracker) => {
+                    self.tracked_sources
+                        .entry(tracker)
+                        .or_default()
+                        .extend(paths);
                 }
-            }
+                // Without a tracker there is no honest way to pair the halves; let the final
+                // state of the path decide between deleted and created.
+                None => self.touched.extend(paths),
+            },
             EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
                 for path in paths {
-                    let source = match tracker {
-                        Some(tracker) => self
-                            .tracked_sources
+                    let source = tracker.and_then(|tracker| {
+                        self.tracked_sources
                             .get_mut(&tracker)
-                            .and_then(VecDeque::pop_front),
-                        None => self.sources.pop_front(),
-                    };
+                            .and_then(VecDeque::pop_front)
+                    });
                     match source {
-                        Some(source) => self.pairs.push((source, path)),
+                        Some(source) => {
+                            self.pairs.insert((source, path));
+                        }
                         None => {
                             self.touched.insert(path);
                         }
@@ -238,13 +275,13 @@ fn flush(
             }
         }
     }
-    pending.touched.extend(std::mem::take(&mut pending.sources));
     for (_, sources) in std::mem::take(&mut pending.tracked_sources) {
         pending.touched.extend(sources);
     }
 
+    let mut walked = BTreeSet::new();
     for path in std::mem::take(&mut pending.touched) {
-        if endpoints.contains(&path) {
+        if endpoints.contains(&path) || walked.contains(&path) {
             continue;
         }
         let Some(vault_path) = to_vault_path(&path, root) else {
@@ -252,7 +289,9 @@ fn flush(
         };
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
-                known.insert(path.clone());
+                if known.insert(path.clone()) {
+                    walk_created(&path, root, known, &mut changes, &mut walked);
+                }
             }
             Ok(metadata) if metadata.is_file() => {
                 let created = known.insert(path.clone());
@@ -271,10 +310,49 @@ fn flush(
         }
     }
 
+    if pending.rescan {
+        pending.rescan = false;
+        changes.push(Change::Rescan);
+    }
+
     if changes.is_empty() {
         return Ok(());
     }
     sender.send(changes).map_err(|_| ())
+}
+
+/// Reports the files below a folder that appeared with contents already inside it.
+fn walk_created(
+    folder: &Path,
+    root: &Path,
+    known: &mut BTreeSet<PathBuf>,
+    changes: &mut Vec<Change>,
+    walked: &mut BTreeSet<PathBuf>,
+) {
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.strip_prefix(root).is_ok_and(is_visible) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                known.insert(path.clone());
+                folders.push(path);
+            } else if kind.is_file() && known.insert(path.clone()) {
+                if let Some(vault_path) = to_vault_path(&path, root) {
+                    changes.push(Change::Created(vault_path));
+                }
+                walked.insert(path);
+            }
+        }
+    }
 }
 
 /// Whether an event path belongs to something the watcher reports.
@@ -362,5 +440,86 @@ fn forget_known(known: &mut BTreeSet<PathBuf>, path: &Path) {
         .collect();
     for entry in removed {
         known.remove(&entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tempfile::TempDir;
+
+    fn path(value: &str) -> VaultPath {
+        VaultPath::new(value).unwrap()
+    }
+
+    #[test]
+    fn duplicate_rename_pairs_are_reported_once() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        fs::write(root.join("New.md"), "x").unwrap();
+        let mut known = snapshot(root);
+        let mut pending = Pending::default();
+        let from = root.join("Old.md");
+        let to = root.join("New.md");
+        pending.pairs.insert((from.clone(), to.clone()));
+        pending.pairs.insert((from, to));
+
+        let (sender, receiver) = mpsc::channel();
+        flush(&mut pending, &mut known, root, &sender).unwrap();
+
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            vec![Change::Renamed {
+                from: path("Old.md"),
+                to: path("New.md")
+            }]
+        );
+    }
+
+    #[test]
+    fn a_backend_error_asks_for_a_rescan() {
+        let directory = TempDir::new().unwrap();
+        let mut known = BTreeSet::new();
+        let mut pending = Pending {
+            rescan: true,
+            ..Default::default()
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        flush(&mut pending, &mut known, directory.path(), &sender).unwrap();
+
+        assert_eq!(receiver.try_recv().unwrap(), vec![Change::Rescan]);
+    }
+
+    #[test]
+    fn a_new_folder_with_contents_reports_each_file() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let imported = root.join("Imported");
+        fs::create_dir_all(imported.join("Sub")).unwrap();
+        fs::write(imported.join("One.md"), "one").unwrap();
+        fs::write(imported.join("Sub/Two.md"), "two").unwrap();
+        fs::write(imported.join(".hidden"), "hidden").unwrap();
+        let mut known = BTreeSet::new();
+        let mut pending = Pending {
+            touched: BTreeSet::from([imported.clone()]),
+            ..Default::default()
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        flush(&mut pending, &mut known, root, &sender).unwrap();
+
+        let mut created: Vec<String> = receiver
+            .try_recv()
+            .unwrap()
+            .into_iter()
+            .map(|change| match change {
+                Change::Created(path) => path.as_str().to_owned(),
+                other => panic!("unexpected change: {other:?}"),
+            })
+            .collect();
+        created.sort();
+        assert_eq!(created, ["Imported/One.md", "Imported/Sub/Two.md"]);
     }
 }

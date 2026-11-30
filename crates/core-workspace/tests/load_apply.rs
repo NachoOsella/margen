@@ -139,3 +139,74 @@ fn apply_moves_every_note_below_a_renamed_folder() {
     assert_eq!(workspace.is_dir(&path("Archive/Sub")), Some(true));
     assert!(!workspace.contains(&path("Notes/A.md")));
 }
+
+#[test]
+fn apply_reads_the_destination_contents_after_a_rename() {
+    let storage = MemoryStorage::new().with_file("Notes/Old.md", "old\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    // The move also edits the note under its new path.
+    storage.write("Archive/New.md", "new #tag\n");
+    storage.remove("Notes/Old.md");
+    block_on(workspace.apply(&[Change::Renamed {
+        from: path("Notes/Old.md"),
+        to: path("Archive/New.md"),
+    }]))
+    .unwrap();
+
+    let note = workspace.index().note(&path("Archive/New.md")).unwrap();
+    assert_eq!(note.source(), "new #tag\n");
+    assert_eq!(note.tags, ["tag"]);
+}
+
+#[test]
+fn apply_indexes_a_type_change_to_markdown_and_drops_the_reverse() {
+    let storage = MemoryStorage::new()
+        .with_file("Raw.txt", "Plain text.\n")
+        .with_file("Note.md", "Body.\n");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+    assert!(!workspace.index().contains(&path("Raw.txt")));
+
+    storage.rename_external("Raw.txt", "Raw.md");
+    block_on(workspace.apply(&[Change::Renamed {
+        from: path("Raw.txt"),
+        to: path("Raw.md"),
+    }]))
+    .unwrap();
+    assert_eq!(
+        workspace.index().note(&path("Raw.md")).unwrap().source(),
+        "Plain text.\n"
+    );
+
+    storage.rename_external("Note.md", "Note.txt");
+    block_on(workspace.apply(&[Change::Renamed {
+        from: path("Note.md"),
+        to: path("Note.txt"),
+    }]))
+    .unwrap();
+    assert!(!workspace.index().contains(&path("Note.txt")));
+    assert!(!workspace.index().contains(&path("Note.md")));
+    assert!(workspace.contains(&path("Note.txt")));
+}
+
+#[test]
+fn rescan_reconciles_notes_and_attachments_after_lost_events() {
+    let storage = MemoryStorage::new()
+        .with_file("A.md", "Body #one\n")
+        .with_file("B.md", "Gone.\n")
+        .with_file("Asset.png", "png");
+    let mut workspace = block_on(Workspace::load(storage.clone())).unwrap();
+
+    storage.write("A.md", "Body #two\n");
+    storage.write("C.md", "See [[A]].\n");
+    storage.remove("B.md");
+    storage.write("New.png", "png");
+    block_on(workspace.apply(&[Change::Rescan])).unwrap();
+
+    assert_eq!(workspace.index().note(&path("A.md")).unwrap().tags, ["two"]);
+    assert!(workspace.index().contains(&path("C.md")));
+    assert!(!workspace.index().contains(&path("B.md")));
+    assert!(!workspace.contains(&path("B.md")));
+    assert!(workspace.contains(&path("New.png")));
+    assert_eq!(workspace.index().backlink_count(&path("A.md")), 1);
+}
