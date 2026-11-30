@@ -1,0 +1,97 @@
+use std::fmt;
+
+use crate::error::{GithubError, Result};
+
+/// Owner and name of a GitHub repository, as in `margen/vault`.
+///
+/// The parts are validated when the value is built, so a repository can be put in an API URL
+/// without escaping and cannot smuggle in a different path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Repo {
+    owner: String,
+    name: String,
+}
+
+impl Repo {
+    /// Builds a repository from its parts.
+    pub fn new(owner: impl Into<String>, name: impl Into<String>) -> Result<Self> {
+        let owner = owner.into();
+        let name = name.into();
+        validate_part(&owner, &format!("{owner}/{name}"))?;
+        validate_part(&name, &format!("{owner}/{name}"))?;
+        Ok(Self { owner, name })
+    }
+
+    /// Parses `owner/name`.
+    pub fn parse(slug: &str) -> Result<Self> {
+        let (owner, name) = slug
+            .split_once('/')
+            .ok_or_else(|| GithubError::InvalidRepoSlug(slug.to_owned()))?;
+        if name.contains('/') {
+            return Err(GithubError::InvalidRepoSlug(slug.to_owned()));
+        }
+        Self::new(owner, name)
+    }
+
+    /// The owner, a user or an organization.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The repository name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `owner/name`.
+    pub fn slug(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
+impl fmt::Display for Repo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.owner, self.name)
+    }
+}
+
+/// Repository names use letters, digits, `-`, `_` and `.`; anything else would need escaping in
+/// the URL path.
+fn validate_part(part: &str, slug: &str) -> Result<()> {
+    let valid = !part.is_empty()
+        && part.len() <= 100
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(GithubError::InvalidRepoSlug(slug.to_owned()))
+    }
+}
+
+/// A request URL path segment is only built from validated parts; this keeps the client free of
+/// a general-purpose URL builder.
+pub(crate) fn validate_ref_part(branch: &str) -> crate::error::Result<&str> {
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let valid = !branch.is_empty()
+        && branch.len() <= 255
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !branch.contains("//")
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.ends_with(".lock")
+        && branch != "@"
+        && !branch.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '%' | '\u{7f}')
+        });
+    if valid {
+        Ok(branch)
+    } else {
+        Err(GithubError::InvalidBranch(branch.to_owned()))
+    }
+}

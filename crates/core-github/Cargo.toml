@@ -1,0 +1,17 @@
+[package]
+name = "core-github"
+description = "A transport-agnostic GitHub REST client for the Git Data API and OAuth device flow."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# All three are pure Rust and build for `wasm32-unknown-unknown`. `serde` reads and writes the
+# JSON bodies, and `base64` decodes the blob contents the Git Data API returns.
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+# `block_on` runs the client's futures in the tests without binding the crate to a runtime.
+pollster = "1.0"
