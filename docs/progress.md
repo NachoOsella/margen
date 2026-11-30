@@ -18,125 +18,105 @@ Conventional Commits, one logical change per commit:
 - Scopes: `workspace`, `vault`, `markdown`, `index`, `config`, `sync`, `ui`, `editor`, `explorer`, `tabs`, `theme`, `palette`, `search`, `fixtures`, `docs`.
 - Example: `feat(explorer): collapse and expand folders with arrow keys`.
 
-## Status at stop (2026-11-30)
+## Status at stop (2026-11-30, second stop)
 
-The app on `main` opens a vault read-only. It has the explorer, reading view, properties, tabs, split panes, history, the quick switcher (Ctrl+O), the command palette (Ctrl+P), and settings (Ctrl+,). Notes cannot be edited yet: the editor is on an unmerged branch. All worktrees were removed. The work in progress is in the local branches listed below.
+`main` is at `8bd144a`. `cargo build --workspace` passes, `cargo test --workspace`
+gives 1027 passed and 0 failed, and `cargo clippy --workspace --all-targets -- -D
+warnings` is clean. Worktrees were removed; the unmerged work lives in the local
+branches below.
 
-### Next steps, in order
+### What works now
 
-1. Rebase and merge `feat/editor_ui` so notes can be edited.
-2. Rebase and merge `feat/resize`, `feat/rightpanel`, `feat/searchpanel`, and `feat/graph_view`, one at a time, building after each one.
-3. Run full verification on `main`: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and the wasm check for every `crates/core-*`.
-4. Apply the motion policy (instant content swaps).
-5. Connect `core-workspace` to the UI: create, rename, delete, daily note, and watcher.
-6. Build the sync UI (`core-sync` + `core-github`) and the study session UI (`core-study` + `core-review`).
+`cargo run -p margen` opens a vault that can be written to:
+- Live preview editing with autosave, undo, Markdown commands, and save-conflict
+  handling that keeps the buffer and the external bytes.
+- Tabs, split panes, per-tab history, resizable-by-command panels, tab menu.
+- Reading view with properties, wikilinks (resolved, unresolved, hover preview),
+  images, PDF and audio cards, transclusions.
+- Editable frontmatter properties.
+- Quick switcher (Ctrl+O), command palette (Ctrl+P), sidebar search, settings,
+  status bar with backlinks and Obsidian-matching character counts.
+- Study session overlay with FSRS ratings.
+- GitHub sync panel with device flow, manual sync and conflict copies.
+- English and Spanish UI.
+- Instant content swaps, index built on several threads (370 ms for 10k notes).
 
-### How to rebase an unmerged branch
+### Priority for the next session
 
-```sh
-git worktree add ../Margen-wt/<name> feat/<name>
-cd ../Margen-wt/<name>
-git rebase main            # on Cargo.lock conflicts: git checkout --theirs Cargo.lock, then regenerate with cargo build
-CARGO_TARGET_DIR=/home/nacho/Documents/Margen/target flock /tmp/margen-cargo.lock cargo build --workspace
-git -C /home/nacho/Documents/Margen merge --ff-only feat/<name>
-```
+1. Study data safety: the study lane has four unfixed defects that can lose a
+   review or fight the editor (see below). Fix before anyone relies on study mode.
+2. Land `feat/notes_ops` (3 commits, green on its old base): create, rename,
+   delete, daily note and the watcher. It is the last big missing feature.
+3. Land `feat/resize` (2 commits), `feat/rightpanel` (8), `feat/graph_view` (2).
+   All three need a rebase onto the current `main`.
+4. `vault_recovery`: nothing was implemented. A crash between displacing a note
+   and publishing its replacement can make the note vanish until the trash is
+   restored by hand.
+5. Editor deferred-action targeting (see below), then the remaining polish list.
 
 ### Unmerged branches
 
-#### `feat/editor_ui`: U6, editable live preview with autosave (highest priority)
+| Branch | State | What it needs |
+| --- | --- | --- |
+| `feat/notes_ops` (3 commits, `7044b01`) | Green on `207a0ee`: build, 84 tests, clippy, wasm. Not landed. | Rebase onto current `main`; conflicts in `main.rs` (8 hunks), `commands.rs`, `sidebar.rs`, `tests.rs`. Reconcile its `Tab.loaded_source` with the editor's dirty tracking. |
+| `feat/rightpanel` (8 commits, `bf9a3ec`) | Unknown after the last rebase. | Conflicts in `main.rs`, `theme.rs`. "Unlinked mentions" is inert; cache key is index revision plus path. |
+| `feat/resize` (2 commits, `ec9bc3d`) | Mid-rebase when the run stopped; resolutions saved in `/tmp/resize-checkpoint` (outside the repo, may be gone). | `main.rs`, `sidebar.rs`, `tests.rs`. Right-panel divider not wired. |
+| `feat/graph_view` (2 commits, `17eda40`) | Untouched, based on `5b6fa2d`. | `theme.rs`: add `graph_node`/`graph_edge` to `Theme::from_config` and replace free `theme::ui(..)`. No group or folder filters; `Mod+G` not dispatched from the palette. |
+| `feat/vault_recovery` | Empty, nothing implemented. | Startup recovery of held trash buckets, report what was restored. |
 
-- Base: `feat/editor_core` (`c333fff`), not `main`. Last commit: `f58ccbf`.
-- Rebase conflicts: `Cargo.toml`, `main.rs`, `reading.rs`, `tests.rs`, `workspace.rs`. Since the branch was created, `main` gained settings, the extra argument to `reading::properties`, `HistoryEntry`, `tab_active`, and command bindings.
-- Not reviewed. Verified only on its own base (29 tests, clippy, fmt). Nothing has been verified after a rebase.
-- Ctrl+E must use the `commands::TOGGLE_READING_VIEW` binding from `main`. This change was written during the aborted rebase but never committed.
-- Live preview gaps compared with Obsidian:
-  - Rune text fields cannot hide ranges, so Markdown markers (`**`, `#`, `[[`) render faint and keep their space instead of being hidden.
-  - Bullets and task checkboxes appear as source text (`-`, `[ ]`) instead of being drawn as glyphs.
-  - Heading spacing is tighter than in the reading view.
-- Undo: the only history is Rune `TextEdit`'s. A Markdown command is a single `undo_group` step. The history in `core-editor` is unused.
-- Autosave: if the file changed on disk, the app keeps the buffer and shows a notice but does not write a conflict copy. On quit, the final blocking save can race a save already in flight (a very small window).
-- The index refresh after a save runs in `poll` and has not been measured.
-- To get the fast ordered-list path, call `take_marker_edit` / `decorate_after_marker_edit` from `core-editor`.
-- Not measured: keystroke cost on a 10k-line note in release. Not tried in a real window, only headless.
+### Known defects on `main`
 
-#### `feat/rightpanel`: N4, right sidebar (backlinks, outgoing links, tags, outline)
+Study (`apps/margen/src/study/`):
+- `store.rs`: `append_review` is read-modify-write with an unconditional
+  `write_atomic`, so two writers can drop a rating. Use `Storage::replace_if`
+  with a re-read and merge.
+- `mod.rs`: a rating advances the session before the worker persists it, and quit
+  only flushes editors, so rating then quitting loses the review.
+- Starting a session writes `^c-` ids into notes behind the editor's back: an
+  open dirty tab gets a conflict, and its edits can be dropped. The sidecar plan
+  is `.app/study/cards.tsv` keyed by note path plus a card-text hash.
+- After a refresh the next card is rateable before its data is confirmed.
 
-- Last commit: `bf9a3ec`. Conflicts in `main.rs` and `theme.rs`.
-- The review fixes are implemented but were not re-reviewed. The build after the last rebase was never verified.
-- "Unlinked mentions" is an inert header.
-- Snippet cleanup only covers common inline markup.
-- Tag selection and unresolved outgoing links are inert.
-- The model cache uses index revision + note path as its key, so a note reloaded at the same path can show stale data.
+Editor (`apps/margen/src/main.rs`, `editor_view.rs`):
+- `main.rs:506-513`: a deferred close or navigation can apply to the wrong tab.
+  Close B in [A, B, C], close A while B saves, and C is closed instead.
+- `editor_view.rs:491-498,558-586`: a worker that never replies stalls deferred
+  actions; the 2 s quit deadline does not cancel it.
+- `editor_view.rs:626-632`: with a read-only note directory the write fails before
+  conflict detection and quit drops the draft.
+- `local.rs:222-253`: replacing a note with a byte-identical file defeats the
+  content comparison for an in-flight draft.
+- Index upsert and reparse after a save still run on the UI thread.
+- A CRLF frontmatter block with no final newline gets a bare LF after the fence.
 
-#### `feat/searchpanel`: N4b, search view in the sidebar
+Embeds: a swap between the open-time check and the open itself is still possible
+(`Tx::open_path` takes a path); the reviewed window was narrowed, not closed.
 
-- Last commit: `31deddf`. Conflicts in `main.rs`, `sidebar.rs`, `tests.rs`, and `theme.rs`.
-- It already failed to build after the previous rebase: 3 errors (E0432, E0599) from collisions with settings and the editor.
-- The jump-to-line destination is stored in `State.pending_line`, not in the tab's `PendingOpen`.
-- A match inside a long quote scrolls to the whole quote, not to the matching paragraph.
-- Match case now lives in `core-index` (`search_with`). Its tests were not rerun after the last rebases.
+Search: the jump-to-line destination lives in `State::pending_line` rather than on
+the tab. Matches inside long quotes scroll to the quote.
 
-#### `feat/resize`: resizable panels
+Sync: real GitHub sync was never exercised, only a scripted transport. Branch
+creation is not wired; `.app/cache/` base blobs are never pruned.
 
-- Last commit: `ec9bc3d`. Conflicts in `main.rs` and `tests.rs`. Not reviewed.
-- The right panel divider is not wired. Reuse `splitter::vertical` once `feat/rightpanel` lands.
-- Dragging the sidebar below ~120 px does not collapse it.
-- The device file (`~/.config/margen/device.toml`) only stores the sidebar width, its collapsed state, and the ratio between two panes. With 3 or more panes, the weights stay in memory only.
+Notes: the app still has no create, rename, delete or daily-note UI on `main`
+(that is `feat/notes_ops`). Index rebuild after a mutation is unmeasured.
 
-#### `feat/graph_view`: graph view
+Cross-cutting: nothing has been run in a native window or a browser, only
+headless; no release-build profiling; CI has never run on GitHub.
 
-- Last commit: `17eda40`. Conflict in `theme.rs`: add `graph_node`/`graph_edge` to `Theme::from_config`, and replace the free `theme::ui(..)` functions with `theme.ui(..)`.
-- Not reviewed. Verified only against `5b6fa2d`.
-- Only the "Search files" and "Orphans" filters exist. There are no groups, colors, or forces, and no local graph.
-- `Mod+G` (`graph:open`) is bound in `core-config` but not dispatched from the palette.
-- With 10k notes, the layout takes 1.7 s on a background thread. Interactive pan and hover were not profiled.
+### Process notes
 
-#### `feat/searchpanel-old`
-
-- A stale copy left over from a rebase. Delete it.
-
-### Known gaps on `main`
-
-- Animations: only the dev profile changed (`cba6d5b`), which reduced dev CPU per frame from 6.0 to 1.3 ms on average. Opening a note, switching tabs, expanding folders, and collapsing the sidebar still use Rune's default 0.3 s spring. Missing: `Tx::instant()` for content swaps, short hover fades, an audit of first-paint entrance animations, and a test that asserts the UI settles in the same frame.
-- Palette (`628ffba`): landed after a rebase without rerunning clippy, tests, or wasm. Highlights are recomputed every frame. The "text field has focus" check only knows about the palette input; revisit it when the editor lands.
-- Tabs (`5b6fa2d`): the tab dropdown does not close on an outside click, and focus is not handled after picking an item. Back/forward dispatch must be unified with the `hotkeys.rs` dispatcher.
-- Settings (`23c0529`): hotkey rebinding is a stub. Custom themes and fonts are not exposed. `.app/settings.toml` is not watched. Several settings are written but nothing uses them yet: new note location, attachment folder, link format, default view.
-- `core-workspace` (`d4708c7`): not connected to the app. Every successful `replace_if` leaves the displaced note in `.trash/`, and nothing cleans it up. Attachment embeds are not rewritten on rename. The watcher was tested on Linux only.
-- `core-editor` (`10d019e`): the < 8 ms target for Enter at the head of a 12.5k-item ordered list plus decoration is unconfirmed (it was measured with the machine overloaded).
-- No UI for sync (`core-sync` + `core-github`) or for study (`core-study` + `core-review`).
-- The status bar character count differs from Obsidian (1,710 vs 1,726 on the pitch note).
-- CI has never run on GitHub: nothing has been pushed.
-
-### Process notes for the next session
-
-- Run one cargo build at a time (`flock /tmp/margen-cargo.lock`) with a shared `CARGO_TARGET_DIR`. Parallel builds, each worktree with its own `target/` (2-7 GB), overloaded the machine (load 70 on 8 cores).
-- The deepseek provider rate-limits (429) around 10 concurrent agents. Launch agents in batches of 3-4.
-- Several branches landed with conflicts because they lived too long. Merge small, frequent pieces.
-
-## Wave: 2026-11-30 evening (parallel lanes)
-
-Landed since the stop note. `main` reached `a501ab8` with the editor, Spanish/English UI, embeds, trash pruning, parallel index build and instant motion.
-
-Editor and writing:
-- U6 live preview editing with autosave (`210901c`). Notes open in edit mode by default.
-- Autosave livelock fixed (`eabe4cb`): a failed save retried on every poll, which hangs the app on a read-only note or vault.
-- Trash pruning, empty and restore with hold markers for displaced originals (`8a87e56`).
-
-Navigation and reading:
-- Wikilink navigation in the reading view with hover preview and a create prompt (`70688b2`, `79ee05a`).
-- Images, PDF and audio cards, and transclusions (`a501ab8`).
-- Tabs: menu dismiss, disabled history commands, overflow test (`702cae1`).
-
-Infrastructure:
-- Index builds on several threads: 986 ms to 370 ms on a 10k-note vault (`015db06`, `8c0f217`).
-- Motion policy: content swaps are instant, hover and popovers fade in under 120 ms (`6ae5774`).
-- Status bar: backlinks, properties, words and characters; the character count now matches Obsidian's UTF-16 rule (`fd08d18`).
-- English and Spanish message catalog with a `language` setting (`93b27ce` to `9b9beaa`).
-
-Process notes:
-- One `margen-cargo` entry point wraps cargo in a global `flock`, a hard timeout and a per-worktree target directory. A target directory shared between worktrees mixes artifacts and produces false failures and false greens.
-- Headless runs must use a copy of the fixture vault: the editor writes, and one run toggled a checkbox in `fixtures/sample-vault`.
-- The deepseek provider allows about three concurrent agents per model. `claude-code/claude-sonnet-5-5` (high) is the overflow lane.
+- One entry point, `margen-cargo`, wraps cargo in a global `flock`, a hard
+  timeout, and a target directory per worktree. A shared target directory mixes
+  artifacts between branches: it produced false failures and false greens, and
+  cost one debugging round.
+- Headless runs must use a copy of the fixture vault. The editor writes, and one
+  run toggled a checkbox in `fixtures/sample-vault`.
+- Never run `cargo fmt --all` inside a lane; it rewrites files other lanes own.
+- The deepseek provider allows about three concurrent agents per model;
+  `claude-code/claude-sonnet-5-5` (high) carried the rest.
+- Agents merge too eagerly when a shell chain does not stop on a failed test. Two
+  landings arrived red; one of those merged before its build was green.
 
 ## Parallel workflow
 
