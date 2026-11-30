@@ -176,17 +176,8 @@ impl EditorTab {
     /// against disk rather than against the decoration mirror means a command, an undo or any
     /// other divergence marks the tab dirty.
     fn dirty_now(&self) -> bool {
-        let body = self.body();
-        if self.needs_fence_newline() {
-            // The file ended on the closing fence: any save has to add the newline.
-            return !body.is_empty() || self.saved != self.prefix;
-        }
-        // The properties panel replaces the prefix, so the saved bytes no longer start with it.
-        if !self.saved.starts_with(&self.prefix) {
-            return true;
-        }
-        let saved_body = &self.saved[self.prefix.len()..];
-        saved_body != body
+        // The whole file, so a frontmatter replaced by the properties panel counts too.
+        self.source() != self.saved
     }
 
     pub fn counts(&self) -> (usize, usize) {

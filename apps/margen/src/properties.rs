@@ -168,7 +168,7 @@ impl State {
             }
         }
         if self.is_sync() {
-            self.save_tab(id);
+            self.save_tab(id, tx.clock());
         } else {
             tx.wake_after(Duration::from_millis(1));
         }
