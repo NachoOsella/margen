@@ -29,6 +29,7 @@
 //!   selections through every change.
 //! - [`Decorator`]: per-line style spans and Markdown marker ranges to conceal, except on the
 //!   lines that hold a caret.
+//! - Find and replace: [`find_all`] and [`Editor::replace_all`].
 //!
 //! All positions are character offsets. Byte offsets only appear where the buffer converts.
 
@@ -40,6 +41,7 @@ mod decorate;
 mod editor;
 mod history;
 mod inline;
+mod search;
 mod selection;
 mod text;
 
@@ -48,5 +50,6 @@ pub use command::Command;
 pub use decorate::{Decorator, LineDecoration, StyledSpan, Syntax};
 pub use editor::Editor;
 pub use history::TYPING_GROUP_MS;
+pub use search::{SearchError, SearchMatch, SearchMode, SearchOptions, find_all};
 pub use selection::{Selection, Selections};
 pub use text::{is_word_char, word_range};

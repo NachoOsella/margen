@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 use crate::Buffer;
-use crate::change::Transaction;
+use crate::change::{Bias, ChangeSet, Plan, Transaction};
 use crate::command::{self, Command};
 use crate::history::{EditKind, History};
+use crate::search::{self, SearchError, SearchMatch, SearchOptions};
 use crate::selection::{Selection, Selections};
 
 /// A Markdown note being edited: text, selections and undo history.
@@ -128,5 +129,58 @@ impl Editor {
 
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
+    }
+
+    pub fn find_all(
+        &self,
+        query: &str,
+        options: SearchOptions,
+    ) -> Result<Vec<SearchMatch>, SearchError> {
+        search::find_all(&self.buffer, query, options)
+    }
+
+    /// Replaces every match as one undo step and returns how many replacements were made.
+    pub fn replace_all(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        options: SearchOptions,
+        now_ms: u64,
+    ) -> Result<usize, SearchError> {
+        let replacements = search::replacements(&self.buffer, query, replacement, options)?;
+        if replacements.is_empty() {
+            return Ok(0);
+        }
+        let mut changes = ChangeSet::default();
+        for (range, text) in &replacements {
+            changes.replace(range.clone(), text);
+        }
+        let plans: Vec<(Plan, Plan)> = self
+            .selections
+            .iter()
+            .map(|selection| {
+                (
+                    Plan::At(selection.anchor, Bias::After),
+                    Plan::At(selection.head, Bias::After),
+                )
+            })
+            .collect();
+        let Some(outcome) = command::finish(
+            &mut self.buffer,
+            changes,
+            &plans,
+            self.selections.primary_index(),
+        ) else {
+            return Ok(0);
+        };
+        let transaction = Transaction {
+            changes: outcome.changes,
+            before: self.selections.clone(),
+            after: outcome.after,
+        };
+        let count = replacements.len();
+        self.selections = transaction.after.clone();
+        self.history.record(transaction, EditKind::Other, now_ms);
+        Ok(count)
     }
 }
