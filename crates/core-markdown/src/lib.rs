@@ -114,6 +114,19 @@ pub fn link_occurrences(document: &crate::Document) -> Vec<crate::LinkOccurrence
     occurrences
 }
 
+/// Headings with the source offset of their block, in document order, nested ones included.
+///
+/// The reading view keys a heading by its id, or by this offset when the id is empty.
+pub fn heading_blocks(document: &crate::Document) -> Vec<(&crate::Heading, usize)> {
+    let mut headings = Vec::new();
+    walk::visit_blocks(&document.blocks, &mut |block| {
+        if let crate::BlockKind::Heading(heading) = &block.kind {
+            headings.push((heading, block.span.start));
+        }
+    });
+    headings
+}
+
 /// Headings in document order, including headings inside quotes, callouts and list items.
 pub fn headings(document: &crate::Document) -> Vec<&crate::Heading> {
     let mut headings = Vec::new();

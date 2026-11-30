@@ -13,14 +13,17 @@ use std::ops::Range;
 use core_markdown::LinkOccurrence;
 use core_vault::VaultPath;
 
-use crate::Index;
 use crate::fold::fold;
 use crate::note::Note;
 use crate::paths::{note_name_keys, path_keys};
 use crate::text::{clip, line_of, line_span};
+use crate::Index;
 
 /// Bytes kept from the line around a link in a backlink context.
 const CONTEXT_BYTES: usize = 240;
+
+/// Unlinked mentions kept per source note.
+pub const MENTIONS_PER_NOTE: usize = 3;
 
 /// A note that links to the one asked about, and the line that does it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +132,71 @@ impl Index {
         occurrences
     }
 
+    /// Places in other notes that mention the title or an alias of `path` without linking to it.
+    ///
+    /// A mention is a whole-word, case-insensitive match outside any `[[link]]`. At most `limit`
+    /// entries come back, at most [`MENTIONS_PER_NOTE`] per source note, ordered by source path
+    /// then position. The scan reads every note's folded text once and nothing else, so views
+    /// should call it only when the reader asks for the section.
+    pub fn unlinked_mentions(&self, path: &VaultPath, limit: usize) -> Vec<Backlink> {
+        let Some(target) = self.notes.get(path) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = std::iter::once(&target.title)
+            .chain(&target.aliases)
+            .map(|name| fold(name.trim()))
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut found = Vec::new();
+        for (source, note) in &self.notes {
+            if source == path {
+                continue;
+            }
+            let folded = note.folded.text();
+            let mut spans: Vec<Range<usize>> = Vec::new();
+            for name in &names {
+                let mut from = 0;
+                while let Some(at) = folded[from..].find(name.as_str()) {
+                    let start = from + at;
+                    let end = start + name.len();
+                    from = end;
+                    if !whole_word(folded, start, end) {
+                        continue;
+                    }
+                    let span = note.folded.source_range(&note.source, start..end);
+                    if note
+                        .links
+                        .iter()
+                        .any(|link| link.span.start < span.end && span.start < link.span.end)
+                        || spans
+                            .iter()
+                            .any(|seen| seen.start < span.end && span.start < seen.end)
+                    {
+                        continue;
+                    }
+                    spans.push(span);
+                }
+            }
+            spans.sort_by_key(|span| span.start);
+            for span in spans.into_iter().take(MENTIONS_PER_NOTE) {
+                let (line, context, highlight) = position(note, &span);
+                found.push(Backlink {
+                    source: source.clone(),
+                    line,
+                    context,
+                    highlight,
+                });
+            }
+            if found.len() >= limit {
+                break;
+            }
+        }
+        found.truncate(limit);
+        found
+    }
+
     /// Notes that can hold a link to `path`, narrowed by the folded target and name indexes.
     fn inbound_sources(&self, path: &VaultPath) -> BTreeSet<VaultPath> {
         let mut sources = BTreeSet::new();
@@ -174,6 +242,13 @@ impl Index {
         }
         unresolved
     }
+}
+
+/// Whether `folded[start..end]` is not glued to letters or digits on either side.
+fn whole_word(folded: &str, start: usize, end: usize) -> bool {
+    let before = folded[..start].chars().next_back();
+    let after = folded[end..].chars().next();
+    !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
 }
 
 /// 1-based line, clipped line text around an occurrence's span and the link's range in it.
@@ -225,6 +300,33 @@ mod tests {
         );
         assert_eq!(index.backlink_count(&path("Target.md")), 3);
         assert_eq!(index.backlink_count(&path("Missing.md")), 0);
+    }
+
+    #[test]
+    fn unlinked_mentions_skip_links_partial_words_and_the_note_itself() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Local LLMs.md"),
+            "---\naliases: [Llamas]\n---\nLocal LLMs are fine.\n",
+        );
+        index.upsert(
+            path("A.md"),
+            "We use local llms daily.\nSee [[Local LLMs]] too.\nThe llamas run.\nNo locals llmsx here.\n",
+        );
+        index.upsert(path("B.md"), "Only [[Local LLMs|local llms]] here.\n");
+
+        let mentions = index.unlinked_mentions(&path("Local LLMs.md"), 10);
+        let lines: Vec<(&str, usize)> = mentions
+            .iter()
+            .map(|mention| (mention.source.as_str(), mention.line))
+            .collect();
+        assert_eq!(lines, [("A.md", 1), ("A.md", 3)]);
+        assert_eq!(
+            &mentions[0].context[mentions[0].highlight.clone()],
+            "local llms"
+        );
+        assert_eq!(index.unlinked_mentions(&path("Local LLMs.md"), 1).len(), 1);
+        assert!(index.unlinked_mentions(&path("Missing.md"), 5).is_empty());
     }
 
     #[test]

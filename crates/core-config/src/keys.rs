@@ -28,6 +28,8 @@ pub mod commands {
     pub const NEW_NOTE: &str = "file-explorer:new-file";
     /// Toggle between editing and reading view.
     pub const TOGGLE_READING_VIEW: &str = "markdown:toggle-preview";
+    /// Show or hide the right sidebar.
+    pub const TOGGLE_RIGHT_SIDEBAR: &str = "app:toggle-right-sidebar";
     /// Search the vault.
     pub const SEARCH: &str = "global-search:open";
     /// Open a new tab.
@@ -756,4 +758,5 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::FORWARD, &["Mod+Alt+Right"]),
     (commands::SETTINGS, &["Mod+,"]),
     (commands::OPEN_GRAPH, &["Mod+G"]),
+    (commands::TOGGLE_RIGHT_SIDEBAR, &["Mod+Shift+B"]),
 ];
