@@ -71,10 +71,10 @@ pub fn view(theme: &Theme, state: &State, pane: usize, source: &str, embed: &Tar
     };
     match Kind::of(&path) {
         Kind::Image => image(theme, state, key, &path, &label, size),
-        Kind::Pdf => open_card(theme, state, key, &FILE, "PDF", &path),
-        Kind::Audio => open_card(theme, state, key, &AUDIO, "Audio", &path),
-        Kind::Video => open_card(theme, state, key, &FILE, "Video", &path),
-        Kind::Other => open_card(theme, state, key, &FILE, "File", &path),
+        Kind::Pdf => open_card(theme, key, &FILE, "PDF", &path),
+        Kind::Audio => open_card(theme, key, &AUDIO, "Audio", &path),
+        Kind::Video => open_card(theme, key, &FILE, "Video", &path),
+        Kind::Other => open_card(theme, key, &FILE, "File", &path),
         Kind::Note => transclusion(theme, state, pane, key, &path, heading, &label),
     }
 }
@@ -136,22 +136,14 @@ fn image(
     }
 }
 
-fn open_card(
-    theme: &Theme,
-    state: &State,
-    key: String,
-    glyph: &'static Icon,
-    kind: &str,
-    path: &str,
-) -> El {
-    let absolute = state.embeds.absolute(path);
+fn open_card(theme: &Theme, key: String, glyph: &'static Icon, kind: &str, path: &str) -> El {
     card(
         theme,
         key,
         glyph,
         kind,
         file_name(path),
-        Some(absolute),
+        Some(path.to_owned()),
         true,
     )
 }
@@ -162,7 +154,7 @@ fn card(
     glyph: &'static Icon,
     kind: &str,
     name: &str,
-    open: Option<std::path::PathBuf>,
+    open: Option<String>,
     resolved: bool,
 ) -> El {
     let mut card = row()
@@ -203,8 +195,13 @@ fn card(
             .focusable(true)
             .hover_fill(theme.item_hover)
             .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| {
-                if tx.open_path(&path).is_err() {
-                    state.show_notice(format!("Could not open {}", path.display()));
+                // Checked at the click: the file may have been replaced by a link since the listing.
+                let opened = state
+                    .embeds
+                    .openable(&path)
+                    .is_some_and(|absolute| tx.open_path(absolute).is_ok());
+                if !opened {
+                    state.show_notice(format!("Could not open {path}"));
                 }
             });
     }

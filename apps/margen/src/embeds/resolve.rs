@@ -71,16 +71,23 @@ impl Files {
         if target.is_empty() {
             return None;
         }
-        let mut candidates = Vec::new();
-        if target.starts_with('/') {
-            candidates.extend(normalize("", target));
+        // The bases are tried in order and the first rejected candidate (climbs out of its base,
+        // forbidden character) ends the list: a deeper base must not turn `../x` into a hit.
+        // Markdown destinations are percent-decoded by the caller before they get here.
+        let folder = source.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let bases: &[&str] = if target.starts_with('/') {
+            &[""]
+        } else if attachment_folder.trim().is_empty() {
+            &[folder, ""]
         } else {
-            let folder = source.rsplit_once('/').map_or("", |(folder, _)| folder);
-            candidates.extend(normalize(folder, target));
-            candidates.extend(normalize("", target));
-            if !attachment_folder.trim().is_empty() {
-                candidates.extend(normalize(attachment_folder, target));
-            }
+            &[folder, "", attachment_folder]
+        };
+        let mut candidates = Vec::new();
+        for base in bases {
+            let Some(candidate) = normalize(base, target) else {
+                break;
+            };
+            candidates.push(candidate);
         }
         for candidate in &candidates {
             if let Some(found) = self.lookup(candidate) {
@@ -330,6 +337,24 @@ mod tests {
             "an attachment folder that leaves the vault is ignored"
         );
         assert_eq!(files.resolve("Welcome.md", "token.png", ".app", true), None);
+    }
+
+    #[test]
+    fn a_rejected_traversal_does_not_fall_back_to_the_attachment_base() {
+        let files = Files::new(["Assets/image.png".to_owned(), "Assets/Sub/a.png".to_owned()]);
+        for target in ["../image.png", "../Assets/image.png"] {
+            assert_eq!(
+                files.resolve("Top.md", target, "Assets/Sub", true),
+                None,
+                "{target}"
+            );
+        }
+        assert_eq!(
+            files
+                .resolve("Top.md", "a.png", "Assets/Sub", false)
+                .as_deref(),
+            Some("Assets/Sub/a.png")
+        );
     }
 
     #[test]
