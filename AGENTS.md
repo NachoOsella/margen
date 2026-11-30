@@ -1,11 +1,11 @@
 # Agent instructions
 
-Margen is a Markdown notes app built with Rust and Rune. This repository currently contains documentation only. It has no Cargo workspace or project-specific build or test commands.
+Margen is a Markdown notes app built with Rust and Rune. The workspace has started: `crates/core-vault`, `crates/core-markdown`, `crates/core-index` and `crates/core-config` hold the Rune-free core, and `apps/margen` holds the Rune window. `core-sync`, `core-study` and the Pages workflow are still planned. The [Development](README.md#development) section of the README lists the build, test, wasm check and headless snapshot commands.
 
 ## Before making changes
 
 - Read the [PRD](docs/prd.md) and the relevant phase in [Product and roadmap](docs/product.md). If a proposal changes the scope, mark it as a proposal, not a decision.
-- For UI, editor, Rune dependencies, headless captures, or web builds, load the [Rune skill](.agents/skills/margen-rune/SKILL.md). Once the workspace exists, check examples and APIs against the pinned revision.
+- For UI, editor, Rune dependencies, headless captures, or web builds, load the [Rune skill](.agents/skills/margen-rune/SKILL.md). Check examples and APIs against the pinned revision.
 - Read the guide for the area you are changing: [architecture](docs/architecture.md), [sync](docs/sync.md), [study](docs/study.md), or [web](docs/web.md).
 
 ## Constraints
@@ -18,5 +18,5 @@ Margen is a Markdown notes app built with Rust and Rune. This repository current
 ## Verification
 
 - Test the behavior you changed. Prioritize data loss, external edits, conflicts, reconnection, and keyboard workflows.
-- Once the workspace exists, check the native target and confirm the core still builds for `wasm32-unknown-unknown`. Use headless scenes for UI changes, but test browser behavior in a browser.
+- Check the native target and confirm the core still builds for `wasm32-unknown-unknown`. Use headless scenes for UI changes, but test browser behavior in a browser.
 - Update the docs if contracts or commands change. State what you ran and what remains unverified.

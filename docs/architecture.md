@@ -1,19 +1,19 @@
 # Architecture and development
 
-The Rust core does not depend on Rune. `apps/margen` contains the views and connects the core to desktop or browser capabilities. It is a single Rune app with two build targets. The names and dependencies below are planned, not an existing workspace.
+The Rust core does not depend on Rune. `apps/margen` contains the views and connects the core to desktop or browser capabilities. It is a single Rune app with two build targets. The crates marked *Exists* below are empty skeletons today; the rest are planned. The [README Development](../README.md#development) section lists the build, test, wasm check and headless snapshot commands.
 
-## Planned workspace
+## Workspace
 
-| Path | Responsibility |
-| --- | --- |
-| `crates/core-vault` | Open vaults, manage files and paths, save atomically, and receive external changes. |
-| `crates/core-markdown` | Parse Markdown and extensions such as wikilinks, tags, callouts, and cloze independently of rendering. |
-| `crates/core-index` | Maintain the search and backlinks indexes and support the quick switcher. Indexes are rebuildable. |
-| `crates/core-sync` | Read and update a vault repository through GitHub's REST API. |
-| `crates/core-study` | Extract cards, schedule reviews with FSRS, and plan exams. |
-| `crates/core-config` | Load and validate vault and device TOML configuration. |
-| `apps/margen` | Editor, views, navigation, commands, and platform adapters. |
-| `.github/workflows/pages.yml` | Build and deploy Margen Web in Phase 3. |
+| Path | Responsibility | State |
+| --- | --- | --- |
+| `crates/core-vault` | Open vaults, manage files and paths, save atomically, and receive external changes. | Exists |
+| `crates/core-markdown` | Parse Markdown and extensions such as wikilinks, tags, callouts, and cloze independently of rendering. | Exists |
+| `crates/core-index` | Maintain the search and backlinks indexes and support the quick switcher. Indexes are rebuildable. | Exists |
+| `crates/core-sync` | Read and update a vault repository through GitHub's REST API. | Planned |
+| `crates/core-study` | Extract cards, schedule reviews with FSRS, and plan exams. | Planned |
+| `crates/core-config` | Load and validate vault and device TOML configuration. | Exists |
+| `apps/margen` | Editor, views, navigation, commands, and platform adapters. | Exists |
+| `.github/workflows/pages.yml` | Build and deploy Margen Web in Phase 3. | Planned |
 
 ## Persistence and platforms
 
