@@ -65,7 +65,8 @@ pub enum ReplaceOutcome {
 /// - `write_atomic` either leaves the previous contents or the complete new contents; a crash
 ///   never leaves a partially written note under the note's path. Existing permissions are
 ///   preserved.
-/// - `replace_if` writes only when the destination still holds the contents the caller read.
+/// - `replace_if` writes only when the destination still holds the contents the caller read; the
+///   displaced original is kept in the trash and no external bytes are deleted.
 /// - `create_new` writes a complete file only when nothing exists at the path, so a caller that
 ///   lost a name race never replaces another window's note.
 /// - `delete` moves the entry into a uniquely named folder inside the vault's `.trash/` folder
@@ -90,12 +91,14 @@ pub trait Storage {
 
     /// Replaces a file only when its current contents still equal `expected`.
     ///
-    /// The destination is read, the new contents are written to a temporary sibling, and the
-    /// destination is read again immediately before the temporary replaces it. A missing file or
-    /// different contents returns [`ReplaceOutcome::Changed`] and writes nothing, so an external
-    /// edit is not overwritten. Existing permissions are preserved. The check and the rename are
-    /// not one atomic compare-and-swap: a write landing between the last read and the rename can
-    /// still be replaced. The window is as small as the platform's rename allows.
+    /// The new contents are written to a temporary sibling. The destination is then moved with a
+    /// no-replace rename into a fresh `.trash/<bucket>` folder and compared with `expected`:
+    /// a mismatch is moved back when the path is still free, or kept in the trash; a match gets
+    /// the temporary installed with a no-replace rename, leaving the displaced original in the
+    /// trash. If another file takes the path in the meantime, the new contents are left beside it
+    /// as `<stem> (conflict <date>)<extension>`. A missing file or different contents returns
+    /// [`ReplaceOutcome::Changed`]; no external bytes are ever deleted, at worst they are in the
+    /// trash or in a conflict copy. Existing permissions are preserved.
     async fn replace_if(
         &self,
         path: &VaultPath,
