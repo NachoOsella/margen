@@ -22,9 +22,9 @@ pub enum Command {
     DeleteWordForward,
     /// Inserts a newline and continues a list, task, quote or callout prefix.
     Enter,
-    /// Adds one indent level to the touched lines.
+    /// Adds two spaces to the start of every non-empty touched line.
     Indent,
-    /// Removes one indent level from the touched lines.
+    /// Removes a leading tab or up to two leading spaces from the touched lines.
     Outdent,
     ToggleBold,
     ToggleItalic,
@@ -33,9 +33,11 @@ pub enum Command {
     ToggleHighlight,
     /// Sets the heading level of the touched lines; `0` removes the heading.
     SetHeading(u8),
-    /// Adds, removes or flips the task checkbox on the touched lines.
+    /// Adds, removes or flips the task checkbox on the touched lines. A line that is not a list
+    /// item becomes `- [ ] ...` after its indentation.
     ToggleTask,
-    /// Wraps each selection in `[[...]]`; with no selection it inserts `[[]]`.
+    /// Wraps each selection in `[[...]]`; with no selection it inserts `[[]]` and puts the caret
+    /// between the brackets. With a selection the selection stays on the target text.
     InsertLink,
     /// Moves the touched lines above the previous line.
     MoveLineUp,

@@ -71,7 +71,8 @@ impl Editor {
     }
 
     /// Runs a command atomically. `now_ms` is the caller's monotonic clock in milliseconds; it
-    /// groups consecutive typing into one undo step. Returns whether the document changed.
+    /// groups consecutive typing into one undo step. Returns whether the document changed; a
+    /// command that has nothing to do returns `false` and leaves the undo history alone.
     pub fn apply(&mut self, command: Command, now_ms: u64) -> bool {
         let kind = match &command {
             Command::InsertText(_) => EditKind::TypingInsert,

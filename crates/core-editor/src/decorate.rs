@@ -63,6 +63,8 @@ struct Cached {
 /// scan walks the buffer once per call, but only decodes and scans lines that are dirty, so
 /// typing near the end of a long note stays proportional to the tail, not the whole note.
 ///
+/// Only fenced code blocks are treated as code; an indented code block is scanned as text.
+///
 /// ```
 /// use std::collections::BTreeSet;
 /// use core_editor::{Buffer, Decorator};
