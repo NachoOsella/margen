@@ -406,3 +406,577 @@ fn main() {
         ..AppSpec::new("Margen", (1500.0, 844.0), init, view)
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_markdown::parse;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    fn sample_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+    }
+
+    fn shell(note: Option<&str>, size: (f32, f32)) -> Runtime<State> {
+        let mut state = State::open(vec![sample_root()], true);
+        if let Some(note) = note {
+            state.open_sync(note).expect("the fixture note opens");
+        }
+        runtime(state, size)
+    }
+
+    fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn texts(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect()
+    }
+
+    fn synthetic(source: &str) -> State {
+        let path = "Synthetic.md";
+        let mut state = State::open(vec![sample_root()], true);
+        state
+            .index
+            .upsert(VaultPath::new(path).expect("valid path"), source);
+        state.open = Some(LoadedNote {
+            path: path.to_owned(),
+            source: source.to_owned(),
+            document: parse(source),
+        });
+        state.expanded.clear();
+        state
+    }
+
+    #[test]
+    fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
+        let rt = shell(None, (1500.0, 844.0));
+        for key in [
+            "ribbon",
+            "sidebar",
+            "file-tree",
+            "tab-open-note",
+            "note-content",
+            "status-bar",
+        ] {
+            let (rect, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("{key} is laid out"));
+            assert!(rect[2] > 0.0 && rect[3] > 0.0, "{key} has a visible size");
+        }
+
+        let note = rt.state.open.as_ref().expect("active projects opened");
+        assert_eq!(note.path, ACTIVE_PROJECTS_NOTE);
+        let expanded: HashSet<String> = ["index".to_owned()].into_iter().collect();
+        assert_eq!(
+            rt.state.expanded, expanded,
+            "only the open note's ancestors open"
+        );
+        assert!(texts(&rt).iter().any(|text| text == "PDF"));
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("2026-07-13\nLegend:"))
+        );
+
+        assert!(texts(&rt).iter().any(|text| text == "active-projects"));
+        assert!(texts(&rt).iter().any(|text| text.ends_with("words")));
+        assert!(texts(&rt).iter().any(|text| text.ends_with("characters")));
+
+        let elements = rt.elements();
+        let title = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("note-title"))
+            .expect("inline title");
+        assert_eq!(title.text_style.as_ref().expect("title style").size, 28.0);
+        assert!(
+            elements.iter().any(|element| element.key.as_deref()
+                == Some("tree:index/active-projects.md")
+                && element.fill == theme::Theme::obsidian_dark().item_active),
+            "the active file is highlighted"
+        );
+        let tab = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("tab-open-note"))
+            .expect("open tab");
+        assert!(tab.item_selected, "the open tab is selected");
+        assert_eq!(tab.label.as_deref(), Some("active-projects"));
+
+        let (status, _) = rt.presented("status-bar").expect("status bar is laid out");
+        assert_eq!(
+            status[0] + status[2],
+            1500.0,
+            "status box meets the right edge"
+        );
+        assert_eq!(
+            status[1] + status[3],
+            844.0,
+            "status box meets the bottom edge"
+        );
+        for key in ["new-tab", "tab-close", "nav-back", "reading-mode", "help"] {
+            let control = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} is in the shell"));
+            assert!(
+                !control.focusable,
+                "{key} is inert and out of the Tab order"
+            );
+        }
+        let panel = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("note-viewport"))
+            .expect("note viewport");
+        assert!(panel.focusable);
+        assert_eq!(panel.role, "tabpanel");
+    }
+
+    #[test]
+    fn tree_keys_are_namespaced_and_do_not_collide_with_shell_keys() {
+        let rt = shell(None, (1500.0, 844.0));
+        let treeitems: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|element| element.role == "treeitem")
+            .collect();
+        assert!(!treeitems.is_empty());
+        assert!(treeitems.iter().all(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("tree:"))
+        }));
+        assert!(rt.find("tree:index").is_some());
+        assert!(
+            rt.find("sidebar-toggle").is_some(),
+            "shell keys stay unprefixed"
+        );
+    }
+
+    #[test]
+    fn opening_a_different_note_resets_the_scroll_to_the_top() {
+        let mut rt = shell(None, (1500.0, 844.0));
+        rt.update(|_, tx| tx.focus("note-viewport", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::PageDown);
+        assert!(
+            rt.presented("note-content").expect("note content").0[1] < 0.0,
+            "the dashboard scrolled away"
+        );
+
+        click(&mut rt, "tree:Pitches");
+        settle(&mut rt);
+        click(
+            &mut rt,
+            "tree:Pitches/Local LLMs make note-taking private again.md",
+        );
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.open.as_ref().expect("pitch opened").path,
+            PITCH_NOTE
+        );
+        let top = rt.presented("note-content").expect("note content").0[1];
+        assert!(
+            (top - 92.0).abs() < 2.0,
+            "a different note starts at the top: {top}"
+        );
+    }
+
+    #[test]
+    fn pitches_note_renders_properties_links_and_the_body() {
+        let mut rt = shell(Some(PITCH_NOTE), (1500.0, 844.0));
+        assert!(rt.find("properties").is_some());
+        assert!(texts(&rt).iter().any(|text| text == "Properties"));
+        assert!(texts(&rt).iter().any(|text| text == "+ Add property"));
+        let properties = rt
+            .elements()
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("property-"))
+            })
+            .count();
+        assert_eq!(properties, 6, "the pitch has six frontmatter properties");
+        assert!(texts(&rt).iter().any(|text| text == "6 properties"));
+        let elements = rt.elements();
+        let tab = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("tab-open-note"))
+            .expect("open tab");
+        assert_eq!(
+            tab.label.as_deref(),
+            Some("Local LLMs make note-taking private again")
+        );
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text == "Local LLMs make note-taking private again")
+        );
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("For three years the smartest features"))
+        );
+        let (x, y) = rt
+            .find("url:https://ollama.com")
+            .expect("external links are activatable");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn kitchen_sink_renders_every_reading_construct() {
+        let kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
+        assert!(kitchen.find("embed-margen-diagram.png").is_some());
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text == "Collapsed by default")
+        );
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text.contains("Write the raw note in the daily file"))
+        );
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text.contains("One line per observation"))
+        );
+        assert!(texts(&kitchen).iter().any(|text| text.contains("E = mc^2")));
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text.contains("\\int_0^1"))
+        );
+        assert!(
+            kitchen
+                .elements()
+                .iter()
+                .any(|element| element.role == "checkbox"),
+            "task items render checkboxes"
+        );
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text.contains("Keep the parser and the reading view in step"))
+        );
+        assert!(
+            texts(&kitchen)
+                .iter()
+                .any(|text| text.contains("rg -l '^status:"))
+        );
+    }
+
+    #[test]
+    fn callout_titles_keep_their_inline_links() {
+        let source = "> [!note] See [[Welcome]] and [[#Lists]]\n> Body.\n\n## Lists\n\nText.\n";
+        let rt = runtime(synthetic(source), (900.0, 700.0));
+        assert!(rt.find("vault:Welcome").is_some());
+        assert!(rt.find("vault:\u{0001f}Lists").is_some());
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("See Welcome and Lists"))
+        );
+    }
+
+    #[test]
+    fn mixed_property_links_render_as_inline_links() {
+        let source = "---\nrelated: \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
+        let rt = runtime(synthetic(source), (900.0, 700.0));
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("Welcome and only B"))
+        );
+        assert!(rt.find("vault:Welcome").is_some());
+        assert!(rt.find("vault:index/by-area").is_some());
+    }
+
+    #[test]
+    fn heading_links_scroll_to_the_heading() {
+        let kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
+        assert!(
+            kitchen.find("vault:Welcome\u{1f}Folders").is_some(),
+            "cross-note heading link"
+        );
+        let mut kitchen = kitchen;
+        click(&mut kitchen, "vault:Welcome\u{1f}Folders");
+        assert_eq!(
+            kitchen.state.open.as_ref().expect("welcome opened").path,
+            "Welcome.md"
+        );
+        assert!(kitchen.find("heading-folders").is_some());
+
+        let filler = "Filler paragraph.\n\n".repeat(60);
+        let source = format!("# Start\n\n[[#Deep]]\n\n{filler}## Deep\n\nThe end.\n");
+        let mut rt = runtime(synthetic(&source), (900.0, 700.0));
+        let (x, y) = rt.find("vault:\u{1f}Deep").expect("same-note heading link");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        let title = rt.presented("note-title").expect("note title").0;
+        let heading = rt.presented("heading-deep").expect("target heading").0;
+        assert!(title[1] < 80.0, "the note scrolled down");
+        assert!(
+            heading[1] >= 80.0 && heading[1] < 700.0,
+            "the target heading is visible: {heading:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_note_open_keeps_the_note_and_shows_a_notice_outside_the_scroller() {
+        let mut rt = shell(None, (1500.0, 844.0));
+        let before = rt.state.open.as_ref().expect("open note").path.clone();
+        rt.update(|state, _| state.request_open("Missing note.md"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.open.as_ref().expect("still open").path, before);
+        assert!(rt.state.notice.is_some());
+        let notice = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("note-notice"))
+            .expect("notice is shown");
+        assert!(
+            !notice.path.contains("note-content"),
+            "the notice stays outside the scroller"
+        );
+        assert!(notice.rect[0] > 900.0 && notice.rect[1] < 200.0);
+        assert!(texts(&rt).iter().any(|text| text == "active-projects"));
+
+        click(&mut rt, "tree:Welcome.md");
+        assert!(rt.state.notice.is_none());
+        assert!(rt.find("note-notice").is_none());
+    }
+
+    #[test]
+    fn relative_wikilinks_resolve_against_the_source_folder() {
+        let mut state = State::open(vec![sample_root()], true);
+        state
+            .index
+            .upsert(VaultPath::new("Folder/Source.md").unwrap(), "[[./Config]]");
+        state
+            .index
+            .upsert(VaultPath::new("Folder/Config.md").unwrap(), "");
+        state.index.upsert(VaultPath::new("Config.md").unwrap(), "");
+        assert_eq!(
+            state
+                .resolve_link("Folder/Source.md", "./Config")
+                .as_deref(),
+            Some("Folder/Config.md")
+        );
+        assert_eq!(
+            state.resolve_link("Other.md", "Config.md").as_deref(),
+            Some("Config.md")
+        );
+    }
+
+    #[test]
+    fn clicking_a_wikilink_opens_the_target_note() {
+        let mut rt = shell(None, (1500.0, 844.0));
+        let (x, y) = rt
+            .find("vault:Self-hosting is a design problem")
+            .expect("the table links to the self-hosting pitch");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let note = rt.state.open.as_ref().expect("the linked note opened");
+        assert_eq!(note.path, "Pitches/Self-hosting is a design problem.md");
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text == "Self-hosting is a design problem")
+        );
+    }
+
+    #[test]
+    fn explorer_keyboard_collapses_expands_and_opens_files() {
+        let mut rt = shell(None, (1500.0, 844.0));
+        assert!(rt.state.expanded.contains("index"));
+
+        rt.update(|_, tx| tx.focus("tree:index", true));
+        rt.frame(0.0);
+        assert_eq!(rt.presented_focus_key(), Some("tree:index"));
+
+        press(&mut rt, Key::Left);
+        assert!(!rt.state.expanded.contains("index"));
+        assert!(rt.find("tree:index/by-area.md").is_none());
+
+        press(&mut rt, Key::Right);
+        assert!(rt.state.expanded.contains("index"));
+        assert!(rt.find("tree:index/by-area.md").is_some());
+
+        press(&mut rt, Key::Right);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("tree:index/active-projects.md"),
+            "Right on an expanded folder enters its first child"
+        );
+
+        press(&mut rt, Key::Down);
+        assert_eq!(rt.presented_focus_key(), Some("tree:index/by-area.md"));
+        press(&mut rt, Key::Up);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("tree:index/active-projects.md")
+        );
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.open.as_ref().expect("opened note").path,
+            "index/by-area.md"
+        );
+
+        press(&mut rt, Key::Left);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("tree:index"),
+            "Left on a file moves to its parent folder"
+        );
+
+        let (x, y) = rt
+            .find("tree:index/this-week.md")
+            .expect("this-week is visible");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.open.as_ref().expect("clicked note").path,
+            "index/this-week.md"
+        );
+    }
+
+    #[test]
+    fn keyboard_toggle_collapses_and_reopens_with_focus_moving_between_toggles() {
+        let mut rt = shell(None, (1500.0, 844.0));
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(rt.presented_focus_key(), Some("sidebar-toggle"));
+
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!rt.state.sidebar_open);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("sidebar-rail-toggle"),
+            "focus moves to the always-visible ribbon toggle"
+        );
+
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(rt.state.sidebar_open);
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("sidebar-toggle"),
+            "reopening returns focus to the sidebar header"
+        );
+    }
+
+    #[test]
+    fn page_down_scrolls_the_focused_note_while_the_tree_stays_put() {
+        let mut rt = shell(None, (900.0, 600.0));
+        rt.update(|state, _| {
+            state.expanded.insert("Notes".to_owned());
+            state.expanded.insert("Pitches".to_owned());
+        });
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let note = rt.presented("note-content").expect("note content").0;
+        let viewport = rt.presented("note-viewport").expect("note viewport").0;
+        assert!(note[3] > viewport[3], "the note overflows its viewport");
+        let last = rt.presented("tree:Welcome.md").expect("last tree row").0;
+        let sidebar = rt.presented("sidebar").expect("sidebar").0;
+        assert!(
+            last[1] + last[3] > sidebar[1] + sidebar[3],
+            "the tree content extends below the sidebar viewport"
+        );
+
+        rt.update(|_, tx| tx.focus("note-viewport", true));
+        rt.frame(0.0);
+        assert_eq!(rt.presented_focus_key(), Some("note-viewport"));
+
+        let before_note = rt.presented("note-content").expect("note content").0[1];
+        let before_tree = rt.presented("tree:Pitches").expect("pitches folder").0[1];
+        press(&mut rt, Key::PageDown);
+        let after_note = rt.presented("note-content").expect("note content").0[1];
+        let after_tree = rt.presented("tree:Pitches").expect("pitches folder").0[1];
+        assert!(
+            after_note < before_note - 100.0,
+            "Page Down pages the note: {before_note} -> {after_note}"
+        );
+        assert_eq!(
+            after_tree, before_tree,
+            "Page Down leaves the file tree alone"
+        );
+    }
+
+    #[test]
+    fn background_loader_builds_the_tree_and_index_and_wakes_the_window() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let mut state = State::open(vec![sample_root()], false);
+        let woke = Arc::new(AtomicBool::new(false));
+        let flag = woke.clone();
+        state
+            .loader
+            .set_waker(Arc::new(move || flag.store(true, Ordering::SeqCst)));
+        let mut tx = Tx::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.open.is_none() && Instant::now() < deadline {
+            poll(&mut state, 0.0, &mut tx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            state.open.is_some(),
+            "the task thread loads the default note"
+        );
+        assert!(
+            !state.tree.children().is_empty(),
+            "the tree was built off-thread"
+        );
+        assert!(state.index.len() > 0, "the link index was built off-thread");
+        assert!(woke.load(Ordering::SeqCst), "the loader wakes the window");
+    }
+
+    #[test]
+    fn scenes_are_headless_only() {
+        let mut state = State::open(vec![sample_root()], false);
+        scene_pitches(&mut state);
+        assert!(
+            state.open.is_none(),
+            "an async state is not opened on the UI thread by a scene"
+        );
+    }
+}
