@@ -333,6 +333,10 @@ mod tests {
         assert_eq!(super::word_range(&buffer, 14), 14..18);
         assert_eq!(word_start_before(&buffer, 10), 5);
         assert_eq!(word_start_before(&buffer, 12), 5);
+
+        let accents = Buffer::new("café au lait");
+        assert_eq!(super::word_range(&accents, 1), 0..4);
+        assert_eq!(super::word_range(&accents, 6), 5..7);
     }
 
     #[test]

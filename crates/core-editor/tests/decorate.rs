@@ -207,6 +207,11 @@ fn decorator_reuses_unchanged_lines_and_follows_edits() {
     let active = BTreeSet::from([0]);
     let fourth = decorator.decorate(&changed, &active);
     assert!(fourth[0].conceal.is_empty());
+
+    let shorter = Buffer::new("# Uno\n");
+    let fifth = decorator.decorate(&shorter, &BTreeSet::new());
+    assert_eq!(fifth.len(), 2);
+    assert_eq!(fifth[0].conceal, ranges(&[(0, 2)]));
 }
 
 #[test]

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use core_editor::{Command, Editor, Selection, Selections};
 
 fn typed(text: &str) -> Command {
@@ -520,6 +522,31 @@ fn undo_restores_every_caret_of_a_multi_cursor_edit() {
         editor.selections().to_vec(),
         [Selection::caret(1), Selection::caret(4)]
     );
+}
+
+#[test]
+fn undo_and_redo_are_available_as_commands() {
+    let mut editor = Editor::new("");
+    editor.apply(typed("a"), 0);
+    assert!(editor.apply(Command::Undo, 0));
+    assert_eq!(editor.text(), "");
+    assert!(editor.apply(Command::Redo, 0));
+    assert_eq!(editor.text(), "a");
+}
+
+#[test]
+fn active_lines_follow_every_caret() {
+    let mut editor = Editor::new("a\nbc\nd");
+    editor.set_selections(Selections::new(vec![
+        Selection::caret(0),
+        Selection::caret(5),
+    ]));
+    assert_eq!(editor.active_lines(), BTreeSet::from([0, 2]));
+}
+
+#[test]
+fn heading_levels_above_six_are_ignored() {
+    no_change("title", 0, Command::SetHeading(7));
 }
 
 #[test]
