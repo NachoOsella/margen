@@ -187,6 +187,8 @@ impl Storage for LocalFs {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(VaultError::Symlink { path: path.clone() });
             }
+            // A folder (or other non-file) can never match the expected bytes and cannot be linked.
+            Ok(metadata) if !metadata.is_file() => return Ok(ReplaceOutcome::Changed),
             Ok(metadata) => Some(metadata.permissions()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(ReplaceOutcome::Changed);
