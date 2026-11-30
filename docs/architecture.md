@@ -8,6 +8,7 @@ The Rust core does not depend on Rune. `apps/margen` contains the views and conn
 | --- | --- | --- |
 | `crates/core-vault` | Open vaults, manage files and paths, save atomically, and receive external changes. | Exists |
 | `crates/core-markdown` | Parse Markdown and extensions such as wikilinks, tags, callouts, and cloze independently of rendering. | Exists |
+| `crates/core-editor` | Edit Markdown: rope buffer, selections, undoable commands, live-preview decorations, and find/replace. | Exists |
 | `crates/core-index` | Maintain the search and backlinks indexes and support the quick switcher. Indexes are rebuildable. | Exists |
 | `crates/core-github` | Call GitHub's REST API: Git Data blobs, trees, commits and refs, ETag polling, repository metadata, and the OAuth device flow, over a transport trait. | Exists |
 | `crates/core-sync` | Track synced blobs, classify changes, merge text and build sync plans with conflict safety. | Exists |
