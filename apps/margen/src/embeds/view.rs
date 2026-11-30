@@ -256,6 +256,7 @@ fn transclusion(
             blocks
         }
     };
+    let lines = reading::Lines::new(&source);
     let links = reading::new_links();
     DEPTH.with(|d| d.set(depth + 1));
     let mut body = col().w_full().gap(10.0);
@@ -266,6 +267,7 @@ fn transclusion(
             pane,
             path,
             block,
+            &lines,
             &format!("{key}:block-{index}"),
             &links,
         ));
