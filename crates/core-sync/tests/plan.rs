@@ -961,14 +961,20 @@ fn reserved_trees_are_never_synced_in_either_direction() {
     let local = files(&[
         (".app/local/local.md", "local\n"),
         (".app/local/changed.md", "local\n"),
+        (".GIT/local.md", "local\n"),
+        ("notes/.Trash/deleted.md", "old\n"),
     ]);
     let mut state = SyncState::new();
     state.set_target(target());
     state.set_blob(&path(".app/local/local.md"), blob_sha(b"old\n"));
     state.set_blob(&path(".app/cache/cached.md"), blob_sha(b"old\n"));
+    state.set_blob(&path(".GIT/local.md"), blob_sha(b"old\n"));
+    state.set_blob(&path("notes/.Trash/deleted.md"), blob_sha(b"old\n"));
     let remote = remote(&[
         (".app/cache/remote.md", "remote\n"),
         (".app/local/changed.md", "remote\n"),
+        (".GIT/remote.md", "remote\n"),
+        ("notes/.Trash/incoming.md", "incoming\n"),
     ]);
 
     let plan = run(

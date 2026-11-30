@@ -23,7 +23,19 @@ fn empty_rules_only_ignore_the_reserved_trees() {
     assert!(ignore.is_ignored(&path(".aPp/LoCaL"), true));
     assert!(!ignore.is_file_ignored(&path(".app/locality/note.md")));
     assert!(!ignore.is_file_ignored(&path(".application/local/note.md")));
+
+    // Repository and trash components are reserved at any depth, ignoring ASCII case.
+    assert!(ignore.is_file_ignored(&path(".git/config")));
+    assert!(ignore.is_file_ignored(&path(".GIT/HEAD")));
+    assert!(ignore.is_file_ignored(&path("notes/.git/config")));
+    assert!(ignore.is_file_ignored(&path(".trash/2026/note.md")));
+    assert!(ignore.is_file_ignored(&path("notes/.Trash/note.md")));
+    assert!(!ignore.is_file_ignored(&path(".gitignore")));
+    assert!(!ignore.is_file_ignored(&path("notes/.gitkeep")));
+    assert!(!ignore.is_file_ignored(&path(".trashy/note.md")));
     assert_eq!(SYNCIGNORE_PATH, ".syncignore");
+
+    assert!(ignore.warnings().is_empty());
 }
 
 #[test]
@@ -73,12 +85,29 @@ fn re_including_the_directory_allows_a_child() {
 
 #[test]
 fn reserved_trees_cannot_be_reincluded() {
-    let ignore = SyncIgnore::parse("!.APP/LOCAL/**\n!.app/Cache/**\n").unwrap();
+    let ignore =
+        SyncIgnore::parse("!.APP/LOCAL/**\n!.app/Cache/**\n!.git/**\n!.TRASH/**\n").unwrap();
 
     assert!(ignore.is_file_ignored(&path(".app/local/sync-state.json")));
     assert!(ignore.is_file_ignored(&path(".app/cache/blob")));
     assert!(ignore.is_file_ignored(&path(".APP/LOCAL/sync-state.json")));
     assert!(ignore.is_file_ignored(&path(".App/Cache/blob")));
+    assert!(ignore.is_file_ignored(&path(".git/config")));
+    assert!(ignore.is_file_ignored(&path("notes/.GIT/config")));
+    assert!(ignore.is_file_ignored(&path(".trash/note.md")));
+    assert!(ignore.is_file_ignored(&path("notes/.Trash/note.md")));
+}
+
+#[test]
+fn strips_a_leading_utf8_bom() {
+    let ignore = SyncIgnore::parse("\u{feff}private.md\n").unwrap();
+    assert!(ignore.is_file_ignored(&path("private.md")));
+    assert!(ignore.warnings().is_empty());
+
+    let ignore = SyncIgnore::parse("\u{feff}*.md\n!keep.md\n").unwrap();
+    assert!(ignore.is_file_ignored(&path("other.md")));
+    assert!(!ignore.is_file_ignored(&path("keep.md")));
+    assert!(ignore.warnings().is_empty());
 }
 
 #[test]

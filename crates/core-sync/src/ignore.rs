@@ -15,9 +15,10 @@ pub const SYNCIGNORE_PATH: &str = ".syncignore";
 /// `draft{old,new}.md` matches only that filename and not an alternation. Malformed patterns are
 /// skipped and reported in [`warnings`](Self::warnings), as Git ignores malformed rules; they
 /// cannot re-include a file. As in Git, once a directory is excluded its children stay excluded;
-/// a later `!` cannot re-include a file below it. The reserved `.app/local/` and `.app/cache/`
-/// trees are checked before the patterns and matched ignoring ASCII case; they are never synced
-/// in either direction.
+/// a later `!` cannot re-include a file below it. The reserved `.app/local`, `.app/cache`,
+/// `.git`, and `.trash` trees are checked before the patterns and matched ignoring ASCII case;
+/// they are never synced in either direction. `.git` and `.trash` are reserved wherever they
+/// appear as a path component.
 ///
 /// ```
 /// use core_sync::SyncIgnore;
@@ -107,6 +108,8 @@ impl SyncIgnore {
         let mut builder = GitignoreBuilder::new(".");
         builder.allow_unclosed_class(false);
         let mut warnings = Vec::new();
+        // A UTF-8 BOM before the first rule is encoding metadata, not part of the pattern.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for line in text.lines() {
             if let Err(source) = builder.add_line(None, &escape_globset_only(line)) {
                 warnings.push(IgnoreWarning {
@@ -149,18 +152,24 @@ fn escape_globset_only(line: &str) -> String {
     escaped
 }
 
-/// Whether the first path components are `.app` and then `local` or `cache`, ignoring ASCII
-/// case. Both trees hold device state and never sync, whatever the rest of the path says.
+/// Whether the path names device or repository state that never syncs.
+///
+/// `.app/local` and `.app/cache` are reserved at the vault root. `.git` and `.trash` are
+/// reserved wherever they appear as a path component, so a nested repository or trash folder
+/// cannot leak into the remote. All comparisons ignore ASCII case.
 fn is_reserved(path: &str) -> bool {
     let mut components = path.split('/');
-    let Some(app) = components.next() else {
-        return false;
-    };
-    if !app.eq_ignore_ascii_case(".app") {
-        return false;
+    let app = components.next().unwrap_or_default();
+    let area = components.next();
+    if app.eq_ignore_ascii_case(".app")
+        && area.is_some_and(|area| {
+            area.eq_ignore_ascii_case("local") || area.eq_ignore_ascii_case("cache")
+        })
+    {
+        return true;
     }
-    let Some(area) = components.next() else {
-        return false;
-    };
-    area.eq_ignore_ascii_case("local") || area.eq_ignore_ascii_case("cache")
+
+    path.split('/').any(|component| {
+        component.eq_ignore_ascii_case(".git") || component.eq_ignore_ascii_case(".trash")
+    })
 }
