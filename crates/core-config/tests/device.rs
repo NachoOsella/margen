@@ -13,7 +13,7 @@ fn reads_defaults_from_an_empty_file() {
     assert_eq!(settings.window.width, 1280.0);
     assert_eq!(settings.window.height, 800.0);
     assert!(!settings.window.maximized);
-    assert_eq!(settings.left_sidebar.width, 240.0);
+    assert_eq!(settings.left_sidebar.width, 260.0);
     assert!(!settings.left_sidebar.collapsed);
     assert!(settings.right_sidebar.collapsed);
     assert!(settings.recent_vaults.is_empty());
@@ -25,6 +25,7 @@ fn reads_window_sidebars_and_recent_state() {
     let loaded = DeviceSettings::parse(
         r#"
 recent_vaults = ["/home/nacho/notes", "/tmp/vault"]
+split_ratio = 0.75
 
 [last_open_files]
 "/home/nacho/notes" = ["Welcome.md", "Notes/Today.md"]
@@ -51,6 +52,7 @@ width = 320
     assert_eq!(settings.window.height, 900.0);
     assert!(settings.window.maximized);
     assert_eq!(settings.left_sidebar.width, 300.0);
+    assert_eq!(settings.split_ratio, 0.75);
     assert!(settings.left_sidebar.collapsed);
     assert_eq!(settings.right_sidebar.width, 320.0);
     // Untouched fields keep their defaults.
@@ -91,7 +93,7 @@ zoom = 1
     assert!(settings.recent_vaults.is_empty());
     assert_eq!(settings.window.width, 1280.0);
     assert!(!settings.window.maximized);
-    assert_eq!(settings.left_sidebar.width, 240.0);
+    assert_eq!(settings.left_sidebar.width, 260.0);
     assert!(settings.last_open_files.is_empty());
 
     for key in [
@@ -147,4 +149,18 @@ fn text_that_is_not_toml_is_an_error() {
         DeviceSettings::parse("[window\nwidth = 1"),
         Err(ConfigError::Parse(_))
     ));
+}
+
+#[test]
+fn a_split_ratio_outside_zero_to_one_falls_back() {
+    let loaded = DeviceSettings::parse("split_ratio = 1.5\n").expect("valid TOML");
+    assert_eq!(loaded.value.split_ratio, 0.5);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.key == "split_ratio"),
+        "{:?}",
+        loaded.warnings
+    );
 }

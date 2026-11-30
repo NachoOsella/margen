@@ -22,6 +22,7 @@ mod save;
 mod search;
 mod settings;
 mod sidebar;
+mod splitter;
 mod statusbar;
 mod study;
 mod sync;
@@ -145,9 +146,24 @@ pub struct Pane {
     pub active: usize,
     pub scroll_live: Arc<Mutex<f32>>,
     pub tab_list_width: f32,
+    /// Share of the pane row, so a divider between panes holds a ratio rather than pixels.
+    pub weight: f32,
+    /// The width layout gave this pane, in points; the divider reads it to compute the ratio.
+    pub width: f32,
 }
 
 impl Pane {
+    fn new(tab: Tab) -> Self {
+        Self {
+            tabs: vec![tab],
+            active: 0,
+            scroll_live: Arc::new(Mutex::new(0.0)),
+            tab_list_width: 0.0,
+            weight: 1.0,
+            width: 0.0,
+        }
+    }
+
     pub fn active_tab(&self) -> &Tab {
         &self.tabs[self.active.min(self.tabs.len().saturating_sub(1))]
     }
@@ -169,6 +185,15 @@ pub struct State {
     /// Which view the sidebar header shows: the file explorer or the search pane.
     pub sidebar_panel: sidebar::Panel,
     pub search: search::Search,
+    /// The left sidebar width the user dragged, in points.
+    pub sidebar_width: f32,
+    /// The window width the last layout reported, which bounds the sidebar.
+    pub window_width: f32,
+    /// Ratio of the left pane when the first pane splits, kept across launches.
+    pub split_ratio: f32,
+    /// The divider the pointer is over, and the one a drag holds.
+    hovered_splitter: Option<String>,
+    dragging_splitter: Option<String>,
     pub settings: settings::SettingsUi,
     /// The GitHub sync panel: connection state, pending local changes and the manual sync.
     pub sync_ui: sync::SyncUi,
@@ -212,12 +237,7 @@ impl State {
     pub(crate) fn open_with(candidates: Vec<PathBuf>, sync: bool, persist: bool) -> Self {
         let loader = Loader::default();
         let mut state = Self {
-            panes: vec![Pane {
-                tabs: vec![Tab::empty(0)],
-                active: 0,
-                scroll_live: Arc::new(Mutex::new(0.0)),
-                tab_list_width: 0.0,
-            }],
+            panes: vec![Pane::new(Tab::empty(0))],
             active_pane: 0,
             more_menu: None,
             tab_menu: None,
@@ -231,6 +251,11 @@ impl State {
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
             search: search::Search::default(),
+            sidebar_width: theme::SIDEBAR_WIDTH,
+            window_width: 1500.0,
+            split_ratio: 0.5,
+            hovered_splitter: None,
+            dragging_splitter: None,
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -267,12 +292,7 @@ impl State {
 
     pub fn failed(error: String) -> Self {
         Self {
-            panes: vec![Pane {
-                tabs: vec![Tab::empty(0)],
-                active: 0,
-                scroll_live: Arc::new(Mutex::new(0.0)),
-                tab_list_width: 0.0,
-            }],
+            panes: vec![Pane::new(Tab::empty(0))],
             active_pane: 0,
             more_menu: None,
             tab_menu: None,
@@ -286,6 +306,11 @@ impl State {
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
             search: search::Search::default(),
+            sidebar_width: theme::SIDEBAR_WIDTH,
+            window_width: 1500.0,
+            split_ratio: 0.5,
+            hovered_splitter: None,
+            dragging_splitter: None,
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             commands: command_registry(),
@@ -370,6 +395,82 @@ impl State {
     pub fn set_active_pane(&mut self, pane: usize) {
         if pane < self.panes.len() {
             self.active_pane = pane;
+        }
+    }
+
+    /// The widest the left sidebar may be: half the window, never under its minimum.
+    pub fn sidebar_max_width(&self) -> f32 {
+        (self.window_width * theme::SIDEBAR_MAX_FRACTION).max(theme::SIDEBAR_MIN_WIDTH)
+    }
+
+    /// The width the sidebar draws at, bounded by the current window.
+    pub fn sidebar_visible_width(&self) -> f32 {
+        self.sidebar_width
+            .clamp(theme::SIDEBAR_MIN_WIDTH, self.sidebar_max_width())
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = width;
+        self.panels_changed();
+    }
+
+    /// Records the window width from layout, so the sidebar's bound follows a window resize.
+    pub fn set_window_width(&mut self, width: f32) {
+        if (self.window_width - width).abs() > 0.5 {
+            self.window_width = width;
+        }
+    }
+
+    pub fn set_pane_width(&mut self, pane: usize, width: f32) {
+        if let Some(pane) = self.panes.get_mut(pane)
+            && (pane.width - width).abs() > 0.5
+        {
+            pane.width = width;
+        }
+    }
+
+    /// Applies a pane divider drag: `left` is the new width of pane `index - 1`.
+    ///
+    /// Panes keep a share of the row rather than a pixel width, so the same ratio survives a
+    /// window resize; only the two panes the divider separates change size.
+    pub fn resize_panes(&mut self, index: usize, left: f32) {
+        if index == 0 || index >= self.panes.len() {
+            return;
+        }
+        let total = self.panes[index - 1].width + self.panes[index].width;
+        if total <= 0.0 {
+            return;
+        }
+        let ratio = (left / total).clamp(0.05, 0.95);
+        let sum = self.panes[index - 1].weight + self.panes[index].weight;
+        self.panes[index - 1].weight = sum * ratio;
+        self.panes[index].weight = sum * (1.0 - ratio);
+        if self.panes.len() == 2 {
+            self.split_ratio = ratio;
+        }
+        self.panels_changed();
+    }
+
+    /// Called whenever a panel size or a pane ratio changes, so it can be persisted later.
+    pub fn panels_changed(&mut self) {}
+
+    /// Whether the divider named `key` is hovered or being dragged, so its rule stays lit.
+    pub fn splitter_hot(&self, key: &str) -> bool {
+        self.hovered_splitter.as_deref() == Some(key)
+            || self.dragging_splitter.as_deref() == Some(key)
+    }
+
+    pub fn set_splitter_hover(&mut self, key: &str, hot: bool) {
+        let next = hot.then(|| key.to_owned());
+        if self.hovered_splitter != next {
+            self.hovered_splitter = next;
+        }
+    }
+
+    pub fn set_splitter_drag(&mut self, key: &str, dragging: bool) {
+        let next = dragging.then(|| key.to_owned());
+        if self.dragging_splitter != next {
+            self.dragging_splitter = next;
         }
     }
 
@@ -843,15 +944,14 @@ impl State {
     fn split_pane(&mut self, pane: usize, path: Option<&str>, tx: &mut Tx) {
         let id = self.allocate_tab_id();
         let at = (pane + 1).min(self.panes.len());
-        self.panes.insert(
-            at,
-            Pane {
-                tabs: vec![Tab::empty(id)],
-                active: 0,
-                scroll_live: Arc::new(Mutex::new(0.0)),
-                tab_list_width: 0.0,
-            },
-        );
+        let mut created = Pane::new(Tab::empty(id));
+        if self.panes.len() == 1 {
+            self.panes[0].weight = self.split_ratio;
+            created.weight = 1.0 - self.split_ratio;
+        } else {
+            created.weight = self.panes[pane].weight;
+        }
+        self.panes.insert(at, created);
         self.active_pane = at;
         self.more_menu = None;
         self.tab_menu = None;
@@ -1258,12 +1358,7 @@ impl State {
                     });
                     self.recent.push(path);
                 }
-                self.panes = vec![Pane {
-                    tabs: vec![tab],
-                    active: 0,
-                    scroll_live: Arc::new(Mutex::new(0.0)),
-                    tab_list_width: 0.0,
-                }];
+                self.panes = vec![Pane::new(tab)];
                 self.active_pane = 0;
                 self.more_menu = None;
                 let settings_root = self.persist.then(|| self.root.clone());
@@ -1364,12 +1459,32 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
     cx.focus_ring(2.0, 2.0, theme.accent);
-    let mut shell = row().w_full().h_full().fill(theme.bg_primary);
+    let mut shell = row()
+        .key("shell")
+        .w_full()
+        .h_full()
+        .fill(theme.bg_primary)
+        .on_layout(|state: &mut State, [_, _, width, _]| {
+            state.set_window_width(width);
+        });
     if state.sidebar_open {
         shell = shell
             .child(ribbon::view(&theme, true))
             .child(sidebar::view(&theme, state))
-            .child(el().w(1.0).h_full().fill(theme.border));
+            .child(splitter::vertical(
+                &theme,
+                state,
+                splitter::Splitter {
+                    key: "sidebar-divider".to_owned(),
+                    label: "Resize sidebar".to_owned(),
+                    value: state.sidebar_visible_width(),
+                    min: theme::SIDEBAR_MIN_WIDTH,
+                    max: state.sidebar_max_width(),
+                    default: theme::SIDEBAR_WIDTH,
+                    step: theme::RESIZE_STEP,
+                },
+                |state: &mut State, width| state.set_sidebar_width(width),
+            ));
     } else {
         shell = shell.child(ribbon::view(&theme, false));
     }

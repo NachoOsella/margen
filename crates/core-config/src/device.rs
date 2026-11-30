@@ -71,7 +71,7 @@ pub struct Sidebar {
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
-            width: 240.0,
+            width: 260.0,
             collapsed: false,
         }
     }
@@ -108,6 +108,8 @@ pub struct DeviceSettings {
     pub window: Window,
     pub left_sidebar: Sidebar,
     pub right_sidebar: Sidebar,
+    /// The width ratio of the left pane when a pane splits in two, between 0 and 1.
+    pub split_ratio: f32,
 }
 
 impl Default for DeviceSettings {
@@ -118,6 +120,7 @@ impl Default for DeviceSettings {
             window: Window::default(),
             left_sidebar: Sidebar::default(),
             right_sidebar: Sidebar::collapsed_by_default(),
+            split_ratio: 0.5,
         }
     }
 }
@@ -152,6 +155,13 @@ impl DeviceSettings {
             "right_sidebar",
             defaults.right_sidebar,
         );
+        let split_ratio = reader::take_ratio(
+            &mut warnings,
+            "",
+            &mut root,
+            "split_ratio",
+            defaults.split_ratio,
+        );
         reader::unknown(&mut warnings, "", &root);
 
         Ok(Loaded {
@@ -161,6 +171,7 @@ impl DeviceSettings {
                 window,
                 left_sidebar,
                 right_sidebar,
+                split_ratio,
             },
             warnings: warnings.finish(),
         })

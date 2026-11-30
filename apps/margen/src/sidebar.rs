@@ -47,7 +47,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
 
     col()
         .key("sidebar")
-        .w(theme::SIDEBAR_WIDTH)
+        .w(state.sidebar_visible_width())
         .h_full()
         .fill(theme.bg_secondary)
         .child(header(theme, state))

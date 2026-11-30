@@ -117,7 +117,20 @@ fn convert(value: core_config::Rgba) -> Color {
 pub const RIBBON_WIDTH: f32 = 44.0;
 pub const RIBBON_BUTTON: f32 = 32.0;
 pub const RIBBON_GAP: f32 = 6.0;
+/// The width a sidebar opens at, and what a double press on its divider restores.
 pub const SIDEBAR_WIDTH: f32 = 260.0;
+/// The narrowest a sidebar can be dragged.
+pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+/// A sidebar never takes more than half of the window.
+pub const SIDEBAR_MAX_FRACTION: f32 = 0.5;
+/// The narrowest a pane can be dragged.
+pub const PANE_MIN_WIDTH: f32 = 300.0;
+/// The drawn rule between two panels.
+pub const DIVIDER_WIDTH: f32 = 1.0;
+/// The transparent grip centered on a divider rule, wide enough to grab.
+pub const DIVIDER_GRAB: f32 = 6.0;
+/// How far one arrow key moves a divider.
+pub const RESIZE_STEP: f32 = 16.0;
 pub const SIDEBAR_HEADER_HEIGHT: f32 = 40.0;
 pub const SIDEBAR_TOOLBAR_HEIGHT: f32 = 30.0;
 pub const SIDEBAR_FOOTER_HEIGHT: f32 = 30.0;

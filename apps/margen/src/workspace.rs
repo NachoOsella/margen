@@ -6,6 +6,7 @@ use crate::editor_view;
 use crate::i18n::{Msg, fill, t};
 use crate::icons;
 use crate::reading;
+use crate::splitter;
 use crate::statusbar;
 use crate::theme::{self, Theme};
 use crate::vault;
@@ -16,7 +17,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
     let mut panes = row().key("panes").w_full().grow(1.0).min_h(0.0);
     for (index, pane) in state.panes.iter().enumerate() {
         if index > 0 {
-            panes = panes.child(el().w(1.0).h_full().fill(theme.border));
+            panes = panes.child(pane_divider(theme, state, index));
         }
         panes = panes.child(pane_view(theme, state, index, pane));
     }
@@ -69,13 +70,36 @@ pub fn view(theme: &Theme, state: &State) -> El {
     workspace
 }
 
+/// The divider between pane `index - 1` and pane `index`: it sets how the pair shares its room.
+fn pane_divider(theme: &Theme, state: &State, index: usize) -> El {
+    let total = state.panes[index - 1].width + state.panes[index].width;
+    let min = theme::PANE_MIN_WIDTH.min(total / 2.0);
+    splitter::vertical(
+        theme,
+        state,
+        splitter::Splitter {
+            key: format!("pane-divider:{index}"),
+            label: "Resize panes".to_owned(),
+            value: state.panes[index - 1].width,
+            min,
+            max: (total - min).max(min),
+            default: total / 2.0,
+            step: theme::RESIZE_STEP,
+        },
+        move |state: &mut State, left| state.resize_panes(index, left),
+    )
+}
+
 fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
     let mut view = col()
         .key(format!("pane:{index}"))
-        .grow(1.0)
+        .grow(pane.weight)
         .h_full()
         .min_w(0.0)
         .fill(theme.bg_primary)
+        .on_layout(move |state: &mut State, [_, _, width, _]| {
+            state.set_pane_width(index, width);
+        })
         .on_focus_within_change(move |state: &mut State, focused, _| {
             if focused {
                 state.set_active_pane(index);

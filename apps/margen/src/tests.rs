@@ -3201,4 +3201,161 @@ fn a_match_loaded_into_a_background_tab_does_not_scroll_it() {
         rt.state.active_note().is_none(),
         "the front tab was not given the background load's note"
     );
+
+fn split_shell() -> Runtime<State> {
+    let mut state = State::open(vec![sample_root()], true);
+    state
+        .open_sync(ACTIVE_PROJECTS_NOTE)
+        .expect("the fixture note opens");
+    state
+        .split_with_note(PITCH_NOTE)
+        .expect("the split pane is created");
+    let mut rt = runtime(state, (1500.0, 844.0));
+    // Layout reports the pane widths after the first frame; the divider needs them to move.
+    rt.frame(0.0);
+    rt
+}
+
+fn drag(rt: &mut Runtime<State>, key: &str, dx: f32) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + dx, y);
+    rt.pointer_up(x + dx, y);
+    // The handler writes the state, the frame lays it out, then layout reports the new widths.
+    rt.frame(0.0);
+    rt.frame(0.0);
+}
+
+fn width_of(rt: &Runtime<State>, key: &str) -> f32 {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+        .0[2]
+}
+
+#[test]
+fn dragging_the_sidebar_divider_resizes_it_and_the_workspace() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    let before = width_of(&rt, "workspace");
+    drag(&mut rt, "sidebar-divider", 80.0);
+    assert!(
+        (rt.state.sidebar_width - 340.0).abs() < 0.5,
+        "sidebar width is {}",
+        rt.state.sidebar_width
+    );
+    assert!((width_of(&rt, "sidebar") - 340.0).abs() < 0.5);
+    assert!(
+        (before - width_of(&rt, "workspace") - 80.0).abs() < 0.5,
+        "the workspace gives up what the sidebar takes"
+    );
+}
+
+#[test]
+fn the_sidebar_divider_clamps_at_its_bounds() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    drag(&mut rt, "sidebar-divider", -800.0);
+    assert_eq!(rt.state.sidebar_width, theme::SIDEBAR_MIN_WIDTH);
+    drag(&mut rt, "sidebar-divider", 3000.0);
+    assert_eq!(rt.state.sidebar_width, 750.0, "half of the window at most");
+}
+
+#[test]
+fn the_sidebar_divider_resizes_with_the_keyboard() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|_, tx| tx.focus("sidebar-divider", true));
+    rt.frame(0.0);
+    press(&mut rt, Key::Right);
+    assert!(
+        (rt.state.sidebar_width - 276.0).abs() < 0.5,
+        "one arrow moves 16 points, not {}",
+        rt.state.sidebar_width
+    );
+    press(&mut rt, Key::Left);
+    assert!((rt.state.sidebar_width - 260.0).abs() < 0.5);
+    press(&mut rt, Key::Home);
+    assert_eq!(rt.state.sidebar_width, theme::SIDEBAR_MIN_WIDTH);
+    press(&mut rt, Key::End);
+    assert_eq!(rt.state.sidebar_width, 750.0);
+}
+
+#[test]
+fn the_sidebar_divider_takes_the_resize_cursor_and_lights_its_rule() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    let (x, y) = rt.find("sidebar-divider").expect("the divider is visible");
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    settle(&mut rt);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+    let rule = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("sidebar-divider:line"))
+        .expect("the divider rule");
+    assert_eq!(rule.fill, theme::Theme::obsidian_dark().accent);
+}
+
+#[test]
+fn a_double_click_on_the_sidebar_divider_restores_the_default_width() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    drag(&mut rt, "sidebar-divider", 90.0);
+    assert!((rt.state.sidebar_width - 350.0).abs() < 0.5);
+    let (x, y) = rt.find("sidebar-divider").expect("the divider is visible");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.sidebar_width, theme::SIDEBAR_WIDTH);
+}
+
+#[test]
+fn dragging_a_pane_divider_moves_the_ratio_between_the_panes() {
+    let mut rt = split_shell();
+    assert_eq!(rt.state.panes.len(), 2);
+    let left = rt.state.panes[0].width;
+    let right = rt.state.panes[1].width;
+    drag(&mut rt, "pane-divider:1", 120.0);
+    assert!(
+        (rt.state.panes[0].width - (left + 120.0)).abs() < 1.0,
+        "the left pane took the drag: {} -> {}",
+        left,
+        rt.state.panes[0].width
+    );
+    assert!(rt.state.panes[1].width < right);
+    assert!(
+        (rt.state.panes[0].width + rt.state.panes[1].width - left - right).abs() < 1.0,
+        "the pair keeps its room"
+    );
+    assert!(
+        rt.state.split_ratio > 0.5,
+        "the ratio is stored in the panes"
+    );
+}
+
+#[test]
+fn the_pane_divider_keeps_both_panes_above_their_minimum() {
+    let mut rt = split_shell();
+    drag(&mut rt, "pane-divider:1", -2000.0);
+    assert!(
+        (rt.state.panes[0].width - theme::PANE_MIN_WIDTH).abs() < 1.0,
+        "the left pane stops at its minimum, not {}",
+        rt.state.panes[0].width
+    );
+    drag(&mut rt, "pane-divider:1", 2000.0);
+    assert!(
+        (rt.state.panes[1].width - theme::PANE_MIN_WIDTH).abs() < 1.0,
+        "the right pane stops at its minimum, not {}",
+        rt.state.panes[1].width
+    );
+}
+
+#[test]
+fn a_split_starts_from_the_stored_ratio() {
+    let mut state = State::open(vec![sample_root()], true);
+    state.split_ratio = 0.7;
+    state.open_sync(ACTIVE_PROJECTS_NOTE).expect("note opens");
+    state
+        .split_with_note(PITCH_NOTE)
+        .expect("the split pane is created");
+    assert!((state.panes[0].weight - 0.7).abs() < 0.001);
+    assert!((state.panes[1].weight - 0.3).abs() < 0.001);
 }

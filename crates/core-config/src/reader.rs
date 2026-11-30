@@ -86,6 +86,28 @@ pub(crate) fn take_positive(
     }
 }
 
+/// Like [`take`], but the value must also be finite and within `0..=1`.
+///
+/// A ratio outside that range would put a pane outside its row, so it falls back to the default.
+pub(crate) fn take_ratio(
+    warnings: &mut Warnings,
+    parent: &str,
+    table: &mut Table,
+    key: &str,
+    default: f32,
+) -> f32 {
+    let value = take::<f32>(warnings, parent, table, key, default);
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        value
+    } else {
+        warnings.invalid(
+            path(parent, key),
+            format!("expected a ratio between 0 and 1, found {value}; using the default"),
+        );
+        default
+    }
+}
+
 /// Reports every key left in `table` as unknown.
 pub(crate) fn unknown(warnings: &mut Warnings, parent: &str, table: &Table) {
     for key in table.keys() {
