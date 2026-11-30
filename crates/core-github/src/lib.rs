@@ -39,8 +39,9 @@
 //!
 //! # Transport
 //!
-//! The crate ships no transport of its own: the app supplies one for each target, `fetch` in the
-//! browser and `reqwest` on desktop. Only the transport is platform-specific, not the API.
+//! Native builds enable the `reqwest` feature for [`ReqwestHttp`], which uses rustls and no
+//! OpenSSL. The wasm build compiles the client without any transport so the app can supply
+//! `fetch`; only the transport is feature-gated, not the API.
 
 mod account;
 mod client;
@@ -51,6 +52,9 @@ mod http;
 mod rate_limit;
 mod repo;
 mod token;
+
+#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+mod reqwest_http;
 
 pub use account::{Permissions, RepoInfo, User};
 pub use client::{GithubClient, RefResponse};
@@ -64,3 +68,6 @@ pub use http::{HttpClient, HttpRequest, HttpResponse, Method};
 pub use rate_limit::RateLimit;
 pub use repo::Repo;
 pub use token::Token;
+
+#[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
+pub use reqwest_http::ReqwestHttp;
