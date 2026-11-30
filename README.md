@@ -27,7 +27,7 @@ This public repository contains the project. Each user will sync their notes to 
 ```sh
 cargo build -p margen
 cargo test --workspace
-cargo check -p core-vault -p core-markdown -p core-index -p core-config --target wasm32-unknown-unknown
+cargo check -p core-vault -p core-markdown -p core-index -p core-config -p core-github --target wasm32-unknown-unknown
 cargo run -p margen                             # the window
 cargo run -p margen -- --snap target/snap.png   # headless render, no window
 cargo run -p gen-vault -- /tmp/vault --check    # synthetic vault, indexed after writing
