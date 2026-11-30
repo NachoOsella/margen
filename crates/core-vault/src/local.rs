@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{Entry, Result, Storage, TRASH_DIR, VaultError, VaultPath};
+use crate::{Entry, ReplaceOutcome, Result, Storage, TRASH_DIR, VaultError, VaultPath};
 
 /// A vault stored in a folder on disk.
 ///
@@ -158,6 +158,74 @@ impl Storage for LocalFs {
             let _ = fs::remove_file(&temporary);
         }
         result.map_err(|error| VaultError::io(path, error))
+    }
+
+    async fn replace_if(
+        &self,
+        path: &VaultPath,
+        expected: &[u8],
+        contents: &[u8],
+    ) -> Result<ReplaceOutcome> {
+        let target = self.resolve(path)?;
+        match fs::read(&target) {
+            Ok(current) if current == expected => {}
+            Ok(_) => return Ok(ReplaceOutcome::Changed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) => return Err(VaultError::io(path, error)),
+        }
+
+        let permissions = match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(VaultError::Symlink { path: path.clone() });
+            }
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) => return Err(VaultError::io(path, error)),
+        };
+        let parent = target.parent().expect("a vault path has a file name");
+        let directories =
+            directories_to_sync(&self.root, parent).map_err(|error| VaultError::io(path, error))?;
+
+        let (file, temporary) =
+            create_temporary(&target).map_err(|error| VaultError::io(path, error))?;
+        let result = write_temporary(file, contents, permissions);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(VaultError::io(path, error));
+        }
+
+        // Read again immediately before replacing; this is the closest a plain rename can get to
+        // a compare-and-swap.
+        match fs::read(&target) {
+            Ok(current) if current == expected => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&temporary);
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&temporary);
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(VaultError::io(path, error));
+            }
+        }
+
+        match fs::rename(&temporary, &target) {
+            Ok(()) => {
+                flush_directories(&directories).map_err(|error| VaultError::io(path, error))?;
+                Ok(ReplaceOutcome::Replaced)
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                Err(VaultError::io(path, error))
+            }
+        }
     }
 
     async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
@@ -317,21 +385,29 @@ fn create_new_file(
     flush_directories(directories)
 }
 
-fn replace_file(
+/// Writes and syncs a temporary file, applying the destination's permissions when replacing it.
+fn write_temporary(
     mut file: File,
-    temporary: &Path,
-    target: &Path,
     contents: &[u8],
     permissions: Option<fs::Permissions>,
-    directories: &[PathBuf],
 ) -> io::Result<()> {
     file.write_all(contents)?;
     if let Some(permissions) = permissions {
         // On Unix the temporary starts owner-only; expose the note's real mode once written.
         file.set_permissions(permissions)?;
     }
-    file.sync_all()?;
-    drop(file);
+    file.sync_all()
+}
+
+fn replace_file(
+    file: File,
+    temporary: &Path,
+    target: &Path,
+    contents: &[u8],
+    permissions: Option<fs::Permissions>,
+    directories: &[PathBuf],
+) -> io::Result<()> {
+    write_temporary(file, contents, permissions)?;
     fs::rename(temporary, target)?;
     flush_directories(directories)
 }

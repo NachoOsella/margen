@@ -19,7 +19,7 @@ mod local;
 
 pub use error::{Result, VaultError};
 pub use path::VaultPath;
-pub use storage::{Entry, Storage};
+pub use storage::{Entry, ReplaceOutcome, Storage};
 pub use tree::{Node, TreeOptions, VaultTree};
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -9,7 +9,7 @@ use std::io;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use core_vault::{Entry, Result, Storage, TRASH_DIR, VaultError, VaultPath};
+use core_vault::{Entry, ReplaceOutcome, Result, Storage, TRASH_DIR, VaultError, VaultPath};
 
 /// Polls a future to completion. The in-memory storage and `LocalFs` never return `Pending`.
 pub fn block_on<F: Future>(future: F) -> F::Output {
@@ -155,6 +155,21 @@ impl Storage for MemoryStorage {
         }
         self.write_bytes(path.as_str(), contents);
         Ok(())
+    }
+
+    async fn replace_if(
+        &self,
+        path: &VaultPath,
+        expected: &[u8],
+        contents: &[u8],
+    ) -> Result<ReplaceOutcome> {
+        let mut files = self.files.borrow_mut();
+        match files.get(path.as_str()) {
+            Some(current) if current == expected => {}
+            _ => return Ok(ReplaceOutcome::Changed),
+        }
+        files.insert(path.as_str().to_owned(), contents.to_vec());
+        Ok(ReplaceOutcome::Replaced)
     }
 
     async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {

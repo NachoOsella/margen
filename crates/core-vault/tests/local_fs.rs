@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::task::{Context, Poll, Waker};
 
-use core_vault::{LocalFs, Storage, VaultError, VaultPath};
+use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultError, VaultPath};
 use tempfile::TempDir;
 
 fn open_vault() -> (TempDir, LocalFs) {
@@ -466,4 +466,54 @@ fn open_resolves_a_symlinked_root() {
 
     let storage = LocalFs::open(&link).unwrap();
     assert_eq!(storage.root(), vault.path().canonicalize().unwrap());
+}
+
+#[test]
+fn replace_if_writes_only_when_the_contents_still_match() {
+    let (directory, storage) = open_vault();
+    let note = path("Notes/note.md");
+    block_on(storage.write_atomic(&note, b"old")).unwrap();
+
+    let outcome = block_on(storage.replace_if(&note, b"wrong", b"new")).unwrap();
+    assert_eq!(outcome, ReplaceOutcome::Changed);
+    assert_eq!(block_on(storage.read_to_string(&note)).unwrap(), "old");
+    assert_eq!(temporary_files(&directory.path().join("Notes")), 0);
+
+    let outcome = block_on(storage.replace_if(&note, b"old", b"new")).unwrap();
+    assert_eq!(outcome, ReplaceOutcome::Replaced);
+    assert_eq!(block_on(storage.read_to_string(&note)).unwrap(), "new");
+    assert_eq!(temporary_files(&directory.path().join("Notes")), 0);
+
+    let missing = path("Notes/missing.md");
+    assert_eq!(
+        block_on(storage.replace_if(&missing, b"old", b"new")).unwrap(),
+        ReplaceOutcome::Changed
+    );
+    assert!(!directory.path().join("Notes/missing.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_if_keeps_the_existing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (directory, storage) = open_vault();
+    let note = path("note.md");
+    block_on(storage.write_atomic(&note, b"old")).unwrap();
+    fs::set_permissions(
+        directory.path().join("note.md"),
+        fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+
+    assert_eq!(
+        block_on(storage.replace_if(&note, b"old", b"new")).unwrap(),
+        ReplaceOutcome::Replaced
+    );
+    let mode = fs::metadata(directory.path().join("note.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o640);
 }

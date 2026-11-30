@@ -42,6 +42,15 @@ impl Entry {
     }
 }
 
+/// What [`Storage::replace_if`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    /// The destination still held the expected contents and now holds the new ones.
+    Replaced,
+    /// The destination was missing or changed; nothing was written.
+    Changed,
+}
+
 /// Read and write a vault through one interface.
 ///
 /// Implementations exist for a local folder ([`LocalFs`](crate::LocalFs)) and, later, for
@@ -56,6 +65,7 @@ impl Entry {
 /// - `write_atomic` either leaves the previous contents or the complete new contents; a crash
 ///   never leaves a partially written note under the note's path. Existing permissions are
 ///   preserved.
+/// - `replace_if` writes only when the destination still holds the contents the caller read.
 /// - `create_new` writes a complete file only when nothing exists at the path, so a caller that
 ///   lost a name race never replaces another window's note.
 /// - `delete` moves the entry into a uniquely named folder inside the vault's `.trash/` folder
@@ -77,6 +87,21 @@ pub trait Storage {
     ///
     /// Missing parent folders are created and existing permissions are preserved.
     async fn write_atomic(&self, path: &VaultPath, contents: &[u8]) -> Result<()>;
+
+    /// Replaces a file only when its current contents still equal `expected`.
+    ///
+    /// The destination is read, the new contents are written to a temporary sibling, and the
+    /// destination is read again immediately before the temporary replaces it. A missing file or
+    /// different contents returns [`ReplaceOutcome::Changed`] and writes nothing, so an external
+    /// edit is not overwritten. Existing permissions are preserved. The check and the rename are
+    /// not one atomic compare-and-swap: a write landing between the last read and the rename can
+    /// still be replaced. The window is as small as the platform's rename allows.
+    async fn replace_if(
+        &self,
+        path: &VaultPath,
+        expected: &[u8],
+        contents: &[u8],
+    ) -> Result<ReplaceOutcome>;
 
     /// Creates a file with `contents`, failing when anything already exists at `path`.
     ///
