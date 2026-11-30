@@ -1,16 +1,16 @@
 //! The graph pane: a canvas of dots and edges, node labels, and the filter overlay.
 
 use rune::{
-    Align, Cursor, El, LineCap, MagnifyEvent, PointerEvent, Shape, Tx, WheelEvent, canvas, col, el,
-    row, text, text_input,
+    canvas, col, el, row, text, text_input, Align, Cursor, El, LineCap, MagnifyEvent, PointerEvent,
+    Shape, Tx, WheelEvent,
 };
 
 use crate::theme::{self, Theme};
-use crate::{State, pane_key, pane_viewport};
+use crate::{pane_key, pane_viewport, State};
 
 use super::{
-    ANIMATE_LIMIT, LABEL_LIMIT, drawn_radius, edge_color, label_alpha, label_style, node_color,
-    normalized_filter,
+    drawn_radius, edge_color, label_alpha, label_style, node_color, normalized_filter,
+    ANIMATE_LIMIT, LABEL_LIMIT,
 };
 
 pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
@@ -41,6 +41,9 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
     for label in labels(theme, state, pane) {
         root = root.child(label);
     }
+    if !graph.layout_done {
+        root = root.child(progress(theme, graph.layout_percent()));
+    }
     root
 }
 
@@ -50,6 +53,17 @@ fn empty(theme: &Theme, message: &str) -> El {
         .h_full()
         .center()
         .child(text(message).font(theme.ui(400.0)).color(theme.text_faint))
+}
+
+/// Shown over the canvas while the task thread settles the layout, so the spiral that draws
+/// first reads as work in progress.
+fn progress(theme: &Theme, percent: usize) -> El {
+    text(format!("Laying out the graph... {percent}%"))
+        .key("graph-progress")
+        .inert()
+        .absolute(12.0, 12.0)
+        .font(label_style())
+        .color(theme.text_muted)
 }
 
 fn canvas_view(theme: &Theme, state: &State, pane: usize) -> El {
@@ -231,20 +245,36 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
             continue;
         }
         let label_width = (node.title.chars().count() as f32 * 5.9 + 10.0).clamp(36.0, 240.0);
-        let left = at[0] - label_width / 2.0;
-        let top = at[1] + radius + 3.0;
-        let rect = [left - 3.0, top - 1.0, label_width + 6.0, 16.0];
-        if rect[0] + rect[2] > width + 8.0 || rect[1] > height + 4.0 {
-            continue;
-        }
-        // The filter card floats over the canvas; keep labels out from under it.
-        let under_panel = rect[0] + rect[2] > width - 252.0 && rect[1] < 160.0;
-        if under_panel {
-            continue;
-        }
-        if placed.iter().any(|other| overlaps(other, &rect)) {
-            continue;
-        }
+        // Below the dot first, then above, right and left. A small vault labels every node, so
+        // when no spot is free the label goes below anyway and may overlap a neighbour.
+        let candidates = [
+            [at[0] - label_width / 2.0, at[1] + radius + 3.0],
+            [at[0] - label_width / 2.0, at[1] - radius - 19.0],
+            [at[0] + radius + 4.0, at[1] - 8.0],
+            [at[0] - radius - 4.0 - label_width, at[1] - 8.0],
+        ];
+        let fits = |[left, top]: [f32; 2]| {
+            let rect = [left - 3.0, top - 1.0, label_width + 6.0, 16.0];
+            // The filter card floats over the canvas; keep labels out from under it.
+            let under_panel = rect[0] + rect[2] > width - 252.0 && rect[1] < 160.0;
+            let inside = rect[0] + rect[2] <= width + 8.0 && rect[1] <= height + 4.0;
+            (inside && !under_panel).then_some(rect)
+        };
+        let free = candidates
+            .iter()
+            .filter_map(|spot| fits(*spot).map(|rect| (*spot, rect)))
+            .find(|(_, rect)| !placed.iter().any(|other| overlaps(other, rect)));
+        let ([left, top], rect) = match free {
+            Some(found) => found,
+            None if data.len() <= LABEL_LIMIT => {
+                let spot = candidates[0];
+                (
+                    spot,
+                    [spot[0] - 3.0, spot[1] - 1.0, label_width + 6.0, 16.0],
+                )
+            }
+            None => continue,
+        };
         placed.push(rect);
         let (color, opacity) = match hovered {
             Some(_) if !forced => (theme.text_faint, 0.35),

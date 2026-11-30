@@ -3625,7 +3625,7 @@ fn quitting_flushes_a_device_save_still_waiting_on_its_debounce() {
     let text = std::fs::read_to_string(&path).expect("written before the debounce ends");
     assert!(text.contains("width = 333.0"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
-
+}
 
 fn graph_shell(size: (f32, f32)) -> Runtime<State> {
     let mut rt = shell(None, size);
@@ -3955,6 +3955,13 @@ fn the_graph_scene_settles_and_can_be_snapshotted() {
     }
     assert!(rt.find(&graph::canvas_key(0)).is_some());
     assert!(rt.find(&pane_key(0, "graph-label-0")).is_some());
+    let count = rt.state.graph.data.as_ref().map_or(0, |data| data.len());
+    for index in 0..count {
+        assert!(
+            rt.find(&pane_key(0, &format!("graph-label-{index}"))).is_some(),
+            "a small vault labels node {index}"
+        );
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ const THETA: f32 = 0.85;
 /// notes alone and strong enough to keep separate components from drifting apart.
 const GRAVITY: f32 = 0.12;
 /// Steps between progress reports, so a settle animates instead of jumping.
-const TICKS: usize = 8;
+pub const TICKS: usize = 8;
 
 /// Ideal edge length for a graph of `nodes` notes.
 pub fn spacing(nodes: usize) -> f32 {

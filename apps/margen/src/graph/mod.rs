@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_index::Index;
-use rune::{Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
+use rune::{task, Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker};
 
 use crate::theme::Theme;
-use crate::{State, Tab, pane_key};
+use crate::{pane_key, State, Tab};
 
 pub use view::view;
 
@@ -244,6 +244,8 @@ pub struct GraphState {
     fit_pending: bool,
     generation: u64,
     pub layout_done: bool,
+    /// Snapshots received for the running layout, out of `layout::TICKS`, for the progress label.
+    pub layout_ticks: usize,
     drag_start: Option<[f32; 2]>,
     drag_travel: f32,
     engine: GraphEngine,
@@ -266,6 +268,7 @@ impl Default for GraphState {
             fit_pending: true,
             generation: 0,
             layout_done: false,
+            layout_ticks: 0,
             drag_start: None,
             drag_travel: 0.0,
             engine: GraphEngine::default(),
@@ -274,6 +277,11 @@ impl Default for GraphState {
 }
 
 impl GraphState {
+    /// Layout progress in percent, for the label shown while the task thread settles.
+    pub fn layout_percent(&self) -> usize {
+        (self.layout_ticks * 100 / layout::TICKS).min(99)
+    }
+
     pub fn set_engine_waker(&self, waker: Waker) {
         self.engine.set_waker(waker);
     }
@@ -325,6 +333,7 @@ impl GraphState {
         let nodes = data.nodes.len();
         self.generation += 1;
         self.layout_done = false;
+        self.layout_ticks = 0;
         self.positions = layout::spiral(nodes);
         self.settle = 1.0;
         self.fit_pending = true;
@@ -374,6 +383,7 @@ impl GraphState {
                 continue;
             }
             self.layout_done = done;
+            self.layout_ticks += 1;
             if done {
                 self.fit_pending = true;
             }
