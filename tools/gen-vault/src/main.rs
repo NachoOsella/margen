@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -131,7 +132,6 @@ struct Options {
     out: PathBuf,
     notes: usize,
     seed: u64,
-    force: bool,
     check: bool,
 }
 
@@ -144,6 +144,7 @@ struct NotePlan {
     folder: &'static str,
 }
 
+#[derive(Debug)]
 struct Report {
     notes: usize,
     bytes: u64,
@@ -185,13 +186,12 @@ fn print_help() {
         "\
 gen-vault: write a synthetic Markdown vault
 
-usage: gen-vault <DIR> [--notes N] [--seed S] [--check] [--force]
+usage: gen-vault <DIR> [--notes N] [--seed S] [--check]
 
-  <DIR>       vault folder to write; created when missing
+  <DIR>       vault folder to write; it must be missing or empty
   --notes N   notes to write (default {DEFAULT_NOTES}, about 50 MB)
   --seed S    seed for the deterministic generator (default {DEFAULT_SEED})
   --check     index the result with core-index and fail on an unresolved link
-  --force     write into a non-empty DIR, replacing notes a previous run wrote
 
 Notes carry frontmatter, a folder, tags, tables, code blocks and wikilinks that name other
 notes of the same vault. The same --seed and --notes always write the same bytes."
@@ -202,7 +202,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>,
     let mut out = None;
     let mut notes = DEFAULT_NOTES;
     let mut seed = DEFAULT_SEED;
-    let mut force = false;
     let mut check = false;
 
     while let Some(arg) = args.next() {
@@ -213,7 +212,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>,
             }
             "--notes" => notes = number("--notes", &value("--notes", &mut args)?)?,
             "--seed" => seed = number("--seed", &value("--seed", &mut args)?)?,
-            "--force" => force = true,
             "--check" => check = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option {flag}; see --help").into());
@@ -236,7 +234,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>,
         out,
         notes,
         seed,
-        force,
         check,
     }))
 }
@@ -257,7 +254,7 @@ where
 
 fn generate(options: &Options) -> Result<Report, Box<dyn Error>> {
     let start = Instant::now();
-    prepare_output(&options.out, options.force)?;
+    prepare_output(&options.out)?;
 
     let plans: Vec<NotePlan> = (0..options.notes)
         .map(|number| plan_note(options.seed, number))
@@ -271,7 +268,7 @@ fn generate(options: &Options) -> Result<Report, Box<dyn Error>> {
     for plan in &plans {
         let source = render(options.seed, plan, options.notes);
         bytes += source.len() as u64;
-        fs::write(options.out.join(&plan.path), source)?;
+        write_note(&options.out.join(&plan.path), &source)?;
     }
 
     let check = if options.check {
@@ -287,21 +284,36 @@ fn generate(options: &Options) -> Result<Report, Box<dyn Error>> {
     })
 }
 
-fn prepare_output(out: &Path, force: bool) -> Result<(), Box<dyn Error>> {
-    if out.is_file() {
-        return Err(format!("{} is a file, not a directory", out.display()).into());
+/// The destination is created when missing, but never filled in: an existing folder has to be
+/// empty, so a run cannot overwrite a vault or mix its notes with another run's.
+fn prepare_output(out: &Path) -> Result<(), Box<dyn Error>> {
+    match fs::symlink_metadata(out) {
+        Ok(metadata) => {
+            if metadata.is_symlink() {
+                return Err(
+                    format!("{} is a symbolic link, not a directory", out.display()).into(),
+                );
+            }
+            if !metadata.is_dir() {
+                return Err(format!("{} is not a directory", out.display()).into());
+            }
+            if fs::read_dir(out)?.next().is_some() {
+                return Err(format!("{} is not empty", out.display()).into());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(out)?,
+        Err(error) => return Err(error.into()),
     }
-    if !out.exists() {
-        fs::create_dir_all(out)?;
-        return Ok(());
-    }
-    if fs::read_dir(out)?.next().is_some() && !force {
-        return Err(format!(
-            "{} is not empty; pass --force to write into it",
-            out.display()
-        )
-        .into());
-    }
+    Ok(())
+}
+
+/// `create_new` makes a racing file or symlink an error instead of a note to write through.
+fn write_note(path: &Path, source: &str) -> Result<(), Box<dyn Error>> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(source.as_bytes())?;
     Ok(())
 }
 
@@ -537,7 +549,6 @@ mod tests {
             out: out.to_path_buf(),
             notes,
             seed,
-            force: false,
             check: true,
         }
     }
@@ -623,23 +634,34 @@ mod tests {
     }
 
     #[test]
-    fn a_non_empty_directory_needs_force() {
+    fn refuses_a_non_empty_destination() {
         let vault = tempfile::tempdir().unwrap();
         fs::write(vault.path().join("keep.txt"), "keep me").unwrap();
-        let mut options = options(vault.path(), 4, 1);
 
-        assert!(generate(&options).is_err());
+        let error = generate(&options(vault.path(), 4, 1)).unwrap_err();
+        assert!(error.to_string().contains("not empty"), "{error}");
         assert_eq!(
             fs::read_to_string(vault.path().join("keep.txt")).unwrap(),
             "keep me"
         );
+        assert_eq!(files(vault.path()).len(), 1);
 
-        options.force = true;
-        generate(&options).unwrap();
-        assert_eq!(
-            fs::read_to_string(vault.path().join("keep.txt")).unwrap(),
-            "keep me"
-        );
-        assert_eq!(files(vault.path()).len(), 5);
+        let file = vault.path().join("destination.md");
+        fs::write(&file, "not a folder").unwrap();
+        let error = generate(&options(&file, 4, 1)).unwrap_err();
+        assert!(error.to_string().contains("not a directory"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlinked_destination() {
+        let target = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("vault");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+        let error = generate(&options(&link, 4, 1)).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert!(files(target.path()).is_empty());
     }
 }

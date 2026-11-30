@@ -37,15 +37,14 @@ Debug builds always accept Rune's headless flags (`--snap`, `--tree`, `--script`
 
 ### Synthetic vaults
 
-`tools/gen-vault` writes a Markdown vault for benchmarks, index work and manual exploration: 10,000 notes totalling about 50 MB by default, spread over folders, with frontmatter, tags, tables, code blocks and wikilinks that name other notes of the same vault. Output depends only on the seed and the note count, so a run is reproducible. The tool writes files and is therefore native only.
+`tools/gen-vault` writes a Markdown vault for benchmarks, index work and manual exploration: 10,000 notes totalling about 50 MB by default, spread over folders, with frontmatter, tags, tables, code blocks and wikilinks that name other notes of the same vault. The destination must be missing or empty, so a run never overwrites or mixes with an existing vault. Output depends only on the seed and the note count, so a run is reproducible. The tool writes files and is therefore native only.
 
 ```sh
 cargo run -p gen-vault -- /tmp/vault                    # 10,000 notes, seed 1
-cargo run -p gen-vault -- /tmp/vault --notes 500 --seed 7 --check
-cargo run -p gen-vault -- /tmp/vault --force            # overwrite notes a previous run wrote
+cargo run -p gen-vault -- /tmp/vault-500 --notes 500 --seed 7 --check
 ```
 
-`--check` reads the written files back, indexes them with `core-index`, and fails when a wikilink does not resolve.
+`--check` reads the written files back, indexes them with `core-index`, and fails when a wikilink does not resolve. Because the generator only writes into a missing or empty folder, the check covers exactly the vault it just wrote.
 
 ### Continuous integration
 
