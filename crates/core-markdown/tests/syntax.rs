@@ -413,6 +413,32 @@ fn frontmatter_large_aliased_strings_are_rejected() {
 }
 
 #[test]
+fn frontmatter_retained_anchor_copies_count_against_the_budget() {
+    // Each level keeps a copy of its expanded value for later aliases. Those retained copies are
+    // materialized memory too, so they count: the attached tree alone (600 KiB) fits the 1 MiB
+    // floor, but the anchors push the total over it.
+    let payload = "x".repeat(40 * 1024);
+    let mut source = format!("---\ns0: &s0 [\"{payload}\"]\n");
+    for level in 1..=3 {
+        source.push_str(&format!(
+            "s{level}: &s{level} [*s{}, *s{}]\n",
+            level - 1,
+            level - 1
+        ));
+    }
+    source.push_str("---\nBody with [[Body link]].\n");
+    let document = parse(&source);
+
+    assert!(
+        document.properties.is_empty(),
+        "retained anchor copies are charged"
+    );
+    assert!(document.frontmatter_links.is_empty());
+    assert!(document.frontmatter.is_some());
+    assert_eq!(outgoing_links(&document), ["Body link"]);
+}
+
+#[test]
 fn frontmatter_aliases_resolve_to_the_anchored_value() {
     let source = "---\nitems: &items [\"[[One]]\", \"[[Two]]\"]\ntags: *items\n---\nBody\n";
     let document = parse(source);

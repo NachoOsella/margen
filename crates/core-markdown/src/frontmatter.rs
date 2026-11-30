@@ -170,16 +170,17 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                 if !self.next_node_is_key() && matches!(resolved, Yaml::String(_)) {
                     scan_scalar(self.source, style, &span, &mut self.links);
                 }
-                if anchor != 0 {
-                    self.anchors.insert(anchor, resolved.clone());
-                }
                 let bytes = match &resolved {
                     Yaml::String(text) => text.len(),
                     _ => 0,
                 };
-                if self.charge(1, bytes) {
-                    self.attach(resolved);
+                if !self.charge(1, bytes) {
+                    return;
                 }
+                if anchor != 0 && !self.define_anchor(anchor, &resolved) {
+                    return;
+                }
+                self.attach(resolved);
             }
             Event::SequenceStart(anchor, _) => {
                 let in_key = self.next_node_is_key();
@@ -192,12 +193,13 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
             Event::SequenceEnd => {
                 if let Some(Frame::Sequence { items, anchor, .. }) = self.frames.pop() {
                     let value = Yaml::Sequence(items);
-                    if anchor != 0 {
-                        self.anchors.insert(anchor, value.clone());
+                    if !self.charge(1, 0) {
+                        return;
                     }
-                    if self.charge(1, 0) {
-                        self.attach(value);
+                    if anchor != 0 && !self.define_anchor(anchor, &value) {
+                        return;
                     }
+                    self.attach(value);
                 }
             }
             Event::MappingStart(anchor, _) => {
@@ -216,12 +218,13 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
                 }) = self.frames.pop()
                 {
                     let value = Yaml::Mapping(entries);
-                    if anchor != 0 {
-                        self.anchors.insert(anchor, value.clone());
+                    if !self.charge(1, 0) {
+                        return;
                     }
-                    if self.charge(1, 0) {
-                        self.attach(value);
+                    if anchor != 0 && !self.define_anchor(anchor, &value) {
+                        return;
                     }
+                    self.attach(value);
                 }
             }
             // YAML only allows backward references, so the anchored node is already known. Charge
@@ -245,6 +248,17 @@ impl<'input> SpannedEventReceiver<'input> for Receiver<'_> {
 }
 
 impl Receiver<'_> {
+    /// Keep an anchored value for later `*alias` references. The retained copy is charged like any
+    /// other materialized value, so anchors cannot multiply memory outside the budgets.
+    fn define_anchor(&mut self, anchor: usize, value: &Yaml) -> bool {
+        let (nodes, bytes) = measure(value);
+        if !self.charge(nodes, bytes) {
+            return false;
+        }
+        self.anchors.insert(anchor, value.clone());
+        true
+    }
+
     /// Account for `nodes` more nodes and `bytes` more text. Returns `false` once the document is
     /// over budget, which makes the whole block invalid.
     fn charge(&mut self, nodes: usize, bytes: usize) -> bool {
