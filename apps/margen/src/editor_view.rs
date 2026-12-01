@@ -37,6 +37,8 @@ const RETRY_BASE: f64 = 0.5;
 const RETRY_CAP: f64 = 30.0;
 /// How long a queued close or navigation waits for a save before the tab is left open.
 const PENDING_TIMEOUT: f64 = 5.0;
+/// How long closing the window or replacing a note waits for a save already running.
+const FLUSH_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -70,6 +72,9 @@ pub struct EditorTab {
     pub(crate) pending: Option<PendingAction>,
     /// When the queued action gives up on a save that never answers.
     pub(crate) pending_deadline: Option<f64>,
+    /// The edit revision a recovery copy was last written for, so repeated flushes (a close
+    /// request, then the close itself) do not leave one copy each.
+    pub(crate) kept_revision: Option<u64>,
     save_due: Option<f64>,
     /// When the current unsaved run began, for the one-second maximum age.
     dirty_since: Option<f64>,
@@ -99,6 +104,7 @@ impl EditorTab {
             queued: false,
             pending: None,
             pending_deadline: None,
+            kept_revision: None,
             save_due: None,
             dirty_since: None,
             retry_at: None,
@@ -135,6 +141,7 @@ impl EditorTab {
         self.queued = false;
         self.pending = None;
         self.pending_deadline = None;
+        self.kept_revision = None;
         self.save_due = None;
         self.dirty_since = None;
         self.retry_at = None;
@@ -560,6 +567,11 @@ impl State {
         if tab.editor.path != note.path {
             return false;
         }
+        // A worker from an earlier request (an editor that was reloaded since, or another tab)
+        // may still be writing this note. Its answer wakes the poll, which retries then.
+        if self.saver().busy(&note.path) {
+            return false;
+        }
         let content = tab.editor.source();
         let epoch = tab.editor.epoch;
         let expected = tab.editor.saved.clone();
@@ -603,44 +615,68 @@ impl State {
         true
     }
 
-    /// Writes every dirty buffer from the UI thread with no worker left running. Runs only while
-    /// closing or replacing a vault, when no frame can wait on a task. Conflicted or failed
-    /// buffers are preserved as conflict copies rather than skipped.
-    pub fn flush_tabs_blocking(&mut self) {
-        // Let in-flight jobs land first, so an older worker cannot write after this flush.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        for tab in self.panes.iter_mut().flat_map(|pane| pane.tabs.iter_mut()) {
-            tab.editor.pending = None;
-        }
-        loop {
-            let in_flight = self
-                .panes
-                .iter()
-                .flat_map(|pane| pane.tabs.iter())
-                .any(|tab| tab.editor.in_flight != 0);
-            if !in_flight || Instant::now() >= deadline {
-                break;
-            }
-            let messages = self.saver().take();
-            if messages.is_empty() {
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            for message in messages {
-                apply_save_message(self, message, 0.0, None);
-            }
-        }
+    /// Writes every dirty buffer from the UI thread. Runs while closing the window or replacing
+    /// the vault, when no frame can wait on a task. Returns the notes whose edits are neither on
+    /// disk nor in a recovery copy.
+    pub fn flush_tabs_blocking(&mut self) -> Vec<String> {
         let ids: Vec<u64> = self
             .panes
             .iter()
             .flat_map(|pane| pane.tabs.iter())
-            .filter(|tab| tab.editor.dirty || tab.editor.conflict)
             .map(|tab| tab.id)
             .collect();
-        for id in ids {
+        self.flush_ids_blocking(&ids)
+    }
+
+    /// [`Self::flush_tabs_blocking`] for the tabs in `ids` only. Other tabs, their queued actions
+    /// and their save results are left alone.
+    ///
+    /// Workers already running for these tabs get [`FLUSH_WAIT`] to land first. One that is
+    /// still running is left running and tracked: writing over it would race it, so the buffer
+    /// goes to a recovery copy instead.
+    pub(crate) fn flush_ids_blocking(&mut self, ids: &[u64]) -> Vec<String> {
+        // Their queued closes and navigations are dropped: a save landing here must not close
+        // or replace a tab the caller is working on.
+        for &id in ids {
+            if let Some(tab) = self.tab_with_id_mut(id) {
+                tab.editor.pending = None;
+                tab.editor.pending_deadline = None;
+            }
+        }
+        let deadline = Instant::now() + FLUSH_WAIT;
+        let paths: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.tab_with_id(*id))
+            .map(|tab| tab.editor.path.clone())
+            .filter(|path| !path.is_empty())
+            .collect();
+        loop {
+            // Any worker still writing one of these notes, including one an editor reload
+            // stopped listening to: a write from here must not race it. Checked before taking
+            // the answers, since a worker delivers and stops running in one step.
+            let settled = !self.saver().running_any(&paths);
+            let messages = self
+                .saver()
+                .take_where(|message| paths.contains(&message.path));
+            for message in messages {
+                apply_save_message(self, message, 0.0, None);
+            }
+            if settled || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut lost = Vec::new();
+        for &id in ids {
             let Some(tab) = self.tab_with_id(id) else {
                 continue;
             };
+            let running = self.saver().busy(&tab.editor.path);
+            let unsaved = tab.editor.dirty || tab.editor.conflict || tab.editor.in_flight != 0;
+            if !unsaved || tab.editor.kept_revision == Some(tab.editor.revision) {
+                continue;
+            }
             let Some(note) = &tab.note else {
                 continue;
             };
@@ -649,57 +685,80 @@ impl State {
             }
             let path = note.path.clone();
             let content = tab.editor.source();
-            if tab.editor.conflict {
-                match save::save_draft_copy(self.vault_root(), &path, &content) {
-                    Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
-                    Err(error) => eprintln!("margen: could not keep {path}: {error}"),
+            let revision = tab.editor.revision;
+            let reason = if tab.editor.conflict {
+                Some(String::new())
+            } else if tab.editor.in_flight != 0 || running {
+                Some("the save did not finish".to_owned())
+            } else {
+                let job = SaveJob {
+                    tab_id: id,
+                    request: 0,
+                    epoch: tab.editor.epoch,
+                    path: path.clone(),
+                    content: content.clone(),
+                    expected: tab.editor.saved.clone(),
+                };
+                match save::save_blocking(self.vault_root(), &job) {
+                    SaveResult::Saved { content } => {
+                        if let Some(tab) = self.tab_with_id_mut(id) {
+                            if tab.editor.needs_fence_newline() {
+                                let newline = tab.editor.fence_newline();
+                                tab.editor.prefix.push_str(newline);
+                            }
+                            tab.editor.saved = content;
+                            tab.editor.dirty = tab.editor.dirty_now();
+                        }
+                        None
+                    }
+                    SaveResult::Conflict => {
+                        if let Some(tab) = self.tab_with_id_mut(id) {
+                            tab.editor.conflict = true;
+                        }
+                        Some(String::new())
+                    }
+                    SaveResult::Failed(error) => Some(error),
                 }
-                continue;
-            }
-            let job = SaveJob {
-                tab_id: id,
-                request: 0,
-                epoch: tab.editor.epoch,
-                path: path.clone(),
-                content,
-                expected: tab.editor.saved.clone(),
             };
-            match save::save_blocking(self.vault_root(), &job) {
-                SaveResult::Saved { content } => {
+            let Some(reason) = reason else {
+                continue;
+            };
+            // Not written in place: keep the draft as a copy instead of dropping it.
+            match save::save_draft_copy(self.vault_root(), &path, &content, self.draft_dirs()) {
+                Ok(copy) => {
                     if let Some(tab) = self.tab_with_id_mut(id) {
-                        if tab.editor.needs_fence_newline() {
-                            let newline = tab.editor.fence_newline();
-                            tab.editor.prefix.push_str(newline);
-                        }
-                        tab.editor.saved = content;
-                        tab.editor.dirty = tab.editor.dirty_now();
+                        tab.editor.kept_revision = Some(revision);
+                    }
+                    if reason.is_empty() {
+                        eprintln!("margen: kept {path} as {copy}");
+                    } else {
+                        eprintln!("margen: could not save {path} ({reason}); kept it as {copy}");
                     }
                 }
-                SaveResult::Conflict => {
-                    match save::save_draft_copy(self.vault_root(), &path, &job.content) {
-                        Ok(copy) => eprintln!("margen: kept {path} as {copy}"),
-                        Err(error) => eprintln!("margen: could not keep {path}: {error}"),
-                    }
-                }
-                SaveResult::Failed(error) => {
-                    // An unwritable target: keep the draft as a copy instead of dropping it.
-                    match save::save_draft_copy(self.vault_root(), &path, &job.content) {
-                        Ok(copy) => {
-                            eprintln!("margen: could not save {path} ({error}); kept it as {copy}")
-                        }
-                        Err(copy_error) => eprintln!(
-                            "margen: could not save {path} ({error}) or keep a copy ({copy_error})"
-                        ),
-                    }
+                Err(error) => {
+                    eprintln!("margen: could not save {path} or keep a copy ({error})");
+                    lost.push(path);
                 }
             }
         }
+        lost
     }
 
-    /// Gives up on queued actions whose save never answered: the action is dropped, the tab
-    /// stays open with its buffer, and the abandoned request is forgotten so the tab can save
-    /// again (a late reply no longer matches and cannot touch the editor). Returns whether
-    /// anything expired and the earliest deadline still waiting.
+    /// Writes or keeps every draft before the window closes. Returns false, with a notice, when a
+    /// draft could be neither saved nor kept as a recovery copy; the window then stays open.
+    pub fn drafts_secured(&mut self) -> bool {
+        let lost = self.flush_tabs_blocking();
+        let Some(path) = lost.first() else {
+            return true;
+        };
+        self.show_notice(i18n::fill(Msg::DraftNotKept, path));
+        false
+    }
+
+    /// Gives up on queued actions whose save never answered: the action is dropped and the tab
+    /// stays open with its buffer. The save itself stays tracked: no second write starts while
+    /// it runs, and its late answer is applied as usual. Returns whether anything expired and
+    /// the earliest deadline still waiting.
     pub(crate) fn expire_pending(&mut self, now: f64) -> (bool, Option<f64>) {
         let mut expired = Vec::new();
         let mut next: Option<f64> = None;
@@ -712,8 +771,6 @@ impl State {
             } else if deadline <= now {
                 tab.editor.pending = None;
                 tab.editor.pending_deadline = None;
-                tab.editor.in_flight = 0;
-                tab.editor.save_due = Some(now);
                 expired.push(tab.editor.path.clone());
             } else {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
@@ -1106,8 +1163,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= apply_save_message(state, message, now, Some(tx));
     }
     changed |= state.sync_editors();
-    for (request, root, note) in state.saver().take_notes() {
-        changed |= state.install_built_note(request, &root, note);
+    for built in state.saver().take_notes() {
+        changed |= state.install_built_note(built);
     }
     let (due, soon) = state.editor_due_saves(now);
     for id in due {

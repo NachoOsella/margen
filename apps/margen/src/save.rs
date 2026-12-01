@@ -62,6 +62,18 @@ pub fn save_blocking(root: &Path, job: &SaveJob) -> SaveResult {
     }
 }
 
+/// The longest file name the platforms Margen runs on accept.
+const NAME_MAX: usize = 255;
+
+/// `name` cut to at most `max` bytes on a character boundary.
+fn fit(name: &str, max: usize) -> &str {
+    let mut end = name.len().min(max);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// Writes a conflict copy next to the note, so a buffer that cannot be saved over an external
 /// edit is still preserved. Returns the copy's vault path.
 pub fn save_conflict_copy(root: &Path, path: &str, content: &str) -> Result<String, String> {
@@ -74,10 +86,12 @@ pub fn save_conflict_copy(root: &Path, path: &str, content: &str) -> Result<Stri
         .unwrap_or(original.file_name())
         .to_owned();
     for attempt in 1..=999 {
+        let suffix = format!(" (conflict {attempt}).md");
+        let name = format!("{}{suffix}", fit(&name, NAME_MAX - suffix.len()));
         let candidate = if folder.is_empty() {
-            format!("{name} (conflict {attempt}).md")
+            name
         } else {
-            format!("{folder}/{name} (conflict {attempt}).md")
+            format!("{folder}/{name}")
         };
         let candidate = VaultPath::new(&candidate).map_err(|error| error.to_string())?;
         match block_on(fs.create_new(&candidate, content.as_bytes())) {
@@ -89,34 +103,119 @@ pub fn save_conflict_copy(root: &Path, path: &str, content: &str) -> Result<Stri
     Err("no free conflict name".to_owned())
 }
 
+/// Where draft copies go when the vault refuses them: a per-user state directory first
+/// (`$XDG_STATE_HOME` or `~/.local/state`), then the vault's own `.app/local`. Never a shared
+/// directory such as `/tmp`.
+pub fn default_draft_dirs(root: &Path) -> Vec<PathBuf> {
+    let absolute = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let mut dirs = Vec::new();
+    if let Some(state) = absolute("XDG_STATE_HOME") {
+        dirs.push(state.join("margen/drafts"));
+    } else if let Some(home) = absolute("HOME") {
+        dirs.push(home.join(".local/state/margen/drafts"));
+    }
+    dirs.push(root.join(".app/local/drafts"));
+    dirs
+}
+
 /// Keeps `content` when the note cannot be written in place: a conflict copy next to it, and
-/// when that directory refuses writes too, a copy in the system temp directory. Returns where
-/// the copy went.
-pub fn save_draft_copy(root: &Path, path: &str, content: &str) -> Result<String, String> {
-    save_conflict_copy(root, path, content).or_else(|first| {
-        let name = path.replace('/', "_");
-        let dir = std::env::temp_dir().join("margen-drafts");
-        std::fs::create_dir_all(&dir).map_err(|error| format!("{first}; {error}"))?;
-        for attempt in 1..=999 {
-            let file = dir.join(format!("{}-{name} ({attempt})", std::process::id()));
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file);
-            match created {
-                Ok(mut handle) => {
-                    use std::io::Write;
-                    handle
-                        .write_all(content.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                    return Ok(file.display().to_string());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(format!("{first}; {error}")),
-            }
+/// when that directory refuses writes too, a private copy in the first of `dirs` that accepts
+/// one. Returns where the copy went.
+pub fn save_draft_copy(
+    root: &Path,
+    path: &str,
+    content: &str,
+    dirs: &[PathBuf],
+) -> Result<String, String> {
+    let mut errors = match save_conflict_copy(root, path, content) {
+        Ok(copy) => return Ok(copy),
+        Err(error) => vec![error],
+    };
+    for dir in dirs {
+        match write_private_copy(dir, path, content) {
+            Ok(copy) => return Ok(copy),
+            Err(error) => errors.push(error),
         }
-        Err(first)
-    })
+    }
+    Err(errors.join("; "))
+}
+
+/// Writes `content` to a new file in `dir`, which only the current user can read: the directory
+/// is 0700 and the file 0600 and created exclusively under a unique name.
+pub(crate) fn write_private_copy(dir: &Path, path: &str, content: &str) -> Result<String, String> {
+    use std::io::Write;
+    create_private_dir(dir)?;
+    let stem = fit(&path.replace(['/', '\\'], "_"), 120).to_owned();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    for attempt in 1..=999 {
+        let file = dir.join(format!(
+            "{stem}-{}-{nanos}-{attempt}.md",
+            std::process::id()
+        ));
+        match open_private(&file) {
+            Ok(mut handle) => {
+                handle
+                    .write_all(content.as_bytes())
+                    .and_then(|()| handle.sync_all())
+                    .map_err(|error| format!("{}: {error}", file.display()))?;
+                return Ok(file.display().to_string());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", file.display())),
+        }
+    }
+    Err("no free draft name".to_owned())
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let describe = |error: std::io::Error| format!("{}: {error}", dir.display());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(describe)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(describe)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+#[cfg(unix)]
+fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)
+}
+
+#[cfg(not(unix))]
+fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+}
+
+/// An index record a save worker parsed, tagged with what wrote it so the UI can tell a stale
+/// record from a current one.
+pub struct BuiltNote {
+    /// The save request; requests are numbered in the order they start.
+    pub request: u64,
+    /// The vault the note was written to.
+    pub root: PathBuf,
+    pub note: core_index::Note,
 }
 
 #[derive(Clone, Default)]
@@ -128,8 +227,12 @@ pub struct Saver {
 struct SaverInner {
     waker: Option<Waker>,
     messages: Vec<SaveMessage>,
-    /// Index records parsed on the worker after a successful save, tagged with request and vault.
-    notes: Vec<(u64, PathBuf, core_index::Note)>,
+    /// Index records parsed on the worker after a successful save.
+    notes: Vec<BuiltNote>,
+    /// Requests whose worker has not answered yet, with their note path. An entry stays until
+    /// the worker delivers, however long that takes, so nothing starts a competing write and a
+    /// quit knows to wait for it.
+    running: Vec<(u64, String)>,
 }
 
 impl Saver {
@@ -145,21 +248,25 @@ impl Saver {
     }
 
     pub fn start(&self, root: PathBuf, job: SaveJob) {
+        self.inner
+            .lock()
+            .unwrap()
+            .running
+            .push((job.request, job.path.clone()));
         let saver = self.clone();
         let (tab_id, request, epoch) = (job.tab_id, job.request, job.epoch);
         let path = job.path.clone();
         let error_path = path.clone();
         let result = task::spawn("margen-save", move || {
             let result = save_blocking(&root, &job);
-            let parsed = if let SaveResult::Saved { content } = &result
+            if let SaveResult::Saved { content } = &result
                 && let Ok(vault_path) = VaultPath::new(&path)
             {
-                Some(core_index::Note::build(vault_path, content))
-            } else {
-                None
-            };
-            if let Some(note) = parsed {
-                saver.deliver_note(request, root, note);
+                saver.deliver_note(BuiltNote {
+                    request,
+                    root,
+                    note: core_index::Note::build(vault_path, content),
+                });
             }
             saver.deliver(SaveMessage {
                 tab_id,
@@ -180,34 +287,78 @@ impl Saver {
         }
     }
 
-    /// The notes built since the last call, one per `(root, path)`: the one from the newest request.
-    pub fn take_notes(&self) -> Vec<(u64, PathBuf, core_index::Note)> {
+    /// The notes built since the last call, one per vault and path: the one from the newest
+    /// request, whatever order the workers finished in.
+    pub fn take_notes(&self) -> Vec<BuiltNote> {
         let notes = std::mem::take(&mut self.inner.lock().unwrap().notes);
-        let mut latest: Vec<(u64, PathBuf, core_index::Note)> = Vec::new();
-        for (request, root, note) in notes {
-            match latest
+        let mut latest: Vec<BuiltNote> = Vec::new();
+        for built in notes {
+            let slot = latest
                 .iter_mut()
-                .find(|(_, other_root, other)| *other_root == root && other.path == note.path)
-            {
-                Some(slot) if slot.0 <= request => *slot = (request, root, note),
+                .find(|other| other.root == built.root && other.note.path == built.note.path);
+            match slot {
+                Some(slot) if slot.request <= built.request => *slot = built,
                 Some(_) => {}
-                None => latest.push((request, root, note)),
+                None => latest.push(built),
             }
         }
         latest
     }
 
-    fn deliver_note(&self, request: u64, root: PathBuf, note: core_index::Note) {
-        self.inner.lock().unwrap().notes.push((request, root, note));
+    pub(crate) fn deliver_note(&self, built: BuiltNote) {
+        self.inner.lock().unwrap().notes.push(built);
     }
 
     pub fn take(&self) -> Vec<SaveMessage> {
         std::mem::take(&mut self.inner.lock().unwrap().messages)
     }
 
-    fn deliver(&self, message: SaveMessage) {
+    /// Takes only the messages `wanted` accepts and leaves the rest for the next poll.
+    pub fn take_where(&self, wanted: impl Fn(&SaveMessage) -> bool) -> Vec<SaveMessage> {
+        let mut inner = self.inner.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut inner.messages)
+            .into_iter()
+            .partition(|message| wanted(message));
+        inner.messages = kept;
+        taken
+    }
+
+    /// Whether a worker for `path` is still running.
+    pub fn busy(&self, path: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .running
+            .iter()
+            .any(|(_, running)| running == path)
+    }
+
+    /// Registers a worker that is still running, as `start` does, without spawning one.
+    #[cfg(test)]
+    pub(crate) fn track(&self, request: u64, path: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .running
+            .push((request, path.to_owned()));
+    }
+
+    /// Whether a worker for any note in `paths` is still running.
+    pub fn running_any(&self, paths: &[String]) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .running
+            .iter()
+            .any(|(_, path)| paths.contains(path))
+    }
+
+    pub(crate) fn deliver(&self, message: SaveMessage) {
         let waker = {
             let mut inner = self.inner.lock().unwrap();
+            inner
+                .running
+                .retain(|(request, _)| *request != message.request);
             inner.messages.push(message);
             inner.waker.clone()
         };

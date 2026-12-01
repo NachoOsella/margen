@@ -38,7 +38,7 @@ mod widgets;
 mod wikilinks;
 mod workspace;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -303,6 +303,10 @@ pub struct State {
     next_save_request: u64,
     refresh_save_watermark: u64,
     refresh_load_watermark: u64,
+    /// The newest save request whose parsed note is in the index, per note path.
+    indexed_saves: HashMap<String, u64>,
+    /// Where recovery copies go when a draft can be written neither in place nor beside it.
+    draft_dirs: Vec<PathBuf>,
     loader: Loader,
     saver: save::Saver,
     scratch: rune::TextEdit,
@@ -368,6 +372,8 @@ impl State {
             next_save_request: 0,
             refresh_save_watermark: 0,
             refresh_load_watermark: 0,
+            indexed_saves: HashMap::new(),
+            draft_dirs: Vec::new(),
             loader,
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -433,6 +439,8 @@ impl State {
             next_save_request: 0,
             refresh_save_watermark: 0,
             refresh_load_watermark: 0,
+            indexed_saves: HashMap::new(),
+            draft_dirs: Vec::new(),
             loader: Loader::default(),
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -446,6 +454,10 @@ impl State {
 
     pub(crate) fn is_sync(&self) -> bool {
         self.sync
+    }
+
+    pub(crate) fn draft_dirs(&self) -> &[PathBuf] {
+        &self.draft_dirs
     }
 
     pub(crate) fn allocate_save_request(&mut self) -> u64 {
@@ -563,20 +575,23 @@ impl State {
         }
     }
 
-    /// Installs a record the save worker already parsed, so the UI thread does no parsing.
-    pub(crate) fn install_built_note(
-        &mut self,
-        request: u64,
-        root: &Path,
-        note: core_index::Note,
-    ) -> bool {
-        if root != self.root {
+    /// Installs a record the save worker already parsed, so the UI thread does no parsing. A
+    /// record for another vault, or one older than a record already installed for the note, is
+    /// stale: the workers can finish in any order.
+    pub(crate) fn install_built_note(&mut self, built: save::BuiltNote) -> bool {
+        if built.root != self.root {
             return false;
         }
-        if request <= self.refresh_save_watermark {
-            self.edit_index(vault::IndexEdit::Refresh(note.path));
+        let path = built.note.path.as_str().to_owned();
+        let installed = self.indexed_saves.get(&path).copied().unwrap_or(0);
+        if built.request < installed {
+            return false;
+        }
+        self.indexed_saves.insert(path, built.request);
+        if built.request <= self.refresh_save_watermark {
+            self.edit_index(vault::IndexEdit::Refresh(built.note.path));
         } else {
-            self.edit_index(vault::IndexEdit::Insert(Box::new(note)));
+            self.edit_index(vault::IndexEdit::Insert(Box::new(built.note)));
         }
         self.sync
     }
@@ -1570,8 +1585,10 @@ impl State {
             .map(|note| note.path.clone());
         if old_path.as_deref() != Some(path.as_str()) {
             // The note that is being replaced must be on disk before its editor is dropped. A
-            // conflict keeps the old note open so the buffer stays visible.
-            self.flush_tabs_blocking();
+            // conflict keeps the old note open so the buffer stays visible. Only this tab is
+            // flushed: other tabs keep their queued closes and navigations.
+            let id = self.panes[pane].tabs[tab_index].id;
+            self.flush_ids_blocking(&[id]);
             let unresolved = self.panes[pane].tabs[tab_index].editor.dirty
                 || self.panes[pane].tabs[tab_index].editor.conflict;
             if unresolved {
@@ -1838,6 +1855,13 @@ impl State {
                 self.flush_tabs_blocking();
                 self.clear_pending_index_edits();
                 self.root = vault.root;
+                // Tests never write into the real per-user state directory.
+                self.draft_dirs = if cfg!(test) {
+                    vec![self.root.join(".app/local/drafts")]
+                } else {
+                    save::default_draft_dirs(&self.root)
+                };
+                self.indexed_saves.clear();
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
@@ -2335,7 +2359,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
-    if state.study_close_ready() {
+    if state.study_close_ready() && state.drafts_secured() {
         tx.close_window();
     }
     changed |= state.poll_sync();
@@ -2659,7 +2683,8 @@ fn main() {
         ..AppSpec::new("Margen", size.unwrap_or((1500.0, 844.0)), init, view)
     })
     .on_close_request(|state: &mut State, _: &mut Tx| {
-        if state.may_close() {
+        // A draft that is neither saved nor kept as a recovery copy keeps the window open.
+        if state.may_close() && state.drafts_secured() {
             rune::CloseResponse::Close
         } else {
             rune::CloseResponse::Defer

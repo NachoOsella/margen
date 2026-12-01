@@ -274,6 +274,8 @@ catalog! {
         "tu texto sigue en la pestaña abierta";
     UnsavedChangesKept => "{} has unsaved changes and stays open.",
         "{} tiene cambios sin guardar y sigue abierto.";
+    DraftNotKept => "Could not save {} or keep a recovery copy. The window stays open so your text is not lost.",
+        "No se pudo guardar {} ni guardar una copia de recuperación. La ventana sigue abierta para no perder tu texto.";
 
     SearchMatchGone => "The match is no longer in {}.",
         "La coincidencia ya no está en {}.";
