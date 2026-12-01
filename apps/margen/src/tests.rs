@@ -3978,6 +3978,42 @@ fn graph_enter_does_not_open_a_node_clipped_by_a_narrow_split_pane() {
 }
 
 #[test]
+fn graph_enter_does_not_open_a_node_clipped_at_a_corner() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let canvas = rt.presented(&graph::canvas_key(0)).expect("canvas").0;
+    let size = [canvas[2], canvas[3]];
+    let index = node_named(&rt, "Welcome");
+    let world = rt.state.graph.positions[index];
+    let at = rt.state.graph.screen_in(world, size);
+    let radius = graph::drawn_radius(
+        rt.state.graph.data.as_ref().unwrap(),
+        index,
+        rt.state.graph.camera.scale,
+    );
+    rt.pointer_move(canvas[0] + at[0], canvas[1] + at[1]);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+
+    let key = graph::canvas_key(0);
+    rt.update(|_, tx| tx.focus(&key, true));
+    rt.frame(0.0);
+
+    // Pan so the dot sits at (width + 0.9 * radius, height + 0.9 * radius): within `radius` of
+    // each edge independently, yet completely outside the canvas corner.
+    let dx = (size[0] + 0.9 * radius) - at[0];
+    let dy = (size[1] + 0.9 * radius) - at[1];
+    rt.update(|state, _| state.graph.pan(dx, dy));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.state.panes[0].active_tab().graph,
+        "Enter must not open a corner-clipped node"
+    );
+}
+
+#[test]
 fn graph_keys_pan_zoom_and_fit() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);

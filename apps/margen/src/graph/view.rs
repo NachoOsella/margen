@@ -195,10 +195,7 @@ fn circle(at: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
 }
 
 fn outside(at: [f32; 2], radius: f32, width: f32, height: f32) -> bool {
-    at[0] + radius < 0.0
-        || at[1] + radius < 0.0
-        || at[0] - radius > width
-        || at[1] - radius > height
+    !super::circle_intersects_view(at, radius, [width, height])
 }
 
 fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {

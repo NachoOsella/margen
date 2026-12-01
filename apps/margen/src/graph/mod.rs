@@ -621,10 +621,7 @@ impl GraphState {
         }
         let at = self.screen_in(*self.positions.get(index)?, view_size);
         let radius = drawn_radius(data, index, self.camera.scale);
-        at.into_iter()
-            .zip(view_size)
-            .all(|(point, limit)| (-radius..=limit + radius).contains(&point))
-            .then_some((node, at, radius))
+        circle_intersects_view(at, radius, view_size).then_some((node, at, radius))
     }
 
     fn set_hover(&mut self, tab: u64, hit: Option<usize>) {
@@ -667,6 +664,12 @@ impl GraphState {
     pub fn visible_count(&self) -> usize {
         self.visible_nodes().len()
     }
+}
+
+pub(super) fn circle_intersects_view(at: [f32; 2], radius: f32, view_size: [f32; 2]) -> bool {
+    let dx = at[0] - at[0].clamp(0.0, view_size[0]);
+    let dy = at[1] - at[1].clamp(0.0, view_size[1]);
+    dx * dx + dy * dy <= radius * radius
 }
 
 fn ease(t: f32) -> f32 {
@@ -1097,6 +1100,39 @@ mod tests {
         graph.filter = TextEdit::new("far");
         assert_eq!(graph.hit([150.0, 200.0]), None, "hidden dots never hit");
         assert_eq!(graph.visible_count(), 1);
+    }
+
+    #[test]
+    fn corner_clipped_dots_fail_circle_rect_visibility_and_hit_testing() {
+        let data = GraphData {
+            nodes: vec![GraphNode {
+                path: "Corner.md".to_owned(),
+                title: "Corner".to_owned(),
+                neighbors: Vec::new(),
+                search: "corner corner.md".to_owned(),
+            }],
+            edges: Vec::new(),
+        };
+        let radius = drawn_radius(&data, 0, 1.0);
+        let size = [500.0, 400.0];
+        // Center is within `radius` on each axis independently, but distance to corner
+        // (500, 400) is `sqrt(0.9^2 + 0.9^2) * radius > radius`, so the circle misses the view.
+        let mut graph = GraphState {
+            data: Some(Arc::new(data)),
+            positions: vec![[size[0] / 2.0 + 0.9 * radius, size[1] / 2.0 + 0.9 * radius]],
+            view_size: size,
+            ..GraphState::default()
+        };
+        graph.camera = Camera {
+            scale: 1.0,
+            center: [0.0, 0.0],
+        };
+        assert!(
+            graph
+                .visible_dot_in(graph.data.as_ref().unwrap(), 0, "", size)
+                .is_none()
+        );
+        assert_eq!(graph.hit_in([size[0] - 0.5, size[1] - 0.5], size), None);
     }
 
     #[test]
