@@ -2,7 +2,7 @@
 
 Orchestrated build log. Visual reference: [Obsidian dark](reference/obsidian-dark.png).
 
-Roles: implementers are `opencode-go/deepseek-v4.1-flash` (max thinking). Each feature gets a reviewer on `openai/gpt-6.2-sol` (medium). The orchestrator plans, critiques UI/UX from headless snapshots, and tracks progress here.
+Roles: implementers use `pi` `claude-code/claude-opus-5-5` (`thinking: medium`), UI/UX pass uses `pi` `claude-code/claude-opus-5-5` (`thinking: high`), and reviewers use `pi` `openai/gpt-6.2-sol` (`thinking: medium`). The orchestrator plans, coordinates waves (max 2 workers at a time), reviews snapshots, and tracks progress here.
 
 ## Commit format
 
@@ -18,7 +18,42 @@ Conventional Commits, one logical change per commit:
 - Scopes: `workspace`, `vault`, `markdown`, `index`, `config`, `sync`, `ui`, `editor`, `explorer`, `tabs`, `theme`, `palette`, `search`, `fixtures`, `docs`.
 - Example: `feat(explorer): collapse and expand folders with arrow keys`.
 
-## Status at stop (2026-11-30, second stop)
+## Latest shutdown checkpoint
+
+Last code commit on `main`: `4fd5d6b`. The four feature branches from the previous stop (note operations, resize, right sidebar, and graph) were integrated. No agents or Cargo commands were running at this checkpoint.
+
+### Integrated since the previous stop
+
+| Area | What landed |
+| --- | --- |
+| Note operations (`09aeebf`, `6d94d7f`) | Create notes and folders, rename with link rewrite, delete to trash, daily notes, and external-change handling. Fixed a test helper that could wait 30 seconds after a result had already been applied. |
+| Layout and navigation (`dce1e0a`, `2679d98`, `da32b85`, `9bed025`) | Resizable panels and saved device layout; right sidebar with backlinks, tags, outline, and unlinked mentions; graph view; search jumps in both Live and Reading modes. |
+| Editor and properties (`a4a23d7`, `3f193c2`) | Deferred actions identify tabs by ID, note parsing after save moved off the UI thread, and property drafts follow the note. List edits preserve untouched source where the layout is supported. |
+| Sync (`2c49e40`) | Device sign-in applies without restart; skipped downloads do not advance sync state; connection and credential safeguards; successful pulls refresh the explorer, index, and clean open notes. No live GitHub run. |
+| Study (`4fd5d6b`) | Ratings save on a worker and remain retryable after closing the overlay. Window close waits or lets the user discard. Study uses a sidecar for card IDs instead of modifying notes. |
+| Vault and tests (`b5c9e4a`, `2605aca`, `71e225c`) | Pruning now requires ownership markers and keeps unresolved originals; atomic exchange keeps the note path present on supported filesystems. Writable tests use private fixture copies. The tab overflow test dropped from about 370 ms to under 100 ms in serial profiling. |
+
+### Resume in this order
+
+1. **Vault and editor data safety.** Finish `replace_if` writer coordination, guarded rollback, and safe behavior when hard links or atomic exchange are unavailable. Keep changed originals held, reject non-regular trash manifests without blocking startup, and verify prune ownership and durability. In the editor, keep slow workers tracked until completion, use private recovery copies, and prevent quit when neither a save nor a recovery copy succeeds. Reject stale index results and keep unrelated loads from canceling queued closes.
+2. **Navigation.** Fix delayed search results stealing focus, property hits retaining old scroll, and deep quotes and lists hiding text. Keep search-triggered index parsing and cloning off the UI thread. Move unlinked-mention scans off the UI thread and exclude code and links. Make heading anchors unique, reveal folded targets, and support heading jumps in Live mode. Restart graph layout when the vault changes, and make graph clicks and Enter act only on the visible target.
+3. **Study and end-to-end checks.** Check migration of the older card sidecar and matching when identical cards diverge. Review the macOS quit path separately from window close. Run native interactions and real GitHub sync against a private test repository before relying on these flows.
+
+Claude Code returned 429s during the final repair round. Preserve these uncommitted worktrees before any cleanup or rebase:
+
+- `../Margen-wt/editor_deferred`: partial recovery changes in `apps/margen/src/save.rs`.
+- `../Margen-wt/rightpanel_land`: partial mention and navigation changes across `apps/margen`, `core-index`, and `core-markdown`.
+- `../Margen-wt/trash_fix`: partial `replace_if` changes in `crates/core-vault/src/local.rs`.
+
+`../Margen-wt/search_fix` had no uncommitted changes after its interrupted follow-up. Resume it from current `main`.
+
+### Verification and build workflow
+
+The study lane reported 323 app tests passing and 2 ignored before final integration, plus a successful all-target landing check. The full workspace suite, workspace clippy, and all core wasm checks were not rerun together at this checkpoint. Headless tests do not verify native window behavior.
+
+Sol measured a warm incremental app test build at about one second and confirmed that the toolchain already uses LLD. The long waits came in part from hardlinked Cargo locks shared across worktrees, not the size of the test crate. The local `margen-cargo` wrapper no longer seeds targets with hardlinks and defaults to three Cargo commands with two jobs each. New worktrees pay a cold build. See [Development](../README.md#development) for the fast loop. The queue was not rebenchmarked after that change.
+
+## Status at stop (2026-11-30, second stop; historical)
 
 `main` is at `8bd144a`. `cargo build --workspace` passes, `cargo test --workspace`
 gives 1027 passed and 0 failed, and `cargo clippy --workspace --all-targets -- -D
