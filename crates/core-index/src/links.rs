@@ -295,8 +295,9 @@ fn note_mentions(note: &Note, names: &[String]) -> Vec<Range<usize>> {
 fn in_url(text: &str, folded: &Folded, range: Range<usize>) -> bool {
     let span = folded.source_range(text, range);
     let start = text[..span.start]
-        .rfind(char::is_whitespace)
-        .map_or(0, |at| at + 1);
+        .char_indices()
+        .rfind(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(at, ch)| at + ch.len_utf8());
     let end = text[span.end..]
         .find(char::is_whitespace)
         .map_or(text.len(), |at| span.end + at);
@@ -554,6 +555,26 @@ mod tests {
         assert_eq!(
             &note.source()[occurrence.span.clone()],
             "[[Target#Heading|the target]]"
+        );
+    }
+
+    #[test]
+    fn unlinked_mentions_handle_multibyte_unicode_whitespace() {
+        let mut index = Index::new();
+        index.upsert(path("Target.md"), "Body.\n");
+        index.upsert(
+            path("Notes/Nbsp.md"),
+            "word\u{00a0}Target\n\u{2003}Target\u{00a0}tail\nhttps://example.com/Target\u{00a0}Target\n",
+        );
+
+        let hits = mentions(&index, "Target.md", 10);
+        assert_eq!(
+            hits,
+            vec![
+                ("Notes/Nbsp.md".to_owned(), 1),
+                ("Notes/Nbsp.md".to_owned(), 2),
+                ("Notes/Nbsp.md".to_owned(), 3),
+            ]
         );
     }
 }
