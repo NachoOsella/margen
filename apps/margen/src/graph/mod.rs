@@ -132,6 +132,7 @@ impl Default for Camera {
 
 /// One layout snapshot handed back from the task thread.
 pub enum LayoutMessage {
+    Topology(Arc<GraphData>),
     Positions {
         generation: u64,
         positions: Vec<[f32; 2]>,
@@ -163,32 +164,37 @@ impl GraphEngine {
         }
     }
 
-    /// Start settling `positions` for `generation` on a task thread. Older batches are dropped
-    /// when they land.
-    pub fn start(&self, generation: u64, edges: Arc<Vec<[u32; 2]>>, positions: Vec<[f32; 2]>) {
+    fn invalidate(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.generation = generation;
+        inner.messages.clear();
+    }
+
+    fn build_topology(&self, generation: u64, index: Arc<Index>) -> bool {
+        let engine = self.clone();
+        task::spawn("margen-graph-topology", move || {
+            let data = Arc::new(GraphData::from_index(&index));
+            engine.deliver(generation, || LayoutMessage::Topology(data));
+        })
+        .is_ok()
+    }
+
+    /// Start settling `positions` on a task thread. Older batches are dropped when they land.
+    fn start(&self, generation: u64, data: Arc<GraphData>, positions: Vec<[f32; 2]>) {
         let engine = self.clone();
         let iterations = layout::planned_iterations(positions.len());
         let initial = layout::spiral(positions.len());
-        {
-            let mut inner = self.inner.lock().unwrap();
-            inner.generation = generation;
-            inner.messages.clear();
-        }
+        self.invalidate(generation);
         let fallback = engine.clone();
         let spawned = task::spawn("margen-graph", move || {
             let mut positions = positions;
-            layout::settle(
-                &mut positions,
-                edges.as_slice(),
-                iterations,
-                |points, done| {
-                    engine.deliver(generation, points, done);
-                },
-            );
+            layout::settle(&mut positions, &data.edges, iterations, |points, done| {
+                engine.deliver_positions(generation, points, done)
+            });
         });
         if spawned.is_err() {
             // Layout is derived data: without a task thread the spiral still draws something.
-            fallback.deliver(generation, &initial, true);
+            fallback.deliver_positions(generation, &initial, true);
         }
     }
 
@@ -196,17 +202,21 @@ impl GraphEngine {
         std::mem::take(&mut self.inner.lock().unwrap().messages)
     }
 
-    fn deliver(&self, generation: u64, positions: &[[f32; 2]], done: bool) {
+    fn deliver_positions(&self, generation: u64, positions: &[[f32; 2]], done: bool) {
+        self.deliver(generation, || LayoutMessage::Positions {
+            generation,
+            positions: positions.to_vec(),
+            done,
+        });
+    }
+
+    fn deliver(&self, generation: u64, message: impl FnOnce() -> LayoutMessage) {
         let waker = {
             let mut inner = self.inner.lock().unwrap();
             if inner.generation != generation {
                 return;
             }
-            inner.messages.push(LayoutMessage::Positions {
-                generation,
-                positions: positions.to_vec(),
-                done,
-            });
+            inner.messages.push(message());
             inner.waker.clone()
         };
         if let Some(waker) = waker {
@@ -235,6 +245,7 @@ pub struct GraphState {
     /// The note the graph was opened from: its dot takes the accent colour.
     pub current: Option<String>,
     pub hovered: Option<usize>,
+    hovered_tab: Option<u64>,
     /// "Search files" text.
     pub filter: TextEdit,
     /// Whether notes without links are shown.
@@ -242,11 +253,12 @@ pub struct GraphState {
     /// Pane size in points, reported by the canvas layout.
     pub view_size: [f32; 2],
     fit_pending: bool,
+    index_revision: Option<u64>,
     generation: u64,
     pub layout_done: bool,
     /// Snapshots received for the running layout, out of `layout::TICKS`, for the progress label.
     pub layout_ticks: usize,
-    drag_start: Option<[f32; 2]>,
+    drag_start: Option<(u64, [f32; 2], Option<usize>)>,
     drag_travel: f32,
     engine: GraphEngine,
 }
@@ -262,10 +274,12 @@ impl Default for GraphState {
             camera: Camera::default(),
             current: None,
             hovered: None,
+            hovered_tab: None,
             filter: TextEdit::new(""),
             show_orphans: true,
             view_size: DEFAULT_VIEW,
             fit_pending: true,
+            index_revision: None,
             generation: 0,
             layout_done: false,
             layout_ticks: 0,
@@ -286,44 +300,57 @@ impl GraphState {
         self.engine.set_waker(waker);
     }
 
-    /// Adopt the vault's graph. Positions restart when the topology changed.
-    pub fn set_data(&mut self, data: Arc<GraphData>, sync: bool) {
-        let fresh = self
-            .data
-            .as_ref()
-            .is_none_or(|current| current.len() != data.len() || current.edges != data.edges);
-        self.data = Some(data);
-        self.hovered = None;
-        if fresh {
-            self.start_layout(sync);
+    /// Seed topology already built by the vault loader. Layout runs only for a visible graph.
+    pub fn seed(&mut self, revision: u64, data: GraphData, new_vault: bool) {
+        self.invalidate(revision);
+        self.data = Some(Arc::new(data));
+        if new_vault {
+            self.current = None;
+            self.filter = TextEdit::new("");
+            self.camera = Camera::default();
         }
     }
 
-    /// Adopt a freshly loaded vault: forget the old camera, filter and positions. The layout
-    /// starts when the graph tab opens, not at vault load.
-    pub fn reset_data(&mut self, data: Arc<GraphData>) {
-        self.data = Some(data);
+    fn invalidate(&mut self, revision: u64) {
+        self.index_revision = Some(revision);
+        self.data = None;
         self.positions.clear();
         self.from.clear();
         self.to.clear();
         self.settle = 1.0;
         self.layout_done = false;
-        self.hovered = None;
-        self.current = None;
-        self.filter = TextEdit::new("");
-        self.camera = Camera::default();
+        self.layout_ticks = 0;
+        self.reset_hover();
+        self.drag_start = None;
         self.fit_pending = true;
         self.generation += 1;
+        self.engine.invalidate(self.generation);
     }
 
-    /// Settle the graph if it has no positions yet.
-    pub fn ensure(&mut self, sync: bool) {
-        let Some(data) = &self.data else {
-            return;
-        };
-        if self.positions.len() != data.len() {
+    /// Catch every installed revision, including edits and index swaps outside the vault loader.
+    fn ensure(&mut self, revision: u64, index: &Arc<Index>, sync: bool) -> bool {
+        if self.index_revision != Some(revision) {
+            self.invalidate(revision);
+            if !sync
+                && self
+                    .engine
+                    .build_topology(self.generation, Arc::clone(index))
+            {
+                return true;
+            }
+            self.data = Some(Arc::new(GraphData::from_index(index)));
             self.start_layout(sync);
+            return true;
         }
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|data| self.positions.len() != data.len())
+        {
+            self.start_layout(sync);
+            return true;
+        }
+        false
     }
 
     fn start_layout(&mut self, sync: bool) {
@@ -337,7 +364,9 @@ impl GraphState {
         self.positions = layout::spiral(nodes);
         self.settle = 1.0;
         self.fit_pending = true;
-        if sync {
+        if nodes == 0 {
+            self.layout_done = true;
+        } else if sync {
             // Headless snapshots and tests settle inline: there is no window to keep responsive,
             // and a snapshot must contain the finished layout.
             let mut positions = self.positions.clone();
@@ -355,11 +384,8 @@ impl GraphState {
         } else {
             self.from.clear();
             self.to.clear();
-            self.engine.start(
-                self.generation,
-                Arc::new(data.edges.clone()),
-                self.positions.clone(),
-            );
+            self.engine
+                .start(self.generation, Arc::clone(data), self.positions.clone());
         }
     }
 
@@ -368,11 +394,19 @@ impl GraphState {
     pub fn poll(&mut self, dt: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
         for message in self.engine.take() {
-            let LayoutMessage::Positions {
-                generation,
-                positions,
-                done,
-            } = message;
+            let (generation, positions, done) = match message {
+                LayoutMessage::Topology(data) => {
+                    self.data = Some(data);
+                    self.start_layout(false);
+                    changed = true;
+                    continue;
+                }
+                LayoutMessage::Positions {
+                    generation,
+                    positions,
+                    done,
+                } => (generation, positions, done),
+            };
             if generation != self.generation {
                 continue;
             }
@@ -504,19 +538,21 @@ impl GraphState {
 
     /// The note under a pane point, preferring the closest dot. Hidden nodes never hit.
     pub fn hit(&self, screen: [f32; 2]) -> Option<usize> {
+        if screen
+            .into_iter()
+            .zip(self.view_size)
+            .any(|(point, limit)| !(0.0..=limit).contains(&point))
+        {
+            return None;
+        }
         let data = self.data.as_ref()?;
         let filter = normalized_filter(&self.filter.text);
         let mut found = None;
         let mut best = f32::MAX;
-        for (index, node) in data.nodes.iter().enumerate() {
-            if !self.is_visible(node, &filter) {
-                continue;
-            }
-            let Some(world) = self.positions.get(index) else {
+        for index in 0..data.len() {
+            let Some((_, at, radius)) = self.visible_dot(data, index, &filter) else {
                 continue;
             };
-            let at = self.screen(*world);
-            let radius = drawn_radius(data, index, self.camera.scale);
             let distance = (screen[0] - at[0]).hypot(screen[1] - at[1]);
             if distance <= radius + 4.0 && distance < best {
                 best = distance;
@@ -524,6 +560,41 @@ impl GraphState {
             }
         }
         found
+    }
+
+    /// The drawn dot, excluding nodes hidden by the filters or outside the canvas.
+    fn visible_dot<'a>(
+        &self,
+        data: &'a GraphData,
+        index: usize,
+        filter: &str,
+    ) -> Option<(&'a GraphNode, [f32; 2], f32)> {
+        let node = data.nodes.get(index)?;
+        if !self.is_visible(node, filter) {
+            return None;
+        }
+        let at = self.screen(*self.positions.get(index)?);
+        let radius = drawn_radius(data, index, self.camera.scale);
+        at.into_iter()
+            .zip(self.view_size)
+            .all(|(point, limit)| (-radius..=limit + radius).contains(&point))
+            .then_some((node, at, radius))
+    }
+
+    fn set_hover(&mut self, tab: u64, hit: Option<usize>) {
+        self.hovered = hit;
+        self.hovered_tab = hit.map(|_| tab);
+    }
+
+    fn clear_hover(&mut self, tab: u64) {
+        if self.hovered_tab == Some(tab) {
+            self.reset_hover();
+        }
+    }
+
+    fn reset_hover(&mut self) {
+        self.hovered = None;
+        self.hovered_tab = None;
     }
 
     pub fn is_visible(&self, node: &GraphNode, filter: &str) -> bool {
@@ -559,50 +630,67 @@ fn ease(t: f32) -> f32 {
 
 /// Pointer gesture on the canvas: dragging pans, a press without travel opens the note under it
 /// (a modifier opens it in a new tab).
-pub(super) fn drag(state: &mut State, pane: usize, drag: &rune::Drag, tx: &mut Tx) {
+pub(super) fn drag(state: &mut State, pane: usize, tab: u64, drag: &rune::Drag, tx: &mut Tx) {
+    if canvas_tab(state, pane) != Some(tab) {
+        return;
+    }
+    let graph = &mut state.graph;
     match drag.phase {
         rune::Phase::Down => {
-            state.graph.drag_start = Some(state.graph.camera.center);
-            state.graph.drag_travel = 0.0;
+            graph.drag_start = Some((tab, graph.camera.center, graph.hit([drag.x, drag.y])));
+            graph.drag_travel = 0.0;
         }
         rune::Phase::Move => {
-            state.graph.drag_travel = drag.dx.hypot(drag.dy).max(state.graph.drag_travel);
-            if let Some(start) = state.graph.drag_start {
-                state.graph.camera.center = [
-                    start[0] - drag.dx / state.graph.camera.scale,
-                    start[1] - drag.dy / state.graph.camera.scale,
+            graph.drag_travel = drag.dx.hypot(drag.dy).max(graph.drag_travel);
+            if let Some((owner, start, _)) = graph.drag_start
+                && owner == tab
+            {
+                graph.camera.center = [
+                    start[0] - drag.dx / graph.camera.scale,
+                    start[1] - drag.dy / graph.camera.scale,
                 ];
-                state.graph.fit_pending = false;
+                graph.fit_pending = false;
             }
         }
         rune::Phase::Up => {
-            let start = state.graph.drag_start.take();
+            let Some((owner, start, pressed)) = graph.drag_start.take() else {
+                return;
+            };
+            if owner != tab {
+                return;
+            }
             if drag.cancelled() {
-                if let Some(start) = start {
-                    state.graph.camera.center = start;
-                }
-            } else if state.graph.drag_travel < 4.0 {
-                let hit = state.graph.hit([drag.x, drag.y]);
-                state.graph.hovered = hit;
-                if let Some(index) = hit {
-                    let new_tab = tx.mods().cmd || tx.mods().ctrl;
-                    if let Some(path) = graph_path(state, index) {
-                        state.set_active_pane(pane);
-                        state.open_path(&path, new_tab, tx);
-                    }
+                graph.camera.center = start;
+            } else if graph.drag_travel.max(drag.dx.hypot(drag.dy)) < 4.0 {
+                let hit = graph.hit([drag.x, drag.y]);
+                graph.set_hover(tab, hit);
+                if let Some(index) = hit.filter(|_| hit == pressed) {
+                    open_node(state, pane, index, tx);
                 }
             }
         }
     }
 }
 
-fn graph_path(state: &State, index: usize) -> Option<String> {
-    state
-        .graph
+fn canvas_tab(state: &State, pane: usize) -> Option<u64> {
+    let tab = state.panes.get(pane)?.active_tab();
+    (tab.graph && state.graph.index_revision == Some(state.index_revision)).then_some(tab.id)
+}
+
+fn open_node(state: &mut State, pane: usize, index: usize, tx: &mut Tx) -> bool {
+    let graph = &state.graph;
+    let Some((node, _, _)) = graph
         .data
         .as_ref()
-        .and_then(|data| data.nodes.get(index))
-        .map(|node| node.path.clone())
+        .and_then(|data| graph.visible_dot(data, index, &normalized_filter(&graph.filter.text)))
+    else {
+        return false;
+    };
+    let path = node.path.clone();
+    let new_tab = tx.mods().cmd || tx.mods().ctrl;
+    state.set_active_pane(pane);
+    state.open_path(&path, new_tab, tx);
+    true
 }
 
 pub(super) fn normalized_filter(text: &str) -> String {
@@ -722,15 +810,17 @@ pub fn open_in(state: &mut State, pane: usize) {
     let active = state.panes[pane].active;
     state.panes[pane].tabs[active].graph = true;
     state.more_menu = None;
-    let sync = state.sync_loads();
-    state.graph.ensure(sync);
+    ensure_current(state);
 }
 
 /// Key handling for a focused graph canvas. Returns whether the key was consumed.
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if pane_of_key(tx.focused().unwrap_or("")).is_none() {
+    let Some(pane) = tx.focused().and_then(pane_of_key) else {
         return false;
-    }
+    };
+    let Some(tab) = canvas_tab(state, pane) else {
+        return false;
+    };
     let plain =
         event.mods == Mods::default() || (event.mods.shift && !event.mods.cmd && !event.mods.ctrl);
     if !plain {
@@ -767,17 +857,16 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         },
         Key::Enter => {
-            let Some(index) = state.graph.hovered else {
-                return false;
-            };
-            let Some(path) = graph_path(state, index) else {
-                return false;
-            };
-            let new_tab = tx.mods().cmd || tx.mods().ctrl;
-            state.open_path(&path, new_tab, tx);
+            state.graph.hovered_tab == Some(tab)
+                && state
+                    .graph
+                    .hovered
+                    .is_some_and(|index| open_node(state, pane, index, tx))
+        }
+        Key::Escape if state.graph.hovered_tab == Some(tab) => {
+            state.graph.clear_hover(tab);
             true
         }
-        Key::Escape => state.graph.hovered.take().is_some(),
         _ => false,
     }
 }
@@ -821,9 +910,17 @@ pub fn commands() -> Vec<crate::commands::Command> {
     )]
 }
 
-/// Animates the settle without blocking: called from the app's poll hook.
+fn ensure_current(state: &mut State) -> bool {
+    let sync = state.sync_loads();
+    state.graph.ensure(state.index_revision, &state.index, sync)
+}
+
+/// Refreshes visible graphs after an index change and animates layout snapshots.
 pub fn poll(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
-    state.graph.poll(dt, tx)
+    if !state.panes.iter().any(|pane| pane.active_tab().graph) {
+        return false;
+    }
+    ensure_current(state) | state.graph.poll(dt, tx)
 }
 
 #[cfg(test)]

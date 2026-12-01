@@ -3815,6 +3815,98 @@ fn clicking_a_node_opens_the_note_and_a_modifier_click_opens_a_tab() {
 }
 
 #[test]
+fn the_open_graph_refreshes_after_edits_and_same_size_index_swaps() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let original_count = rt.state.graph.data.as_ref().unwrap().len();
+    rt.update(|state, _| {
+        state.upsert_index(
+            "Welcome.md",
+            "[[Pitches/Self-hosting is a design problem]]\n",
+        );
+    });
+    rt.frame(0.0);
+    let welcome = node_named(&rt, "Welcome");
+    let pitch = node_named(&rt, "Pitches/Self-hosting");
+    let data = rt.state.graph.data.as_ref().unwrap();
+    assert!(data.nodes[welcome].neighbors.contains(&(pitch as u32)));
+    assert!(rt.state.graph.layout_done);
+
+    rt.update(|state, _| {
+        let mut replacement = (*state.index).clone();
+        assert!(replacement.remove(&VaultPath::new("Welcome.md").unwrap()));
+        replacement.upsert(VaultPath::new("Replacement.md").unwrap(), "Body\n");
+        state.install_index(replacement);
+    });
+    rt.frame(0.0);
+    let data = rt.state.graph.data.as_ref().unwrap();
+    assert_eq!(data.len(), original_count);
+    assert!(data.nodes.iter().any(|node| node.path == "Replacement.md"));
+    assert!(data.nodes.iter().all(|node| node.path != "Welcome.md"));
+    assert!(rt.state.graph.layout_done);
+}
+
+#[test]
+fn graph_enter_and_click_cannot_open_a_hidden_or_stale_node() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let index = node_named(&rt, "Pitches/Self-hosting");
+    let path = rt.state.graph.data.as_ref().unwrap().nodes[index]
+        .path
+        .clone();
+    let (x, y) = node_point(&rt, index);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+    rt.update(|state, _| state.graph.filter.replace_text("no-such-note"));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.state.panes[0].active_tab().graph);
+
+    rt.update(|state, _| state.graph.filter.clear());
+    rt.frame(0.0);
+    rt.pointer_move(x + 15.0, y);
+    rt.frame(0.0);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+    rt.update(|state, _| state.graph.pan(3000.0, 0.0));
+    rt.frame(0.0);
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.state.panes[0].active_tab().graph,
+        "an offscreen node cannot open"
+    );
+    rt.update(|state, _| {
+        state.graph.fit();
+    });
+    rt.frame(0.0);
+
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    rt.update(|state, _| state.install_index((*state.index).clone()));
+    rt.frame(0.0);
+    assert_eq!(node_point(&rt, index), (x, y), "topology is unchanged");
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        rt.state.panes[0].active_tab().graph,
+        "a press cannot survive a layout replacement"
+    );
+
+    rt.pointer_move(x + 15.0, y);
+    rt.frame(0.0);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+    press(&mut rt, Key::Enter);
+    assert_eq!(active_path(&rt), path);
+}
+
+#[test]
 fn graph_keys_pan_zoom_and_fit() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);
@@ -4092,6 +4184,33 @@ fn the_layout_runs_off_the_ui_thread_and_wakes_the_window() {
     assert!(state.graph.layout_done, "the task settles the layout");
     assert!(woke.load(Ordering::SeqCst), "the task wakes the window");
     assert!(state.graph.camera.scale > 0.0);
+
+    state.upsert_index("First revision.md", "Body\n");
+    poll(&mut state, 0.0, &mut tx);
+    let mut replacement = (*state.index).clone();
+    replacement.remove(&VaultPath::new("First revision.md").unwrap());
+    replacement.upsert(VaultPath::new("Latest revision.md").unwrap(), "Body\n");
+    state.install_index(replacement);
+    poll(&mut state, 0.0, &mut tx);
+    assert!(!state.graph.layout_done);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state.graph.layout_done && Instant::now() < deadline {
+        poll(&mut state, 1.0 / 60.0, &mut tx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(state.graph.layout_done, "the latest revision settles");
+    let data = state.graph.data.as_ref().unwrap();
+    assert!(
+        data.nodes
+            .iter()
+            .any(|node| node.path == "Latest revision.md")
+    );
+    assert!(
+        data.nodes
+            .iter()
+            .all(|node| node.path != "First revision.md")
+    );
 }
 
 fn multi_vault(names: &[&str]) -> (PathBuf, State) {

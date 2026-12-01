@@ -24,7 +24,8 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
         .w_full()
         .h_full()
         .clip_soft(0.0)
-        .fill(theme.bg_primary);
+        .fill(theme.bg_primary)
+        .child(canvas_view(theme, state, pane, tab_id));
     let graph = &state.graph;
     let Some(data) = &graph.data else {
         return root.child(empty(theme, "Loading graphs..."));
@@ -35,9 +36,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
     if graph.positions.len() != data.len() {
         return root.child(empty(theme, "Laying out the graph..."));
     }
-    root = root
-        .child(canvas_view(theme, state, pane))
-        .child(filters(theme, state, pane));
+    root = root.child(filters(theme, state, pane));
     for label in labels(theme, state, pane) {
         root = root.child(label);
     }
@@ -51,6 +50,7 @@ fn empty(theme: &Theme, message: &str) -> El {
     col()
         .w_full()
         .h_full()
+        .inert()
         .center()
         .child(text(message).font(theme.ui(400.0)).color(theme.text_faint))
 }
@@ -66,7 +66,7 @@ fn progress(theme: &Theme, percent: usize) -> El {
         .color(theme.text_muted)
 }
 
-fn canvas_view(theme: &Theme, state: &State, pane: usize) -> El {
+fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
     let data = state.graph.data.as_ref();
     let count = data.map_or(0, |data| data.len());
     let description = format!(
@@ -84,14 +84,19 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize) -> El {
             state.graph.set_view_size([width, height]);
         })
         .on_pointer_move_local(move |state: &mut State, event: PointerEvent, _tx| {
-            let hit = state.graph.hit([event.x, event.y]);
-            if state.graph.hovered != hit {
-                state.graph.hovered = hit;
+            if super::canvas_tab(state, pane) == Some(tab) {
+                let hit = state.graph.hit([event.x, event.y]);
+                state.graph.set_hover(tab, hit);
+            }
+        })
+        .on_hover_change(move |state: &mut State, hovered, _| {
+            if !hovered {
+                state.graph.clear_hover(tab);
             }
         })
         .on_drag(
             move |state: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
-                super::drag(state, pane, drag, tx);
+                super::drag(state, pane, tab, drag, tx);
             },
         )
         .on_wheel(move |state: &mut State, event: WheelEvent, _tx: &mut Tx| {
@@ -151,14 +156,9 @@ pub(super) fn shape(theme: &Theme, graph: &super::GraphState) -> Shape {
         if !shown {
             continue;
         }
-        let Some(world) = graph.positions.get(index) else {
+        let Some((_, at, radius)) = graph.visible_dot(data, index, &filter) else {
             continue;
         };
-        let at = graph.screen(*world);
-        let radius = drawn_radius(data, index, scale);
-        if outside(at, radius, width, height) {
-            continue;
-        }
         shape = shape.fill(
             circle(at, radius),
             node_color(theme, graph, data, index, current),
@@ -315,7 +315,10 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .fill(theme.bg_primary)
         .border(1.0, theme.border)
         .radius(4.0)
-        .on_edit(|state: &mut State| &mut state.graph.filter);
+        .on_edit(|state: &mut State| {
+            state.graph.reset_hover();
+            &mut state.graph.filter
+        });
 
     let on = state.graph.show_orphans;
     let orphans = row()
@@ -328,7 +331,10 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .h(24.0)
         .items_center()
         .justify_between()
-        .on_press(|state: &mut State| state.graph.show_orphans = !state.graph.show_orphans)
+        .on_press(|state: &mut State| {
+            state.graph.reset_hover();
+            state.graph.show_orphans = !state.graph.show_orphans;
+        })
         .child(
             text("Orphans")
                 .font(theme.ui(400.0))

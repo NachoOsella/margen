@@ -1842,7 +1842,7 @@ impl State {
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
                 self.install_index(vault.index);
-                self.graph.reset_data(std::sync::Arc::new(vault.graph));
+                self.graph.seed(self.index_revision, vault.graph, true);
                 self.expanded.clear();
                 self.toggled_callouts.clear();
                 self.notice = vault
@@ -1918,7 +1918,7 @@ impl State {
         self.tree = refreshed.tree;
         self.tree_index = refreshed.tree_index;
         self.install_index(refreshed.index);
-        self.graph.reset_data(std::sync::Arc::new(refreshed.graph));
+        self.graph.seed(self.index_revision, refreshed.graph, false);
         let mut kept = Vec::new();
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
