@@ -4975,3 +4975,104 @@ fn unlinked_mentions_scan_on_a_worker_and_drop_stale_answers() {
     assert!(!state.right.apply_mentions(asked.unwrap(), Vec::new()));
     assert_eq!(state.right.unlinked_hits(), ["Plain.md"]);
 }
+#[test]
+fn a_heading_jump_in_live_preview_puts_the_caret_on_the_heading() {
+    let filler = "Filler paragraph.\n\n".repeat(60);
+    let source = format!("# Start\n\n{filler}## Deep\n\nThe end.\n");
+    let dir = vault_with(&[("Other.md", "Other\n"), ("Deep.md", &source)]);
+    let mut state = State::open(vec![dir], true);
+    state.open_sync("Other.md").expect("opens");
+    state.sync_editors();
+    let mut rt = runtime_live(state, (900.0, 700.0));
+    rt.update(|state, tx| state.activate_wikilink(0, "Deep", Some("Deep"), tx));
+    settle(&mut rt);
+    assert_eq!(active_path(&rt), "Deep.md");
+    let editor = &rt.state.panes[0].tabs[0].editor;
+    let caret = editor.text.focus;
+    assert!(
+        editor.body()[caret..].starts_with("## Deep"),
+        "caret at {caret}"
+    );
+    assert!(rt.state.notice.is_none(), "the heading was found");
+    assert_eq!(rt.presented_focus_key(), Some(&pane_key(0, "editor")[..]));
+}
+
+#[test]
+fn a_live_heading_jump_reads_the_unsaved_buffer() {
+    let source = "# Start\n\nText.\n\n## Deep\n\nEnd.\n";
+    let mut rt = runtime_live(synthetic(source), (900.0, 700.0));
+    rt.update(|state, _| {
+        state.sync_editors();
+    });
+    rt.frame(0.0);
+    focus_editor(&mut rt);
+    set_caret(&mut rt, 0);
+    type_text(&mut rt, "Intro line.\n\n");
+    rt.update(|state, tx| {
+        assert!(state.reveal_heading(0, "deep", tx));
+    });
+    let editor = &rt.state.panes[0].tabs[0].editor;
+    assert!(editor.body()[editor.text.focus..].starts_with("## Deep"));
+}
+
+#[test]
+fn a_heading_jump_unfolds_the_callout_that_hides_it() {
+    let filler = "Filler paragraph.\n\n".repeat(60);
+    let source = format!("# Start\n\n{filler}> [!note]- Folded\n> ## Hidden\n> Inside.\n");
+    let mut rt = timed(&source);
+    assert!(rt.find(&pane_key(0, "heading-hidden")).is_none(), "folded");
+    rt.update(|state, tx| assert!(state.reveal_heading(0, "Hidden", tx)));
+    settle(&mut rt);
+    let heading = rt
+        .presented(&pane_key(0, "heading-hidden"))
+        .expect("the heading is drawn")
+        .0;
+    assert!(
+        heading[1] >= 0.0 && heading[1] < 700.0,
+        "in view: {heading:?}"
+    );
+}
+
+#[test]
+fn a_search_match_unfolds_nested_callouts_around_its_line() {
+    let (source, line) = tall_note("", "unique-needle");
+    let folded = source.replace(
+        "The unique-needle paragraph.\n",
+        "> [!note]- Outer\n> > [!tip]- Inner\n> > The unique-needle paragraph.\n",
+    );
+    let line = line + 2;
+    let rt = open_match(
+        deep_state(&folded, false),
+        (900.0, 700.0),
+        false,
+        target(line, "unique-needle"),
+    );
+    assert_eq!(rt.state.toggled_callouts.len(), 2, "both callouts opened");
+    let note = rt.state.active_note().expect("open");
+    let found = reading::source_key_at(
+        0,
+        &rt.state,
+        &note.path,
+        &reading::Lines::new(&note.source),
+        &note.document,
+        line,
+    )
+    .expect("a key");
+    assert!(found.ends_with("-2"), "the innermost body: {found}");
+    let block = rt.presented(&found).expect("presented").0;
+    assert!(block[1] >= 0.0 && block[1] < 700.0, "in view: {block:?}");
+}
+
+#[test]
+fn a_repeated_heading_jump_lands_on_the_numbered_one() {
+    let filler = "Filler paragraph.\n\n".repeat(60);
+    let source = format!("## Same\n\n{filler}## Same\n\nSecond.\n");
+    let mut rt = timed(&source);
+    rt.update(|state, tx| assert!(state.reveal_heading(0, "same-1", tx)));
+    settle(&mut rt);
+    let second = rt
+        .presented(&pane_key(0, "heading-same-1"))
+        .expect("drawn")
+        .0;
+    assert!(second[1] >= 0.0 && second[1] < 700.0, "in view: {second:?}");
+}

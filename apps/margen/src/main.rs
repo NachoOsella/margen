@@ -1268,8 +1268,16 @@ impl State {
         self.navigate_line(pane, path, None, OpenKind::Replace, tx, None, target);
     }
 
-    /// Scroll `pane` to the deepest reading-view element that shows source `line`.
+    /// Scroll `pane` to the deepest reading-view element that shows source `line`, unfolding
+    /// the callouts around it first.
     fn reveal_line(&mut self, pane: usize, line: usize, tx: &mut Tx) -> bool {
+        let Some(offset) = self
+            .pane_note(pane)
+            .and_then(|note| reading::Lines::new(&note.source).start(line))
+        else {
+            return false;
+        };
+        self.unfold_at(pane, offset);
         let Some(note) = self.pane_note(pane) else {
             return false;
         };
@@ -1687,24 +1695,56 @@ impl State {
         );
     }
 
-    fn reveal_heading(&mut self, pane: usize, fragment: &str, tx: &mut Tx) -> bool {
-        let Some(note) = self.pane_note(pane) else {
-            return false;
-        };
-        let Some(heading) = core_markdown::headings(&note.document)
-            .into_iter()
-            .find(|heading| {
-                heading.id.eq_ignore_ascii_case(fragment)
-                    || heading.text().eq_ignore_ascii_case(fragment)
-            })
+    /// Bring the heading `fragment` names into view: the reading view unfolds the callouts
+    /// around it and scrolls to its key, live preview puts the caret on it and focuses the editor.
+    pub(crate) fn reveal_heading(&mut self, pane: usize, fragment: &str, tx: &mut Tx) -> bool {
+        let Some(tab) = self
+            .panes
+            .get(pane)
+            .and_then(|pane| pane.tabs.get(pane.active))
         else {
             return false;
         };
-        tx.scroll_into_view_in(
-            pane_viewport(pane),
-            format!("pane:{pane}:heading-{}", heading.id),
-        );
+        let Some(note) = tab.note.as_ref() else {
+            return false;
+        };
+        let live = tab.editor.mode == editor_view::Mode::Live && tab.editor.path == note.path;
+        // Unsaved edits move headings, so live preview reads the buffer it shows.
+        let edited = (live && tab.editor.dirty).then(|| core_markdown::parse(&tab.editor.source()));
+        let document = edited.as_ref().unwrap_or(&note.document);
+        let Some((id, start)) = find_heading(document, fragment) else {
+            return false;
+        };
+        if live {
+            let active = self.panes[pane].active;
+            self.panes[pane].tabs[active]
+                .editor
+                .reveal_source_offset(start);
+            tx.focus(pane_key(pane, "editor"), true);
+        } else {
+            self.unfold_at(pane, start);
+            tx.scroll_into_view_in(pane_viewport(pane), format!("pane:{pane}:heading-{id}"));
+        }
         true
+    }
+
+    /// Unfold every folded callout in `pane`'s note that holds source byte `offset`, so what
+    /// sits inside it is drawn and can be scrolled to.
+    fn unfold_at(&mut self, pane: usize, offset: usize) {
+        let Some(note) = self.pane_note(pane) else {
+            return;
+        };
+        let mut keys = Vec::new();
+        folded_callouts_at(
+            &self.toggled_callouts,
+            &note.path,
+            &note.document.blocks,
+            offset,
+            &mut keys,
+        );
+        for key in keys {
+            self.toggle_callout(key);
+        }
     }
 
     fn expand_ancestors(&mut self, path: &str) {
@@ -1898,6 +1938,58 @@ impl State {
     pub(crate) fn allocate_tab_id(&mut self) -> u64 {
         self.next_tab_id += 1;
         self.next_tab_id
+    }
+}
+
+/// The anchor id and source offset of the heading `fragment` names, by id or by text.
+fn find_heading(document: &core_markdown::Document, fragment: &str) -> Option<(String, usize)> {
+    // An exact id wins over a heading whose text happens to read like another one's id.
+    let headings = core_markdown::heading_blocks(document);
+    headings
+        .iter()
+        .find(|(heading, _)| heading.id.eq_ignore_ascii_case(fragment))
+        .or_else(|| {
+            headings
+                .iter()
+                .find(|(heading, _)| heading.text().eq_ignore_ascii_case(fragment))
+        })
+        .map(|(heading, start)| (heading.id.clone(), *start))
+}
+
+/// The fold keys of callouts in `blocks` that hold `offset` and draw folded now, outermost
+/// first. Keys match the reading view's `{path}:{start}`.
+fn folded_callouts_at(
+    toggled: &HashSet<String>,
+    path: &str,
+    blocks: &[core_markdown::Block],
+    offset: usize,
+    keys: &mut Vec<String>,
+) {
+    use core_markdown::BlockKind;
+    let Some(block) = blocks
+        .iter()
+        .find(|block| block.span.start <= offset && offset < block.span.end)
+    else {
+        return;
+    };
+    match &block.kind {
+        BlockKind::Callout(callout) => {
+            let key = format!("{path}:{}", block.span.start);
+            if callout.folded.unwrap_or(false) ^ toggled.contains(&key) {
+                keys.push(key);
+            }
+            folded_callouts_at(toggled, path, &callout.blocks, offset, keys);
+        }
+        BlockKind::Quote(inner) => folded_callouts_at(toggled, path, inner, offset, keys),
+        BlockKind::FootnoteDefinition(footnote) => {
+            folded_callouts_at(toggled, path, &footnote.blocks, offset, keys);
+        }
+        BlockKind::List(list) => {
+            for item in &list.items {
+                folded_callouts_at(toggled, path, &item.blocks, offset, keys);
+            }
+        }
+        _ => {}
     }
 }
 

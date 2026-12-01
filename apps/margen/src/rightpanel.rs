@@ -19,12 +19,11 @@ use rune::{
 };
 
 use crate::commands;
-use crate::editor_view::Mode;
 use crate::i18n::{Msg, fill, t};
 use crate::splitter;
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
-use crate::{State, pane_key, pane_viewport};
+use crate::{State, pane_key};
 
 /// Rows a list shows before its "Show more" row.
 const PAGE: usize = 200;
@@ -1300,18 +1299,12 @@ fn outline_row(theme: &Theme, row: &OutlineRow) -> El {
         .press_on_return()
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             let pane = state.active_pane;
-            if state.active_mode() == Mode::Live && state.active_editor().is_some() {
-                // Live preview draws the body as one text field, so the heading is a caret
-                // position, not a keyed element.
-                if let Some(tab) = state.active_tab_mut() {
-                    tab.editor.reveal_source_offset(offset);
-                }
+            if !state.reveal_heading(pane, &anchor, tx)
+                && let Some(tab) = state.active_tab_mut()
+            {
+                // The outline read a buffer the note no longer matches: land on its offset.
+                tab.editor.reveal_source_offset(offset);
                 tx.focus(pane_key(pane, "editor"), true);
-            } else {
-                tx.scroll_into_view_in(
-                    pane_viewport(pane),
-                    pane_key(pane, &format!("heading-{anchor}")),
-                );
             }
         })
 }
