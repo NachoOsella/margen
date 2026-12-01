@@ -8,15 +8,15 @@
 mod layout;
 mod view;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_index::Index;
-use rune::{task, Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker};
+use rune::{Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
 
 use crate::theme::Theme;
-use crate::{pane_key, State, Tab};
+use crate::{State, Tab, pane_key};
 
 pub use view::view;
 
@@ -252,6 +252,7 @@ pub struct GraphState {
     pub show_orphans: bool,
     /// Pane size in points, reported by the canvas layout.
     pub view_size: [f32; 2],
+    pane_sizes: BTreeMap<usize, [f32; 2]>,
     fit_pending: bool,
     index_revision: Option<u64>,
     generation: u64,
@@ -278,6 +279,7 @@ impl Default for GraphState {
             filter: TextEdit::new(""),
             show_orphans: true,
             view_size: DEFAULT_VIEW,
+            pane_sizes: BTreeMap::new(),
             fit_pending: true,
             index_revision: None,
             generation: 0,
@@ -457,6 +459,29 @@ impl GraphState {
         changed
     }
 
+    pub fn view_size_for(&self, pane: usize) -> [f32; 2] {
+        self.pane_sizes
+            .get(&pane)
+            .copied()
+            .unwrap_or(self.view_size)
+    }
+
+    pub fn set_pane_view_size(&mut self, pane: usize, size: [f32; 2], is_active: bool) {
+        if size[0] <= 0.0 || size[1] <= 0.0 {
+            return;
+        }
+        let prev = self.pane_sizes.insert(pane, size);
+        if prev == Some(size) && (!is_active || self.view_size == size) {
+            return;
+        }
+        if is_active || self.pane_sizes.len() == 1 {
+            self.view_size = size;
+        }
+        if self.fit_pending && (is_active || self.pane_sizes.len() == 1) {
+            self.fit_in(size);
+        }
+    }
+
     pub fn set_view_size(&mut self, size: [f32; 2]) {
         if size[0] <= 0.0 || size[1] <= 0.0 || self.view_size == size {
             return;
@@ -470,6 +495,10 @@ impl GraphState {
     /// Centre and scale the camera so the whole graph fits with a margin. Returns whether the
     /// camera moved. The pane keeps fitting to its size until the user pans or zooms.
     pub fn fit(&mut self) -> bool {
+        self.fit_in(self.view_size)
+    }
+
+    pub fn fit_in(&mut self, view_size: [f32; 2]) -> bool {
         if self.positions.is_empty() {
             return false;
         }
@@ -481,7 +510,7 @@ impl GraphState {
                 max[axis] = max[axis].max(point[axis]);
             }
         }
-        let [width, height] = self.view_size;
+        let [width, height] = view_size;
         let padding = 64.0;
         let extent = [(max[0] - min[0]).max(1.0), (max[1] - min[1]).max(1.0)];
         let scale = ((width - padding * 2.0) / extent[0])
@@ -500,31 +529,43 @@ impl GraphState {
 
     /// Where a world point lands in the pane, in points from its top-left.
     pub fn screen(&self, world: [f32; 2]) -> [f32; 2] {
+        self.screen_in(world, self.view_size)
+    }
+
+    pub fn screen_in(&self, world: [f32; 2], view_size: [f32; 2]) -> [f32; 2] {
         [
-            self.view_size[0] / 2.0 + (world[0] - self.camera.center[0]) * self.camera.scale,
-            self.view_size[1] / 2.0 + (world[1] - self.camera.center[1]) * self.camera.scale,
+            view_size[0] / 2.0 + (world[0] - self.camera.center[0]) * self.camera.scale,
+            view_size[1] / 2.0 + (world[1] - self.camera.center[1]) * self.camera.scale,
         ]
     }
 
     /// The world point under a pane point.
     pub fn world(&self, screen: [f32; 2]) -> [f32; 2] {
+        self.world_in(screen, self.view_size)
+    }
+
+    pub fn world_in(&self, screen: [f32; 2], view_size: [f32; 2]) -> [f32; 2] {
         [
-            self.camera.center[0] + (screen[0] - self.view_size[0] / 2.0) / self.camera.scale,
-            self.camera.center[1] + (screen[1] - self.view_size[1] / 2.0) / self.camera.scale,
+            self.camera.center[0] + (screen[0] - view_size[0] / 2.0) / self.camera.scale,
+            self.camera.center[1] + (screen[1] - view_size[1] / 2.0) / self.camera.scale,
         ]
     }
 
     /// Zoom by `factor` around `at`, keeping the world point under the pointer in place.
     pub fn zoom(&mut self, factor: f32, at: [f32; 2]) {
+        self.zoom_in(factor, at, self.view_size);
+    }
+
+    pub fn zoom_in(&mut self, factor: f32, at: [f32; 2], view_size: [f32; 2]) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let anchor = self.world(at);
+        let anchor = self.world_in(at, view_size);
         let scale = (self.camera.scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.camera.scale = scale;
         self.camera.center = [
-            anchor[0] - (at[0] - self.view_size[0] / 2.0) / scale,
-            anchor[1] - (at[1] - self.view_size[1] / 2.0) / scale,
+            anchor[0] - (at[0] - view_size[0] / 2.0) / scale,
+            anchor[1] - (at[1] - view_size[1] / 2.0) / scale,
         ];
         self.fit_pending = false;
     }
@@ -538,9 +579,13 @@ impl GraphState {
 
     /// The note under a pane point, preferring the closest dot. Hidden nodes never hit.
     pub fn hit(&self, screen: [f32; 2]) -> Option<usize> {
+        self.hit_in(screen, self.view_size)
+    }
+
+    pub fn hit_in(&self, screen: [f32; 2], view_size: [f32; 2]) -> Option<usize> {
         if screen
             .into_iter()
-            .zip(self.view_size)
+            .zip(view_size)
             .any(|(point, limit)| !(0.0..=limit).contains(&point))
         {
             return None;
@@ -550,7 +595,7 @@ impl GraphState {
         let mut found = None;
         let mut best = f32::MAX;
         for index in 0..data.len() {
-            let Some((_, at, radius)) = self.visible_dot(data, index, &filter) else {
+            let Some((_, at, radius)) = self.visible_dot_in(data, index, &filter, view_size) else {
                 continue;
             };
             let distance = (screen[0] - at[0]).hypot(screen[1] - at[1]);
@@ -563,20 +608,21 @@ impl GraphState {
     }
 
     /// The drawn dot, excluding nodes hidden by the filters or outside the canvas.
-    fn visible_dot<'a>(
+    fn visible_dot_in<'a>(
         &self,
         data: &'a GraphData,
         index: usize,
         filter: &str,
+        view_size: [f32; 2],
     ) -> Option<(&'a GraphNode, [f32; 2], f32)> {
         let node = data.nodes.get(index)?;
         if !self.is_visible(node, filter) {
             return None;
         }
-        let at = self.screen(*self.positions.get(index)?);
+        let at = self.screen_in(*self.positions.get(index)?, view_size);
         let radius = drawn_radius(data, index, self.camera.scale);
         at.into_iter()
-            .zip(self.view_size)
+            .zip(view_size)
             .all(|(point, limit)| (-radius..=limit + radius).contains(&point))
             .then_some((node, at, radius))
     }
@@ -634,10 +680,15 @@ pub(super) fn drag(state: &mut State, pane: usize, tab: u64, drag: &rune::Drag, 
     if canvas_tab(state, pane) != Some(tab) {
         return;
     }
+    let size = state.graph.view_size_for(pane);
     let graph = &mut state.graph;
     match drag.phase {
         rune::Phase::Down => {
-            graph.drag_start = Some((tab, graph.camera.center, graph.hit([drag.x, drag.y])));
+            graph.drag_start = Some((
+                tab,
+                graph.camera.center,
+                graph.hit_in([drag.x, drag.y], size),
+            ));
             graph.drag_travel = 0.0;
         }
         rune::Phase::Move => {
@@ -662,7 +713,7 @@ pub(super) fn drag(state: &mut State, pane: usize, tab: u64, drag: &rune::Drag, 
             if drag.cancelled() {
                 graph.camera.center = start;
             } else if graph.drag_travel.max(drag.dx.hypot(drag.dy)) < 4.0 {
-                let hit = graph.hit([drag.x, drag.y]);
+                let hit = graph.hit_in([drag.x, drag.y], size);
                 graph.set_hover(tab, hit);
                 if let Some(index) = hit.filter(|_| hit == pressed) {
                     open_node(state, pane, index, tx);
@@ -679,11 +730,10 @@ fn canvas_tab(state: &State, pane: usize) -> Option<u64> {
 
 fn open_node(state: &mut State, pane: usize, index: usize, tx: &mut Tx) -> bool {
     let graph = &state.graph;
-    let Some((node, _, _)) = graph
-        .data
-        .as_ref()
-        .and_then(|data| graph.visible_dot(data, index, &normalized_filter(&graph.filter.text)))
-    else {
+    let size = graph.view_size_for(pane);
+    let Some((node, _, _)) = graph.data.as_ref().and_then(|data| {
+        graph.visible_dot_in(data, index, &normalized_filter(&graph.filter.text), size)
+    }) else {
         return false;
     };
     let path = node.path.clone();
@@ -827,6 +877,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let step = if event.mods.shift { 240.0 } else { 72.0 };
+    let size = state.graph.view_size_for(pane);
     match &event.key {
         Key::Left => {
             state.graph.pan(step, 0.0);
@@ -846,14 +897,14 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Text(text) => match text.as_str() {
             "+" | "=" => {
-                state.graph.zoom(1.2, center_of(state));
+                state.graph.zoom_in(1.2, center_of(size), size);
                 true
             }
             "-" => {
-                state.graph.zoom(1.0 / 1.2, center_of(state));
+                state.graph.zoom_in(1.0 / 1.2, center_of(size), size);
                 true
             }
-            "0" => state.graph.fit(),
+            "0" => state.graph.fit_in(size),
             _ => false,
         },
         Key::Enter => {
@@ -871,11 +922,8 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn center_of(state: &State) -> [f32; 2] {
-    [
-        state.graph.view_size[0] / 2.0,
-        state.graph.view_size[1] / 2.0,
-    ]
+fn center_of(size: [f32; 2]) -> [f32; 2] {
+    [size[0] / 2.0, size[1] / 2.0]
 }
 
 /// Whether `key` names a graph canvas, and which pane holds it.
@@ -917,6 +965,8 @@ fn ensure_current(state: &mut State) -> bool {
 
 /// Refreshes visible graphs after an index change and animates layout snapshots.
 pub fn poll(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
+    let panes = state.panes.len();
+    state.graph.pane_sizes.retain(|&pane, _| pane < panes);
     if !state.panes.iter().any(|pane| pane.active_tab().graph) {
         return false;
     }
@@ -1139,12 +1189,13 @@ mod tests {
         let mut graph = GraphState {
             positions,
             view_size: DEFAULT_VIEW,
+            pane_sizes: BTreeMap::new(),
             ..GraphState::default()
         };
         graph.data = Some(Arc::new(data));
         graph.fit();
         let start = Instant::now();
-        let shape = view::shape(&Theme::obsidian_dark(), &graph);
+        let shape = view::shape(&Theme::obsidian_dark(), &graph, 0);
         let shape_time = start.elapsed();
         eprintln!(
             "10k: layout {:?} ({ticks} ticks), shape {:?} ({} ops), scale {}",

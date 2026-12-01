@@ -1,16 +1,16 @@
 //! The graph pane: a canvas of dots and edges, node labels, and the filter overlay.
 
 use rune::{
-    canvas, col, el, row, text, text_input, Align, Cursor, El, LineCap, MagnifyEvent, PointerEvent,
-    Shape, Tx, WheelEvent,
+    Align, Cursor, El, LineCap, MagnifyEvent, PointerEvent, Shape, Tx, WheelEvent, canvas, col, el,
+    row, text, text_input,
 };
 
 use crate::theme::{self, Theme};
-use crate::{pane_key, pane_viewport, State};
+use crate::{State, pane_key, pane_viewport};
 
 use super::{
-    drawn_radius, edge_color, label_alpha, label_style, node_color, normalized_filter,
-    ANIMATE_LIMIT, LABEL_LIMIT,
+    ANIMATE_LIMIT, LABEL_LIMIT, drawn_radius, edge_color, label_alpha, label_style, node_color,
+    normalized_filter,
 };
 
 pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
@@ -72,7 +72,7 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
     let description = format!(
         "Graph of {count} notes. Arrow keys pan, plus and minus zoom, Enter opens the highlighted note."
     );
-    canvas(shape(theme, &state.graph))
+    canvas(shape(theme, &state.graph, pane))
         .key(super::canvas_key(pane))
         .role("img")
         .label(description)
@@ -81,11 +81,15 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
         .focus_ring(2.0, -2.0, theme.accent)
         .cursor(Cursor::Grab)
         .on_layout_tx(move |state: &mut State, [_, _, width, height], _tx| {
-            state.graph.set_view_size([width, height]);
+            let is_active = state.active_pane == pane;
+            state
+                .graph
+                .set_pane_view_size(pane, [width, height], is_active);
         })
         .on_pointer_move_local(move |state: &mut State, event: PointerEvent, _tx| {
             if super::canvas_tab(state, pane) == Some(tab) {
-                let hit = state.graph.hit([event.x, event.y]);
+                let size = state.graph.view_size_for(pane);
+                let hit = state.graph.hit_in([event.x, event.y], size);
                 state.graph.set_hover(tab, hit);
             }
         })
@@ -105,12 +109,16 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
                 return true;
             }
             let factor = 1.0015_f32.powf(-event.dy);
-            state.graph.zoom(factor, [event.x, event.y]);
+            let size = state.graph.view_size_for(pane);
+            state.graph.zoom_in(factor, [event.x, event.y], size);
             true
         })
         .on_magnify(
             move |state: &mut State, event: MagnifyEvent, _tx: &mut Tx| {
-                state.graph.zoom(1.0 + event.delta, [event.x, event.y]);
+                let size = state.graph.view_size_for(pane);
+                state
+                    .graph
+                    .zoom_in(1.0 + event.delta, [event.x, event.y], size);
                 true
             },
         )
@@ -118,7 +126,7 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
 
 /// The dots and edges as one shape. Coordinates are pane points, so the camera is applied here
 /// and the element paints at its laid-out size.
-pub(super) fn shape(theme: &Theme, graph: &super::GraphState) -> Shape {
+pub(super) fn shape(theme: &Theme, graph: &super::GraphState, pane: usize) -> Shape {
     let Some(data) = &graph.data else {
         return Shape::new();
     };
@@ -129,7 +137,8 @@ pub(super) fn shape(theme: &Theme, graph: &super::GraphState) -> Shape {
         .map(|node| graph.is_visible(node, &filter))
         .collect();
     let current = graph.current.as_deref();
-    let [width, height] = graph.view_size;
+    let size = graph.view_size_for(pane);
+    let [width, height] = size;
     let scale = graph.camera.scale;
     // Zoomed far out, a dense vault's edges are invisible under the dots and cost a paint
     // instance each; hover still draws them so a note's neighbourhood stands out.
@@ -144,8 +153,8 @@ pub(super) fn shape(theme: &Theme, graph: &super::GraphState) -> Shape {
         let (Some(a), Some(b)) = (graph.positions.get(from), graph.positions.get(to)) else {
             continue;
         };
-        let a = graph.screen(*a);
-        let b = graph.screen(*b);
+        let a = graph.screen_in(*a, size);
+        let b = graph.screen_in(*b, size);
         if outside(a, 2.0, width, height) && outside(b, 2.0, width, height) {
             continue;
         }
@@ -156,7 +165,7 @@ pub(super) fn shape(theme: &Theme, graph: &super::GraphState) -> Shape {
         if !shown {
             continue;
         }
-        let Some((_, at, radius)) = graph.visible_dot(data, index, &filter) else {
+        let Some((_, at, radius)) = graph.visible_dot_in(data, index, &filter, size) else {
             continue;
         };
         shape = shape.fill(
@@ -202,7 +211,8 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
         return Vec::new();
     }
     let filter = normalized_filter(&graph.filter.text);
-    let [width, height] = graph.view_size;
+    let size = graph.view_size_for(pane);
+    let [width, height] = size;
     let hovered = graph.hovered;
     // Huge graphs label only the hovered node and its neighbours: a label per dot would cost
     // more than the shapes do.
@@ -239,7 +249,7 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
         let Some(world) = graph.positions.get(index) else {
             continue;
         };
-        let at = graph.screen(*world);
+        let at = graph.screen_in(*world, size);
         let radius = drawn_radius(data, index, graph.camera.scale);
         if outside(at, radius, width, height) {
             continue;

@@ -3907,6 +3907,77 @@ fn graph_enter_and_click_cannot_open_a_hidden_or_stale_node() {
 }
 
 #[test]
+fn graph_enter_does_not_open_a_node_clipped_by_a_narrow_split_pane() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    rt.update(|state, _| state.split_ratio = 0.25);
+    click(&mut rt, &pane_key(0, "view-more"));
+    click(&mut rt, &pane_key(0, "split-right"));
+    command(&mut rt, 'g');
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    assert!(rt.state.panes[0].active_tab().graph);
+    assert!(rt.state.panes[1].active_tab().graph);
+    let narrow = rt
+        .presented(&graph::canvas_key(0))
+        .expect("narrow canvas")
+        .0;
+    let wide = rt.presented(&graph::canvas_key(1)).expect("wide canvas").0;
+    assert!(
+        wide[2] > narrow[2] * 2.0,
+        "pane 1 is wider than pane 0: {narrow:?} vs {wide:?}"
+    );
+    assert_eq!(rt.state.graph.view_size_for(0), [narrow[2], narrow[3]]);
+    assert_eq!(rt.state.graph.view_size_for(1), [wide[2], wide[3]]);
+
+    rt.update(|state, _| {
+        let size = state.graph.view_size_for(0);
+        state.graph.fit_in(size);
+    });
+    rt.frame(0.0);
+
+    let index = node_named(&rt, "Welcome");
+    let world = rt.state.graph.positions[index];
+    let at0 = rt.state.graph.screen_in(world, [narrow[2], narrow[3]]);
+    let radius = graph::drawn_radius(
+        rt.state.graph.data.as_ref().unwrap(),
+        index,
+        rt.state.graph.camera.scale,
+    );
+    assert!(
+        at0[0] >= 0.0 && at0[0] <= narrow[2],
+        "node starts inside narrow pane: {at0:?}"
+    );
+    rt.pointer_move(narrow[0] + at0[0], narrow[1] + at0[1]);
+    rt.frame(0.0);
+    assert_eq!(rt.state.graph.hovered, Some(index));
+
+    let canvas0 = graph::canvas_key(0);
+    rt.update(|_, tx| tx.focus(&canvas0, true));
+    rt.frame(0.0);
+    let shift_needed = (narrow[2] + radius + 20.0) - at0[0];
+    rt.update(|state, _| state.graph.pan(shift_needed, 0.0));
+    rt.frame(0.0);
+    let after0 = rt.state.graph.screen_in(world, [narrow[2], narrow[3]]);
+    let after1 = rt.state.graph.screen_in(world, [wide[2], wide[3]]);
+    assert!(
+        after0[0] > narrow[2] + radius,
+        "node is clipped in narrow pane: {after0:?}"
+    );
+    assert!(
+        after1[0] >= 0.0 && after1[0] <= wide[2],
+        "node remains inside wide pane: {after1:?}"
+    );
+
+    press(&mut rt, Key::Enter);
+    assert!(
+        rt.state.panes[0].active_tab().graph,
+        "Enter must not open a node clipped by the receiving pane"
+    );
+}
+
+#[test]
 fn graph_keys_pan_zoom_and_fit() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);
