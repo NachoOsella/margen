@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -198,7 +198,9 @@ impl Storage for LocalFs {
         let parent = target.parent().expect("a vault path has a file name");
         let directories =
             directories_to_sync(&self.root, parent).map_err(|error| VaultError::io(path, error))?;
-        fs::create_dir_all(parent).map_err(|error| VaultError::io(path, error))?;
+        // Writers in this process take turns per note, so the only racers left are other
+        // processes.
+        let _writer = lock_writer(&target);
 
         let (file, temporary) =
             create_temporary(&target).map_err(|error| VaultError::io(path, error))?;
@@ -207,19 +209,60 @@ impl Storage for LocalFs {
             return Err(VaultError::io(path, error));
         }
 
-        // Ordering. The destination path must hold a complete file at every instant, so nothing
-        // is ever moved away from it:
-        //   1. hard-link the current file into a fresh bucket (a link, not a move) and check its
-        //      bytes against `expected`. A mismatch stops here with nothing changed.
-        //   2. atomically exchange the temporary file with the destination. The path now holds the
-        //      new contents, and the file that was there sits at the temporary name.
-        //   3. confirm the file swapped out is the very inode linked and verified in step 1. If a
-        //      writer replaced it in between, exchange back and leave the new contents as a
-        //      conflict copy; the swapped-out bytes are never deleted.
-        //   4. only then drop the temporary name (a second name of the bucket's copy) and mark
-        //      the bucket released, once the replacement is durable.
-        // A crash at any step leaves the original or the replacement at the path, and the
-        // original linked in an unreleased bucket, which pruning never touches.
+        // Ordering. The note path holds a complete file at every instant, except in the
+        // fallback without an atomic exchange (see `replace_without_exchange`):
+        //   0. open the destination and read it through that descriptor. A mismatch against
+        //      `expected` returns `Changed` before anything exists besides the temporary file.
+        //      The descriptor also pins the inode, so its identity cannot be reused meanwhile.
+        //   1. put a second copy of the original in a fresh bucket and make it durable: a hard
+        //      link when the filesystem allows it, otherwise (exFAT, EXDEV, refused links) a
+        //      synced byte copy verified against `expected`.
+        //   2. atomically exchange the temporary file with the destination. The path now holds
+        //      the new contents, and the file that was there sits at the temporary name.
+        //   3. confirm the swapped-out file is the inode opened in step 0. If a writer replaced
+        //      it in between, exchange back and leave whatever comes out as a conflict copy; no
+        //      swapped-out bytes are deleted and the bucket stays unreleased.
+        //   4. only then drop the temporary name and mark the bucket released, once the
+        //      replacement is durable.
+        // A bucket entry is unlinked only while the destination still holds the original inode,
+        // which proves the entry is redundant; in any other case it stays held. A crash at any
+        // step leaves the original or the replacement at the path, and the original in an
+        // unreleased bucket, which pruning never touches.
+        let mut original = match open_regular(&target) {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                let _ = fs::remove_file(&temporary);
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(VaultError::io(path, error));
+            }
+        };
+        let original_meta = match original.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(VaultError::io(path, error));
+            }
+        };
+        let mut current = Vec::new();
+        if let Err(error) = original.read_to_end(&mut current) {
+            let _ = fs::remove_file(&temporary);
+            return Err(VaultError::io(path, error));
+        }
+        if current != expected {
+            // The file is not what the caller saw. Nothing was changed at the path.
+            let _ = fs::remove_file(&temporary);
+            return Ok(ReplaceOutcome::Changed);
+        }
+        drop(current);
+
         let bucket = match self.create_trash_bucket(BucketKind::Displaced, path.as_str()) {
             Ok(bucket) => bucket,
             Err(error) => {
@@ -228,84 +271,100 @@ impl Storage for LocalFs {
             }
         };
         let displaced = bucket.join(path.as_str());
-        let Some(displaced_parent) = displaced.parent() else {
+        let displaced_parent = displaced
+            .parent()
+            .expect("a displaced path has a parent")
+            .to_path_buf();
+        if let Err(error) = fs::create_dir_all(&displaced_parent) {
             let _ = fs::remove_file(&temporary);
-            return Err(VaultError::Io(io::Error::other(
-                "the displaced path has no parent",
-            )));
-        };
-        if let Err(error) = fs::create_dir_all(displaced_parent) {
-            let _ = fs::remove_file(&temporary);
-            crate::trash::abandon(&bucket);
+            remove_empty_bucket(&bucket, &displaced_parent);
             return Err(VaultError::io(path, error));
         }
 
-        match fs::hard_link(&target, &displaced) {
-            Ok(()) => {}
+        let linked = if test_flag(&NO_LINKS) {
+            Err(io::ErrorKind::Unsupported.into())
+        } else {
+            fs::hard_link(&target, &displaced)
+        };
+        let is_link = match linked {
+            Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let _ = fs::remove_file(&temporary);
-                remove_empty_bucket(&bucket, displaced_parent);
+                remove_empty_bucket(&bucket, &displaced_parent);
                 return Ok(ReplaceOutcome::Changed);
             }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                remove_empty_bucket(&bucket, displaced_parent);
-                return Err(VaultError::io(path, error));
+            Err(_) => {
+                // No hard link here. Copy from the descriptor opened above; the copy is our own
+                // file, so removing a failed one loses nothing.
+                if let Err(error) = copy_into_bucket(&mut original, &displaced, expected) {
+                    let _ = fs::remove_file(&displaced);
+                    let _ = fs::remove_file(&temporary);
+                    remove_empty_bucket(&bucket, &displaced_parent);
+                    return if error.kind() == io::ErrorKind::InvalidData {
+                        Ok(ReplaceOutcome::Changed)
+                    } else {
+                        Err(VaultError::io(path, error))
+                    };
+                }
+                false
             }
-        }
-        let _ = flush_directories(&[displaced_parent.to_path_buf()]);
-        run_step_hook("linked");
-
-        if !fs::read(&displaced).is_ok_and(|current| current == expected) {
-            // The file is not what the caller saw. Nothing was changed at the path.
+        };
+        if is_link && !is_original(&displaced, &original_meta) {
+            // The link caught a different file than the one verified. It may be the only copy
+            // of that file, so it goes only if the destination still has it too.
             let _ = fs::remove_file(&temporary);
-            remove_linked_bucket(&bucket, &displaced, displaced_parent);
+            if same_inode_at(&displaced, &target) {
+                remove_entry(&bucket, &displaced, &displaced_parent);
+            }
             return Ok(ReplaceOutcome::Changed);
         }
+        // The held copy must survive a crash before the path stops holding the original.
+        if let Err(error) = flush_up_to(&displaced_parent, &self.root) {
+            let _ = fs::remove_file(&temporary);
+            if is_original(&target, &original_meta) {
+                remove_entry(&bucket, &displaced, &displaced_parent);
+            }
+            return Err(VaultError::io(path, error));
+        }
+        run_step_hook("linked");
 
-        let swapped = exchange_files(&self.root, path, &temporary, &target);
-        match swapped {
+        let held = Held {
+            path,
+            target: &target,
+            temporary: &temporary,
+            original: &original_meta,
+            expected,
+            bucket: &bucket,
+            displaced: &displaced,
+            displaced_parent: &displaced_parent,
+            directories: &directories,
+        };
+        match exchange_files(&self.root, path, &temporary, &target) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // The destination vanished. The linked copy stays held; it may be the only one.
+                // The destination vanished. The bucket entry stays held; it may be the only copy.
                 let _ = fs::remove_file(&temporary);
                 return Ok(ReplaceOutcome::Changed);
             }
-            Err(error) if exchange_unsupported(&error) => {
-                return replace_without_exchange(
-                    path,
-                    &temporary,
-                    &target,
-                    &bucket,
-                    &displaced,
-                    &directories,
-                );
-            }
+            Err(error) if exchange_unsupported(&error) => return held.replace_without_exchange(),
             Err(error) => {
                 let _ = fs::remove_file(&temporary);
-                remove_linked_bucket(&bucket, &displaced, displaced_parent);
+                held.drop_entry_if_redundant();
                 return Err(VaultError::io(path, error));
             }
         }
         run_step_hook("exchanged");
 
-        if same_file(&temporary, &displaced) {
-            // The swapped-out file is the verified original, now redundant: drop its extra name.
-            let flushed = flush_directories(&directories);
+        if is_original(&temporary, &original_meta) {
+            // The swapped-out file is the verified original and the bucket has its bytes, so
+            // dropping this extra name loses nothing once the replacement is durable.
+            flush_directories(&directories).map_err(|error| VaultError::io(path, error))?;
             let _ = fs::remove_file(&temporary);
-            flushed.map_err(|error| VaultError::io(path, error))?;
             crate::trash::release(&bucket);
             run_step_hook("released");
             return Ok(ReplaceOutcome::Replaced);
         }
-
-        // Someone else replaced the file between the link and the exchange. Put their file back;
-        // the new contents become a conflict copy and nothing is deleted.
-        // If the swap back fails the path still holds a whole file; the other file stays at the
-        // temporary name's copy below, so nothing is lost either way.
-        let _ = exchange_files(&self.root, path, &temporary, &target);
-        let _ = leave_conflict_copy(&temporary, &target);
-        Ok(ReplaceOutcome::Changed)
+        held.roll_back_exchange(&self.root)
     }
 
     async fn create_new(&self, path: &VaultPath, contents: &[u8]) -> Result<()> {
@@ -479,6 +538,9 @@ fn exchange_files(
     temporary: &Path,
     target: &Path,
 ) -> io::Result<()> {
+    if test_flag(&NO_EXCHANGE) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let parent = path
@@ -501,63 +563,303 @@ fn exchange_files(
 }
 
 fn exchange_unsupported(error: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(code) = error.raw_os_error() {
+        let errno = rustix::io::Errno::from_raw_os_error(code);
+        if errno == rustix::io::Errno::NOSYS
+            || errno == rustix::io::Errno::OPNOTSUPP
+            || errno == rustix::io::Errno::INVAL
+        {
+            return true;
+        }
+    }
     matches!(
         error.kind(),
         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
     )
 }
 
-/// Same file on disk (device and inode); without inodes, equal bytes.
-fn same_file(left: &Path, right: &Path) -> bool {
+/// Same file on disk by device and inode. Without inodes (not unix) length and modification time
+/// stand in, which is weaker; there the exchange is unavailable too and the fallback proves the
+/// identity of a file it moved aside the same way.
+fn same_inode(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-            _ => false,
-        }
+        left.dev() == right.dev() && left.ino() == right.ino()
     }
     #[cfg(not(unix))]
     {
-        matches!((fs::read(left), fs::read(right)), (Ok(left), Ok(right)) if left == right)
+        left.len() == right.len() && left.modified().ok() == right.modified().ok()
     }
 }
 
-/// For filesystems without an exchange: the file at the path was linked and verified, so rename
-/// the temporary file over it (which replaces atomically; the path is never empty) after
-/// checking it is still the verified file. The check is not atomic with the rename, so a writer
-/// landing in that instant is the one case this cannot catch; the bucket stays held then.
-fn replace_without_exchange(
-    path: &VaultPath,
-    temporary: &Path,
-    target: &Path,
-    bucket: &Path,
-    displaced: &Path,
-    directories: &[PathBuf],
-) -> Result<ReplaceOutcome> {
-    if !same_file(target, displaced) {
-        let _ = fs::remove_file(temporary);
-        return Ok(ReplaceOutcome::Changed);
-    }
-    run_step_hook("exchanged");
-    match fs::rename(temporary, target) {
-        Ok(()) => {
-            flush_directories(directories).map_err(|error| VaultError::io(path, error))?;
-            crate::trash::release(bucket);
-            Ok(ReplaceOutcome::Replaced)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(temporary);
-            Err(VaultError::io(path, error))
-        }
+/// Whether the file at `path` is the inode described by `original`.
+fn is_original(path: &Path, original: &fs::Metadata) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| same_inode(&metadata, original))
+}
+
+fn same_inode_at(left: &Path, right: &Path) -> bool {
+    match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
+        (Ok(left), Ok(right)) => same_inode(&left, &right),
+        _ => false,
     }
 }
 
-/// Removes a linked copy that turned out to be redundant (the path was never touched), then the
-/// bucket. Only the extra name goes; the file at the path is untouched.
-fn remove_linked_bucket(bucket: &Path, displaced: &Path, deepest: &Path) {
+/// Opens a regular file for reading without following a symlink and without blocking on a FIFO.
+/// Anything other than a regular file fails with `InvalidData`.
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    options
+        .custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32);
+    let file = options.open(path).map_err(|error| {
+        // `O_NOFOLLOW` on a symlink reports `ELOOP`.
+        if error.raw_os_error().is_some()
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+        {
+            io::Error::from(io::ErrorKind::InvalidData)
+        } else {
+            error
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+/// Copies the opened original into the bucket, syncs it and checks it against `expected`.
+/// `InvalidData` means the file changed under the descriptor.
+fn copy_into_bucket(original: &mut File, displaced: &Path, expected: &[u8]) -> io::Result<()> {
+    original.seek(SeekFrom::Start(0))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut copy = options.open(displaced)?;
+    io::copy(original, &mut copy)?;
+    copy.sync_all()?;
+    drop(copy);
+    if fs::read(displaced)? != expected {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+/// The state of one `replace_if` once the original is held in a durable bucket.
+struct Held<'a> {
+    path: &'a VaultPath,
+    target: &'a Path,
+    temporary: &'a Path,
+    /// The verified original, as opened in step 0.
+    original: &'a fs::Metadata,
+    expected: &'a [u8],
+    bucket: &'a Path,
+    displaced: &'a Path,
+    displaced_parent: &'a Path,
+    directories: &'a [PathBuf],
+}
+
+impl Held<'_> {
+    /// Drops the bucket entry while the destination still holds the original, which proves the
+    /// entry is a redundant second copy. Otherwise it stays held.
+    fn drop_entry_if_redundant(&self) {
+        if is_original(self.target, self.original) {
+            remove_entry(self.bucket, self.displaced, self.displaced_parent);
+        }
+    }
+
+    /// The exchange put a file that is not the verified original at the temporary name: a
+    /// writer replaced the note between the check and the exchange. Swap back, so that writer's
+    /// file is at the path again, and leave whatever ends up at the temporary name (normally the
+    /// new contents) as a conflict copy. Nothing is deleted and the bucket stays unreleased.
+    fn roll_back_exchange(&self, root: &Path) -> Result<ReplaceOutcome> {
+        // If the swap back fails, the path keeps the new contents and the other writer's file
+        // sits at the temporary name; the conflict copy below then preserves that file instead.
+        if !test_flag(&NO_ROLLBACK) {
+            let _ = exchange_files(root, self.path, self.temporary, self.target);
+        }
+        run_step_hook("rolled_back");
+        let _ = leave_conflict_copy(self.temporary, self.target);
+        let _ = flush_directories(self.directories);
+        Ok(ReplaceOutcome::Changed)
+    }
+
+    /// For filesystems and platforms without an atomic exchange (exFAT, some network mounts,
+    /// Windows). Renaming the temporary file over the note would destroy a file another writer
+    /// put there after the check, with no trace. Instead the note is moved aside with a
+    /// no-replace rename, proven to be the verified original, and only then is the temporary
+    /// file renamed into the free path, again without replacing.
+    ///
+    /// The cost is a short window in which the path is missing. A crash inside it leaves the
+    /// original in the unreleased bucket and at the aside name, and the new contents at the
+    /// temporary name; none of it is deleted.
+    fn replace_without_exchange(&self) -> Result<ReplaceOutcome> {
+        let io_error = |error| VaultError::io(self.path, error);
+        let aside = match create_aside_name(self.target) {
+            Ok(aside) => aside,
+            Err(error) => {
+                let _ = fs::remove_file(self.temporary);
+                self.drop_entry_if_redundant();
+                return Err(io_error(error));
+            }
+        };
+        match rename_noreplace(self.target, &aside) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // The note vanished; the bucket keeps the original.
+                let _ = fs::remove_file(self.temporary);
+                return Ok(ReplaceOutcome::Changed);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(self.temporary);
+                self.drop_entry_if_redundant();
+                return Err(io_error(error));
+            }
+        }
+        run_step_hook("moved_aside");
+
+        if !is_original(&aside, self.original) {
+            // A writer replaced the note after the check. Put its file back; if the path was
+            // taken again meanwhile, keep it beside the note instead.
+            if rename_noreplace(&aside, self.target).is_err() {
+                let _ = leave_conflict_copy(&aside, self.target);
+            }
+            let _ = leave_conflict_copy(self.temporary, self.target);
+            let _ = flush_directories(self.directories);
+            return Ok(ReplaceOutcome::Changed);
+        }
+
+        match rename_noreplace(self.temporary, self.target) {
+            Ok(()) => {}
+            Err(error) => {
+                // A writer created the note while it was aside, or the rename failed. The
+                // original is held in the bucket and at the aside name; the new contents stay
+                // beside the note. Nothing at the path is touched.
+                let created = error.kind() == io::ErrorKind::AlreadyExists;
+                if created || fs::symlink_metadata(self.target).is_ok() {
+                    let _ = leave_conflict_copy(self.temporary, self.target);
+                } else if rename_noreplace(&aside, self.target).is_ok() {
+                    // Put the original back so the note is not missing.
+                    let _ = fs::remove_file(self.temporary);
+                    let _ = flush_directories(self.directories);
+                    self.drop_entry_if_redundant();
+                    return Err(io_error(error));
+                }
+                let _ = flush_directories(self.directories);
+                return if created {
+                    Ok(ReplaceOutcome::Changed)
+                } else {
+                    Err(io_error(error))
+                };
+            }
+        }
+        run_step_hook("exchanged");
+
+        // The aside file is the verified original and the bucket holds its bytes.
+        flush_directories(self.directories).map_err(io_error)?;
+        if !self.bucket_holds_original() {
+            return Ok(ReplaceOutcome::Replaced);
+        }
+        let _ = fs::remove_file(&aside);
+        crate::trash::release(self.bucket);
+        run_step_hook("released");
+        Ok(ReplaceOutcome::Replaced)
+    }
+
+    /// The bucket entry is still the original's bytes. A link shares the inode; a copy was
+    /// verified against `expected` and synced, and is checked again here.
+    fn bucket_holds_original(&self) -> bool {
+        is_original(self.displaced, self.original)
+            || fs::read(self.displaced).is_ok_and(|bytes| bytes == self.expected)
+    }
+}
+
+/// A hidden unused name next to `target` for moving the original aside.
+fn create_aside_name(target: &Path) -> io::Result<PathBuf> {
+    for _ in 0..MAX_TEMPORARY_ATTEMPTS {
+        let counter = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = target.with_file_name(format!(".margen-{}-{counter}.old", std::process::id()));
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error),
+            Ok(_) => continue,
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free name next to the note",
+    ))
+}
+
+/// Removes a bucket entry already shown to be redundant, then the bucket if that leaves it empty.
+fn remove_entry(bucket: &Path, displaced: &Path, deepest: &Path) {
     if fs::remove_file(displaced).is_ok() {
         remove_empty_bucket(bucket, deepest);
+    }
+}
+
+/// Serializes `replace_if` calls on one note within this process. The same thread may enter
+/// again (a test hook racing a second writer does), which can never interleave with itself.
+struct WriterGuard {
+    target: PathBuf,
+}
+
+struct WriterSlot {
+    owner: std::thread::ThreadId,
+    depth: usize,
+}
+
+static WRITERS: std::sync::LazyLock<(
+    std::sync::Mutex<std::collections::HashMap<PathBuf, WriterSlot>>,
+    std::sync::Condvar,
+)> = std::sync::LazyLock::new(Default::default);
+
+fn lock_writer(target: &Path) -> WriterGuard {
+    let (slots, released) = &*WRITERS;
+    let me = std::thread::current().id();
+    let mut slots = slots.lock().unwrap_or_else(|poison| poison.into_inner());
+    loop {
+        match slots.get_mut(target) {
+            None => {
+                slots.insert(
+                    target.to_path_buf(),
+                    WriterSlot {
+                        owner: me,
+                        depth: 1,
+                    },
+                );
+                break;
+            }
+            Some(slot) if slot.owner == me => {
+                slot.depth += 1;
+                break;
+            }
+            Some(_) => {
+                slots = released
+                    .wait(slots)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        }
+    }
+    WriterGuard {
+        target: target.to_path_buf(),
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let (slots, released) = &*WRITERS;
+        let mut slots = slots.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(slot) = slots.get_mut(&self.target) {
+            slot.depth -= 1;
+            if slot.depth == 0 {
+                slots.remove(&self.target);
+            }
+        }
+        released.notify_all();
     }
 }
 
@@ -625,8 +927,38 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
-// Test-only hook that runs between the protocol steps ("linked", "exchanged", "released"). A
-// unit test can race another writer, poll the path or simulate a crash at the exact point.
+// Test-only switches that make a capability look unavailable, as on exFAT or a platform
+// without an atomic exchange.
+#[cfg(test)]
+type Flag = std::thread::LocalKey<std::cell::Cell<bool>>;
+
+#[cfg(test)]
+thread_local! {
+    static NO_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NO_ROLLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_flag(flag: &'static Flag) -> bool {
+    flag.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_flag(_flag: &()) -> bool {
+    false
+}
+
+#[cfg(not(test))]
+const NO_LINKS: () = ();
+#[cfg(not(test))]
+const NO_EXCHANGE: () = ();
+#[cfg(not(test))]
+const NO_ROLLBACK: () = ();
+
+// Test-only hook that runs between the protocol steps ("linked", "exchanged", "rolled_back",
+// "moved_aside", "released"). A unit test can race another writer, poll the path or simulate a
+// crash at the exact point.
 #[cfg(test)]
 type StepHook = Box<dyn FnMut(&str)>;
 
@@ -721,6 +1053,21 @@ fn directories_to_sync(root: &Path, parent: &Path) -> io::Result<Vec<PathBuf>> {
     directories.sort();
     directories.dedup();
     Ok(directories)
+}
+
+/// Syncs `deepest` and every folder above it up to and including `root`, so a folder chain that
+/// was just created survives a crash.
+fn flush_up_to(deepest: &Path, root: &Path) -> io::Result<()> {
+    let mut directories = Vec::new();
+    let mut current = Some(deepest);
+    while let Some(directory) = current {
+        directories.push(directory.to_path_buf());
+        if directory == root {
+            break;
+        }
+        current = directory.parent().filter(|parent| parent.starts_with(root));
+    }
+    flush_directories(&directories)
 }
 
 #[cfg(unix)]
@@ -823,6 +1170,8 @@ fn hard_link_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::future::Future;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
     use std::task::{Context, Poll, Waker};
     use tempfile::TempDir;
 
@@ -1111,5 +1460,352 @@ mod tests {
         assert!(!directory.path().join("Note.md").exists());
         assert!(files_under(&directory.path().join(TRASH_DIR)).is_empty());
         assert_eq!(temporary_files(directory.path()), 0);
+    }
+    /// Runs `body` with the given capabilities switched off on this thread.
+    fn without(flags: &[&'static Flag], body: impl FnOnce()) {
+        for flag in flags {
+            flag.with(|cell| cell.set(true));
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        for flag in flags {
+            flag.with(|cell| cell.set(false));
+        }
+        STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn conflict_copies(directory: &Path) -> Vec<Vec<u8>> {
+        let mut copies: Vec<Vec<u8>> = fs::read_dir(directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("Note (conflict ")
+            })
+            .map(|entry| fs::read(entry.path()).unwrap())
+            .collect();
+        copies.sort();
+        copies
+    }
+
+    fn leftovers(directory: &Path) -> usize {
+        fs::read_dir(directory)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".margen-"))
+            .count()
+    }
+
+    /// Replaces `Note.md` with a racer's file through a rename, as another process would.
+    fn race(target: &Path, bytes: &[u8]) {
+        let other = target.with_file_name("racer.partial");
+        fs::write(&other, bytes).unwrap();
+        fs::rename(&other, target).unwrap();
+    }
+
+    #[test]
+    fn without_hard_links_a_synced_copy_holds_the_original() {
+        without(&[&NO_LINKS], || {
+            let (directory, storage) = vault();
+            let note = path("Folder/Note.md");
+            block_on(storage.write_atomic(&note, b"old")).unwrap();
+
+            assert_eq!(
+                block_on(storage.replace_if(&note, b"old", b"new")).unwrap(),
+                ReplaceOutcome::Replaced
+            );
+
+            assert_eq!(
+                fs::read(directory.path().join("Folder/Note.md")).unwrap(),
+                b"new"
+            );
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 1);
+            assert_eq!(leftovers(&directory.path().join("Folder")), 0);
+        });
+    }
+
+    #[test]
+    fn without_hard_links_a_racer_keeps_the_copy_held() {
+        without(&[&NO_LINKS], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            let target = directory.path().join("Note.md");
+            set_step_hook(move |step| {
+                if step == "linked" {
+                    race(&target, b"racer");
+                }
+            });
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Changed
+            );
+
+            assert_eq!(
+                fs::read(directory.path().join("Note.md")).unwrap(),
+                b"racer"
+            );
+            assert_eq!(conflict_copies(directory.path()), vec![b"new".to_vec()]);
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 0);
+        });
+    }
+
+    #[test]
+    fn without_an_exchange_the_note_is_replaced_and_nothing_is_left_beside_it() {
+        without(&[&NO_EXCHANGE], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Replaced
+            );
+
+            assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"new");
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 1);
+            assert_eq!(leftovers(directory.path()), 0);
+            assert!(conflict_copies(directory.path()).is_empty());
+        });
+    }
+
+    #[test]
+    fn without_links_or_an_exchange_the_note_is_still_replaced_safely() {
+        without(&[&NO_LINKS, &NO_EXCHANGE], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Replaced
+            );
+
+            assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"new");
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 1);
+            assert_eq!(leftovers(directory.path()), 0);
+        });
+    }
+
+    #[test]
+    fn without_an_exchange_a_racer_before_the_move_is_put_back() {
+        without(&[&NO_EXCHANGE], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            let target = directory.path().join("Note.md");
+            set_step_hook(move |step| {
+                if step == "linked" {
+                    race(&target, b"racer");
+                }
+            });
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Changed
+            );
+
+            // The racer's file was never overwritten; ours is a conflict copy.
+            assert_eq!(
+                fs::read(directory.path().join("Note.md")).unwrap(),
+                b"racer"
+            );
+            assert_eq!(conflict_copies(directory.path()), vec![b"new".to_vec()]);
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 0);
+            assert_eq!(leftovers(directory.path()), 0);
+        });
+    }
+
+    #[test]
+    fn without_an_exchange_a_file_created_while_aside_is_never_replaced() {
+        without(&[&NO_EXCHANGE], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            let target = directory.path().join("Note.md");
+            set_step_hook(move |step| {
+                if step == "moved_aside" {
+                    fs::write(&target, b"created").unwrap();
+                }
+            });
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Changed
+            );
+
+            assert_eq!(
+                fs::read(directory.path().join("Note.md")).unwrap(),
+                b"created"
+            );
+            assert_eq!(conflict_copies(directory.path()), vec![b"new".to_vec()]);
+            // The original stays both in the unreleased bucket and beside the note.
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 0);
+        });
+    }
+
+    #[test]
+    fn without_an_exchange_a_crash_while_aside_keeps_every_byte() {
+        without(&[&NO_EXCHANGE], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            set_step_hook(|step| {
+                if step == "moved_aside" {
+                    panic!("crash");
+                }
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new"))
+            }));
+            assert!(crashed.is_err());
+
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 0);
+            storage.empty_trash().unwrap();
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            let beside: Vec<Vec<u8>> = fs::read_dir(directory.path())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_type().unwrap().is_file())
+                .map(|entry| fs::read(entry.path()).unwrap())
+                .collect();
+            assert!(beside.contains(&b"new".to_vec()), "{beside:?}");
+        });
+    }
+
+    #[test]
+    fn a_failed_rollback_keeps_the_racer_as_a_conflict_copy() {
+        without(&[&NO_ROLLBACK], || {
+            let (directory, storage) = vault();
+            block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+            let target = directory.path().join("Note.md");
+            set_step_hook(move |step| {
+                if step == "linked" {
+                    race(&target, b"racer");
+                }
+            });
+
+            assert_eq!(
+                block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap(),
+                ReplaceOutcome::Changed
+            );
+
+            // The swap back did not happen: the path holds ours and the racer's file is kept.
+            assert_eq!(fs::read(directory.path().join("Note.md")).unwrap(), b"new");
+            assert_eq!(conflict_copies(directory.path()), vec![b"racer".to_vec()]);
+            assert!(trash_holds(directory.path(), "Note.md", b"old"));
+            assert_eq!(released_markers(directory.path()), 0);
+            assert_eq!(leftovers(directory.path()), 0);
+        });
+    }
+
+    #[test]
+    fn a_changed_original_is_never_released() {
+        let (directory, storage) = vault();
+        block_on(storage.write_atomic(&path("Note.md"), b"old")).unwrap();
+        let target = directory.path().join("Note.md");
+        set_step_hook(move |step| {
+            if step == "linked" {
+                race(&target, b"racer");
+            }
+        });
+
+        block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).unwrap();
+        STEP_HOOK.with(|slot| *slot.borrow_mut() = None);
+
+        assert_eq!(released_markers(directory.path()), 0);
+        let report = storage
+            .prune_trash(
+                &crate::TrashPolicy {
+                    max_bytes: 0,
+                    eviction_grace: std::time::Duration::ZERO,
+                    retention: std::time::Duration::ZERO,
+                },
+                SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert_eq!(report.removed, 0);
+        assert!(trash_holds(directory.path(), "Note.md", b"old"));
+    }
+
+    #[test]
+    fn writers_on_threads_take_turns_and_never_lose_a_line() {
+        let (directory, storage) = vault();
+        let note = path("Note.md");
+        block_on(storage.write_atomic(&note, b"")).unwrap();
+        let root = directory.path().to_path_buf();
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let storage = LocalFs::open(&root).unwrap();
+                    let note = path("Note.md");
+                    for line in 0..10 {
+                        loop {
+                            let current = block_on(storage.read(&note)).unwrap();
+                            let mut next = current.clone();
+                            next.extend_from_slice(format!("{writer}-{line}\n").as_bytes());
+                            let outcome =
+                                block_on(storage.replace_if(&note, &current, &next)).unwrap();
+                            if outcome == ReplaceOutcome::Replaced {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let text = fs::read_to_string(root.join("Note.md")).unwrap();
+        assert_eq!(text.lines().count(), 40, "{text}");
+        assert_eq!(leftovers(&root), 0);
+        assert!(conflict_copies(&root).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_note_path_is_changed_without_blocking() {
+        let (directory, storage) = vault();
+        let target = directory.path().join("Note.md");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &target,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(
+            block_on(storage.replace_if(&path("Note.md"), b"", b"new")).unwrap(),
+            ReplaceOutcome::Changed
+        );
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_fifo());
+        assert_eq!(leftovers(directory.path()), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_note_is_refused() {
+        let (directory, storage) = vault();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("real.md"), b"old").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("real.md"),
+            directory.path().join("Note.md"),
+        )
+        .unwrap();
+
+        assert!(block_on(storage.replace_if(&path("Note.md"), b"old", b"new")).is_err());
+        assert_eq!(fs::read(outside.path().join("real.md")).unwrap(), b"old");
     }
 }

@@ -91,12 +91,14 @@ pub trait Storage {
 
     /// Replaces a file only when its current contents still equal `expected`.
     ///
-    /// The new contents are written to a temporary sibling. The destination is then moved with a
-    /// no-replace rename into a fresh `.trash/<bucket>` folder and compared with `expected`:
-    /// a mismatch is moved back when the path is still free, or kept in the trash; a match gets
-    /// the temporary installed with a no-replace rename, leaving the displaced original in the
-    /// trash. If another file takes the path in the meantime, the new contents are left beside it
-    /// as `<stem> (conflict <date>)<extension>`. A missing file or different contents returns
+    /// The new contents are written to a temporary sibling and the destination is compared with
+    /// `expected`; a mismatch returns before anything else is created. On a match a durable copy
+    /// of the original (a hard link, or a synced byte copy where links are refused) is kept in a
+    /// fresh `.trash/<bucket>` folder before the destination changes, and that bucket is released
+    /// for pruning only once the replacement is durable and the file swapped out is proven to be
+    /// the verified original. If another file takes the path in the meantime, it is kept at the
+    /// path or beside it, and the new contents are left as
+    /// `<stem> (conflict <date>)<extension>`. A missing file or different contents returns
     /// [`ReplaceOutcome::Changed`]; no external bytes are ever deleted, at worst they are in the
     /// trash or in a conflict copy. Existing permissions are preserved.
     async fn replace_if(

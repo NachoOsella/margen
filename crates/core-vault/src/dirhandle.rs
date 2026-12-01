@@ -116,16 +116,35 @@ mod unix {
             Ok(out)
         }
 
+        /// Reads the start of a regular file. A symlink, folder, FIFO, socket or device fails
+        /// with `InvalidData` without blocking: the non-blocking open cannot wait for a FIFO
+        /// writer, and the type is checked on the opened descriptor before reading.
         pub(crate) fn read_to_string(&self, name: &str) -> io::Result<String> {
             let fd = openat(
                 &self.fd,
                 name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
-            )?;
+            )
+            .map_err(|errno| {
+                if errno == rustix::io::Errno::LOOP {
+                    io::ErrorKind::InvalidData.into()
+                } else {
+                    io::Error::from(errno)
+                }
+            })?;
+            let stat = rustix::fs::fstat(&fd)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let mut text = String::new();
             File::from(fd).take(4096).read_to_string(&mut text)?;
             Ok(text)
+        }
+
+        /// Makes the entries of this folder durable.
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            Ok(rustix::fs::fsync(&self.fd)?)
         }
 
         /// Creates a file that must not exist yet, and syncs it.
@@ -292,10 +311,23 @@ mod portable {
         }
 
         pub(crate) fn read_to_string(&self, name: &str) -> io::Result<String> {
+            use std::io::Read;
             if self.kind(name)? != Kind::File {
-                return Err(io::ErrorKind::InvalidInput.into());
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            fs::read_to_string(self.path.join(name))
+            let file = fs::File::open(self.path.join(name))?;
+            if !file.metadata()?.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut text = String::new();
+            file.take(4096).read_to_string(&mut text)?;
+            Ok(text)
+        }
+
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            #[cfg(unix)]
+            fs::File::open(&self.path)?.sync_all()?;
+            Ok(())
         }
 
         pub(crate) fn create_new(&self, name: &str, contents: &[u8]) -> io::Result<()> {

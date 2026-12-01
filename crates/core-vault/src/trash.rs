@@ -332,17 +332,27 @@ pub(crate) fn reserve(bucket: &Path, kind: BucketKind, original: &str) -> io::Re
         "{MANIFEST_MAGIC}\nkind={}\noriginal={original}\n",
         kind.label()
     );
-    let written = fs::File::create(&temporary).and_then(|mut file| {
-        io::Write::write_all(&mut file, body.as_bytes())?;
-        file.sync_all()
-    });
-    if let Err(error) = written.and_then(|()| crate::local::rename_noreplace(&temporary, &manifest))
-    {
+    // A temporary name that is already taken belongs to someone else and is left alone.
+    let mut file = create_exclusive(&temporary)?;
+    let written = io::Write::write_all(&mut file, body.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| crate::local::rename_noreplace(&temporary, &manifest));
+    if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
     sync_parent(&manifest);
     Ok(())
+}
+
+/// Creates a file that must not exist yet, so a planted symlink or file is never followed or
+/// truncated.
+fn create_exclusive(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+    options.open(path)
 }
 
 fn temporary_manifest(bucket: &Path) -> PathBuf {
@@ -377,8 +387,12 @@ pub(crate) fn abandon(bucket: &Path) {
 /// failure leaves the bucket unresolved, which only keeps it longer.
 pub(crate) fn release(bucket: &Path) {
     let marker = sibling(bucket, RELEASED_SUFFIX);
-    let written = fs::File::create(&marker).and_then(|file| file.sync_all());
-    if written.is_ok() {
+    // Exclusive: an existing entry under the marker's name (ours from an earlier call, or
+    // anything else) is never followed or truncated. Only a regular file counts as a marker.
+    if create_exclusive(&marker)
+        .and_then(|file| file.sync_all())
+        .is_ok()
+    {
         sync_parent(&marker);
     }
 }
@@ -418,12 +432,14 @@ fn scan(trash: &Dir) -> Result<Scan> {
             }
             continue;
         }
-        let manifest = read_manifest(trash, name);
-        let managed = manifest.is_some();
         // Only the exact name shape we generate counts, so `2026-course` is never a bucket.
         let Some(created) = parse_created(name) else {
             continue;
         };
+        // A manifest whose kind contradicts the name was not written by us for this folder.
+        let manifest = read_manifest(trash, name)
+            .filter(|kind| (*kind == BucketKind::Displaced) == name.ends_with(DISPLACED_SUFFIX));
+        let managed = manifest.is_some();
         let displaced = match manifest {
             Some(kind) => kind == BucketKind::Displaced,
             None => name.ends_with(DISPLACED_SUFFIX),
@@ -482,7 +498,8 @@ fn has_files(dir: &Dir) -> bool {
         })
 }
 
-/// The kind recorded in the manifest of `bucket`, or `None` when it is missing or not ours.
+/// The kind recorded in the manifest of `bucket`, or `None` when it is missing, not a regular
+/// file (a symlink, folder, FIFO or device is never opened for a blocking read), or not ours.
 fn read_manifest(trash: &Dir, bucket: &str) -> Option<BucketKind> {
     let text = trash
         .read_to_string(&format!("{bucket}{MANIFEST_SUFFIX}"))
@@ -491,11 +508,13 @@ fn read_manifest(trash: &Dir, bucket: &str) -> Option<BucketKind> {
     if lines.next()? != MANIFEST_MAGIC {
         return None;
     }
-    match lines.next()?.strip_prefix("kind=")? {
-        "delete" => Some(BucketKind::Delete),
-        "displaced" => Some(BucketKind::Displaced),
-        _ => None,
-    }
+    let kind = match lines.next()?.strip_prefix("kind=")? {
+        "delete" => BucketKind::Delete,
+        "displaced" => BucketKind::Displaced,
+        _ => return None,
+    };
+    lines.next()?.strip_prefix("original=")?;
+    Some(kind)
 }
 
 /// Counts older-build buckets and reports them once per vault.
@@ -526,7 +545,14 @@ fn parse_created(name: &str) -> Option<SystemTime> {
 fn discard(trash: &Dir, bucket: &Bucket, report: &mut PruneReport) -> bool {
     let doomed = format!("{}{PRUNING_SUFFIX}", bucket.name);
     match trash.rename_noreplace(&bucket.name, trash, &doomed) {
-        Ok(()) => {}
+        // The rename must be durable before anything is deleted, so a crash never leaves a
+        // half-emptied folder under the bucket's own name.
+        Ok(()) => {
+            if trash.sync().is_err() {
+                report.failed += 1;
+                return false;
+            }
+        }
         // Another prune got there first or the name is taken; the scan will see it next time.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
         Err(_) => {
@@ -542,9 +568,14 @@ fn remove_pruning(trash: &Dir, folder: &str, report: &mut PruneReport) {
     let size = trash.open_dir(folder).map_or(0, |dir| dir.size());
     let base = folder.strip_suffix(PRUNING_SUFFIX).unwrap_or(folder);
     // The manifest outlives the folder, so an interrupted removal is still recognised as ours.
+    // The folder's removal is synced before the manifest goes, so a crash never leaves a
+    // folder without the manifest that marks it as ours.
     let forget = || {
-        let _ = trash.remove_file(&format!("{base}{RELEASED_SUFFIX}"));
-        let _ = trash.remove_file(&format!("{base}{MANIFEST_SUFFIX}"));
+        if trash.sync().is_ok() {
+            let _ = trash.remove_file(&format!("{base}{RELEASED_SUFFIX}"));
+            let _ = trash.remove_file(&format!("{base}{MANIFEST_SUFFIX}"));
+            let _ = trash.sync();
+        }
     };
     match trash.remove_tree(folder) {
         Ok(()) => {
@@ -867,10 +898,8 @@ mod tests {
         let note = path("Note.md");
         block_on(storage.write_atomic(&note, b"current")).unwrap();
         block_on(storage.replace_if(&note, b"other", b"new")).unwrap();
-        assert!(
-            scan(&Dir::open_root(&trash(directory.path())).unwrap())
-                .map_or(true, |scan| { scan.buckets.is_empty() })
-        );
+        // A mismatch is found before any bucket is made, so not even the trash is created.
+        assert!(!trash(directory.path()).exists());
 
         block_on(storage.replace_if(&note, b"current", b"new")).unwrap();
         let found = scan(&Dir::open_root(&trash(directory.path())).unwrap()).unwrap();
@@ -998,5 +1027,149 @@ mod tests {
             PruneReport::default()
         );
         assert_eq!(storage.restore_last_deleted().unwrap(), None);
+    }
+    /// A bucket folder whose manifest name is taken by `plant`.
+    fn bucket_with_manifest(root: &Path, day: u64, plant: impl FnOnce(&Path)) -> PathBuf {
+        let folder = trash(root).join(name(day, ""));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Note.md"), b"keep").unwrap();
+        plant(&sibling(&folder, MANIFEST_SUFFIX));
+        folder
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_manifests_are_not_ours_and_never_block() {
+        let (directory, storage) = vault();
+        let outside = TempDir::new().unwrap();
+        let real = outside.path().join("manifest");
+        fs::write(
+            &real,
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=Note.md\n"),
+        )
+        .unwrap();
+        let linked = bucket_with_manifest(directory.path(), 1, |manifest| {
+            std::os::unix::fs::symlink(&real, manifest).unwrap();
+        });
+        let folder = bucket_with_manifest(directory.path(), 2, |manifest| {
+            fs::create_dir(manifest).unwrap();
+        });
+        // A FIFO with no writer would block a plain open forever.
+        let fifo = bucket_with_manifest(directory.path(), 3, |manifest| {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                manifest,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_bits_truncate(0o600),
+                0,
+            )
+            .unwrap();
+        });
+
+        let pruned = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let emptied = storage.empty_trash().unwrap();
+
+        for bucket in [&linked, &folder, &fifo] {
+            assert_eq!(fs::read(bucket.join("Note.md")).unwrap(), b"keep");
+        }
+        assert_eq!((pruned.removed, pruned.legacy), (0, 3));
+        assert_eq!(emptied.removed, 0);
+        assert!(!fs::read(&real).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_manifest_that_contradicts_its_folder_name_is_not_ours() {
+        let (directory, storage) = vault();
+        // A displaced folder vouched for by a delete manifest, and the other way round.
+        let displaced = bucket_with_manifest(directory.path(), 1, |manifest| {
+            fs::write(manifest, b"").unwrap();
+        });
+        let displaced = {
+            let renamed = displaced.with_file_name(name(1, "-d"));
+            fs::rename(&displaced, &renamed).unwrap();
+            fs::write(
+                sibling(&renamed, MANIFEST_SUFFIX),
+                format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=Note.md\n"),
+            )
+            .unwrap();
+            fs::write(sibling(&renamed, RELEASED_SUFFIX), b"").unwrap();
+            renamed
+        };
+        let deleted = bucket_with_manifest(directory.path(), 2, |manifest| {
+            fs::write(
+                manifest,
+                format!("{MANIFEST_MAGIC}\nkind=displaced\noriginal=Note.md\n"),
+            )
+            .unwrap();
+        });
+
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        storage.empty_trash().unwrap();
+
+        assert!(displaced.join("Note.md").exists());
+        assert!(deleted.join("Note.md").exists());
+    }
+
+    #[test]
+    fn a_truncated_manifest_is_not_ours() {
+        let (directory, storage) = vault();
+        let folder = bucket_with_manifest(directory.path(), 1, |manifest| {
+            fs::write(manifest, format!("{MANIFEST_MAGIC}\nkind=delete\n")).unwrap();
+        });
+
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        storage.empty_trash().unwrap();
+
+        assert!(folder.join("Note.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_release_marker_is_never_followed() {
+        let (directory, _storage) = vault();
+        let folder = bucket(directory.path(), 1, "-d", 10);
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("victim");
+        fs::write(&victim, b"theirs").unwrap();
+        std::os::unix::fs::symlink(&victim, sibling(&folder, RELEASED_SUFFIX)).unwrap();
+
+        release(&folder);
+
+        assert_eq!(fs::read(&victim).unwrap(), b"theirs");
+        // A symlink is not a marker, so the bucket stays unresolved.
+        let found = scan(&Dir::open_root(&trash(directory.path())).unwrap()).unwrap();
+        assert!(found.buckets.iter().all(|bucket| bucket.held));
+    }
+
+    #[test]
+    fn a_reserved_manifest_is_never_written_through_an_existing_temporary() {
+        let (directory, _storage) = vault();
+        fs::create_dir_all(trash(directory.path())).unwrap();
+        let folder = trash(directory.path()).join(name(1, ""));
+        let temporary = temporary_manifest(&folder);
+        fs::write(&temporary, b"someone else's").unwrap();
+
+        assert!(reserve(&folder, BucketKind::Delete, "Note.md").is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"someone else's");
+        assert!(!sibling(&folder, MANIFEST_SUFFIX).exists());
+    }
+
+    #[test]
+    fn startup_prune_survives_every_kind_of_odd_entry() {
+        let (directory, storage) = vault();
+        let keep = bucket(directory.path(), 1, "-d", 10);
+        fs::create_dir_all(trash(directory.path()).join(format!("{}.manifest", name(4, ""))))
+            .unwrap();
+        fs::write(trash(directory.path()).join("loose-file"), b"x").unwrap();
+        fs::write(
+            trash(directory.path()).join(format!("{}{RELEASED_SUFFIX}", name(5, ""))),
+            b"",
+        )
+        .unwrap();
+
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+
+        assert!(keep.join("Note.md").exists());
+        assert!(trash(directory.path()).join("loose-file").exists());
     }
 }
