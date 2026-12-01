@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use core_config::{Platform, Settings, WarningKind};
 use core_index::{Index, SearchOptions};
 use core_markdown::{Document, parse};
-use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultPath, VaultTree};
+use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultError, VaultPath, VaultTree};
 
 use crate::graph::GraphData;
 use rune::Waker;
@@ -395,22 +395,50 @@ pub enum IndexEdit {
     Upsert(VaultPath, String),
     /// Install a record a worker already parsed.
     Insert(Box<core_index::Note>),
+    /// Reconcile the path against disk: upsert current text if present, remove if missing.
+    Refresh(VaultPath),
 }
 
 impl IndexEdit {
     pub fn path(&self) -> &VaultPath {
         match self {
-            IndexEdit::Upsert(path, _) => path,
+            IndexEdit::Upsert(path, _) | IndexEdit::Refresh(path) => path,
             IndexEdit::Insert(note) => &note.path,
         }
     }
 
-    pub fn apply(self, index: &mut Index) {
+    pub fn into_path(self) -> VaultPath {
+        match self {
+            IndexEdit::Upsert(path, _) | IndexEdit::Refresh(path) => path,
+            IndexEdit::Insert(note) => note.path,
+        }
+    }
+
+    pub fn apply(self, root: &Path, index: &mut Index) {
         match self {
             IndexEdit::Upsert(path, source) => index.upsert(path, &source),
             IndexEdit::Insert(note) => index.insert(*note),
+            IndexEdit::Refresh(path) => {
+                if root.as_os_str().is_empty() {
+                    return;
+                }
+                let Ok(fs) = LocalFs::open(root) else {
+                    return;
+                };
+                match read_source_outcome(&fs, &path) {
+                    Ok(source) => index.upsert(path, &source),
+                    Err(VaultError::NotFound { .. }) => {
+                        index.remove(&path);
+                    }
+                    Err(_) => {}
+                }
+            }
         }
     }
+}
+
+fn read_source_outcome(fs: &LocalFs, path: &VaultPath) -> Result<String, VaultError> {
+    block_on(fs.read_to_string(path))
 }
 
 #[derive(Clone, Default)]
@@ -486,12 +514,18 @@ impl Loader {
 
     /// Copy `base`, apply `edits` in order and hand the new index back. The copy and the parsing
     /// happen on the task thread, so the window never clones a large index.
-    pub fn start_index_update(&self, base: Arc<Index>, epoch: u64, edits: Vec<IndexEdit>) {
+    pub fn start_index_update(
+        &self,
+        root: PathBuf,
+        base: Arc<Index>,
+        epoch: u64,
+        edits: Vec<IndexEdit>,
+    ) {
         let loader = self.clone();
         let job = move || {
             let mut index = (*base).clone();
             for edit in edits {
-                edit.apply(&mut index);
+                edit.apply(&root, &mut index);
             }
             loader.deliver(LoadMessage::Index {
                 epoch,

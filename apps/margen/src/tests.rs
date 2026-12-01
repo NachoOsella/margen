@@ -4219,8 +4219,9 @@ fn a_threaded_save_delivers_the_parsed_note_for_the_index() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), "Two [[Other]]\n");
     let notes = saver.take_notes();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].source(), "Two [[Other]]\n");
-    assert_eq!(notes[0].links.len(), 1);
+    assert_eq!(notes[0].0, 1);
+    assert_eq!(notes[0].2.source(), "Two [[Other]]\n");
+    assert_eq!(notes[0].2.links.len(), 1);
 }
 
 #[test]
@@ -4975,6 +4976,7 @@ fn a_threaded_index_edit_applies_on_a_worker_in_order() {
 #[test]
 fn an_index_edit_built_on_a_replaced_index_is_redone() {
     let mut state = threaded_vault(&[("A.md", "Body\n")]);
+    std::fs::write(state.root.join("A.md"), "Edited\n").unwrap();
     state.upsert_index("A.md", "Edited\n");
     // A refresh lands while the worker still edits the old index.
     let mut refreshed = Index::new();
@@ -5125,7 +5127,10 @@ fn a_deleted_or_renamed_note_is_not_resurrected_by_in_flight_index_replay() {
     let mut state = threaded_vault(&[("Old.md", "Old body\n"), ("Keep.md", "Keep body\n")]);
     state.upsert_index("Old.md", "Stale edit\n");
     state.upsert_index("Keep.md", "[[New]]\n");
-    // A rename/delete refresh lands without Old.md while the worker is still on the old epoch.
+    // Disk already reflects the delete/rename before the refresh lands while epoch-0 is in flight.
+    std::fs::remove_file(state.root.join("Old.md")).unwrap();
+    std::fs::write(state.root.join("New.md"), "Old body\n").unwrap();
+    std::fs::write(state.root.join("Keep.md"), "[[New]]\n").unwrap();
     let mut refreshed = Index::new();
     refreshed.upsert(VaultPath::new("New.md").unwrap(), "Old body\n");
     refreshed.upsert(VaultPath::new("Keep.md").unwrap(), "Keep body\n");
@@ -5145,7 +5150,88 @@ fn a_deleted_or_renamed_note_is_not_resurrected_by_in_flight_index_replay() {
             .unwrap()
             .source(),
         "[[New]]\n",
-        "valid edits on surviving paths still replay"
+        "valid edits on surviving paths reconcile from disk"
+    );
+}
+
+#[test]
+fn a_late_save_note_after_external_delete_or_edit_reconciles_from_disk() {
+    let mut state = threaded_vault(&[("Gone.md", "Initial\n"), ("Changed.md", "Initial\n")]);
+    let gone = VaultPath::new("Gone.md").unwrap();
+    let changed = VaultPath::new("Changed.md").unwrap();
+    let root = state.root.clone();
+
+    // Two saves were queued before an external delete/modify refresh landed.
+    let gone_request = state.allocate_save_request();
+    let changed_request = state.allocate_save_request();
+    let stale_gone = core_index::Note::build(gone.clone(), "Stale saved gone\n");
+    let stale_changed = core_index::Note::build(changed.clone(), "Stale saved changed\n");
+
+    std::fs::remove_file(root.join("Gone.md")).unwrap();
+    std::fs::write(root.join("Changed.md"), "External newer\n").unwrap();
+    let mut refreshed = Index::new();
+    refreshed.upsert(changed.clone(), "External newer\n");
+    state.install_index(refreshed);
+
+    // The save workers deliver their parsed records after the refresh was already installed.
+    state.install_built_note(gone_request, &root, stale_gone);
+    state.install_built_note(changed_request, &root, stale_changed);
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert!(
+        !state.index.contains(&gone),
+        "a late save record never resurrects an externally deleted note"
+    );
+    assert_eq!(
+        state.index.note(&changed).unwrap().source(),
+        "External newer\n",
+        "a late save record never overwrites newer external bytes"
+    );
+}
+
+#[test]
+fn a_new_note_created_before_an_older_refresh_survives_reconciliation() {
+    let mut state = threaded_vault(&[("Existing.md", "Existing\n")]);
+    let fresh = VaultPath::new("Fresh.md").unwrap();
+    std::fs::write(state.root.join("Fresh.md"), "Brand new\n").unwrap();
+    state.index_upsert(fresh.clone(), "Brand new\n");
+
+    // An older refresh snapshot lands that predates Fresh.md.
+    let mut older_snapshot = Index::new();
+    older_snapshot.upsert(VaultPath::new("Existing.md").unwrap(), "Existing\n");
+    state.install_index(older_snapshot);
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert_eq!(
+        state
+            .index
+            .note(&fresh)
+            .expect("new note stays indexed")
+            .source(),
+        "Brand new\n"
+    );
+}
+
+#[test]
+fn a_post_sync_refresh_is_not_overwritten_by_a_pre_sync_pending_edit() {
+    let mut state = threaded_vault(&[("Existing.md", "Original\n")]);
+    let existing = VaultPath::new("Existing.md").unwrap();
+    state.index_upsert(existing.clone(), "Pre-sync\n");
+
+    // Sync updates Existing.md on disk and installs a post-sync index before the old edit replays.
+    std::fs::write(state.root.join("Existing.md"), "Post-sync\n").unwrap();
+    let mut post_sync = Index::new();
+    post_sync.upsert(existing.clone(), "Post-sync\n");
+    state.install_index(post_sync);
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert_eq!(
+        state.index.note(&existing).unwrap().source(),
+        "Post-sync\n",
+        "pre-sync edit reconciles from disk instead of clobbering post-sync content"
     );
 }
 

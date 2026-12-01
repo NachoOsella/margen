@@ -128,8 +128,8 @@ pub struct Saver {
 struct SaverInner {
     waker: Option<Waker>,
     messages: Vec<SaveMessage>,
-    /// Index records parsed on the worker after a successful save, latest per path.
-    notes: Vec<core_index::Note>,
+    /// Index records parsed on the worker after a successful save, tagged with request and vault.
+    notes: Vec<(u64, PathBuf, core_index::Note)>,
 }
 
 impl Saver {
@@ -151,10 +151,15 @@ impl Saver {
         let error_path = path.clone();
         let result = task::spawn("margen-save", move || {
             let result = save_blocking(&root, &job);
-            if let SaveResult::Saved { content } = &result
+            let parsed = if let SaveResult::Saved { content } = &result
                 && let Ok(vault_path) = VaultPath::new(&path)
             {
-                saver.deliver_note(core_index::Note::build(vault_path, content));
+                Some(core_index::Note::build(vault_path, content))
+            } else {
+                None
+            };
+            if let Some(note) = parsed {
+                saver.deliver_note(request, root, note);
             }
             saver.deliver(SaveMessage {
                 tab_id,
@@ -175,21 +180,25 @@ impl Saver {
         }
     }
 
-    /// The notes built since the last call, one per path (the newest).
-    pub fn take_notes(&self) -> Vec<core_index::Note> {
+    /// The notes built since the last call, one per `(root, path)`: the one from the newest request.
+    pub fn take_notes(&self) -> Vec<(u64, PathBuf, core_index::Note)> {
         let notes = std::mem::take(&mut self.inner.lock().unwrap().notes);
-        let mut latest: Vec<core_index::Note> = Vec::new();
-        for note in notes {
-            match latest.iter_mut().find(|other| other.path == note.path) {
-                Some(slot) => *slot = note,
-                None => latest.push(note),
+        let mut latest: Vec<(u64, PathBuf, core_index::Note)> = Vec::new();
+        for (request, root, note) in notes {
+            match latest
+                .iter_mut()
+                .find(|(_, other_root, other)| *other_root == root && other.path == note.path)
+            {
+                Some(slot) if slot.0 <= request => *slot = (request, root, note),
+                Some(_) => {}
+                None => latest.push((request, root, note)),
             }
         }
         latest
     }
 
-    fn deliver_note(&self, note: core_index::Note) {
-        self.inner.lock().unwrap().notes.push(note);
+    fn deliver_note(&self, request: u64, root: PathBuf, note: core_index::Note) {
+        self.inner.lock().unwrap().notes.push((request, root, note));
     }
 
     pub fn take(&self) -> Vec<SaveMessage> {

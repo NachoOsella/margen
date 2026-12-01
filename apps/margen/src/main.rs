@@ -301,6 +301,8 @@ pub struct State {
     next_tab_id: u64,
     next_request: u64,
     next_save_request: u64,
+    refresh_save_watermark: u64,
+    refresh_load_watermark: u64,
     loader: Loader,
     saver: save::Saver,
     scratch: rune::TextEdit,
@@ -364,6 +366,8 @@ impl State {
             next_tab_id: 0,
             next_request: 0,
             next_save_request: 0,
+            refresh_save_watermark: 0,
+            refresh_load_watermark: 0,
             loader,
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -427,6 +431,8 @@ impl State {
             next_tab_id: 0,
             next_request: 0,
             next_save_request: 0,
+            refresh_save_watermark: 0,
+            refresh_load_watermark: 0,
             loader: Loader::default(),
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -466,7 +472,7 @@ impl State {
 
     fn edit_index(&mut self, edit: vault::IndexEdit) {
         if self.sync {
-            edit.apply(Arc::make_mut(&mut self.index));
+            edit.apply(&self.root, Arc::make_mut(&mut self.index));
             self.index_changed();
             return;
         }
@@ -480,34 +486,70 @@ impl State {
             return;
         }
         let edits = std::mem::take(&mut self.index_queue);
-        self.loader
-            .start_index_update(Arc::clone(&self.index), self.index_epoch, edits.clone());
+        self.loader.start_index_update(
+            self.root.clone(),
+            Arc::clone(&self.index),
+            self.index_epoch,
+            edits.clone(),
+        );
         self.index_sent = Some(edits);
     }
 
-    /// Drops queued and in-flight index edits matching `drop` so stale edits cannot resurrect
-    /// deleted/renamed paths or overwrite freshly reloaded notes.
-    pub(crate) fn drop_pending_index_edits(&mut self, drop: impl Fn(&VaultPath) -> bool) {
+    fn clear_pending_index_edits(&mut self) {
         if let Some(sent) = &mut self.index_sent {
-            sent.retain(|edit| !drop(edit.path()));
+            sent.clear();
         }
-        self.index_queue.retain(|edit| !drop(edit.path()));
+        self.index_queue.clear();
+    }
+
+    /// Converts queued and in-flight edits to disk refreshes so pre-refresh bytes never
+    /// resurrect deleted notes or overwrite newer snapshots, while keeping newly created notes.
+    fn reconcile_pending_index_edits(&mut self) {
+        fn into_refreshes(
+            edits: Vec<vault::IndexEdit>,
+            seen: &mut HashSet<VaultPath>,
+        ) -> Vec<vault::IndexEdit> {
+            let mut refreshes = Vec::new();
+            for edit in edits {
+                let path = edit.into_path();
+                if seen.insert(path.clone()) {
+                    refreshes.push(vault::IndexEdit::Refresh(path));
+                }
+            }
+            refreshes
+        }
+
+        let mut seen = HashSet::new();
+        if let Some(sent) = self.index_sent.take() {
+            self.index_sent = Some(into_refreshes(sent, &mut seen));
+        }
+        let queued = std::mem::take(&mut self.index_queue);
+        self.index_queue = into_refreshes(queued, &mut seen);
     }
 
     /// Installs an index the worker built. One built on a replaced index is redone on the
     /// current one, so a vault refresh that landed meanwhile keeps the edits.
     fn apply_index_update(&mut self, epoch: u64, index: Index) -> bool {
-        let mut sent = self.index_sent.take().unwrap_or_default();
+        let sent = self.index_sent.take().unwrap_or_default();
         let applied = epoch == self.index_epoch;
         if applied {
             self.index = Arc::new(index);
             self.index_epoch += 1;
             self.index_changed();
         } else {
-            sent.retain(|edit| self.index.contains(edit.path()));
             let queued = std::mem::take(&mut self.index_queue);
             self.index_queue = sent;
-            self.index_queue.extend(queued);
+            for edit in queued {
+                if matches!(edit, vault::IndexEdit::Refresh(_))
+                    && self.index_queue.iter().any(|pending| {
+                        matches!(pending, vault::IndexEdit::Refresh(_))
+                            && pending.path() == edit.path()
+                    })
+                {
+                    continue;
+                }
+                self.index_queue.push(edit);
+            }
         }
         self.start_index_update();
         applied
@@ -522,8 +564,20 @@ impl State {
     }
 
     /// Installs a record the save worker already parsed, so the UI thread does no parsing.
-    pub(crate) fn install_built_note(&mut self, note: core_index::Note) -> bool {
-        self.edit_index(vault::IndexEdit::Insert(Box::new(note)));
+    pub(crate) fn install_built_note(
+        &mut self,
+        request: u64,
+        root: &Path,
+        note: core_index::Note,
+    ) -> bool {
+        if root != self.root {
+            return false;
+        }
+        if request <= self.refresh_save_watermark {
+            self.edit_index(vault::IndexEdit::Refresh(note.path));
+        } else {
+            self.edit_index(vault::IndexEdit::Insert(Box::new(note)));
+        }
         self.sync
     }
 
@@ -1530,6 +1584,7 @@ impl State {
                     pending.line,
                 )
             });
+        let load_request = self.panes[pane].tabs[tab_index].request;
         // The search that listed this note may predate the file on disk: take the loaded text
         // into the index so the listed matches are asked again.
         if let Ok(vault_path) = VaultPath::new(&path)
@@ -1538,7 +1593,11 @@ impl State {
                 .note(&vault_path)
                 .is_some_and(|indexed| indexed.source() != note.source)
         {
-            self.index_upsert(vault_path, &note.source);
+            if load_request != 0 && load_request <= self.refresh_load_watermark {
+                self.edit_index(vault::IndexEdit::Refresh(vault_path));
+            } else {
+                self.index_upsert(vault_path, &note.source);
+            }
         }
         let landing = target.as_ref().map(|target| locate(&note.source, target));
         let tab = &mut self.panes[pane].tabs[tab_index];
@@ -1768,11 +1827,11 @@ impl State {
             Ok(vault) => {
                 // A vault reload replaces every tab, so its drafts go to disk first.
                 self.flush_tabs_blocking();
+                self.clear_pending_index_edits();
                 self.root = vault.root;
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
-                self.drop_pending_index_edits(|_| true);
                 self.install_index(vault.index);
                 self.graph.reset_data(std::sync::Arc::new(vault.graph));
                 self.expanded.clear();
@@ -1893,8 +1952,9 @@ impl State {
         self.index = Arc::new(index);
         self.index_epoch += 1;
         self.index_revision += 1;
-        let current = Arc::clone(&self.index);
-        self.drop_pending_index_edits(|path| !current.contains(path));
+        self.refresh_save_watermark = self.next_save_request;
+        self.refresh_load_watermark = self.next_request;
+        self.reconcile_pending_index_edits();
         search::index_changed(self);
     }
 

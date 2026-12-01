@@ -1106,8 +1106,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= apply_save_message(state, message, now, Some(tx));
     }
     changed |= state.sync_editors();
-    for note in state.saver().take_notes() {
-        changed |= state.install_built_note(note);
+    for (request, root, note) in state.saver().take_notes() {
+        changed |= state.install_built_note(request, &root, note);
     }
     let (due, soon) = state.editor_due_saves(now);
     for id in due {
