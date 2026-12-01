@@ -426,8 +426,15 @@ fn scan(trash: &Dir) -> Result<Scan> {
             continue;
         }
         if let Some(base) = name.strip_suffix(PRUNING_SUFFIX) {
-            // Only a folder our manifest vouches for is ours to finish removing.
-            if read_manifest(trash, base).is_some() {
+            // Only a folder our manifest vouches for is ours to finish removing, and a displaced
+            // original only once it was released. Anything else is left where it is.
+            let ours = parse_created(base).is_some()
+                && read_manifest(trash, base).is_some_and(|kind| {
+                    (kind == BucketKind::Displaced) == base.ends_with(DISPLACED_SUFFIX)
+                        && (kind == BucketKind::Delete
+                            || has_file(&format!("{base}{RELEASED_SUFFIX}")))
+                });
+            if ours {
                 scan.interrupted.push(name.clone());
             }
             continue;
@@ -504,16 +511,19 @@ fn read_manifest(trash: &Dir, bucket: &str) -> Option<BucketKind> {
     let text = trash
         .read_to_string(&format!("{bucket}{MANIFEST_SUFFIX}"))
         .ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != MANIFEST_MAGIC {
-        return None;
-    }
-    let kind = match lines.next()?.strip_prefix("kind=")? {
+    // Exactly the three lines `reserve` writes, each ended by a newline: anything missing, empty
+    // or extra means the manifest is not one we wrote.
+    let body = text.strip_prefix(MANIFEST_MAGIC)?.strip_prefix('\n')?;
+    let (kind, rest) = body.split_once('\n')?;
+    let kind = match kind.strip_prefix("kind=")? {
         "delete" => BucketKind::Delete,
         "displaced" => BucketKind::Displaced,
         _ => return None,
     };
-    lines.next()?.strip_prefix("original=")?;
+    let original = rest.strip_prefix("original=")?.strip_suffix('\n')?;
+    if original.contains('\n') || VaultPath::new(original).is_err() {
+        return None;
+    }
     Some(kind)
 }
 
@@ -545,14 +555,7 @@ fn parse_created(name: &str) -> Option<SystemTime> {
 fn discard(trash: &Dir, bucket: &Bucket, report: &mut PruneReport) -> bool {
     let doomed = format!("{}{PRUNING_SUFFIX}", bucket.name);
     match trash.rename_noreplace(&bucket.name, trash, &doomed) {
-        // The rename must be durable before anything is deleted, so a crash never leaves a
-        // half-emptied folder under the bucket's own name.
-        Ok(()) => {
-            if trash.sync().is_err() {
-                report.failed += 1;
-                return false;
-            }
-        }
+        Ok(()) => {}
         // Another prune got there first or the name is taken; the scan will see it next time.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
         Err(_) => {
@@ -565,6 +568,13 @@ fn discard(trash: &Dir, bucket: &Bucket, report: &mut PruneReport) -> bool {
 }
 
 fn remove_pruning(trash: &Dir, folder: &str, report: &mut PruneReport) {
+    // The rename into `.pruning` must be durable before anything in it is deleted, so a crash
+    // never leaves a half-emptied folder under the bucket's own name. Checked on every attempt:
+    // a retry may follow one whose sync failed.
+    if trash.sync().is_err() {
+        report.failed += 1;
+        return;
+    }
     let size = trash.open_dir(folder).map_or(0, |dir| dir.size());
     let base = folder.strip_suffix(PRUNING_SUFFIX).unwrap_or(folder);
     // The manifest outlives the folder, so an interrupted removal is still recognised as ours.
@@ -1171,5 +1181,64 @@ mod tests {
 
         assert!(keep.join("Note.md").exists());
         assert!(trash(directory.path()).join("loose-file").exists());
+    }
+
+    #[test]
+    fn malformed_manifests_are_not_ours() {
+        let bodies = [
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=\n"),
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=Note.md\nextra=1\n"),
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=Note.md\n\n"),
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=Note.md"),
+            format!("{MANIFEST_MAGIC}\nkind=delete\noriginal=../escape.md\n"),
+            format!("{MANIFEST_MAGIC} \nkind=delete\noriginal=Note.md\n"),
+        ];
+        for (day, body) in bodies.iter().enumerate() {
+            let (directory, storage) = vault();
+            let folder = bucket_with_manifest(directory.path(), day as u64 + 1, |manifest| {
+                fs::write(manifest, body).unwrap();
+            });
+
+            let pruned = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+            storage.empty_trash().unwrap();
+
+            assert!(folder.join("Note.md").exists(), "{body:?}");
+            assert_eq!((pruned.removed, pruned.legacy), (0, 1), "{body:?}");
+        }
+        // The exact shape is still accepted.
+        let (directory, storage) = vault();
+        let folder = bucket(directory.path(), 1, "", 10);
+        storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn an_unreleased_displaced_original_in_pruning_is_never_deleted() {
+        let (directory, storage) = vault();
+        let held = bucket(directory.path(), 1, "-d", 10);
+        let halfway = sibling(&held, PRUNING_SUFFIX);
+        fs::rename(&held, &halfway).unwrap();
+        // A delete bucket with a contradicting manifest name is not ours either.
+        let other = bucket(directory.path(), 2, "", 10);
+        fs::write(
+            sibling(&other, MANIFEST_SUFFIX),
+            format!("{MANIFEST_MAGIC}\nkind=displaced\noriginal=Note.md\n"),
+        )
+        .unwrap();
+        let other_halfway = sibling(&other, PRUNING_SUFFIX);
+        fs::rename(&other, &other_halfway).unwrap();
+
+        let pruned = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        let emptied = storage.empty_trash().unwrap();
+
+        assert!(halfway.join("Note.md").exists());
+        assert!(other_halfway.join("Note.md").exists());
+        assert_eq!((pruned.removed, emptied.removed), (0, 0));
+
+        // Once released, the interrupted prune is finished.
+        release(&held);
+        let report = storage.prune_trash(&TrashPolicy::default(), big()).unwrap();
+        assert!(!halfway.exists());
+        assert_eq!(report.removed, 1);
     }
 }

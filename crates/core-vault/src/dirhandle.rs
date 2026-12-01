@@ -171,13 +171,35 @@ mod unix {
             target: &Dir,
             to: &str,
         ) -> io::Result<()> {
-            Ok(renameat_with(
-                &self.fd,
-                from,
-                &target.fd,
-                to,
-                RenameFlags::NOREPLACE,
-            )?)
+            use crate::local::{NO_RENAME_NOREPLACE, noreplace_unsupported, test_flag};
+            let renamed = if test_flag(&NO_RENAME_NOREPLACE) {
+                Err(rustix::io::Errno::INVAL)
+            } else {
+                renameat_with(&self.fd, from, &target.fd, to, RenameFlags::NOREPLACE)
+            };
+            match renamed {
+                Ok(()) => Ok(()),
+                // Same fallback as `local::rename_noreplace`: link and unlink a file; a folder
+                // is renamed only after checking the name is free, which can at worst replace
+                // an empty folder.
+                Err(errno) if noreplace_unsupported(errno) => {
+                    if self.kind(from)? == Kind::Dir {
+                        match target.kind(to) {
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+                            Err(error) => return Err(error),
+                        }
+                        return Ok(rustix::fs::renameat(&self.fd, from, &target.fd, to)?);
+                    }
+                    rustix::fs::linkat(&self.fd, from, &target.fd, to, AtFlags::empty())?;
+                    if let Err(errno) = unlinkat(&self.fd, from, AtFlags::empty()) {
+                        let _ = unlinkat(&target.fd, to, AtFlags::empty());
+                        return Err(errno.into());
+                    }
+                    Ok(())
+                }
+                Err(errno) => Err(errno.into()),
+            }
         }
 
         /// Atomically swaps two children of this folder. Both must exist.
