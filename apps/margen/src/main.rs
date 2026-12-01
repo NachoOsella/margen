@@ -1648,9 +1648,6 @@ impl State {
         else {
             return false;
         };
-        if heading.id.is_empty() {
-            return false;
-        }
         tx.scroll_into_view_in(
             pane_viewport(pane),
             format!("pane:{pane}:heading-{}", heading.id),

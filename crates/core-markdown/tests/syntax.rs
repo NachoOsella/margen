@@ -936,6 +936,16 @@ fn repeated_headings_get_distinct_ids() {
 }
 
 #[test]
+fn heading_ids_stay_unique_for_punctuation_and_colliding_suffixes() {
+    let document = parse("# ???\n\n# !!!\n\n# Same\n\n# Same\n\n# Same 1\n");
+    let ids: Vec<&str> = headings(&document)
+        .iter()
+        .map(|heading| heading.id.as_str())
+        .collect();
+    assert_eq!(ids, ["_", "_-1", "same", "same-1", "same-1-1"]);
+}
+
+#[test]
 fn block_spans_cover_the_source_text() {
     let source = "# Title\n\nParagraph *emphasised* text.\n\n- one\n- two\n";
     let document = parse(source);

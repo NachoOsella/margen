@@ -19,7 +19,6 @@ use rune::{
 use crate::commands;
 use crate::editor_view::Mode;
 use crate::i18n::{Msg, fill, t};
-use crate::reading;
 use crate::splitter;
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
@@ -1289,7 +1288,7 @@ fn outline_rows(document: &core_markdown::Document) -> Vec<OutlineRow> {
                 } else {
                     title
                 },
-                anchor: reading::heading_anchor(heading, start),
+                anchor: heading.id.clone(),
                 offset: start,
             }
         })
@@ -1980,7 +1979,8 @@ mod tests {
     #[test]
     fn outline_scrolls_to_the_exact_rendered_heading_key() {
         let filler = "Filler paragraph.\n\n".repeat(60);
-        let source = format!("# Start\n\n{filler}## !!!\n\nMore.\n\n## Deep\n\nThe end.\n");
+        let source =
+            format!("# Start\n\n{filler}## !!!\n\nMore.\n\n## ???\n\n## Deep\n\nThe end.\n");
         let mut rt = synthetic("index/Outline.md", &source, &[], (900.0, 700.0));
         rt.update(|state, _| {
             let tab = &mut state.panes[0].tabs[0];
@@ -2000,12 +2000,8 @@ mod tests {
             .iter()
             .map(|row| row.anchor.clone())
             .collect();
-        assert_eq!(anchors.len(), 3);
-        let punctuation = anchors[1].clone();
-        assert!(
-            punctuation.starts_with("at-"),
-            "a punctuation-only heading falls back to its source offset: {punctuation}"
-        );
+        assert_eq!(anchors, ["start", "_", "_-1", "deep"]);
+        let punctuation = anchors[2].clone();
         assert!(
             rt.find(&pane_key(0, &format!("heading-{punctuation}")))
                 .is_some(),

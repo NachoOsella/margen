@@ -505,7 +505,12 @@ impl<'a> Builder<'a> {
 
 fn heading(level: HeadingLevel, inlines: Vec<Inline>, slugs: &mut Vec<String>) -> BlockKind {
     let text = crate::text::inlines_text(&inlines);
-    let slug = crate::text::slugify(&text);
+    let mut slug = crate::text::slugify(&text);
+    if slug.is_empty() {
+        // Punctuation-only headings still need a key; repeats get a numeric suffix like any
+        // other. Real slugs never contain `_`, so the fallback cannot collide with one.
+        slug = "_".to_owned();
+    }
     let mut id = slug.clone();
     let mut suffix = 1;
     while slugs.contains(&id) {
