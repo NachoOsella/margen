@@ -286,6 +286,12 @@ pub struct State {
     index: Arc<Index>,
     /// Counts installed index revisions, so a search answer names the one it read.
     index_revision: u64,
+    /// Bumped whenever `index` is replaced, so an update built on an older index is redone.
+    index_epoch: u64,
+    /// Index edits waiting for the worker, in order.
+    index_queue: Vec<vault::IndexEdit>,
+    /// The edits the worker is applying now, kept so they can be redone on a newer index.
+    index_sent: Option<Vec<vault::IndexEdit>>,
     /// A search match waiting for its note to arrive in `pane`.
     tree_index: TreeIndex,
     root: PathBuf,
@@ -348,6 +354,9 @@ impl State {
             revision: 0,
             index: Arc::new(Index::new()),
             index_revision: 0,
+            index_epoch: 0,
+            index_queue: Vec::new(),
+            index_sent: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync,
@@ -408,6 +417,9 @@ impl State {
             revision: 0,
             index: Arc::new(Index::new()),
             index_revision: 0,
+            index_epoch: 0,
+            index_queue: Vec::new(),
+            index_sent: None,
             tree_index: TreeIndex::default(),
             root: PathBuf::new(),
             sync: true,
@@ -445,9 +457,50 @@ impl State {
 
     /// The one way to change the index: it moves the revision counters and re-runs the search
     /// pane, so no caller can leave the window reading a stale index.
+    ///
+    /// A threaded state parses and copies the index on a worker; the edit shows once
+    /// [`LoadMessage::Index`] lands.
     pub(crate) fn index_upsert(&mut self, path: VaultPath, source: &str) {
-        Arc::make_mut(&mut self.index).upsert(path, source);
-        self.index_changed();
+        self.edit_index(vault::IndexEdit::Upsert(path, source.to_owned()));
+    }
+
+    fn edit_index(&mut self, edit: vault::IndexEdit) {
+        if self.sync {
+            edit.apply(Arc::make_mut(&mut self.index));
+            self.index_changed();
+            return;
+        }
+        self.index_queue.push(edit);
+        self.start_index_update();
+    }
+
+    /// Hands the queued edits to one worker at a time, so they apply in order.
+    fn start_index_update(&mut self) {
+        if self.index_sent.is_some() || self.index_queue.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut self.index_queue);
+        self.loader
+            .start_index_update(Arc::clone(&self.index), self.index_epoch, edits.clone());
+        self.index_sent = Some(edits);
+    }
+
+    /// Installs an index the worker built. One built on a replaced index is redone on the
+    /// current one, so a vault refresh that landed meanwhile keeps the edits.
+    fn apply_index_update(&mut self, epoch: u64, index: Index) -> bool {
+        let sent = self.index_sent.take().unwrap_or_default();
+        let applied = epoch == self.index_epoch;
+        if applied {
+            self.index = Arc::new(index);
+            self.index_epoch += 1;
+            self.index_changed();
+        } else {
+            let queued = std::mem::take(&mut self.index_queue);
+            self.index_queue = sent;
+            self.index_queue.extend(queued);
+        }
+        self.start_index_update();
+        applied
     }
 
     /// Updates the index after a save. A threaded save has already parsed the note on its worker
@@ -460,9 +513,8 @@ impl State {
 
     /// Installs a record the save worker already parsed, so the UI thread does no parsing.
     pub(crate) fn install_built_note(&mut self, note: core_index::Note) -> bool {
-        Arc::make_mut(&mut self.index).insert(note);
-        self.index_changed();
-        true
+        self.edit_index(vault::IndexEdit::Insert(Box::new(note)));
+        self.sync
     }
 
     fn index_changed(&mut self) {
@@ -1786,8 +1838,9 @@ impl State {
     }
 
     /// Install an index revision and re-run the search pane against it.
-    fn install_index(&mut self, index: Index) {
+    pub(crate) fn install_index(&mut self, index: Index) {
         self.index = Arc::new(index);
+        self.index_epoch += 1;
         self.index_revision += 1;
         search::index_changed(self);
     }
@@ -1829,6 +1882,10 @@ impl State {
                 revision,
                 result,
             } => search::apply_results(self, generation, revision, result, tx),
+            LoadMessage::Index { epoch, index } => self.apply_index_update(epoch, *index),
+            LoadMessage::Mentions { generation, hits } => {
+                self.right.apply_mentions(generation, hits)
+            }
         }
     }
 
@@ -2121,6 +2178,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.drop_stale_props();
     changed |= editor_view::poll(state, now, tx);
     changed |= search::poll(state, now, tx);
+    changed |= rightpanel::poll(state);
     changed |= graph::poll(state, now, tx);
     changed
 }

@@ -4887,3 +4887,91 @@ fn a_sync_that_changed_nothing_does_not_refresh() {
     state.poll_sync();
     assert_eq!(state.index_revision, before);
 }
+
+/// Polls a threaded state until `done` holds or five seconds pass.
+fn poll_until(state: &mut State, done: impl Fn(&State) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut tx = Tx::default();
+    while !done(state) && std::time::Instant::now() < deadline {
+        poll(state, 0.0, &mut tx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(done(state), "the worker answered in time");
+}
+
+fn threaded_vault(files: &[(&str, &str)]) -> State {
+    let mut state = State::open(vec![vault_with(files)], false);
+    poll_until(&mut state, |state| !state.loading);
+    state
+}
+
+#[test]
+fn a_threaded_index_edit_applies_on_a_worker_in_order() {
+    let mut state = threaded_vault(&[("A.md", "Body\n"), ("B.md", "Body\n")]);
+    let before = Arc::clone(&state.index);
+    state.upsert_index("A.md", "[[B]] one\n");
+    state.upsert_index("A.md", "[[B]] two\n");
+    assert!(
+        Arc::ptr_eq(&before, &state.index),
+        "the window does not parse or copy the index"
+    );
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    let path = VaultPath::new("A.md").unwrap();
+    assert_eq!(state.index.note(&path).unwrap().source(), "[[B]] two\n");
+    assert_eq!(
+        state
+            .index
+            .backlinks(&VaultPath::new("B.md").unwrap())
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn an_index_edit_built_on_a_replaced_index_is_redone() {
+    let mut state = threaded_vault(&[("A.md", "Body\n")]);
+    state.upsert_index("A.md", "Edited\n");
+    // A refresh lands while the worker still edits the old index.
+    let mut refreshed = Index::new();
+    refreshed.upsert(VaultPath::new("A.md").unwrap(), "Body\n");
+    refreshed.upsert(VaultPath::new("New.md").unwrap(), "Fresh\n");
+    state.install_index(refreshed);
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert!(state.index.contains(&VaultPath::new("New.md").unwrap()));
+    assert_eq!(
+        state
+            .index
+            .note(&VaultPath::new("A.md").unwrap())
+            .unwrap()
+            .source(),
+        "Edited\n",
+        "the edit survives the refresh"
+    );
+}
+
+#[test]
+fn unlinked_mentions_scan_on_a_worker_and_drop_stale_answers() {
+    let mut state = threaded_vault(&[
+        ("Target.md", "Body\n"),
+        ("Plain.md", "A target is named here.\n"),
+        ("Other.md", "Nothing.\n"),
+    ]);
+    let mut tx = Tx::default();
+    state.open_path("Target.md", false, &mut tx);
+    poll_until(&mut state, |state| state.active_path() == Some("Target.md"));
+    state.show_right_view(rightpanel::View::Backlinks);
+    state.right.expand_all_for_scene();
+    assert!(!rightpanel::poll(&mut state), "the scan is not inline");
+    let asked = state.right.unlinked_asked.as_ref().map(|(id, _)| *id);
+    assert!(asked.is_some(), "a scan is in flight");
+    poll_until(&mut state, |state| state.right.unlinked_asked.is_none());
+    assert_eq!(state.right.unlinked_hits(), ["Plain.md"]);
+
+    // An answer for a request that was replaced never shows.
+    assert!(!state.right.apply_mentions(asked.unwrap(), Vec::new()));
+    assert_eq!(state.right.unlinked_hits(), ["Plain.md"]);
+}

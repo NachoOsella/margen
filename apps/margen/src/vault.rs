@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -375,6 +376,34 @@ pub enum LoadMessage {
         revision: u64,
         result: Result<crate::search::Results, String>,
     },
+    /// An index with queued edits applied on a worker. `epoch` names the index it started from.
+    Index {
+        epoch: u64,
+        index: Box<Index>,
+    },
+    /// An unlinked-mention scan for request `generation`.
+    Mentions {
+        generation: u64,
+        hits: Vec<core_index::Backlink>,
+    },
+}
+
+/// A change to one note's index record, applied off the UI thread.
+#[derive(Clone)]
+pub enum IndexEdit {
+    /// Parse `source` and replace the record of the path.
+    Upsert(VaultPath, String),
+    /// Install a record a worker already parsed.
+    Insert(Box<core_index::Note>),
+}
+
+impl IndexEdit {
+    pub fn apply(self, index: &mut Index) {
+        match self {
+            IndexEdit::Upsert(path, source) => index.upsert(path, &source),
+            IndexEdit::Insert(note) => index.insert(*note),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -445,6 +474,63 @@ impl Loader {
                 revision,
                 result: Err(error.to_string()),
             });
+        }
+    }
+
+    /// Copy `base`, apply `edits` in order and hand the new index back. The copy and the parsing
+    /// happen on the task thread, so the window never clones a large index.
+    pub fn start_index_update(&self, base: Arc<Index>, epoch: u64, edits: Vec<IndexEdit>) {
+        let loader = self.clone();
+        let job = move || {
+            let mut index = (*base).clone();
+            for edit in edits {
+                edit.apply(&mut index);
+            }
+            loader.deliver(LoadMessage::Index {
+                epoch,
+                index: Box::new(index),
+            });
+        };
+        let job = Arc::new(Mutex::new(Some(job)));
+        let spawned = {
+            let job = Arc::clone(&job);
+            task::spawn("margen-index", move || {
+                if let Some(job) = job.lock().unwrap().take() {
+                    job();
+                }
+            })
+        };
+        if spawned.is_err() {
+            // Without a task thread the update still has to land.
+            if let Some(job) = job.lock().unwrap().take() {
+                job();
+            }
+        }
+    }
+
+    /// Scan `index` for unlinked mentions of `path`. The scan stops once `latest` names a newer
+    /// request, and its answer is then dropped.
+    pub fn start_mentions(
+        &self,
+        index: Arc<Index>,
+        path: VaultPath,
+        limit: usize,
+        generation: u64,
+        latest: Arc<AtomicU64>,
+    ) {
+        let loader = self.clone();
+        let result = task::spawn("margen-mentions", move || {
+            let stale = || latest.load(Ordering::Relaxed) != generation;
+            let scan = index.unlinked_mentions(&path, limit, &stale);
+            if scan.complete && !stale() {
+                loader.deliver(LoadMessage::Mentions {
+                    generation,
+                    hits: scan.hits,
+                });
+            }
+        });
+        if let Err(error) = result {
+            let _ = error;
         }
     }
 

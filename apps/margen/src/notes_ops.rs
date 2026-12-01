@@ -684,9 +684,7 @@ impl State {
     }
 
     fn adopt_refresh(&mut self, refresh: VaultRefresh) {
-        self.index = Arc::new(refresh.index);
-        self.index_revision += 1;
-        crate::search::index_changed(self);
+        self.install_index(refresh.index);
         self.tree = refresh.tree;
         self.tree_index = refresh.tree_index;
         self.revision += 1;

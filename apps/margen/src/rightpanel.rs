@@ -8,6 +8,8 @@
 use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_index::{Backlink, Index, LinkOccurrence, TagCount, canonical_tag};
 use core_vault::VaultPath;
@@ -106,6 +108,19 @@ pub struct RightSidebar {
     /// The canonical tag the reader selected last.
     selected_tag: Option<String>,
     cache: RefCell<Cache>,
+    /// The last unlinked-mention answer and what it was asked about.
+    unlinked: Option<(MentionKey, Backlinks)>,
+    /// The scan in flight: its request number and what it asks about.
+    pub(crate) unlinked_asked: Option<(u64, MentionKey)>,
+    /// The newest scan request. A worker stops once this moves past its own.
+    unlinked_latest: Arc<AtomicU64>,
+}
+
+/// What an unlinked-mention answer depends on: the installed index, its edits and the note.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct MentionKey {
+    index: (u64, u64),
+    path: String,
 }
 
 impl RightSidebar {
@@ -136,6 +151,45 @@ impl RightSidebar {
         self.selected_tag = Some(tag.to_owned());
     }
 
+    /// Takes a scan's answer. One for an older request is dropped.
+    pub(crate) fn apply_mentions(&mut self, generation: u64, hits: Vec<Backlink>) -> bool {
+        match self.unlinked_asked.take() {
+            Some((asked, key)) if asked == generation => {
+                self.unlinked = Some((key, Backlinks::group(hits)));
+                true
+            }
+            other => {
+                self.unlinked_asked = other;
+                false
+            }
+        }
+    }
+
+    /// Stops the scan in flight, if any: its worker sees a newer request and gives up.
+    fn cancel_mentions(&mut self) {
+        if self.unlinked_asked.take().is_some() {
+            self.unlinked_latest.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The unlinked mentions for `key`, once a scan of exactly that index and note has landed.
+    fn mentions_for(&self, key: Option<&MentionKey>) -> Option<&Backlinks> {
+        match (&self.unlinked, key) {
+            (Some((found, model)), Some(key)) if found == key => Some(model),
+            _ => None,
+        }
+    }
+
+    /// Source paths of the shown unlinked mentions, for tests.
+    #[cfg(test)]
+    pub(crate) fn unlinked_hits(&self) -> Vec<String> {
+        self.unlinked
+            .iter()
+            .flat_map(|(_, model)| &model.groups)
+            .map(|group| group.source.clone())
+            .collect()
+    }
+
     fn show_more(&mut self, page: Page) {
         self.cache.borrow_mut().shown.more(page);
     }
@@ -145,7 +199,7 @@ impl RightSidebar {
     fn model<'a>(&'a self, state: &State, note: Option<&LoadedNote>) -> Ref<'a, Cache> {
         {
             let mut cache = self.cache.borrow_mut();
-            cache.refresh(state, note, self.view, self.unlinked_open);
+            cache.refresh(state, note, self.view);
         }
         self.cache.borrow()
     }
@@ -499,7 +553,9 @@ fn backlinks_view(theme: &Theme, state: &State, cache: &Cache) -> El {
         }
     }
     let open = state.right.unlinked_open;
-    let unlinked = cache.unlinked.as_ref();
+    let unlinked = state
+        .right
+        .mentions_for(mention_key(state, state.active_note()).as_ref());
     list = list.child(unlinked_header(
         theme,
         open,
@@ -725,13 +781,6 @@ impl Backlinks {
             return Self::default();
         };
         Self::group(index.backlinks(&path))
-    }
-
-    fn build_unlinked(index: &Index, path: &str) -> Self {
-        let Ok(path) = VaultPath::new(path) else {
-            return Self::default();
-        };
-        Self::group(index.unlinked_mentions(&path, MENTION_LIMIT, &|| false).hits)
     }
 
     fn group(entries: Vec<Backlink>) -> Self {
@@ -1461,14 +1510,13 @@ struct Cache {
     stamp: Stamp,
     shown: Shown,
     backlinks: Option<Backlinks>,
-    unlinked: Option<Backlinks>,
     tags: Option<TagTree>,
     outline: Option<Vec<OutlineRow>>,
 }
 
 impl Cache {
     /// Rebuild only what `view` needs, and only when the index, the note or its text changed.
-    fn refresh(&mut self, state: &State, note: Option<&LoadedNote>, view: View, unlinked: bool) {
+    fn refresh(&mut self, state: &State, note: Option<&LoadedNote>, view: View) {
         let index = state.index();
         let editor = state.active_editor().filter(|editor| {
             editor.mode == crate::editor_view::Mode::Live
@@ -1489,7 +1537,6 @@ impl Cache {
             }
             if stamp.index != self.stamp.index || stamp.path != self.stamp.path {
                 self.backlinks = None;
-                self.unlinked = None;
             }
             if stamp.path != self.stamp.path {
                 self.shown = Shown::default();
@@ -1502,12 +1549,6 @@ impl Cache {
                 if self.backlinks.is_none() {
                     self.backlinks = Some(match note {
                         Some(note) => Backlinks::build(index, &note.path),
-                        None => Backlinks::default(),
-                    });
-                }
-                if unlinked && self.unlinked.is_none() {
-                    self.unlinked = Some(match note {
-                        Some(note) => Backlinks::build_unlinked(index, &note.path),
                         None => Backlinks::default(),
                     });
                 }
@@ -1531,6 +1572,59 @@ impl Cache {
     }
 }
 
+fn mention_key(state: &State, note: Option<&LoadedNote>) -> Option<MentionKey> {
+    Some(MentionKey {
+        index: (state.index_revision, state.index().revision()),
+        path: note?.path.clone(),
+    })
+}
+
+/// Starts or cancels the unlinked-mention scan the panel needs, from the window's poll.
+///
+/// The scan reads every note, so it runs on a task thread against the shared index; a headless
+/// state scans inline so scenes and tests stay deterministic. Returns whether the shown answer
+/// changed.
+pub fn poll(state: &mut State) -> bool {
+    let right = &state.right;
+    let wanted = (right.open && right.view == View::Backlinks && right.unlinked_open)
+        .then(|| mention_key(state, state.active_note()))
+        .flatten();
+    let Some(wanted) = wanted else {
+        state.right.cancel_mentions();
+        return false;
+    };
+    if state.right.mentions_for(Some(&wanted)).is_some()
+        || state
+            .right
+            .unlinked_asked
+            .as_ref()
+            .is_some_and(|(_, asked)| *asked == wanted)
+    {
+        return false;
+    }
+    state.right.cancel_mentions();
+    let generation = state.right.unlinked_latest.fetch_add(1, Ordering::Relaxed) + 1;
+    state.right.unlinked_asked = Some((generation, wanted.clone()));
+    let Ok(path) = VaultPath::new(&wanted.path) else {
+        return state.right.apply_mentions(generation, Vec::new());
+    };
+    if state.sync {
+        let scan = state
+            .index()
+            .unlinked_mentions(&path, MENTION_LIMIT, &|| false);
+        return state.right.apply_mentions(generation, scan.hits);
+    }
+    let latest = Arc::clone(&state.right.unlinked_latest);
+    state.loader.start_mentions(
+        Arc::clone(&state.index),
+        path,
+        MENTION_LIMIT,
+        generation,
+        latest,
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,6 +1644,7 @@ mod tests {
     fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {
         let mut rt = Runtime::new(state, shell_view, size, Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
         rt.frame(0.0);
         rt
     }
