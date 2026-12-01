@@ -1346,6 +1346,15 @@ impl State {
             return false;
         };
         let lines = reading::Lines::new(&note.source);
+        if lines.start(line).is_some_and(|start| {
+            note.document
+                .frontmatter
+                .as_ref()
+                .is_some_and(|span| span.contains(&start))
+        }) {
+            tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
+            return true;
+        }
         let Some(key) =
             reading::source_key_at(pane, self, &note.path, &lines, &note.document, line)
         else {

@@ -47,9 +47,9 @@ pub struct Search {
     shown: u64,
     /// When the resting query runs, on the window clock.
     due: Option<f64>,
-    /// Enter pressed before the answer arrived. It belongs to one generation and one query text,
-    /// and any edit or new generation drops it.
-    submitted: Option<(u64, String)>,
+    /// The destination tab when Enter was pressed before the answer arrived.
+    /// Any edit or new generation drops it.
+    submitted: Option<u64>,
     results: Vec<SearchHit>,
     more: bool,
     error: Option<String>,
@@ -151,7 +151,10 @@ pub fn apply_results(
     tx: &mut Tx,
 ) -> bool {
     let panel = &mut state.search;
-    if generation != panel.generation || revision != state.index_revision {
+    if generation != panel.generation
+        || revision != state.index_revision
+        || panel.query != panel.edit.text
+    {
         return false;
     }
     match result {
@@ -168,7 +171,12 @@ pub fn apply_results(
     }
     panel.shown = generation;
     let submitted = panel.submitted.take();
-    if submitted.is_some_and(|(asked, query)| asked == generation && query == panel.edit.text) {
+    if submitted.is_some()
+        && submitted == state.active_tab().map(|tab| tab.id)
+        && state.sidebar_open
+        && state.sidebar_panel == crate::sidebar::Panel::Search
+        && tx.focused() == Some("search-input")
+    {
         open_first(state, tx);
     }
     true
@@ -298,8 +306,8 @@ fn submit(state: &mut State, tx: &mut Tx) {
         open_first(state, tx);
         return;
     }
-    panel.submitted = Some((panel.generation, panel.edit.text.clone()));
     panel.rerun();
+    state.search.submitted = state.active_tab().map(|tab| tab.id);
 }
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -355,6 +363,11 @@ fn field(theme: &Theme, state: &State) -> El {
                 .key("search-input")
                 .role("searchbox")
                 .label("Search vault")
+                .on_focus_change(|state: &mut State, focused, _| {
+                    if !focused {
+                        state.search.submitted = None;
+                    }
+                })
                 .placeholder("Search...", theme.text_faint)
                 .single_line()
                 .h_full()

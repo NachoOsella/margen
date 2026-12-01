@@ -4365,6 +4365,89 @@ fn a_moved_match_is_found_by_its_text_and_a_gone_one_lands_at_the_top() {
 }
 
 #[test]
+fn a_frontmatter_match_resets_reading_scroll_for_the_same_or_a_different_note() {
+    let (source, _) = tall_note("---\ntopic: frontmatter-needle\n---\n\n", "body");
+    let vault = TempVault::new("search-frontmatter");
+    vault.write("A.md", &source);
+    vault.write("B.md", &source);
+    let mut state = State::open(vec![vault.path()], true);
+    state.open_sync("A.md").expect("opens");
+    let mut rt = runtime(state, (900.0, 540.0));
+    let viewport = pane_viewport(0);
+    let title = pane_key(0, "note-title");
+    let top = rt.presented(&title).unwrap().0[1];
+
+    for path in ["A.md", "B.md"] {
+        rt.update(|_, tx| tx.scroll_to_instant(&viewport, 0.0, 800.0));
+        rt.frame(0.0);
+        assert!(rt.presented(&title).unwrap().0[1] < top - 500.0);
+        rt.update(|state, tx| state.open_search_match(path, target(2, "frontmatter-needle"), tx));
+        settle(&mut rt);
+        assert_eq!(active_path(&rt), path);
+        assert_eq!(rt.presented(&title).unwrap().0[1], top);
+        assert!(rt.find(&pane_key(0, "properties")).is_some());
+    }
+}
+
+#[test]
+fn deep_quotes_and_lists_keep_search_targets_inside_a_narrow_reading_pane() {
+    let quoted = format!("{}nested-needle is readable here.\n", "> ".repeat(24));
+    let mut listed = String::new();
+    for depth in 0..20 {
+        listed.push_str(&format!("{}- Parent {depth}\n", "  ".repeat(depth)));
+    }
+    listed.push_str(&format!(
+        "\n{}nested-needle is readable here.\n",
+        "  ".repeat(20)
+    ));
+    let long_item = format!(
+        "- Parent\n\n{}  nested-needle is readable here.\n",
+        "  Another paragraph.\n\n".repeat(35),
+    );
+    for nested in [quoted, listed, long_item] {
+        let source = format!("{}{nested}", "Filler.\n\n".repeat(45));
+        let line = source.lines().count();
+        let rt = open_match(
+            deep_state(&source, false),
+            (535.0, 500.0),
+            false,
+            target(line, "nested-needle"),
+        );
+        assert_eq!(active_path(&rt), "Deep.md");
+        let note = rt.state.active_note().unwrap();
+        let key = reading::source_key_at(
+            0,
+            &rt.state,
+            &note.path,
+            &reading::Lines::new(&source),
+            &note.document,
+            line,
+        )
+        .unwrap();
+        let target = rt.presented(&key).expect("the inner target is drawn").0;
+        let paragraph = pane_key(
+            0,
+            &format!("paragraph-{}", source.find("nested-needle").unwrap()),
+        );
+        let text = rt
+            .presented(&paragraph)
+            .expect("the target text is drawn")
+            .0;
+        let viewport = rt.presented(&pane_viewport(0)).unwrap().0;
+        assert!(
+            text[2] >= 80.0 && text[0] + text[2] <= viewport[0] + viewport[2] + 0.5,
+            "text fits: {text:?}, viewport {viewport:?}"
+        );
+        assert!(
+            target[1] >= viewport[1] - 0.5
+                && target[1] + target[3] <= viewport[1] + viewport[3] + 0.5,
+            "target is in view: {target:?}, viewport {viewport:?}"
+        );
+        assert!(text[1] >= target[1] - 0.5 && text[1] + text[3] <= target[1] + target[3] + 0.5);
+    }
+}
+
+#[test]
 fn a_match_inside_a_quote_lands_on_the_quote_paragraph() {
     let (source, line) = tall_note("", "unique-needle");
     let quoted = source.replace(
@@ -4767,6 +4850,45 @@ fn the_new_note_and_folder_commands_are_bound_and_listed() {
             rt.find(&format!("palette-command:{id}")).is_some(),
             "{id} is in the palette"
         );
+    }
+}
+
+#[test]
+fn a_delayed_search_submit_does_not_open_after_leaving_the_query() {
+    for return_to_search in [false, true] {
+        let vault = TempVault::new("search-late-submit");
+        vault.write("Start.md", "Start\n");
+        vault.write("Match.md", "needlematch\n");
+        let mut state = State::open(vec![vault.path()], true);
+        state.open_sync("Start.md").expect("opens");
+        state.sync_editors();
+        state.sidebar_panel = sidebar::Panel::Search;
+        let mut rt = runtime_live(state, (900.0, 700.0));
+        rt.poll = None;
+        rt.update(|_, tx| tx.focus("search-input", true));
+        rt.frame(0.0);
+        rt.update(|state, tx| search::type_and_submit(state, "needlematch", tx));
+
+        let editor = pane_key(0, "editor");
+        rt.update(|_, tx| tx.focus(&editor, true));
+        rt.frame(0.0);
+        assert_eq!(rt.presented_focus_key(), Some(editor.as_str()));
+        if return_to_search {
+            rt.update(|_, tx| tx.focus("search-input", true));
+            rt.frame(0.0);
+        }
+        let focused = rt.presented_focus_key().unwrap().to_owned();
+        rt.update(|state, tx| {
+            search::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            active_path(&rt),
+            "Start.md",
+            "the late answer only updates results"
+        );
+        assert_eq!(rt.presented_focus_key(), Some(focused.as_str()));
+        assert_eq!(rt.state.search.hits()[0].path.as_str(), "Match.md");
     }
 }
 

@@ -27,16 +27,39 @@ pub(crate) fn new_links() -> LinkSeq {
 /// Deepest nesting the reveal path walks. Notes nest quotes without a limit, and a search match
 /// below the cap lands on the nearest element above it instead of recursing further.
 const MAX_TARGET_DEPTH: u32 = 64;
+/// Keep room for text in a narrow pane even when Markdown containers nest deeply.
+const MAX_INDENT_DEPTH: u32 = 4;
 
 thread_local! {
-    /// The key namespace of the source being drawn (0 is the host note, embeds count up from 1)
-    /// and how deep inside quotes, callouts and list items the draw is.
-    static SCOPE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static SCOPE: Cell<Scope> = const { Cell::new(Scope::ROOT) };
     static EMBEDS: Cell<u32> = const { Cell::new(0) };
 }
 
+#[derive(Clone, Copy)]
+struct Scope {
+    namespace: u32,
+    depth: u32,
+    indent: u32,
+}
+
+impl Scope {
+    const ROOT: Self = Self {
+        namespace: 0,
+        depth: 0,
+        indent: 0,
+    };
+
+    fn nested(self, indent: bool) -> Self {
+        Self {
+            depth: self.depth + 1,
+            indent: self.indent + u32::from(indent),
+            ..self
+        }
+    }
+}
+
 /// Restores the previous key scope when an embed or a nested block finishes drawing.
-pub(crate) struct ScopeGuard((u32, u32));
+pub(crate) struct ScopeGuard(Scope);
 
 impl ScopeGuard {
     /// Draw an embedded note: its source lines get a namespace of their own, so they never share
@@ -47,13 +70,18 @@ impl ScopeGuard {
             count.set(count.get() + 1);
             count.get()
         });
-        SCOPE.with(|scope| scope.set((namespace, 0)));
+        SCOPE.with(|scope| {
+            scope.set(Scope {
+                namespace,
+                ..Scope::ROOT
+            })
+        });
         Self(previous)
     }
 
-    fn nested() -> Self {
-        let previous = SCOPE.with(Cell::get);
-        SCOPE.with(|scope| scope.set((previous.0, previous.1 + 1)));
+    fn nested(indent: bool) -> Self {
+        let previous = scope();
+        SCOPE.with(|scope| scope.set(previous.nested(indent)));
         Self(previous)
     }
 }
@@ -64,7 +92,7 @@ impl Drop for ScopeGuard {
     }
 }
 
-fn scope() -> (u32, u32) {
+fn scope() -> Scope {
     SCOPE.with(Cell::get)
 }
 
@@ -495,22 +523,23 @@ fn quote_view(
     key: &str,
     links: &LinkSeq,
 ) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent)
-        .pl(14.0)
-        .py(2.0)
-        .child(blocks_view(
-            theme,
-            state,
-            pane,
-            path,
-            blocks,
-            lines,
-            &format!("{key}-quote"),
-            links,
-        ))
+    let mut quote = col().key(key).w_full();
+    if scope().indent < MAX_INDENT_DEPTH {
+        quote = quote
+            .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent)
+            .pl(14.0)
+            .py(2.0);
+    }
+    quote.child(blocks_view(
+        theme,
+        state,
+        pane,
+        path,
+        blocks,
+        lines,
+        &format!("{key}-quote"),
+        links,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -626,8 +655,12 @@ fn list_view(
         .key(format!("pane:{pane}:list-{start}"))
         .w_full()
         .gap(4.0);
+    let _nest = ScopeGuard::nested(true);
+    let item_scope = scope();
+    if item_scope.indent > MAX_TARGET_DEPTH {
+        return block;
+    }
     for (index, item) in list.items.iter().enumerate() {
-        let _nest = ScopeGuard::nested();
         let marker = match item.task {
             Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
             None if list.ordered => text(format!("{}.", list.start + index as u64))
@@ -639,28 +672,35 @@ fn list_view(
                 .color(theme.text_muted)
                 .nowrap(),
         };
-        let content = col().grow(1.0).min_w(0.0).gap(4.0).mt(2.0).children(
-            item.blocks.iter().enumerate().map(|(block_index, block)| {
-                block_view(
-                    theme,
-                    state,
-                    pane,
-                    path,
-                    block,
-                    lines,
-                    &format!("pane:{pane}:item-{start}-{index}-{block_index}"),
-                    links,
-                )
-            }),
+        let mut content = col().gap(4.0);
+        let container = if item_scope.indent <= MAX_INDENT_DEPTH {
+            content = content.grow(1.0).min_w(0.0).mt(2.0);
+            row()
+                .items_start()
+                .gap(2.0)
+                .child(el().w(20.0).h(24.0).center().child(marker))
+        } else {
+            content = content.w_full();
+            col().items_start().child(marker)
+        };
+        // An item's blocks have their own anchors but share the item's indentation.
+        let _anchors = ScopeGuard::nested(false);
+        let content = blocks_within(
+            content,
+            theme,
+            state,
+            pane,
+            path,
+            &item.blocks,
+            lines,
+            &format!("pane:{pane}:item-{start}-{index}"),
+            links,
         );
-        let mut row = row().w_full().items_start().gap(2.0);
+        let mut container = container.child(content).w_full();
         if let Some(span) = item_span(item) {
-            row = row.key(source_key(pane, lines, &span, scope().1));
+            container = container.key(source_key(pane, lines, &span, item_scope.depth));
         }
-        block = block.child(
-            row.child(el().w(20.0).h(24.0).center().child(marker))
-                .child(content),
-        );
+        block = block.child(container);
     }
     block
 }
@@ -776,10 +816,10 @@ fn table_block(
         .map(|index| {
             line_key(
                 pane,
-                scope().0,
+                scope().namespace,
                 first_row + index,
                 first_row + index,
-                scope().1 + 1,
+                scope().depth + 1,
             )
         })
         .collect();
@@ -846,30 +886,51 @@ fn blocks_view(
     key: &str,
     links: &LinkSeq,
 ) -> El {
-    let _nest = ScopeGuard::nested();
-    let depth = scope().1;
-    if depth > MAX_TARGET_DEPTH {
+    let _nest = ScopeGuard::nested(true);
+    blocks_within(
+        col().key(key).w_full().gap(8.0),
+        theme,
+        state,
+        pane,
+        path,
+        blocks,
+        lines,
+        key,
+        links,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blocks_within(
+    container: El,
+    theme: &Theme,
+    state: &State,
+    pane: usize,
+    path: &str,
+    blocks: &[Block],
+    lines: &Lines,
+    key: &str,
+    links: &LinkSeq,
+) -> El {
+    let scope = scope();
+    if scope.indent > MAX_TARGET_DEPTH {
         // Nothing deeper is drawn, so the draw cannot exhaust the stack on a hostile note.
-        return col().key(key).w_full();
+        return container;
     }
-    col()
-        .key(key)
-        .w_full()
-        .gap(8.0)
-        .children(blocks.iter().enumerate().map(|(index, block)| {
-            el().key(source_key(pane, lines, &block.span, depth))
-                .w_full()
-                .child(block_view(
-                    theme,
-                    state,
-                    pane,
-                    path,
-                    block,
-                    lines,
-                    &format!("{key}-{index}"),
-                    links,
-                ))
-        }))
+    container.children(blocks.iter().enumerate().map(|(index, block)| {
+        el().key(source_key(pane, lines, &block.span, scope.depth))
+            .w_full()
+            .child(block_view(
+                theme,
+                state,
+                pane,
+                path,
+                block,
+                lines,
+                &format!("{key}-{index}"),
+                links,
+            ))
+    }))
 }
 
 /// Line numbers of a note's source, for the keys that name the lines an element shows.
@@ -907,7 +968,7 @@ impl Lines {
 pub fn source_key(pane: usize, lines: &Lines, span: &Range<usize>, depth: u32) -> String {
     let first = lines.line(span.start);
     let last = lines.line(span.end.saturating_sub(1).max(span.start));
-    line_key(pane, scope().0, first, last, depth)
+    line_key(pane, scope().namespace, first, last, depth)
 }
 
 /// The nesting depth is part of the key: a quote and the paragraph inside it show the same
@@ -962,8 +1023,7 @@ pub fn source_targets(
         state,
         path,
         lines,
-        0,
-        true,
+        Scope::ROOT,
         &mut targets,
     );
     targets
@@ -976,62 +1036,40 @@ fn collect_targets(
     state: &State,
     path: &str,
     lines: &Lines,
-    depth: u32,
-    wrapped: bool,
+    scope: Scope,
     targets: &mut Vec<SourceTarget>,
 ) {
-    if depth > MAX_TARGET_DEPTH {
+    if scope.indent > MAX_TARGET_DEPTH {
         return;
     }
+    let nested = scope.nested(true);
     for block in blocks {
-        if wrapped {
-            targets.push(target(pane, lines, &block.span, depth));
-        }
+        targets.push(target(pane, lines, &block.span, scope.depth));
         match &block.kind {
             BlockKind::Quote(inner) => {
-                collect_targets(inner, pane, state, path, lines, depth + 1, true, targets);
+                collect_targets(inner, pane, state, path, lines, nested, targets);
             }
             BlockKind::Callout(callout) => {
                 // A folded callout draws no body, so nothing in it can be scrolled to.
                 if !callout_folded(state, path, block.span.start, callout) {
-                    collect_targets(
-                        &callout.blocks,
-                        pane,
-                        state,
-                        path,
-                        lines,
-                        depth + 1,
-                        true,
-                        targets,
-                    );
+                    collect_targets(&callout.blocks, pane, state, path, lines, nested, targets);
                 }
             }
             BlockKind::FootnoteDefinition(footnote) => {
-                collect_targets(
-                    &footnote.blocks,
-                    pane,
-                    state,
-                    path,
-                    lines,
-                    depth + 1,
-                    true,
-                    targets,
-                );
+                collect_targets(&footnote.blocks, pane, state, path, lines, nested, targets);
             }
-            BlockKind::List(list) => {
+            BlockKind::List(list) if nested.indent <= MAX_TARGET_DEPTH => {
                 for item in &list.items {
                     if let Some(span) = item_span(item) {
-                        targets.push(target(pane, lines, &span, depth + 1));
+                        targets.push(target(pane, lines, &span, nested.depth));
                     }
-                    // Items draw their blocks without a wrapper of their own.
                     collect_targets(
                         &item.blocks,
                         pane,
                         state,
                         path,
                         lines,
-                        depth + 1,
-                        false,
+                        nested.nested(false),
                         targets,
                     );
                 }
@@ -1042,8 +1080,8 @@ fn collect_targets(
                     let line = first_row + index;
                     targets.push(SourceTarget {
                         lines: line..line,
-                        key: line_key(pane, 0, line, line, depth + 1),
-                        depth: depth + 1,
+                        key: line_key(pane, 0, line, line, nested.depth),
+                        depth: nested.depth,
                     });
                 }
             }
