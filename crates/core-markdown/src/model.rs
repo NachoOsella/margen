@@ -23,6 +23,9 @@ pub struct Document {
     /// them. Inlines do not carry spans, so a caller that scans the source for its own syntax skips
     /// these ranges rather than searching the parser's normalized text.
     pub verbatim: Vec<Range<usize>>,
+    /// Byte ranges of literal prose, in document order: text outside code, links (label and
+    /// destination), images, HTML and frontmatter. What a mention search may read.
+    pub prose: Vec<Range<usize>>,
 }
 
 impl Document {

@@ -40,6 +40,7 @@ pub(crate) fn document(source: &str) -> Document {
         slugs: Vec::new(),
         verbatim: Vec::new(),
     };
+    let prose = prose_ranges(&events, source);
     let blocks = builder.blocks(None);
 
     Document {
@@ -48,6 +49,66 @@ pub(crate) fn document(source: &str) -> Document {
         frontmatter: frontmatter_span,
         frontmatter_links,
         verbatim: builder.verbatim,
+        prose,
+    }
+}
+
+/// Literal text runs that sit in prose: not inside a link, image, code block, HTML block or an
+/// inline HTML element such as `<span>..</span>`.
+fn prose_ranges(events: &[(Event<'static>, Range<usize>)], source: &str) -> Vec<Range<usize>> {
+    let mut prose = Vec::new();
+    let mut hidden = 0usize;
+    // Open inline HTML elements in the current block. A block end closes whatever is left, so
+    // an unbalanced tag cannot hide the rest of the note.
+    let mut html = 0usize;
+    for (event, range) in events {
+        match event {
+            Event::Start(
+                Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock,
+            ) => {
+                hidden += 1;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock | TagEnd::HtmlBlock) => {
+                hidden = hidden.saturating_sub(1);
+            }
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell | TagEnd::Item,
+            ) => html = 0,
+            Event::InlineHtml(tag) => html = inline_html_depth(html, tag),
+            Event::Text(text)
+                if hidden == 0 && html == 0 && source.get(range.clone()) == Some(&**text) =>
+            {
+                prose.push(range.clone());
+            }
+            _ => {}
+        }
+    }
+    prose
+}
+
+/// The inline HTML nesting after `tag`: an opening tag goes one deeper, a closing tag one
+/// shallower, and comments, declarations, self-closing and void tags leave it unchanged.
+fn inline_html_depth(depth: usize, tag: &str) -> usize {
+    const VOID: [&str; 8] = ["br", "hr", "img", "input", "wbr", "meta", "link", "source"];
+    let tag = tag.trim();
+    if tag.starts_with("</") {
+        return depth.saturating_sub(1);
+    }
+    let Some(rest) = tag.strip_prefix('<') else {
+        return depth;
+    };
+    if rest.starts_with(['!', '?']) || tag.ends_with("/>") {
+        return depth;
+    }
+    let name: String = rest
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if name.is_empty() || VOID.contains(&name.as_str()) {
+        depth
+    } else {
+        depth + 1
     }
 }
 

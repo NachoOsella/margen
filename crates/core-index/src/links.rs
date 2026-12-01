@@ -13,11 +13,11 @@ use std::ops::Range;
 use core_markdown::LinkOccurrence;
 use core_vault::VaultPath;
 
-use crate::fold::fold;
+use crate::Index;
+use crate::fold::{Folded, fold};
 use crate::note::Note;
 use crate::paths::{note_name_keys, path_keys};
 use crate::text::{clip, line_of, line_span};
-use crate::Index;
 
 /// Bytes kept from the line around a link in a backlink context.
 const CONTEXT_BYTES: usize = 240;
@@ -134,13 +134,25 @@ impl Index {
 
     /// Places in other notes that mention the title or an alias of `path` without linking to it.
     ///
-    /// A mention is a whole-word, case-insensitive match outside any `[[link]]`. At most `limit`
-    /// entries come back, at most [`MENTIONS_PER_NOTE`] per source note, ordered by source path
-    /// then position. The scan reads every note's folded text once and nothing else, so views
-    /// should call it only when the reader asks for the section.
-    pub fn unlinked_mentions(&self, path: &VaultPath, limit: usize) -> Vec<Backlink> {
+    /// A mention is a whole-word, case-insensitive match in prose: code, link labels and
+    /// destinations, URLs, HTML and frontmatter do not count. At most `limit` entries come back,
+    /// at most [`MENTIONS_PER_NOTE`] per source note, ordered by source path then position.
+    ///
+    /// The scan is linear in the prose it reads. A note whose folded text lacks every name is
+    /// skipped with one substring search, and `stop` is polled between notes so a caller can
+    /// cancel or enforce a time budget; `complete` is false when it cut the scan short.
+    pub fn unlinked_mentions(
+        &self,
+        path: &VaultPath,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> UnlinkedScan {
+        let mut scan = UnlinkedScan {
+            hits: Vec::new(),
+            complete: true,
+        };
         let Some(target) = self.notes.get(path) else {
-            return Vec::new();
+            return scan;
         };
         let mut names: Vec<String> = std::iter::once(&target.title)
             .chain(&target.aliases)
@@ -149,52 +161,36 @@ impl Index {
             .collect();
         names.sort();
         names.dedup();
-        let mut found = Vec::new();
+        if names.is_empty() || limit == 0 {
+            return scan;
+        }
         for (source, note) in &self.notes {
+            if stop() {
+                scan.complete = false;
+                break;
+            }
             if source == path {
                 continue;
             }
             let folded = note.folded.text();
-            let mut spans: Vec<Range<usize>> = Vec::new();
-            for name in &names {
-                let mut from = 0;
-                while let Some(at) = folded[from..].find(name.as_str()) {
-                    let start = from + at;
-                    let end = start + name.len();
-                    from = end;
-                    if !whole_word(folded, start, end) {
-                        continue;
-                    }
-                    let span = note.folded.source_range(&note.source, start..end);
-                    if note
-                        .links
-                        .iter()
-                        .any(|link| link.span.start < span.end && span.start < link.span.end)
-                        || spans
-                            .iter()
-                            .any(|seen| seen.start < span.end && span.start < seen.end)
-                    {
-                        continue;
-                    }
-                    spans.push(span);
-                }
+            if !names.iter().any(|name| folded.contains(name.as_str())) {
+                continue;
             }
-            spans.sort_by_key(|span| span.start);
-            for span in spans.into_iter().take(MENTIONS_PER_NOTE) {
+            for span in note_mentions(note, &names) {
                 let (line, context, highlight) = position(note, &span);
-                found.push(Backlink {
+                scan.hits.push(Backlink {
                     source: source.clone(),
                     line,
                     context,
                     highlight,
                 });
             }
-            if found.len() >= limit {
+            if scan.hits.len() >= limit {
+                scan.hits.truncate(limit);
                 break;
             }
         }
-        found.truncate(limit);
-        found
+        scan
     }
 
     /// Notes that can hold a link to `path`, narrowed by the folded target and name indexes.
@@ -242,6 +238,69 @@ impl Index {
         }
         unresolved
     }
+}
+
+/// The result of [`Index::unlinked_mentions`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnlinkedScan {
+    pub hits: Vec<Backlink>,
+    /// False when the caller's `stop` ended the scan before every note was read.
+    pub complete: bool,
+}
+
+/// The first [`MENTIONS_PER_NOTE`] non-overlapping prose matches of `names` in `note`, in order.
+fn note_mentions(note: &Note, names: &[String]) -> Vec<Range<usize>> {
+    let mut found: Vec<Range<usize>> = Vec::new();
+    for prose in &note.prose {
+        let Some(text) = note.source.get(prose.clone()) else {
+            continue;
+        };
+        let folded = Folded::new(text);
+        let haystack = folded.text();
+        // Each name contributes enough matches that overlaps cannot starve the cap.
+        let per_name = MENTIONS_PER_NOTE * names.len();
+        let mut local: Vec<Range<usize>> = Vec::new();
+        for name in names {
+            let mut from = 0;
+            let mut taken = 0;
+            while taken < per_name
+                && let Some(at) = haystack[from..].find(name.as_str())
+            {
+                let start = from + at;
+                let end = start + name.len();
+                from = end;
+                if whole_word(haystack, start, end) && !in_url(text, &folded, start..end) {
+                    local.push(folded.source_range(text, start..end));
+                    taken += 1;
+                }
+            }
+        }
+        local.sort_by_key(|span| span.start);
+        let mut last_end = 0;
+        for span in local {
+            if span.start < last_end {
+                continue;
+            }
+            last_end = span.end;
+            found.push(prose.start + span.start..prose.start + span.end);
+            if found.len() == MENTIONS_PER_NOTE {
+                return found;
+            }
+        }
+    }
+    found
+}
+
+/// Whether the whitespace-delimited word around a match holds `://`, which marks a bare URL.
+fn in_url(text: &str, folded: &Folded, range: Range<usize>) -> bool {
+    let span = folded.source_range(text, range);
+    let start = text[..span.start]
+        .rfind(char::is_whitespace)
+        .map_or(0, |at| at + 1);
+    let end = text[span.end..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |at| span.end + at);
+    text[start..end].contains("://")
 }
 
 /// Whether `folded[start..end]` is not glued to letters or digits on either side.
@@ -302,6 +361,15 @@ mod tests {
         assert_eq!(index.backlink_count(&path("Missing.md")), 0);
     }
 
+    fn mentions(index: &Index, target: &str, limit: usize) -> Vec<(String, usize)> {
+        index
+            .unlinked_mentions(&path(target), limit, &|| false)
+            .hits
+            .iter()
+            .map(|hit| (hit.source.as_str().to_owned(), hit.line))
+            .collect()
+    }
+
     #[test]
     fn unlinked_mentions_skip_links_partial_words_and_the_note_itself() {
         let mut index = Index::new();
@@ -315,18 +383,49 @@ mod tests {
         );
         index.upsert(path("B.md"), "Only [[Local LLMs|local llms]] here.\n");
 
-        let mentions = index.unlinked_mentions(&path("Local LLMs.md"), 10);
-        let lines: Vec<(&str, usize)> = mentions
-            .iter()
-            .map(|mention| (mention.source.as_str(), mention.line))
-            .collect();
-        assert_eq!(lines, [("A.md", 1), ("A.md", 3)]);
+        let found = index.unlinked_mentions(&path("Local LLMs.md"), 10, &|| false);
         assert_eq!(
-            &mentions[0].context[mentions[0].highlight.clone()],
+            mentions(&index, "Local LLMs.md", 10),
+            [("A.md".to_owned(), 1), ("A.md".to_owned(), 3)]
+        );
+        assert_eq!(
+            &found.hits[0].context[found.hits[0].highlight.clone()],
             "local llms"
         );
-        assert_eq!(index.unlinked_mentions(&path("Local LLMs.md"), 1).len(), 1);
-        assert!(index.unlinked_mentions(&path("Missing.md"), 5).is_empty());
+        assert_eq!(mentions(&index, "Local LLMs.md", 1).len(), 1);
+        assert!(mentions(&index, "Missing.md", 5).is_empty());
+    }
+
+    #[test]
+    fn unlinked_mentions_read_prose_only() {
+        let mut index = Index::new();
+        index.upsert(path("Alpha.md"), "Body.\n");
+        index.upsert(
+            path("Code.md"),
+            "Inline `alpha` code.\n\n```\nalpha\n```\n\nSee [alpha](https://x.com/alpha) and https://alpha.com/p.\n\n![alpha](alpha.png)\n\n<span>alpha</span>\n",
+        );
+        index.upsert(path("Front.md"), "---\ntitle: alpha\n---\nNothing here.\n");
+        index.upsert(path("Prose.md"), "A real alpha mention.\n");
+        assert_eq!(
+            mentions(&index, "Alpha.md", 10),
+            [("Prose.md".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn unlinked_mentions_stop_at_the_per_note_cap_and_when_asked() {
+        let mut index = Index::new();
+        index.upsert(path("A.md"), "Body.\n");
+        index.upsert(path("Many.md"), &"A and A. ".repeat(5000));
+        index.upsert(path("Other.md"), "An A here.\n");
+        assert_eq!(
+            mentions(&index, "A.md", 100).len(),
+            MENTIONS_PER_NOTE + 1,
+            "three from one note, one from the other"
+        );
+        let cancelled = index.unlinked_mentions(&path("A.md"), 100, &|| true);
+        assert!(!cancelled.complete);
+        assert!(cancelled.hits.is_empty());
     }
 
     #[test]

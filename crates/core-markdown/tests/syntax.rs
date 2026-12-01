@@ -946,6 +946,27 @@ fn heading_ids_stay_unique_for_punctuation_and_colliding_suffixes() {
 }
 
 #[test]
+fn prose_ranges_skip_code_links_html_and_frontmatter() {
+    let source = "---\ntitle: hidden\n---\nSee `code` and [label](dest) or <b>bold</b>, then [[Wiki|alias]] end.\n\n```\nfenced\n```\n";
+    let document = parse(source);
+    let prose: Vec<&str> = document
+        .prose
+        .iter()
+        .map(|range| &source[range.clone()])
+        .collect();
+    let joined = prose.concat();
+    for hidden in [
+        "hidden", "code", "label", "dest", "bold", "Wiki", "alias", "fenced",
+    ] {
+        assert!(!joined.contains(hidden), "{hidden} leaked into {prose:?}");
+    }
+    assert!(
+        joined.contains("See ") && joined.contains(" end."),
+        "{prose:?}"
+    );
+}
+
+#[test]
 fn block_spans_cover_the_source_text() {
     let source = "# Title\n\nParagraph *emphasised* text.\n\n- one\n- two\n";
     let document = parse(source);

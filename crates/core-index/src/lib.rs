@@ -45,7 +45,7 @@ mod tags;
 mod text;
 
 pub use core_markdown::LinkOccurrence;
-pub use links::{Backlink, UnresolvedLink};
+pub use links::{Backlink, UnlinkedScan, UnresolvedLink};
 pub use note::{Heading, Note};
 pub use paths::name_keys;
 pub use quick::QuickMatch;

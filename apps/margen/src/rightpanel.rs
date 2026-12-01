@@ -731,7 +731,7 @@ impl Backlinks {
         let Ok(path) = VaultPath::new(path) else {
             return Self::default();
         };
-        Self::group(index.unlinked_mentions(&path, MENTION_LIMIT))
+        Self::group(index.unlinked_mentions(&path, MENTION_LIMIT, &|| false).hits)
     }
 
     fn group(entries: Vec<Backlink>) -> Self {

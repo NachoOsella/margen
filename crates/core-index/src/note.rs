@@ -29,6 +29,8 @@ pub struct Note {
     pub links: Vec<LinkOccurrence>,
     pub(crate) source: String,
     pub(crate) folded: Folded,
+    /// Byte ranges of literal prose: what a mention search may read.
+    pub(crate) prose: Vec<std::ops::Range<usize>>,
     pub(crate) line_starts: Vec<u32>,
 }
 
@@ -58,6 +60,7 @@ impl Note {
             headings,
             links: core_markdown::link_occurrences(&document),
             folded: Folded::new(source),
+            prose: document.prose.clone(),
             line_starts: line_starts(source),
             source: source.to_string(),
         }
