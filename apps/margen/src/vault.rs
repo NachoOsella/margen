@@ -398,6 +398,13 @@ pub enum IndexEdit {
 }
 
 impl IndexEdit {
+    pub fn path(&self) -> &VaultPath {
+        match self {
+            IndexEdit::Upsert(path, _) => path,
+            IndexEdit::Insert(note) => &note.path,
+        }
+    }
+
     pub fn apply(self, index: &mut Index) {
         match self {
             IndexEdit::Upsert(path, source) => index.upsert(path, &source),

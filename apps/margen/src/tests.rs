@@ -307,9 +307,11 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         "only the open note's ancestors open"
     );
     assert!(texts(&rt).iter().any(|text| text == "PDF"));
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text.contains("2026-07-13\nLegend:")));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.contains("2026-07-13\nLegend:"))
+    );
 
     let elements = rt.elements();
     let title = elements
@@ -589,9 +591,10 @@ fn the_split_scene_puts_active_projects_left_and_the_pitch_right() {
             .is_some(),
         "link keys include the pane id"
     );
-    assert!(rt
-        .find(&external_link(0, 0, "https://ollama.com"))
-        .is_none());
+    assert!(
+        rt.find(&external_link(0, 0, "https://ollama.com"))
+            .is_none()
+    );
 }
 
 #[test]
@@ -622,9 +625,11 @@ fn pitches_note_renders_properties_links_and_the_body() {
         tab_element.label.as_deref(),
         Some("Local LLMs make note-taking private again")
     );
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text.contains("For three years the smartest features")));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.contains("For three years the smartest features"))
+    );
     let (x, y) = rt
         .find(&external_link(0, 0, "https://ollama.com"))
         .expect("external links are activatable");
@@ -636,22 +641,32 @@ fn pitches_note_renders_properties_links_and_the_body() {
 #[test]
 fn kitchen_sink_renders_every_reading_construct() {
     let kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
-    assert!(kitchen
-        .find(&pane_key(0, "embed-margen-diagram.png"))
-        .is_some());
-    assert!(texts(&kitchen)
-        .iter()
-        .any(|text| text == "Collapsed by default"));
-    assert!(texts(&kitchen)
-        .iter()
-        .any(|text| text.contains("Write the raw note in the daily file")));
-    assert!(texts(&kitchen)
-        .iter()
-        .any(|text| text.contains("One line per observation")));
+    assert!(
+        kitchen
+            .find(&pane_key(0, "embed-margen-diagram.png"))
+            .is_some()
+    );
+    assert!(
+        texts(&kitchen)
+            .iter()
+            .any(|text| text == "Collapsed by default")
+    );
+    assert!(
+        texts(&kitchen)
+            .iter()
+            .any(|text| text.contains("Write the raw note in the daily file"))
+    );
+    assert!(
+        texts(&kitchen)
+            .iter()
+            .any(|text| text.contains("One line per observation"))
+    );
     assert!(texts(&kitchen).iter().any(|text| text.contains("E = mc^2")));
-    assert!(texts(&kitchen)
-        .iter()
-        .any(|text| text.contains("\\int_0^1")));
+    assert!(
+        texts(&kitchen)
+            .iter()
+            .any(|text| text.contains("\\int_0^1"))
+    );
     assert!(
         kitchen
             .elements()
@@ -659,9 +674,11 @@ fn kitchen_sink_renders_every_reading_construct() {
             .any(|element| element.role == "checkbox"),
         "task items render checkboxes"
     );
-    assert!(texts(&kitchen)
-        .iter()
-        .any(|text| text.contains("rg -l '^status:")));
+    assert!(
+        texts(&kitchen)
+            .iter()
+            .any(|text| text.contains("rg -l '^status:"))
+    );
 }
 
 #[test]
@@ -670,18 +687,22 @@ fn callout_titles_keep_their_inline_links() {
     let rt = timed(source);
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_heading(0, 1, "", "Lists")).is_some());
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text.contains("See Welcome and Lists")));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.contains("See Welcome and Lists"))
+    );
 }
 
 #[test]
 fn mixed_property_links_render_as_inline_links() {
     let source = "---\nrelated: \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
     let rt = timed(source);
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text.contains("Welcome and only B")));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.contains("Welcome and only B"))
+    );
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
@@ -690,9 +711,11 @@ fn mixed_property_links_render_as_inline_links() {
 fn list_property_items_keep_mixed_inline_links() {
     let source = "---\nrelated:\n  - \"[[Welcome]] and [[index/by-area|only B]]\"\n---\n\nBody.\n";
     let rt = timed(source);
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text.contains("Welcome and only B")));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text.contains("Welcome and only B"))
+    );
     assert!(rt.find(&vault_link(0, 0, "Welcome")).is_some());
     assert!(rt.find(&vault_link(0, 1, "index/by-area")).is_some());
 }
@@ -782,28 +805,40 @@ fn relative_markdown_links_open_vault_notes() {
         [Odd](obsidian://open?vault=Margen)";
     let inspect = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
     assert!(inspect.find(&exact_link(0, 0, "Welcome.md")).is_some());
-    assert!(inspect
-        .find(&exact_link(
-            0,
-            1,
-            "Pitches/Local LLMs make note-taking private again.md"
-        ))
-        .is_some());
-    assert!(inspect
-        .find(&exact_heading(0, 2, "Welcome.md", "Folders"))
-        .is_some());
-    assert!(inspect
-        .find(&external_link(0, 3, "https://ollama.com"))
-        .is_some());
-    assert!(inspect
-        .find(&external_link(0, 4, "mailto:notes@example.com"))
-        .is_some());
-    assert!(inspect
-        .find(&missing_link(0, 5, "obsidian://open?vault=Margen"))
-        .is_some());
-    assert!(inspect
-        .find(&external_link(0, 5, "obsidian://open?vault=Margen"))
-        .is_none());
+    assert!(
+        inspect
+            .find(&exact_link(
+                0,
+                1,
+                "Pitches/Local LLMs make note-taking private again.md"
+            ))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&exact_heading(0, 2, "Welcome.md", "Folders"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 3, "https://ollama.com"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 4, "mailto:notes@example.com"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&missing_link(0, 5, "obsidian://open?vault=Margen"))
+            .is_some()
+    );
+    assert!(
+        inspect
+            .find(&external_link(0, 5, "obsidian://open?vault=Margen"))
+            .is_none()
+    );
 
     let open = |key: &str| {
         let mut rt = runtime(synthetic_at("index/Synthetic.md", source), (900.0, 700.0));
@@ -831,9 +866,10 @@ fn standard_markdown_links_use_exact_vault_paths_and_raw_delimiters() {
     index_mut(&mut state).upsert(VaultPath::new("A?B.md").unwrap(), "");
     let mut rt = runtime(state, (900.0, 700.0));
 
-    assert!(rt
-        .find(&exact_link(0, 0, "Archive/Folder/Local.md"))
-        .is_none());
+    assert!(
+        rt.find(&exact_link(0, 0, "Archive/Folder/Local.md"))
+            .is_none()
+    );
     assert!(rt.find(&exact_link(0, 0, "Folder/Local.md")).is_none());
     assert!(rt.find(&exact_link(0, 1, "A?B.md")).is_some());
     let missing = missing_link(0, 0, "./Folder/Local.md");
@@ -878,9 +914,11 @@ fn clicking_a_wikilink_opens_the_target_note() {
         active_path(&rt),
         "Pitches/Self-hosting is a design problem.md"
     );
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text == "Self-hosting is a design problem"));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Self-hosting is a design problem")
+    );
 }
 
 #[test]
@@ -981,8 +1019,8 @@ fn page_down_scrolls_the_focused_note_while_the_tree_stays_put() {
 
 #[test]
 fn background_loader_builds_the_tree_and_index_and_wakes_the_window() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     let mut state = State::open(vec![sample_root()], false);
@@ -1497,9 +1535,11 @@ fn an_empty_switcher_offers_to_create_the_query() {
     shortcut(&mut rt, Key::Command('o'));
     type_text(&mut rt, "zzz");
     assert!(texts(&rt).iter().any(|text| text == "No notes found."));
-    assert!(texts(&rt)
-        .iter()
-        .any(|text| text == "Enter to create \"zzz\""));
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|text| text == "Enter to create \"zzz\"")
+    );
     press(&mut rt, Key::Enter);
     assert!(!rt.state.palette.is_open());
     assert_eq!(
@@ -3941,7 +3981,8 @@ fn the_graph_scene_settles_and_can_be_snapshotted() {
     let count = rt.state.graph.data.as_ref().map_or(0, |data| data.len());
     for index in 0..count {
         assert!(
-            rt.find(&pane_key(0, &format!("graph-label-{index}"))).is_some(),
+            rt.find(&pane_key(0, &format!("graph-label-{index}")))
+                .is_some(),
             "a small vault labels node {index}"
         );
     }
@@ -4564,7 +4605,9 @@ fn the_daily_note_is_created_from_the_configured_template() {
         "[daily_notes]\nfolder = \"Journal\"\ntemplate = \"Templates/Daily.md\"\n",
     );
     let mut rt = runtime(State::open(vec![vault.path()], true), (1500.0, 844.0));
-    run_note_command(&mut rt, |state, _| state.open_daily_note(&mut Tx::default()));
+    run_note_command(&mut rt, |state, _| {
+        state.open_daily_note(&mut Tx::default())
+    });
 
     let path = active_path(&rt);
     assert!(
@@ -5075,4 +5118,101 @@ fn a_repeated_heading_jump_lands_on_the_numbered_one() {
         .expect("drawn")
         .0;
     assert!(second[1] >= 0.0 && second[1] < 700.0, "in view: {second:?}");
+}
+
+#[test]
+fn a_deleted_or_renamed_note_is_not_resurrected_by_in_flight_index_replay() {
+    let mut state = threaded_vault(&[("Old.md", "Old body\n"), ("Keep.md", "Keep body\n")]);
+    state.upsert_index("Old.md", "Stale edit\n");
+    state.upsert_index("Keep.md", "[[New]]\n");
+    // A rename/delete refresh lands without Old.md while the worker is still on the old epoch.
+    let mut refreshed = Index::new();
+    refreshed.upsert(VaultPath::new("New.md").unwrap(), "Old body\n");
+    refreshed.upsert(VaultPath::new("Keep.md").unwrap(), "Keep body\n");
+    state.install_index(refreshed);
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert!(
+        !state.index.contains(&VaultPath::new("Old.md").unwrap()),
+        "the removed path is never resurrected"
+    );
+    assert!(state.index.contains(&VaultPath::new("New.md").unwrap()));
+    assert_eq!(
+        state
+            .index
+            .note(&VaultPath::new("Keep.md").unwrap())
+            .unwrap()
+            .source(),
+        "[[New]]\n",
+        "valid edits on surviving paths still replay"
+    );
+}
+
+#[test]
+fn a_rename_or_external_refresh_drops_stale_in_flight_edits_for_touched_notes() {
+    let vault = TempVault::new("notes-drop-stale-edit");
+    vault.write("Old.md", "Hello\n");
+    vault.write("Ref.md", "See [[Old]]\n");
+    vault.write("Watch.md", "Original Watch\n");
+    let mut state = State::open(vec![vault.path()], false);
+    poll_until(&mut state, |state| !state.loading);
+    let mut tx = Tx::default();
+
+    // Simulate an in-flight epoch-0 index edit on Ref.md when Rename lands.
+    let stale_ref = VaultPath::new("Ref.md").unwrap();
+    let mut stale_index = (*state.index).clone();
+    stale_index.upsert(stale_ref.clone(), "Stale Ref before rename\n");
+    let old_epoch = state.index_epoch;
+    state.index_sent = Some(vec![vault::IndexEdit::Upsert(
+        stale_ref.clone(),
+        "Stale Ref before rename\n".to_owned(),
+    )]);
+
+    state.notes.rename_text = rune::TextEdit::new("New");
+    state.notes.dialog = Some(notes_ops::Dialog::Rename {
+        target: "Old.md".to_owned(),
+        is_dir: false,
+    });
+    state.submit_rename(&mut tx);
+    state.notes_settle(&mut tx);
+    assert!(!state.apply_index_update(old_epoch, stale_index));
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert!(!state.index.contains(&VaultPath::new("Old.md").unwrap()));
+    assert!(state.index.contains(&VaultPath::new("New.md").unwrap()));
+    assert_eq!(
+        state.index.note(&stale_ref).unwrap().source(),
+        "See [[New]]\n",
+        "the rename's rewritten source is not clobbered by stale replay"
+    );
+
+    // An external modification also drops queued/in-flight stale edits for the changed path.
+    let watch = VaultPath::new("Watch.md").unwrap();
+    let mut stale_watch_index = (*state.index).clone();
+    stale_watch_index.upsert(watch.clone(), "Stale Watch before external\n");
+    let watch_epoch = state.index_epoch;
+    state.index_sent = Some(vec![vault::IndexEdit::Upsert(
+        watch.clone(),
+        "Stale Watch before external\n".to_owned(),
+    )]);
+    state.index_queue.push(vault::IndexEdit::Upsert(
+        watch.clone(),
+        "Queued stale Watch\n".to_owned(),
+    ));
+    vault.write("Watch.md", "External Watch\n");
+    state.notes_external(
+        vec![core_workspace::Change::Modified(watch.clone())],
+        &mut tx,
+    );
+    assert!(!state.apply_index_update(watch_epoch, stale_watch_index));
+    poll_until(&mut state, |state| {
+        state.index_sent.is_none() && state.index_queue.is_empty()
+    });
+    assert_eq!(
+        state.index.note(&watch).unwrap().source(),
+        "External Watch\n",
+        "external edits are not overwritten by stale in-flight or queued edits"
+    );
 }

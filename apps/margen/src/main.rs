@@ -485,16 +485,26 @@ impl State {
         self.index_sent = Some(edits);
     }
 
+    /// Drops queued and in-flight index edits matching `drop` so stale edits cannot resurrect
+    /// deleted/renamed paths or overwrite freshly reloaded notes.
+    pub(crate) fn drop_pending_index_edits(&mut self, drop: impl Fn(&VaultPath) -> bool) {
+        if let Some(sent) = &mut self.index_sent {
+            sent.retain(|edit| !drop(edit.path()));
+        }
+        self.index_queue.retain(|edit| !drop(edit.path()));
+    }
+
     /// Installs an index the worker built. One built on a replaced index is redone on the
     /// current one, so a vault refresh that landed meanwhile keeps the edits.
     fn apply_index_update(&mut self, epoch: u64, index: Index) -> bool {
-        let sent = self.index_sent.take().unwrap_or_default();
+        let mut sent = self.index_sent.take().unwrap_or_default();
         let applied = epoch == self.index_epoch;
         if applied {
             self.index = Arc::new(index);
             self.index_epoch += 1;
             self.index_changed();
         } else {
+            sent.retain(|edit| self.index.contains(edit.path()));
             let queued = std::mem::take(&mut self.index_queue);
             self.index_queue = sent;
             self.index_queue.extend(queued);
@@ -1762,6 +1772,7 @@ impl State {
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
+                self.drop_pending_index_edits(|_| true);
                 self.install_index(vault.index);
                 self.graph.reset_data(std::sync::Arc::new(vault.graph));
                 self.expanded.clear();
@@ -1882,6 +1893,8 @@ impl State {
         self.index = Arc::new(index);
         self.index_epoch += 1;
         self.index_revision += 1;
+        let current = Arc::clone(&self.index);
+        self.drop_pending_index_edits(|path| !current.contains(path));
         search::index_changed(self);
     }
 

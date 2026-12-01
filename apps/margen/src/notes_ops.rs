@@ -678,6 +678,12 @@ impl State {
             }
             NotesMessage::External(external) => {
                 self.adopt_refresh(external.refresh);
+                self.drop_pending_index_edits(|path| {
+                    external
+                        .changes
+                        .iter()
+                        .any(|change| change_touches(change, path.as_str()))
+                });
                 self.apply_external(&external.changes);
             }
         }
@@ -705,6 +711,22 @@ impl State {
         }
         if let Some(refresh) = refresh {
             self.adopt_refresh(refresh);
+            match &kind {
+                OpKind::Rename { from, to } => {
+                    self.drop_pending_index_edits(|path| {
+                        let text = path.as_str();
+                        is_within(text, from)
+                            || is_within(text, to)
+                            || report
+                                .as_ref()
+                                .is_some_and(|summary| summary.rewritten.iter().any(|p| p == text))
+                    });
+                }
+                OpKind::Delete { path } => {
+                    self.drop_pending_index_edits(|edit_path| is_within(edit_path.as_str(), path));
+                }
+                OpKind::Note { .. } | OpKind::Folder { .. } | OpKind::Daily { .. } => {}
+            }
         }
         if let Some(error) = error {
             match &kind {
