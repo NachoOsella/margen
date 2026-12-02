@@ -90,21 +90,32 @@
 //! writes the merged log back after a sync. The merge keeps every record, so rewriting the file
 //! in canonical order never loses or edits history.
 //!
+//! # Exams
+//!
+//! [`Exam`] is one line of `.app/study/exams.jsonl`: an id, a name, a date and the [`Subject`]
+//! it covers (folders, tags and notes). The file is only appended to: editing an exam appends
+//! its new line and removing one appends a removal, so two devices' files merge like the review
+//! log. [`ExamPlan`] turns an exam's cards and their states into the daily new-card target.
+//!
 //! # Clock
 //!
 //! Nothing in this crate calls `OffsetDateTime::now_utc()` or `now_local()`. The caller captures
 //! the timestamp of a review once, writes it to the log and passes it here, so tests and replay
 //! are exact.
 
+mod exam;
 mod log;
 mod plan;
+mod progress;
 mod queue;
 mod rating;
 mod record;
 mod scheduler;
 
+pub use exam::{EXAMS_PATH, Exam, Subject, format_date, parse_date};
 pub use log::{Conflict, LineProblem, ReviewLog};
 pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, PlanStatus};
+pub use progress::{MATURE_DAYS, Progress, RETENTION_DAYS};
 pub use queue::{DEFAULT_NEW_PER_DAY, DailyQueue, QueueConfig};
 pub use rating::Rating;
 pub use record::{MAX_REVIEW_YEAR, MIN_REVIEW_YEAR, Record, TimestampError};
