@@ -97,7 +97,7 @@ fn modal(theme: &Theme, state: &State) -> El {
         .max_w(MODAL_WIDTH)
         .radius(theme::DIALOG_RADIUS)
         .clip_rounded(theme::DIALOG_RADIUS)
-        .fill(theme.bg_primary)
+        .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.modal_shadow())
         .child(header(theme))
@@ -112,15 +112,15 @@ fn dismiss(state: &mut State, tx: &mut Tx) {
 fn header(theme: &Theme) -> El {
     row()
         .w_full()
+        .h(48.0)
         .px(theme::DIALOG_PAD)
-        .pt(16.0)
-        .pb(10.0)
-        .gap(8.0)
+        .gap(10.0)
         .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(icon(&icons::KEYBOARD, theme::ICON_SIZE).color(theme.accent))
         .child(
             text(title())
-                .font(theme.ui_at(15.0, 600.0))
+                .font(theme.ui_at(theme.ui_size + 1.0, 600.0))
                 .color(theme.text_normal)
                 .grow(1.0)
                 .truncate(),
@@ -141,9 +141,15 @@ fn close_button(theme: &Theme) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.92)
-        .focus_border(theme.accent)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .hover_group_pointer()
+        .mr(-6.0)
         .on_press_tx(|state: &mut State, tx: &mut Tx| dismiss(state, tx))
-        .child(icon(&icons::CLOSE, 15.0).color(theme.text_muted))
+        .child(
+            icon(&icons::CLOSE, 15.0)
+                .color(theme.text_faint)
+                .group_color(theme.text_normal),
+        )
 }
 
 fn body(theme: &Theme, state: &State) -> El {
@@ -158,8 +164,9 @@ fn body(theme: &Theme, state: &State) -> El {
     col()
         .w_full()
         .px(theme::DIALOG_PAD)
+        .pt(16.0)
         .pb(18.0)
-        .gap(16.0)
+        .gap(18.0)
         .max_h(max_height)
         .scroll(ScrollSpec::default())
         .child(shortcuts(theme, state))
@@ -343,19 +350,7 @@ fn shortcut(theme: &Theme, name: &str, caps: &[String]) -> El {
 }
 
 fn keycap(theme: &Theme, cap: &str) -> El {
-    el().h(20.0)
-        .min_w(20.0)
-        .px(5.0)
-        .radius(4.0)
-        .fill(theme.tint)
-        .border_sides([1.0, 1.0, 2.0, 1.0], theme.border)
-        .center()
-        .child(
-            text(cap.to_owned())
-                .font(theme::palette_meta())
-                .color(theme.text_muted)
-                .nowrap(),
-        )
+    theme.keycap(cap)
 }
 
 fn sample(theme: &Theme, code: &str, description: &str) -> El {

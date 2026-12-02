@@ -18,7 +18,7 @@ use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, spacer, t
 use crate::commands::Command;
 use crate::icons;
 use crate::reading::LinkSeq;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::vault::LoadedNote;
 use crate::{State, pane_key};
 
@@ -440,38 +440,62 @@ fn row_key(pane: usize, index: usize, part: &str) -> String {
 pub fn heading(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> El {
     let editing = state.editing_now(pane);
     let title = text(crate::i18n::t(crate::i18n::Msg::Properties))
-        .font(theme::property_heading())
+        .font(theme.property_heading())
         .color(theme.text_normal);
     let action = {
-        text(if editing { "Done" } else { "Edit" })
-            .key(pane_key(pane, "properties-edit"))
-            .role("button")
-            .label(if editing {
-                "Finish editing properties"
+        use crate::notes_ops::localized;
+        text(if editing {
+            localized("Done", "Listo")
+        } else {
+            localized("Edit", "Editar")
+        })
+        .key(pane_key(pane, "properties-edit"))
+        .role("button")
+        .label(if editing {
+            localized(
+                "Finish editing properties",
+                "Terminar de editar propiedades",
+            )
+        } else {
+            localized("Edit properties", "Editar propiedades")
+        })
+        .focusable(true)
+        .press_on_return()
+        .font(theme.ui(500.0))
+        .color(if editing {
+            theme.accent
+        } else {
+            theme.text_muted
+        })
+        .fill(if editing {
+            theme.accent_soft
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .px(8.0)
+        .py(2.0)
+        .radius(crate::theme::CONTROL_RADIUS)
+        .hover_fill(if editing {
+            theme.accent.alpha(0.22)
+        } else {
+            theme.item_hover
+        })
+        .press_scale(0.96)
+        .on_press_tx(move |state: &mut State, _: &mut Tx| {
+            if state.editing_now(pane) {
+                state.end_editing();
             } else {
-                "Edit properties"
-            })
-            .focusable(true)
-            .press_on_return()
-            .font(theme.ui(400.0))
-            .color(theme.text_muted)
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
-            .hover_fill(theme.item_hover)
-            .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                if state.editing_now(pane) {
-                    state.end_editing();
-                } else {
-                    state.begin_editing(pane);
-                }
-            })
+                state.begin_editing(pane);
+            }
+        })
     };
     let _ = note;
     row()
         .w_full()
         .items_center()
-        .mb(4.0)
+        .pb(6.0)
+        .mb(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(title)
         .child(spacer())
         .child(action)
@@ -483,7 +507,7 @@ fn read_only_heading(theme: &Theme) -> El {
         .items_center()
         .child(
             text(crate::i18n::t(crate::i18n::Msg::Properties))
-                .font(theme::property_heading())
+                .font(theme.property_heading())
                 .color(theme.text_normal),
         )
         .child(spacer())

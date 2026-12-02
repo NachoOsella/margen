@@ -43,7 +43,7 @@ fn modal(theme: &Theme, state: &State) -> El {
         .max_h(theme::SYNC_MAX_HEIGHT)
         .radius(theme::SYNC_RADIUS)
         .clip_rounded(theme::SYNC_RADIUS)
-        .fill(theme.bg_primary)
+        .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.modal_shadow())
         .child(header(theme, state))
@@ -60,14 +60,14 @@ fn header(theme: &Theme, state: &State) -> El {
         .gap(10.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-        .child(icon(&icons::SYNC, 16.0).color(theme.text_muted))
+        .child(icon(&icons::SYNC, 16.0).color(theme.accent))
         .child(
             text(if state.sync_ui.history.open {
                 strings::label(Label::NoteHistory)
             } else {
                 "GitHub sync"
             })
-            .font(theme.ui(600.0))
+            .font(theme.ui_at(theme.ui_size + 1.0, 600.0))
             .color(theme.text_normal),
         )
         .child(
@@ -76,9 +76,13 @@ fn header(theme: &Theme, state: &State) -> El {
             } else {
                 text(state.sync_ui.phase.title())
                     .key("sync:phase")
-                    .font(theme::palette_footer())
-                    .color(theme.text_faint)
-                    .ml(6.0)
+                    .font(theme.ui_small(500.0))
+                    .color(theme.text_muted)
+                    .fill(theme.tint)
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(9.0)
+                    .ml(2.0)
             },
         )
 }
@@ -113,14 +117,14 @@ fn body(theme: &Theme, state: &State) -> El {
         let mut copies = col().key("sync:copies").w_full().gap(2.0);
         copies = copies.child(
             text("Conflict copies kept")
-                .font(theme::palette_footer())
+                .font(theme.palette_footer())
                 .color(theme.text_faint),
         );
         for (index, copy) in ui.copies.iter().take(4).enumerate() {
             copies = copies.child(
                 text(copy.clone())
                     .key(format!("sync:copy:{index}"))
-                    .font(theme::mono(11.5))
+                    .font(theme.mono_at(11.5))
                     .color(theme.text_muted)
                     .w_full()
                     .wrap_anywhere(),
@@ -154,7 +158,7 @@ fn signed_out(theme: &Theme, state: &State) -> El {
         )))
         .child(if waiting {
             text("Requesting a code from GitHub")
-                .font(theme::palette_footer())
+                .font(theme.palette_footer())
                 .color(theme.text_faint)
         } else {
             el().h(0.0)
@@ -183,19 +187,19 @@ fn device_flow(theme: &Theme, state: &State) -> El {
         card = card
             .child(
                 text("Enter this code at GitHub")
-                    .font(theme::palette_footer())
+                    .font(theme.palette_footer())
                     .color(theme.text_faint),
             )
             .child(
                 text(code)
                     .key("sync:code")
-                    .font(theme::mono(theme::SYNC_CODE_SIZE).tracking(2.0))
+                    .font(theme.mono_at(theme::SYNC_CODE_SIZE).tracking(2.0))
                     .color(theme.text_normal),
             )
             .child(
                 text(url.clone())
                     .key("sync:url")
-                    .font(theme::mono(12.0))
+                    .font(theme.mono_at(12.0))
                     .color(theme.accent),
             )
             .child(
@@ -211,7 +215,7 @@ fn device_flow(theme: &Theme, state: &State) -> El {
             )
             .child(
                 text("The panel continues by itself once GitHub confirms the code.")
-                    .font(theme::palette_footer())
+                    .font(theme.palette_footer())
                     .color(theme.text_faint)
                     .w_full()
                     .wrap(),
@@ -399,7 +403,7 @@ fn scope_row(theme: &Theme, state: &State) -> El {
                 .child(el().size(8.0, 8.0).radius(4.0).fill(ink).mt(5.0))
                 .child(
                     text(message)
-                        .font(theme::palette_meta())
+                        .font(theme.palette_meta())
                         .color(ink)
                         .grow(1.0)
                         .wrap(),
@@ -472,7 +476,7 @@ fn history_view(theme: &Theme, state: &State) -> El {
         view = view.child(
             text(notice.clone())
                 .key("sync:history-notice")
-                .font(theme::palette_meta())
+                .font(theme.palette_meta())
                 .color(theme.accent)
                 .w_full()
                 .wrap(),
@@ -548,7 +552,7 @@ fn commit_row(
                 )
                 .child(
                     text(commit_meta(entry))
-                        .font(theme::palette_footer())
+                        .font(theme.palette_footer())
                         .color(theme.text_faint)
                         .w_full()
                         .wrap(),
@@ -604,7 +608,7 @@ fn version_section(theme: &Theme, state: &State) -> El {
             )
             .child(
                 text(commit_meta(entry))
-                    .font(theme::palette_footer())
+                    .font(theme.palette_footer())
                     .color(theme.text_faint)
                     .w_full()
                     .wrap(),
@@ -635,7 +639,7 @@ fn version_section(theme: &Theme, state: &State) -> El {
         section = section.child(
             text(strings::label(Label::VersionMatches))
                 .key("sync:version-matches")
-                .font(theme::palette_meta())
+                .font(theme.palette_meta())
                 .color(theme.text_muted)
                 .w_full()
                 .wrap(),
@@ -747,7 +751,7 @@ fn restore_row(theme: &Theme, state: &State, version: &super::history::Version) 
         .child(button)
         .child(
             text(hint.1.to_owned())
-                .font(theme::palette_footer())
+                .font(theme.palette_footer())
                 .color(hint.0)
                 .grow(1.0)
                 .wrap(),
@@ -757,7 +761,7 @@ fn restore_row(theme: &Theme, state: &State, version: &super::history::Version) 
 fn muted(theme: &Theme, key: &str, label: Label) -> El {
     text(strings::label(label))
         .key(key)
-        .font(theme::palette_meta())
+        .font(theme.palette_meta())
         .color(theme.text_faint)
         .w_full()
         .wrap()
@@ -808,7 +812,7 @@ fn banner(theme: &Theme, key: &str, message: &str, color: Color) -> El {
         .items_start()
         .child(
             text(message.to_owned())
-                .font(theme::palette_meta())
+                .font(theme.palette_meta())
                 .color(color)
                 .w_full()
                 .wrap(),
@@ -899,7 +903,7 @@ fn close_button(theme: &Theme) -> El {
         .label("Close the sync panel")
         .focusable(true)
         .press_on_return()
-        .pin(None, Some(12.0), Some(12.0), None)
+        .pin(None, Some(10.0), Some(14.0), None)
         .size(26.0, 26.0)
         .center()
         .radius(theme::CONTROL_RADIUS)
@@ -907,6 +911,12 @@ fn close_button(theme: &Theme) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.92)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .hover_group_pointer()
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_sync_panel(tx))
-        .child(icon(&icons::CLOSE, 16.0).color(theme.text_muted))
+        .child(
+            icon(&icons::CLOSE, 15.0)
+                .color(theme.text_faint)
+                .group_color(theme.text_normal),
+        )
 }

@@ -1401,7 +1401,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let folded: Vec<usize> = editor.folds.folded_lines().collect();
     let pill_folded = folded.clone();
     let style_folded = folded;
-    let (accent, faint, chip) = (theme.accent, theme.text_faint, theme.control_bg);
+    let (accent, faint, chip, soft) = (
+        theme.accent,
+        theme.text_faint,
+        theme.control_bg,
+        theme.accent_soft,
+    );
     let field = text_input(&editor.text, theme.note(400.0))
         .key(key)
         .role("textbox")
@@ -1426,7 +1431,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
             let folded = fold_pill_line(id).is_some_and(|line| style_folded.contains(&line));
             if folded {
                 PillStyle::new()
-                    .bg(chip)
+                    .bg(soft)
                     .fg(accent)
                     .radius(5.0)
                     .pad_x(3.0)

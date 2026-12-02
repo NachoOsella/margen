@@ -41,19 +41,22 @@ pub fn view_counts(
         .label(i18n::t(Msg::DocumentStatistics))
         .pin(None, None, Some(0.0), Some(0.0))
         .h(theme::STATUS_HEIGHT)
-        .pl(10.0)
+        .pl(4.0)
         .pr(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .items_center()
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
         .child(backlink_count(theme, backlinks))
+        .child(dot(theme))
         .child(item(
             theme,
             &counted(properties, Msg::PropertyOne, Msg::PropertyMany),
         ))
+        .child(dot(theme))
         .child(item(theme, &counted(words, Msg::WordOne, Msg::WordMany)))
+        .child(dot(theme))
         .child(item(
             theme,
             &counted(characters, Msg::CharacterOne, Msg::CharacterMany),
@@ -73,23 +76,34 @@ fn backlink_count(theme: &Theme, backlinks: usize) -> El {
         .center()
         .radius(4.0)
         .fill(Color::TRANSPARENT)
+        .hover_group_pointer()
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.97)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
         .on_press_tx(|state: &mut State, _: &mut Tx| {
             state.show_right_view(crate::rightpanel::View::Backlinks);
         })
         .child(
             text(label)
-                .font(theme::status())
-                .color(theme.text_faint)
+                .font(theme.status())
+                .color(theme.text_muted)
+                .group_color(theme.text_normal)
                 .nowrap(),
         )
 }
 
+/// The quiet separator between two counts.
+fn dot(theme: &Theme) -> El {
+    el().size(3.0, 3.0)
+        .radius(1.5)
+        .fill(theme.text_faint.alpha(0.55))
+        .a11y_hidden()
+}
+
 fn item(theme: &Theme, label: &str) -> El {
     text(label)
-        .font(theme::status())
+        .font(theme.status())
         .color(theme.text_faint)
         .nowrap()
 }

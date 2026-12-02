@@ -165,9 +165,13 @@ pub(crate) fn properties(
                 .w_full()
                 .items_start()
                 .gap(8.0)
+                .px(4.0)
                 .py(5.0)
+                .radius(crate::theme::CONTROL_RADIUS)
+                .hover_fill(theme.item_hover.alpha(0.5))
                 .child(
                     el().w(20.0)
+                        .h(theme.ui(400.0).line_height)
                         .center()
                         .child(icon(property_icon(value), 15.0).color(theme.text_faint)),
                 )
@@ -189,6 +193,7 @@ pub(crate) fn properties(
         text(crate::i18n::t(crate::i18n::Msg::AddProperty))
             .font(theme.ui(400.0))
             .color(theme.text_faint)
+            .px(4.0)
             .py(6.0),
     )
 }
@@ -266,8 +271,8 @@ fn property_pill(theme: &Theme, value: &str) -> El {
     } else {
         theme.tint
     })
-    .radius(4.0)
-    .px(6.0)
+    .radius(10.0)
+    .px(8.0)
     .py(1.0)
     .child(
         text(label)
@@ -382,6 +387,7 @@ pub(crate) fn block_view(
                 code_block(
                     theme,
                     pane,
+                    code.lang.as_deref(),
                     code.text.trim_end_matches('\n'),
                     block.span.start,
                 )
@@ -539,7 +545,9 @@ fn quote_view(
     let mut quote = col().key(key).w_full();
     if scope().indent < MAX_INDENT_DEPTH {
         quote = quote
-            .border_sides([0.0, 0.0, 0.0, 3.0], theme.accent.alpha(0.7))
+            .border_sides([0.0, 0.0, 0.0, 3.0], theme.accent.alpha(0.6))
+            .fill(theme.accent.alpha(0.04))
+            .corners([0.0, 4.0, 4.0, 0.0])
             .pl(16.0)
             .py(4.0);
     }
@@ -578,8 +586,8 @@ fn callout_view(
         .w_full()
         .items_center()
         .gap(8.0)
-        .px(12.0)
-        .py(8.0);
+        .px(14.0)
+        .py(10.0);
     if callout.folded.is_some() {
         header = header
             .role("button")
@@ -613,12 +621,13 @@ fn callout_view(
     let mut container = col()
         .key(&key)
         .w_full()
-        .fill(tint.alpha(0.10))
-        .border_sides([0.0, 0.0, 0.0, 3.0], tint)
-        .radius(6.0)
+        .fill(tint.alpha(if theme.dark { 0.10 } else { 0.08 }))
+        .border(1.0, tint.alpha(0.22))
+        .radius(8.0)
+        .clip_rounded(8.0)
         .child(header);
     if !folded {
-        container = container.child(col().w_full().px(12.0).pt(2.0).pb(10.0).gap(6.0).child(
+        container = container.child(col().w_full().px(14.0).pt(0.0).pb(12.0).gap(6.0).child(
             blocks_view(
                 theme,
                 state,
@@ -725,15 +734,15 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         .label(crate::i18n::t(crate::i18n::Msg::Task))
         .checked(checked)
         .disabled(true)
-        .size(14.0, 14.0)
-        .radius(3.0)
+        .size(15.0, 15.0)
+        .radius(4.0)
         .fill(if checked {
             theme.accent
         } else {
             Color::TRANSPARENT
         })
         .border(
-            1.0,
+            1.5,
             if checked {
                 theme.accent
             } else {
@@ -742,27 +751,46 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         )
         .center()
         .child(if checked {
-            icon(&icons::CHECK, 10.0).color(theme.bg_primary)
+            icon(&icons::CHECK, 11.0).color(theme.on_accent)
         } else {
             el()
         })
 }
 
-fn code_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
-    el().key(format!("pane:{pane}:code-{start}"))
+/// A fenced code block; a fence that names its language shows it in a quiet header strip.
+fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, start: usize) -> El {
+    let mut block = col()
+        .key(format!("pane:{pane}:code-{start}"))
         .w_full()
         .fill(theme.code_bg)
         .border(1.0, theme.border)
-        .radius(6.0)
-        .px(14.0)
-        .py(12.0)
-        .child(
+        .radius(8.0)
+        .clip_rounded(8.0);
+    if let Some(lang) = lang.filter(|lang| !lang.is_empty()) {
+        block = block.child(
+            row()
+                .w_full()
+                .h(28.0)
+                .px(14.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.7))
+                .child(
+                    text(lang.to_owned())
+                        .font(theme.mono_at(theme.code_size - 2.0).tracking(0.3))
+                        .color(theme.text_faint)
+                        .nowrap(),
+                ),
+        );
+    }
+    block.child(
+        el().w_full().px(16.0).py(12.0).child(
             text(source.to_owned())
                 .font(theme.code())
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
-        )
+        ),
+    )
 }
 
 fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
@@ -771,8 +799,8 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         .w_full()
         .fill(theme.code_bg)
         .border(1.0, theme.border)
-        .radius(6.0)
-        .px(14.0)
+        .radius(8.0)
+        .px(16.0)
         .py(12.0)
         .justify_center()
         .child(

@@ -24,7 +24,7 @@ use crate::splitter;
 use crate::study::{self, Mode, Scope, store::NoteCardPreview};
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
-use crate::widgets::{self, Tier};
+use crate::widgets::{self, Tier, segment_tab, segment_track};
 use crate::{LineTarget, State, pane_key};
 
 /// Rows a list shows before its "Show more" row.
@@ -356,21 +356,24 @@ fn tool_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon, size
         .size(size, size)
         .radius(theme::CONTROL_RADIUS)
         .center()
+        .hover_group_pointer()
         .fill(Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.94)
-        .child(icon(glyph, theme::ICON_SIZE).color(theme.text_muted))
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .child(
+            icon(glyph, theme::ICON_SIZE)
+                .color(theme.text_faint)
+                .group_color(theme.text_normal),
+        )
 }
 
 fn header(theme: &Theme, state: &State) -> El {
-    let mut tabs = row()
+    let mut tabs = segment_track(theme)
         .key("right-tablist")
         .role("tablist")
-        .label(t(Msg::RightViews))
-        .focus_group()
-        .gap(2.0)
-        .items_center();
+        .label(t(Msg::RightViews));
     for view in View::ALL {
         tabs = tabs.child(tab(theme, state, view));
     }
@@ -396,41 +399,9 @@ fn header(theme: &Theme, state: &State) -> El {
 
 fn tab(theme: &Theme, state: &State, view: View) -> El {
     let active = state.right.view == view;
-    el().key(view.key())
-        .role("tab")
-        .label(view.label())
-        .focusable(true)
-        .focus_selected(active)
+    segment_tab(theme, view.label(), view.glyph(), active)
+        .key(view.key())
         .controls("right-panel-body")
-        .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
-        .radius(theme::CONTROL_RADIUS)
-        .center()
-        .fill(if active {
-            theme.raised
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if active {
-                theme.border
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover_fill(if active {
-            theme.raised
-        } else {
-            theme.item_hover
-        })
-        .press_fill(theme.item_active)
-        .press_scale(0.94)
-        .child(icon(view.glyph(), theme::ICON_SIZE).color(if active {
-            theme.text_normal
-        } else {
-            theme.text_muted
-        }))
-        .press_on_return()
         .on_press(move |state: &mut State| state.right.view = view)
 }
 
@@ -464,23 +435,19 @@ fn section_header(theme: &Theme, key: &str, title: &str, count: Option<usize>) -
             None => title.to_owned(),
         })
         .w_full()
-        .h(24.0)
+        .h(28.0)
         .px(4.0)
+        .gap(6.0)
         .items_center()
         .child(
             text(title)
-                .font(theme::section_header())
+                .font(theme.section_header())
                 .color(theme.text_muted)
                 .nowrap(),
         )
         .child(spacer());
     if let Some(count) = count {
-        row = row.child(
-            text(count.to_string())
-                .font(theme::status())
-                .color(theme.text_faint)
-                .nowrap(),
-        );
+        row = row.child(widgets::count_pill(theme, count));
     }
     row
 }
@@ -495,11 +462,13 @@ fn unlinked_header(theme: &Theme, open: bool, count: Option<usize>) -> El {
         .expanded(open)
         .focusable(true)
         .w_full()
-        .h(24.0)
-        .mt(4.0)
+        .h(28.0)
+        .mt(8.0)
         .px(4.0)
-        .gap(4.0)
+        .gap(6.0)
         .items_center()
+        .radius(theme::TREE_ROW_RADIUS)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .hover_fill(theme.item_hover)
         .child(
             icon(
@@ -514,18 +483,13 @@ fn unlinked_header(theme: &Theme, open: bool, count: Option<usize>) -> El {
         )
         .child(
             text(title)
-                .font(theme::section_header())
+                .font(theme.section_header())
                 .color(theme.text_muted)
                 .nowrap(),
         )
         .child(spacer());
     if let Some(count) = count {
-        row = row.child(
-            text(count.to_string())
-                .font(theme::status())
-                .color(theme.text_faint)
-                .nowrap(),
-        );
+        row = row.child(widgets::count_pill(theme, count));
     }
     row.press_on_return()
         .on_press(|state: &mut State| state.right.unlinked_open = !state.right.unlinked_open)
@@ -733,11 +697,12 @@ fn group_row(theme: &Theme, group: &Group, open: bool, kind: Mentions) -> El {
         .expanded(open)
         .focusable(true)
         .w_full()
-        .h(26.0)
-        .gap(4.0)
+        .h(28.0)
+        .gap(6.0)
         .px(4.0)
         .radius(theme::TREE_ROW_RADIUS)
         .hover_fill(theme.item_hover)
+        .hover_group_pointer()
         .items_center()
         .child(
             icon(
@@ -748,7 +713,8 @@ fn group_row(theme: &Theme, group: &Group, open: bool, kind: Mentions) -> El {
                 },
                 12.0,
             )
-            .color(theme.text_faint),
+            .color(theme.text_faint)
+            .group_color(theme.text_normal),
         )
         .child(
             text(title)
@@ -757,12 +723,7 @@ fn group_row(theme: &Theme, group: &Group, open: bool, kind: Mentions) -> El {
                 .grow(1.0)
                 .truncate(),
         )
-        .child(
-            text(count.to_string())
-                .font(theme::status())
-                .color(theme.text_faint)
-                .nowrap(),
-        )
+        .child(widgets::count_pill(theme, count))
         .press_on_return()
         .on_press(move |state: &mut State| kind.toggle(state, &toggle))
 }
@@ -811,7 +772,9 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
         .mb(4.0)
         .radius(6.0)
         .fill(theme.snippet_bg)
+        .border(1.0, theme.border.alpha(0.6))
         .hover_fill(theme.item_hover)
+        .hover_border(theme.modal_border)
         .child(context)
         .press_on_return()
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
@@ -1266,12 +1229,7 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
             .grow(1.0)
             .truncate(),
     );
-    content = content.child(
-        text(node.count.to_string())
-            .font(theme::status())
-            .color(theme.text_faint)
-            .nowrap(),
-    );
+    content = content.child(widgets::count_pill(theme, node.count));
     row()
         .key(tag_key(node))
         .role("treeitem")
@@ -1292,16 +1250,21 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
         .focusable(true)
         .focus_selected(selected)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT)
+        .h(theme::TREE_ROW_HEIGHT + 2.0)
+        .px(4.0)
         .radius(theme::TREE_ROW_RADIUS)
         .fill(if selected {
             theme.item_active
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .hover_fill(if selected {
+            theme.item_active
+        } else {
+            theme.item_hover
+        })
         .items_center()
-        .child(content.ml(node.depth as f32 * 12.0))
+        .child(content.ml(node.depth as f32 * 14.0))
         .press_on_return()
         .on_press(move |state: &mut State| {
             state.right.select_tag(&identity);
@@ -1336,7 +1299,7 @@ fn flashcards_view(theme: &Theme, note: Option<&LoadedNote>, cache: &Cache) -> E
     };
     let button = |key, label, tier, mode| {
         let path = note.path.clone();
-        widgets::button_at(theme, key, label, tier, 28.0)
+        widgets::button_at(theme, key, label, tier, 30.0)
             .grow(1.0)
             .on_press(move |state: &mut State| state.start_session(Scope::Note(path.clone()), mode))
     };
@@ -1377,17 +1340,22 @@ fn flashcards_view(theme: &Theme, note: Option<&LoadedNote>, cache: &Cache) -> E
                 .focusable(true)
                 .press_on_return()
                 .w_full()
-                .gap(4.0)
-                .padding(6.0)
+                .gap(6.0)
+                .px(10.0)
+                .py(8.0)
                 .items_start()
-                .radius(theme::TREE_ROW_RADIUS)
+                .radius(6.0)
+                .fill(theme.snippet_bg)
+                .border(1.0, theme.border.alpha(0.6))
                 .hover_fill(theme.item_hover)
+                .hover_border(theme.modal_border)
                 .child(
                     text(kind)
-                        .font(theme::ui_small(500.0))
-                        .color(theme.text_muted)
-                        .fill(theme.tint)
-                        .px(4.0)
+                        .font(theme.ui_small(600.0).tracking(0.2))
+                        .color(theme.accent)
+                        .fill(theme.accent_soft)
+                        .px(6.0)
+                        .py(1.0)
                         .radius(4.0)
                         .nowrap(),
                 )
@@ -1447,16 +1415,22 @@ fn outline_row(theme: &Theme, row: &OutlineRow) -> El {
         .level(row.level as u32)
         .focusable(true)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT)
-        .pl(6.0)
+        .h(theme::TREE_ROW_HEIGHT + 2.0)
+        .pl(8.0)
         .pr(4.0)
         .radius(theme::TREE_ROW_RADIUS)
         .hover_fill(theme.item_hover)
+        .hover_group_pointer()
         .items_center()
         .child(
             text(row.text.clone())
-                .font(theme.ui(400.0))
-                .color(theme.text_muted)
+                .font(theme.ui(if row.level <= 1 { 500.0 } else { 400.0 }))
+                .color(if row.level <= 1 {
+                    theme.text_normal
+                } else {
+                    theme.text_muted
+                })
+                .group_color(theme.text_normal)
                 .grow(1.0)
                 .truncate()
                 .ml(row.level.saturating_sub(1) as f32 * 14.0),

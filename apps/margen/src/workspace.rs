@@ -11,7 +11,7 @@ use crate::splitter;
 use crate::statusbar;
 use crate::theme::{self, Theme};
 use crate::vault;
-use crate::widgets::icon_button;
+use crate::widgets::{icon_button, icon_toggle};
 use crate::{Pane, State, pane_key, pane_viewport};
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -51,22 +51,34 @@ pub fn view(theme: &Theme, state: &State) -> El {
     }
     if let Some(notice) = &state.notice {
         workspace = workspace.child(
-            el().key("note-notice")
+            row()
+                .key("note-notice")
                 .role("status")
                 .label(t(Msg::CouldNotOpenNote))
                 .pin(None, Some(52.0), Some(12.0), None)
                 .max_w(420.0)
-                .px(14.0)
+                .pl(12.0)
+                .pr(16.0)
                 .py(10.0)
+                .gap(10.0)
+                .items_start()
                 .fill(theme.bg_elevated)
                 .border(1.0, theme.modal_border)
                 .radius(8.0)
                 .box_shadow(theme.menu_shadow())
                 .child(
+                    el().size(6.0, 6.0)
+                        .mt((theme.ui(400.0).line_height - 6.0) / 2.0)
+                        .radius(3.0)
+                        .fill(theme.accent)
+                        .a11y_hidden(),
+                )
+                .child(
                     text(notice)
                         .font(theme.ui(400.0))
-                        .color(theme.text_muted)
-                        .w_full()
+                        .color(theme.text_normal)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .wrap(),
                 ),
         );
@@ -182,22 +194,18 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
             }),
         )
         .child(
-            el().key(pane_key(pane_index, "tab-list-menu"))
-                .role("button")
-                .label(t(Msg::AllTabs))
-                .focusable(true)
-                .size(24.0, 24.0)
-                .radius(theme::CONTROL_RADIUS)
-                .center()
-                .fill(Color::TRANSPARENT)
-                .hover_fill(theme.item_hover)
-                .press_fill(theme.item_active)
-                .press_scale(0.94)
-                .mr(2.0)
-                .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                    state.toggle_tab_menu(pane_index);
-                })
-                .child(icon(&icons::CHEVRON_DOWN, 16.0).color(theme.text_faint)),
+            icon_toggle(
+                theme,
+                &pane_key(pane_index, "tab-list-menu"),
+                t(Msg::AllTabs),
+                &icons::CHEVRON_DOWN,
+                state.tab_menu == Some(pane_index),
+            )
+            .size(28.0, 28.0)
+            .mr(2.0)
+            .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                state.toggle_tab_menu(pane_index);
+            }),
         )
         .child(toggle_for_last_pane(theme, state, pane_index))
 }
@@ -213,7 +221,7 @@ fn toggle_for_last_pane(theme: &Theme, state: &State, pane_index: usize) -> El {
 
 fn tab_view(
     theme: &Theme,
-    _state: &State,
+    state: &State,
     pane_index: usize,
     pane: &Pane,
     index: usize,
@@ -231,7 +239,8 @@ fn tab_view(
     let fitted =
         (available / pane.tabs.len().max(1) as f32).clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
     let width = natural.min(fitted);
-    row()
+    let dirty = tab.editor.dirty;
+    let mut frame = row()
         .key(format!("pane:{pane_index}:tab-frame:{}", tab.id))
         .w(width)
         .min_w(theme::TAB_MIN_WIDTH)
@@ -260,7 +269,23 @@ fn tab_view(
         } else {
             theme.item_hover
         })
-        .items_center()
+        .hover_group_pointer()
+        .items_center();
+    if active {
+        frame = frame.child(
+            el().absolute(theme::TAB_RADIUS, 0.0)
+                .w(width - 2.0 * theme::TAB_RADIUS)
+                .h(2.0)
+                .radius(1.0)
+                .fill(if state.active_pane == pane_index {
+                    theme.accent.alpha(0.85)
+                } else {
+                    theme.text_faint.alpha(0.5)
+                })
+                .a11y_hidden(),
+        );
+    }
+    frame
         .child(
             row()
                 .key(format!("pane:{pane_index}:tab:{}", tab.id))
@@ -273,24 +298,27 @@ fn tab_view(
                 .min_w(0.0)
                 .h_full()
                 .pl(14.0)
+                .pr(4.0)
                 .items_center()
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.activate_tab(pane_index, index, tx);
                 })
                 .child(
                     text(title.clone())
-                        .font(theme.ui(400.0))
+                        .font(theme.ui(if active { 500.0 } else { 400.0 }))
                         .color(if active {
                             theme.text_normal
                         } else {
                             theme.text_muted
                         })
+                        .group_color(theme.text_normal)
                         .grow(1.0)
                         .truncate(),
                 ),
         )
-        .child(
-            el().key(format!("pane:{pane_index}:tab-close:{}", tab.id))
+        .child({
+            let close = el()
+                .key(format!("pane:{pane_index}:tab-close:{}", tab.id))
                 .role("button")
                 .label(fill(Msg::CloseTabNamed, &title))
                 .size(20.0, 20.0)
@@ -298,12 +326,37 @@ fn tab_view(
                 .center()
                 .fill(Color::TRANSPARENT)
                 .hover_fill(theme.item_active)
+                .press_scale(0.9)
+                .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
                 .mr(8.0)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.close_tab(pane_index, index, tx);
-                })
-                .child(icon(&icons::CLOSE, 14.0).color(theme.text_faint)),
-        )
+                });
+            // An unsaved tab shows a dot where the close glyph sits until the pointer arrives.
+            if dirty {
+                close
+                    .child(
+                        el().absolute(7.0, 7.0)
+                            .size(6.0, 6.0)
+                            .radius(3.0)
+                            .fill(theme.text_muted)
+                            .group_opacity(1.0, 0.0)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        icon(&icons::CLOSE, 14.0)
+                            .color(theme.text_muted)
+                            .group_opacity(0.0, 1.0),
+                    )
+            } else {
+                close.child(
+                    icon(&icons::CLOSE, 14.0)
+                        .color(theme.text_faint)
+                        .group_opacity(if active { 1.0 } else { 0.55 }, 1.0)
+                        .group_color(theme.text_normal),
+                )
+            }
+        })
 }
 
 fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
@@ -311,7 +364,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
     let mut crumbs = row()
         .grow(1.0)
         .min_w(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .items_center()
         .justify_center();
     if tab.graph {
@@ -329,13 +382,17 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 crumbs = crumbs.child(
                     text("/")
                         .font(theme.ui(400.0))
-                        .color(theme.text_faint)
+                        .color(theme.text_faint.alpha(0.7))
                         .nowrap(),
                 );
             }
             let crumb = text(part.clone())
-                .font(theme.ui(400.0))
-                .color(theme.text_muted)
+                .font(theme.ui(if index == last { 500.0 } else { 400.0 }))
+                .color(if index == last {
+                    theme.text_normal
+                } else {
+                    theme.text_faint
+                })
                 .nowrap();
             crumbs = crumbs.child(if index == last {
                 crumb.truncate()
@@ -381,26 +438,28 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
         let mut actions = row().w(110.0).gap(2.0).items_center().justify_end();
         if tab.pdf.is_none() {
             actions = actions.child(
-                icon_button(
+                icon_toggle(
                     theme,
                     &pane_key(pane_index, "reading-mode"),
                     t(Msg::ToggleReadingView),
                     &icons::BOOK_OPEN,
+                    tab.note.is_some() && tab.editor.mode == editor_view::Mode::Reading,
                 )
-                .size(24.0, 24.0)
+                .size(26.0, 26.0)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.toggle_editor_mode(pane_index, tx);
                 }),
             );
         }
         actions.child(
-            icon_button(
+            icon_toggle(
                 theme,
                 &pane_key(pane_index, "view-more"),
                 t(Msg::MoreOptions),
                 &icons::MORE,
+                state.more_menu == Some(pane_index),
             )
-            .size(24.0, 24.0)
+            .size(26.0, 26.0)
             .on_press_tx(move |state: &mut State, _: &mut Tx| {
                 state.toggle_more(pane_index);
             }),
@@ -452,19 +511,22 @@ fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Optio
             .focusable(true)
             .press_on_return()
             .h(22.0)
-            .px(8.0)
-            .gap(4.0)
-            .mr(4.0)
+            .pl(7.0)
+            .pr(9.0)
+            .gap(5.0)
+            .mr(6.0)
             .items_center()
             .radius(11.0)
             .fill(theme.accent_soft)
-            .hover_fill(theme.raised)
-            .press_fill(theme.item_active)
-            .press_scale(0.97)
+            .border(1.0, theme.accent.alpha(0.28))
+            .hover_fill(theme.accent.alpha(0.24))
+            .press_fill(theme.accent.alpha(0.32))
+            .press_scale(0.96)
+            .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
             .on_press_tx(move |state: &mut State, _: &mut Tx| {
                 state.start_study(crate::study::Scope::Note(path.clone()));
             })
-            .child(icon(&icons::LAYOUT_GRID, 12.0).color(theme.accent))
+            .child(icon(&icons::CARDS, 12.0).color(theme.accent))
             .child(
                 text(label)
                     .font(theme.ui_small(600.0))
@@ -486,19 +548,22 @@ fn nav_button(
         .key(key)
         .role("button")
         .label(label)
-        .size(24.0, 24.0)
-        .radius(4.0)
+        .size(26.0, 26.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(Color::TRANSPARENT)
         .child(icon(glyph, 16.0).color(if enabled {
             theme.text_muted
         } else {
-            theme.text_faint
+            theme.text_faint.alpha(0.5)
         }));
     if enabled {
         button = button
             .focusable(true)
             .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .press_scale(0.94)
+            .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
             .on_press_tx(on_press);
     } else {
         button = button.disabled(true);
@@ -577,52 +642,77 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
                 .color(theme.text_faint),
         );
     }
-    col()
-        .w_full()
-        .h_full()
-        .center()
-        .gap(8.0)
-        .child(
-            text(t(Msg::NewTab))
-                .font(theme.ui_at(18.0, 600.0).lh(24.0))
-                .color(theme.text_muted)
-                .mb(8.0),
-        )
+    use core_config::commands as ids;
+    let actions = col()
+        .w(300.0)
+        .gap(2.0)
         .child(empty_action(
             theme,
+            state,
             pane_key(pane_index, "empty-new-note"),
             t(Msg::CreateNewNoteShortcut),
-            true,
+            &icons::FILE_PLUS,
+            ids::NEW_NOTE,
             |state, tx| state.new_note(tx),
         ))
         .child(empty_action(
             theme,
+            state,
             pane_key(pane_index, "empty-go-to-file"),
             t(Msg::GoToFileShortcut),
-            true,
+            &icons::SEARCH,
+            ids::QUICK_SWITCHER,
             |state, _| state.open_palette(crate::palette::Mode::Switcher),
         ))
         .child(empty_action(
             theme,
+            state,
             pane_key(pane_index, "empty-daily-note"),
             t(Msg::OpenDailyNote),
-            true,
+            &icons::CALENDAR,
+            ids::OPEN_DAILY_NOTE,
             |state, tx| state.open_daily_note(tx),
         ))
         .child(empty_action(
             theme,
+            state,
             pane_key(pane_index, "empty-study"),
             quick_study_label(),
-            true,
+            &icons::CARDS,
+            "",
             |state, _| state.open_planner(),
         ))
         .child(empty_action(
             theme,
+            state,
             pane_key(pane_index, "empty-close"),
             t(Msg::Close),
-            true,
+            &icons::CLOSE,
+            ids::CLOSE_TAB,
             |state, tx| state.close_active_tab(tx),
-        ))
+        ));
+    col()
+        .w_full()
+        .h_full()
+        .center()
+        .gap(6.0)
+        .child(
+            el().size(44.0, 44.0)
+                .radius(12.0)
+                .center()
+                .fill(theme.tint)
+                .border(1.0, theme.border)
+                .mb(10.0)
+                .a11y_hidden()
+                .child(icon(&icons::FILE_PLUS, 20.0).color(theme.text_faint)),
+        )
+        .child(
+            text(t(Msg::NewTab))
+                .font(theme.ui_at(theme.ui_size + 5.0, 600.0))
+                .color(theme.text_normal)
+                .mb(14.0),
+        )
+        .child(actions)
 }
 
 /// The empty tab's study action, which opens the planner rather than a review.
@@ -633,32 +723,55 @@ fn quick_study_label() -> &'static str {
     }
 }
 
+/// One quick action in the empty tab: an icon, the action and its bound keys as keycaps.
+/// `command` names the hotkey to show; an empty id shows none.
 fn empty_action(
     theme: &Theme,
+    state: &State,
     key: String,
     label: &str,
-    enabled: bool,
+    glyph: &'static rune::Icon,
+    command: &str,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let mut action = el()
+    // The localized label may already spell the shortcut in parentheses; the keycaps show it.
+    let shown = label.split_once(" (").map_or(label, |(name, _)| name);
+    let mut action = row()
         .key(key)
         .role("button")
         .label(label)
+        .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
+        .w_full()
+        .h(34.0)
         .px(10.0)
-        .py(4.0)
-        .radius(4.0)
-        .child(text(label).font(theme.ui(400.0)).color(if enabled {
-            theme.text_muted
-        } else {
-            theme.text_faint
-        }));
-    if enabled {
-        action = action
-            .focusable(true)
-            .hover_fill(theme.item_hover)
-            .on_press_tx(on_press);
-    } else {
-        action = action.disabled(true);
+        .gap(10.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.98)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .on_press_tx(on_press)
+        .child(
+            icon(glyph, 15.0)
+                .color(theme.text_faint)
+                .group_color(theme.accent),
+        )
+        .child(
+            text(shown)
+                .font(theme.ui(400.0))
+                .color(theme.text_muted)
+                .group_color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if !command.is_empty() {
+        for cap in crate::commands::hotkey(state, command) {
+            action = action.child(theme.keycap(cap));
+        }
     }
     action
 }

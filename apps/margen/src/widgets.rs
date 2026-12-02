@@ -129,19 +129,127 @@ pub fn ghost_button(theme: &Theme, key: impl Into<String>, label: &str) -> El {
         )
 }
 
-/// A square ghost icon button, the shell's shared toolbar control.
+/// A square ghost icon button, the shell's shared toolbar control. The glyph rests faint and
+/// brightens under the pointer, so the hover reads on the icon as well as the pill.
 pub fn icon_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
+    icon_toggle(theme, key, label, glyph, false)
+}
+
+/// [`icon_button`] that shows whether the view or mode it opens is on: an accent glyph on a soft
+/// accent tint while active.
+pub fn icon_toggle(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    glyph: &'static Icon,
+    active: bool,
+) -> El {
+    let (fill, ink, hover) = if active {
+        (theme.accent_soft, theme.accent, theme.accent.alpha(0.22))
+    } else {
+        (Color::TRANSPARENT, theme.text_faint, theme.item_hover)
+    };
     el().key(key)
         .role("button")
         .label(label)
         .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
         .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
         .radius(theme::CONTROL_RADIUS)
         .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(theme.item_hover)
-        .press_fill(theme.item_active)
-        .press_scale(0.97)
+        .fill(fill)
+        .hover_fill(hover)
+        .press_fill(if active { hover } else { theme.item_active })
+        .press_scale(0.94)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .child(icon(glyph, theme::ICON_SIZE).color(theme.text_faint))
+        .child(
+            icon(glyph, theme::ICON_SIZE)
+                .color(ink)
+                .group_color(if active {
+                    theme.accent
+                } else {
+                    theme.text_normal
+                }),
+        )
+}
+
+/// The recessed track behind a row of [`segment_tab`]s, such as the sidebar view switchers.
+pub fn segment_track(theme: &Theme) -> El {
+    row()
+        .padding(2.0)
+        .gap(2.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS + 2.0)
+        .fill(theme.track)
+        .focus_group()
+}
+
+/// One icon tab in a segmented track: the active one is a raised pill with a full-strength
+/// glyph; the rest are flat with a faint glyph that brightens under the pointer. The caller adds
+/// the key, the selection target and the press handler.
+pub fn segment_tab(theme: &Theme, label: &str, glyph: &'static Icon, active: bool) -> El {
+    let mut tab = el()
+        .role("tab")
+        .label(label)
+        .focusable(true)
+        .focus_selected(active)
+        .press_on_return()
+        .hover_group_pointer()
+        .size(theme::BUTTON_SIZE + 4.0, theme::BUTTON_SIZE - 2.0)
+        .radius(theme::CONTROL_RADIUS)
+        .center()
+        .fill(if active {
+            theme.raised
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                theme.modal_border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if active {
+            theme.raised
+        } else {
+            theme.item_hover
+        })
+        .press_fill(if active {
+            theme.raised
+        } else {
+            theme.item_active
+        })
+        .press_scale(0.94)
+        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP);
+    if active {
+        tab = tab.shadow(1.0, 2.0, theme.shadow.alpha(0.18));
+    }
+    tab.child(
+        icon(glyph, theme::ICON_SIZE - 1.0)
+            .color(if active {
+                theme.text_normal
+            } else {
+                theme.text_faint
+            })
+            .group_color(theme.text_normal),
+    )
+}
+
+/// A small rounded count beside a heading or a group title.
+pub fn count_pill(theme: &Theme, count: usize) -> El {
+    el().h(16.0)
+        .min_w(18.0)
+        .px(5.0)
+        .radius(8.0)
+        .center()
+        .fill(theme.tint)
+        .child(
+            text(count.to_string())
+                .font(theme.ui_small(500.0).lh(14.0))
+                .color(theme.text_muted)
+                .nowrap(),
+        )
 }

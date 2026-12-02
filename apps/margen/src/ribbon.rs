@@ -1,19 +1,11 @@
 //! The ribbon: a narrow strip of vault-level actions on the far left.
 
-use rune::{El, Icon, col};
+use rune::{El, Icon, col, el, spacer};
 
 use crate::i18n::{self, Lang, Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::widgets::icon_button;
-
-/// Two stacked cards: the study glyph for flashcards and the exam planner.
-static CARDS: Icon = Icon {
-    name: "margen-cards",
-    view: 16.0,
-    body: r#"<rect x="5.4" y="2.4" width="8.2" height="9.4" rx="1.4" stroke="currentColor"/>
-        <path d="M3.6 4.6H3A1.4 1.4 0 0 0 1.6 6v6.2A1.4 1.4 0 0 0 3 13.6h6.2A1.4 1.4 0 0 0 10.6 12.2v-.6" stroke="currentColor" stroke-linecap="round"/>"#,
-};
 
 /// The study button's name: the planner behind it lists exams and progress.
 fn study_label() -> &'static str {
@@ -31,7 +23,102 @@ fn zen_label() -> &'static str {
     }
 }
 
+/// One ribbon slot: the shared icon button at the ribbon's size.
+fn action(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
+    icon_button(theme, key, label, glyph).size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+}
+
+/// Vault actions sit at the top; the utilities that open a panel or change the whole window sit
+/// at the bottom, as in Obsidian.
 pub fn view(theme: &Theme, sidebar_open: bool) -> El {
+    let toggle = action(
+        theme,
+        "sidebar-rail-toggle",
+        if sidebar_open {
+            t(Msg::CollapseSidebar)
+        } else {
+            t(Msg::ExpandSidebar)
+        },
+        &icons::SIDEBAR,
+    )
+    .on_press_tx(|s: &mut crate::State, tx: &mut rune::Tx| {
+        s.toggle_sidebar();
+        let target = if s.sidebar_open {
+            "sidebar-toggle"
+        } else {
+            "sidebar-rail-toggle"
+        };
+        tx.focus(target, tx.focus_visible());
+    });
+    let top = col()
+        .gap(theme::RIBBON_GAP)
+        .items_center()
+        .child(
+            action(theme, "ribbon-new-note", t(Msg::NewNote), &icons::FILE_PLUS).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.new_note(tx);
+                },
+            ),
+        )
+        .child(
+            action(theme, "ribbon-search", t(Msg::Search), &icons::SEARCH).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.open_sidebar();
+                    state.sidebar_panel = crate::sidebar::Panel::Search;
+                    tx.focus("search-input", true);
+                },
+            ),
+        )
+        .child(
+            action(theme, "ribbon-daily", t(Msg::DailyNotes), &icons::CALENDAR).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.open_daily_note(tx);
+                },
+            ),
+        )
+        .child(
+            action(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    let pane = crate::graph::open(state);
+                    tx.focus(crate::graph::canvas_key(pane), true);
+                },
+            ),
+        )
+        .child(
+            action(theme, "ribbon-study", study_label(), &icons::CARDS).on_press_tx(
+                |state: &mut crate::State, _: &mut rune::Tx| {
+                    state.open_planner();
+                },
+            ),
+        );
+    let bottom = col()
+        .gap(theme::RIBBON_GAP)
+        .items_center()
+        .child(
+            action(theme, "ribbon-sync", t(Msg::GitHubSync), &icons::SYNC).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.open_sync_panel(tx);
+                },
+            ),
+        )
+        .child(
+            action(
+                theme,
+                "ribbon-command",
+                t(Msg::CommandPalette),
+                &icons::TERMINAL,
+            )
+            .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
+                state.open_palette(crate::palette::Mode::Commands);
+            }),
+        )
+        .child(
+            action(theme, "ribbon-zen", zen_label(), &crate::zen::ZEN).on_press_tx(
+                |state: &mut crate::State, tx: &mut rune::Tx| {
+                    state.toggle_zen_mode(tx);
+                },
+            ),
+        );
     col()
         .key("ribbon")
         .role("toolbar")
@@ -39,95 +126,15 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
         .w(theme::RIBBON_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
-        .py(4.0)
+        .pt(6.0)
+        .pb(10.0)
         .gap(theme::RIBBON_GAP)
         .items_center()
-        .child(
-            icon_button(
-                theme,
-                "sidebar-rail-toggle",
-                if sidebar_open {
-                    t(Msg::CollapseSidebar)
-                } else {
-                    t(Msg::ExpandSidebar)
-                },
-                &icons::SIDEBAR,
-            )
-            .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-            .on_press_tx(|s: &mut crate::State, tx: &mut rune::Tx| {
-                s.toggle_sidebar();
-                let target = if s.sidebar_open {
-                    "sidebar-toggle"
-                } else {
-                    "sidebar-rail-toggle"
-                };
-                tx.focus(target, tx.focus_visible());
-            }),
-        )
-        .child(
-            icon_button(theme, "ribbon-new-note", t(Msg::NewNote), &icons::FILE_PLUS)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.new_note(tx);
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-search", t(Msg::Search), &icons::SEARCH)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_sidebar();
-                    state.sidebar_panel = crate::sidebar::Panel::Search;
-                    tx.focus("search-input", true);
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    let pane = crate::graph::open(state);
-                    tx.focus(crate::graph::canvas_key(pane), true);
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-zen", zen_label(), &crate::zen::ZEN)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.toggle_zen_mode(tx);
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-daily", t(Msg::DailyNotes), &icons::CALENDAR)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_daily_note(tx);
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-study", study_label(), &CARDS)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
-                    state.open_planner();
-                }),
-        )
-        .child(
-            icon_button(theme, "ribbon-sync", t(Msg::GitHubSync), &icons::SYNC)
-                .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-                .on_press_tx(|state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_sync_panel(tx);
-                }),
-        )
-        .child(
-            icon_button(
-                theme,
-                "ribbon-command",
-                t(Msg::CommandPalette),
-                &icons::TERMINAL,
-            )
-            .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
-            .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
-                state.open_palette(crate::palette::Mode::Commands);
-            }),
-        )
+        .child(toggle)
+        .child(el().w(18.0).h(1.0).my(2.0).fill(theme.border).a11y_hidden())
+        .child(top)
+        .child(spacer())
+        .child(bottom)
 }
 
 #[cfg(test)]

@@ -24,8 +24,8 @@ pub fn view(
         .key(key)
         .w_full()
         .border(1.0, theme.border)
-        .radius(6.0)
-        .clip_rounded(6.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
         .fill(theme.bg_primary);
 
     let mut head = row().w_full().fill(theme.tint);
@@ -70,8 +70,8 @@ fn shares(columns: usize, weights: &[f32]) -> Vec<f32> {
 fn cell_at(theme: &Theme, share: f32, right: bool, bottom: bool, child: El) -> El {
     el().w_frac(share)
         .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
+        .px(12.0)
+        .py(8.0)
         .border_sides(
             [
                 0.0,
@@ -79,7 +79,7 @@ fn cell_at(theme: &Theme, share: f32, right: bool, bottom: bool, child: El) -> E
                 if bottom { 1.0 } else { 0.0 },
                 0.0,
             ],
-            theme.border,
+            theme.border.alpha(0.8),
         )
         .child(child)
 }

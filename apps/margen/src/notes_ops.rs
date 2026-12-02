@@ -1611,19 +1611,13 @@ fn dialog_view(theme: &Theme, state: &State, dialog: &Dialog) -> El {
             state.cancel_dialog(tx);
         })
         .w(theme::DIALOG_WIDTH)
-        .px(theme::DIALOG_PAD)
-        .py(theme::DIALOG_PAD)
         .radius(theme::DIALOG_RADIUS)
-        .fill(theme.bg_primary)
+        .clip_rounded(theme::DIALOG_RADIUS)
+        .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.modal_shadow())
-        .child(
-            text(title)
-                .font(theme.ui(600.0))
-                .color(theme.text_normal)
-                .mb(14.0),
-        )
-        .child(body);
+        .child(dialog_header(theme, title, None))
+        .child(body.padding(theme::DIALOG_PAD));
     col()
         .key("notes-overlay")
         .absolute(0.0, 0.0)
@@ -1632,6 +1626,28 @@ fn dialog_view(theme: &Theme, state: &State, dialog: &Dialog) -> El {
         .center()
         .fill(theme.scrim())
         .child(dialog)
+}
+
+/// The title row every Margen dialog opens with, ruled off from its body by a hairline.
+pub(crate) fn dialog_header(theme: &Theme, title: &str, close: Option<El>) -> El {
+    let mut header = row()
+        .w_full()
+        .h(48.0)
+        .px(theme::DIALOG_PAD)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(title)
+                .font(theme.ui_at(theme.ui_size + 1.0, 600.0))
+                .color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(close) = close {
+        header = header.child(close.mr(-6.0));
+    }
+    header
 }
 
 pub(crate) fn library_dialog(
@@ -1655,28 +1671,31 @@ pub(crate) fn library_dialog(
                 .label(title)
                 .modal_tx(true, close)
                 .w(theme::DIALOG_WIDTH)
-                .padding(theme::DIALOG_PAD)
-                .gap(10.0)
                 .radius(theme::DIALOG_RADIUS)
-                .fill(theme.bg_primary)
+                .clip_rounded(theme::DIALOG_RADIUS)
+                .fill(theme.bg_elevated)
                 .border(1.0, theme.modal_border)
                 .box_shadow(theme.modal_shadow())
+                .child(dialog_header(
+                    theme,
+                    title,
+                    Some(
+                        crate::widgets::icon_button(
+                            theme,
+                            &format!("{key}:close"),
+                            localized("Close", "Cerrar"),
+                            &crate::icons::CLOSE,
+                        )
+                        .on_press_tx(close),
+                    ),
+                ))
                 .child(
-                    row()
-                        .items_center()
-                        .child(text(title).font(theme.ui(600.0)).color(theme.text_normal))
-                        .child(rune::spacer())
-                        .child(
-                            crate::widgets::icon_button(
-                                theme,
-                                &format!("{key}:close"),
-                                localized("Close", "Cerrar"),
-                                &crate::icons::CLOSE,
-                            )
-                            .on_press_tx(close),
-                        ),
-                )
-                .child(body),
+                    col()
+                        .w_full()
+                        .padding(theme::DIALOG_PAD)
+                        .gap(10.0)
+                        .child(body),
+                ),
         )
 }
 
@@ -1687,13 +1706,15 @@ fn rename_body(theme: &Theme, state: &State, _target: &str) -> El {
             .label(i18n::t(Msg::NewName))
             .single_line()
             .autofocus()
-            .h(theme::CONTROL_HEIGHT)
+            .h(theme::CONTROL_HEIGHT + 2.0)
             .w_full()
-            .px(9.0)
-            .py(5.0)
+            .px(10.0)
+            .py(6.0)
             .radius(theme::CONTROL_RADIUS)
-            .fill(theme.code_bg)
+            .fill(theme.input_bg)
             .border(1.0, theme.border)
+            .hover_border(theme.text_faint)
+            .focus_border(theme.accent)
             .color(theme.text_normal)
             .caret(theme.accent, theme.accent.alpha(0.24))
             .on_edit(|state: &mut State| &mut state.notes.rename_text)
@@ -1703,7 +1724,7 @@ fn rename_body(theme: &Theme, state: &State, _target: &str) -> El {
         body = body.child(
             text(error)
                 .key("notes-dialog-error")
-                .font(theme::palette_meta())
+                .font(theme.palette_meta())
                 .color(theme.warning)
                 .w_full()
                 .wrap()
@@ -1715,7 +1736,7 @@ fn rename_body(theme: &Theme, state: &State, _target: &str) -> El {
             .w_full()
             .gap(8.0)
             .justify_end()
-            .mt(16.0)
+            .mt(20.0)
             .child(dialog_button(
                 theme,
                 "notes-dialog:cancel",
@@ -1753,7 +1774,7 @@ fn delete_body(theme: &Theme, target: &str, is_dir: bool) -> El {
                 .w_full()
                 .gap(8.0)
                 .justify_end()
-                .mt(18.0)
+                .mt(20.0)
                 .child(dialog_button(
                     theme,
                     "notes-dialog:cancel",
@@ -1809,18 +1830,24 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
         } else {
             localized("Bookmark", "Añadir marcador")
         };
-        menu_row(theme, "notes-menu:bookmark", label, move |state, tx| {
-            state.notes.menu = None;
-            if let Some(path) = item.path() {
-                tx.focus_when_shown(format!("tree:{path}"), true);
-            }
-            let change = if pinned {
-                BookmarkChange::Remove(item.clone())
-            } else {
-                BookmarkChange::Add(item.clone())
-            };
-            crate::bookmarks::change(state, change);
-        })
+        menu_row(
+            theme,
+            "notes-menu:bookmark",
+            label,
+            &crate::icons::BOOKMARK,
+            move |state, tx| {
+                state.notes.menu = None;
+                if let Some(path) = item.path() {
+                    tx.focus_when_shown(format!("tree:{path}"), true);
+                }
+                let change = if pinned {
+                    BookmarkChange::Remove(item.clone())
+                } else {
+                    BookmarkChange::Add(item.clone())
+                };
+                crate::bookmarks::change(state, change);
+            },
+        )
     });
 
     let menu_rows = if bookmark.is_some() { 6.0 } else { 5.0 };
@@ -1850,6 +1877,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
             theme,
             "notes-menu:new-note",
             i18n::t(Msg::NewNoteHere),
+            &crate::icons::NEW_NOTE,
             move |state: &mut State, tx: &mut Tx| {
                 state.notes.menu = None;
                 state.request(
@@ -1864,6 +1892,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
             theme,
             "notes-menu:new-folder",
             i18n::t(Msg::NewFolderHere),
+            &crate::icons::NEW_FOLDER,
             move |state: &mut State, tx: &mut Tx| {
                 state.notes.menu = None;
                 state.request(
@@ -1878,6 +1907,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
             theme,
             "notes-menu:daily",
             i18n::t(Msg::OpenDailyNote),
+            &crate::icons::CALENDAR,
             |state: &mut State, tx: &mut Tx| {
                 state.notes.menu = None;
                 state.open_daily_note(tx);
@@ -1888,6 +1918,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
             theme,
             "notes-menu:rename",
             i18n::t(Msg::Rename),
+            &crate::icons::PENCIL,
             move |state: &mut State, _: &mut Tx| {
                 state.notes.menu = None;
                 let name = match VaultPath::new(&rename_target) {
@@ -1907,6 +1938,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
             theme,
             "notes-menu:delete",
             i18n::t(Msg::Delete),
+            &crate::icons::TRASH,
             move |state: &mut State, tx: &mut Tx| {
                 state.notes.menu = None;
                 state.notes.dialog = Some(Dialog::Delete {
@@ -1926,21 +1958,47 @@ fn menu_row(
     theme: &Theme,
     key: &str,
     label: &str,
+    glyph: &'static rune::Icon,
     run: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let danger = key == "notes-menu:delete";
+    let ink = if danger {
+        theme.danger
+    } else {
+        theme.text_normal
+    };
     row()
         .key(key)
         .role("menuitem")
         .label(label)
         .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
         .w_full()
         .h(theme::MENU_ROW_HEIGHT)
-        .px(10.0)
-        .radius(4.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(theme::CONTROL_RADIUS)
         .items_center()
-        .hover_fill(theme.item_hover)
+        .hover_fill(if danger {
+            theme.danger.alpha(0.12)
+        } else {
+            theme.item_hover
+        })
+        .press_fill(theme.item_active)
+        .press_scale(0.98)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| run(state, tx))
-        .child(text(label).font(theme.ui(400.0)).color(theme.text_normal))
+        .child(
+            rune::icon(glyph, 15.0)
+                .color(if danger {
+                    theme.danger
+                } else {
+                    theme.text_faint
+                })
+                .group_color(ink),
+        )
+        .child(text(label).font(theme.ui(400.0)).color(ink))
 }
 
 #[cfg(test)]

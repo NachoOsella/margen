@@ -213,7 +213,68 @@ impl Theme {
     }
 
     pub fn ui_small(&self, weight: f32) -> TextStyle {
-        ui_small(weight).family(self.ui_family)
+        self.scaled(ui_small(weight))
+    }
+
+    /// A free UI style in the configured interface family, scaled with `ui_font_size` so a
+    /// larger interface keeps the same proportions between labels, rows and captions.
+    fn scaled(&self, style: TextStyle) -> TextStyle {
+        let factor = self.ui_size / UI_SIZE;
+        let line = if style.line_height > 0.0 {
+            style.line_height
+        } else {
+            style.size * 1.25
+        };
+        let mut scaled = style.family(self.ui_family);
+        scaled.size = (style.size * factor * 2.0).round() / 2.0;
+        scaled.lh((line * factor).round())
+    }
+
+    /// Status bar counts and quiet captions.
+    pub fn status(&self) -> TextStyle {
+        self.scaled(status())
+    }
+
+    pub fn palette_input(&self) -> TextStyle {
+        self.scaled(palette_input())
+    }
+
+    pub fn palette_row(&self) -> TextStyle {
+        self.scaled(palette_row())
+    }
+
+    pub fn palette_meta(&self) -> TextStyle {
+        self.scaled(palette_meta())
+    }
+
+    pub fn palette_footer(&self) -> TextStyle {
+        self.scaled(palette_footer())
+    }
+
+    pub fn section_header(&self) -> TextStyle {
+        self.scaled(section_header())
+    }
+
+    pub fn property_heading(&self) -> TextStyle {
+        self.scaled(property_heading())
+    }
+
+    /// A raised keyboard key: a soft fill with a heavier bottom edge, sized for `font`.
+    pub fn keycap(&self, label: impl Into<String>) -> rune::El {
+        rune::el()
+            .h(20.0)
+            .min_w(20.0)
+            .px(6.0)
+            .radius(5.0)
+            .fill(self.raised)
+            .border_sides([1.0, 1.0, 2.0, 1.0], self.modal_border)
+            .center()
+            .child(
+                rune::text(label.into())
+                    .font(self.scaled(TextStyle::new(11.5, 500.0).lh(14.0)))
+                    .color(self.text_muted)
+                    .nowrap(),
+            )
     }
 
     /// Note body text.
@@ -474,7 +535,7 @@ pub(crate) fn installed_names(monospace_only: bool) -> Vec<&'static str> {
     names
 }
 
-/// Rune's named family takes a static string. Bound both the number and size of interned lists./// Rune's named family takes a static string. Bound both the number and size of interned lists./// Rune's named family takes a static string. Bound both the number and size of interned lists.
+/// Rune's named family takes a static string. Bound both the number and size of interned lists.
 pub(crate) const FONT_LIST_MAX_BYTES: usize = 256;
 fn font_family(name: &str, role: FontRole) -> Family {
     Family::Named(interned_stack(name, role))

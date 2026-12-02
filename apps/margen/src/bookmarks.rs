@@ -2,7 +2,7 @@
 
 use core_vault::VaultPath;
 use core_workspace::{Bookmark, Bookmarks};
-use rune::{El, ScrollSpec, Tx, col, icon, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::State;
 use crate::commands::Command;
@@ -183,13 +183,22 @@ pub fn view(theme: &Theme, state: &State) -> El {
     }
     if state.bookmarks.is_empty() {
         return panel.child(
-            text(localized(
-                "Pin notes, folders, and searches here.",
-                "Guarda notas, carpetas y búsquedas aquí.",
-            ))
-            .font(theme.ui(400.0))
-            .color(theme.text_muted)
-            .wrap(),
+            col()
+                .w_full()
+                .mt(24.0)
+                .gap(10.0)
+                .items_center()
+                .child(icon(&icons::BOOKMARK, 20.0).color(theme.text_faint))
+                .child(
+                    text(localized(
+                        "Pin notes, folders, and searches here.",
+                        "Guarda notas, carpetas y búsquedas aquí.",
+                    ))
+                    .font(theme.ui(400.0))
+                    .color(theme.text_faint)
+                    .align(rune::Align::Center)
+                    .wrap(),
+                ),
         );
     }
     let mut list = col().w_full().gap(2.0);
@@ -206,7 +215,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
             row()
                 .w_full()
                 .items_center()
-                .gap(4.0)
+                .gap(2.0)
+                .hover_group_pointer()
+                .radius(theme::CONTROL_RADIUS)
+                .hover_fill(theme.item_hover)
                 .child(
                     row()
                         .key(&key)
@@ -217,13 +229,18 @@ pub fn view(theme: &Theme, state: &State) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .items_center()
-                        .gap(8.0)
-                        .px(6.0)
-                        .py(4.0)
+                        .gap(10.0)
+                        .px(8.0)
+                        .py(5.0)
                         .radius(theme::CONTROL_RADIUS)
-                        .hover_fill(theme.item_hover)
                         .on_press_tx(move |state, tx| open(state, &target, tx))
-                        .child(icon(glyph, theme::ICON_SIZE).color(theme.text_muted))
+                        .child(
+                            el().size(26.0, 26.0)
+                                .radius(theme::CONTROL_RADIUS)
+                                .center()
+                                .fill(theme.tint)
+                                .child(icon(glyph, 14.0).color(theme.text_muted)),
+                        )
                         .child(
                             col()
                                 .grow(1.0)
@@ -236,8 +253,8 @@ pub fn view(theme: &Theme, state: &State) -> El {
                                 )
                                 .child(
                                     text(detail)
-                                        .font(theme::palette_meta())
-                                        .color(theme.text_muted)
+                                        .font(theme.ui_small(400.0))
+                                        .color(theme.text_faint)
                                         .truncate(),
                                 ),
                         ),
@@ -249,6 +266,9 @@ pub fn view(theme: &Theme, state: &State) -> El {
                         localized("Remove bookmark", "Quitar marcador"),
                         &icons::CLOSE,
                     )
+                    .size(24.0, 24.0)
+                    .mr(4.0)
+                    .group_opacity(0.0, 1.0)
                     .on_press_tx(move |state: &mut State, tx| {
                         change(state, BookmarkChange::Remove(remove.clone()));
                         tx.focus_when_shown("sidebar-bookmarks", true);

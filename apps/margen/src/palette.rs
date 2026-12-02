@@ -14,13 +14,14 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rune::{
     AutoComplete, Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col,
-    el, rich, row, spacer, text, text_input,
+    el, icon, rich, row, spacer, text, text_input,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::State;
 use crate::commands::{self, Command};
 use crate::i18n::{Msg, fill, t};
+use crate::icons;
 use crate::theme::{self, Theme};
 
 /// Which list the modal shows.
@@ -192,7 +193,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
     let selected = state.palette.selected.min(entries.len().saturating_sub(1));
     let active = entries.get(selected).map(Entry::key).unwrap_or_default();
 
-    let field = text_input(&state.palette.query, theme::palette_input())
+    let field = text_input(&state.palette.query, theme.palette_input())
         .key("palette-input")
         .role("combobox")
         .label(mode.title())
@@ -220,9 +221,21 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .key("palette-input-row")
         .h(theme::PALETTE_INPUT_HEIGHT)
         .w_full()
-        .px(16.0)
+        .px(18.0)
+        .gap(12.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            icon(
+                match mode {
+                    Mode::Switcher => &icons::SEARCH,
+                    Mode::Commands => &icons::TERMINAL,
+                },
+                theme::ICON_SIZE + 2.0,
+            )
+            .color(theme.text_faint)
+            .a11y_hidden(),
+        )
         .child(field);
 
     let mut results = col()
@@ -242,10 +255,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         results = results.child(
             text(mode.empty())
                 .key("palette-empty")
-                .font(theme::palette_row())
+                .font(theme.palette_row())
                 .color(theme.text_faint)
                 .h(theme::PALETTE_ROW_HEIGHT)
-                .px(10.0)
+                .px(12.0)
                 .center_y(),
         );
         if mode == Mode::Switcher && !query.trim().is_empty() {
@@ -259,13 +272,11 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .h(theme::PALETTE_FOOTER_HEIGHT)
         .w_full()
         .px(16.0)
+        .gap(16.0)
         .items_center()
+        .fill(theme.bg_secondary.alpha(0.6))
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
-        .child(
-            text(mode.footer())
-                .font(theme::palette_footer())
-                .color(theme.text_faint),
-        );
+        .children(footer_hints(theme, mode));
 
     let panel = col()
         .key("palette-modal")
@@ -275,7 +286,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .w(theme::PALETTE_WIDTH)
         .radius(theme::PALETTE_RADIUS)
         .clip_rounded(theme::PALETTE_RADIUS)
-        .fill(theme.bg_primary)
+        .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.modal_shadow())
         .child(input_row)
@@ -291,6 +302,37 @@ pub fn view(theme: &Theme, state: &State) -> El {
             .pt(theme::PALETTE_TOP)
             .child(panel),
     )
+}
+
+/// The footer's instructions as keycaps and their action, from the localized footer line. Each
+/// hint is separated by three spaces; its first word names the keys.
+fn footer_hints(theme: &Theme, mode: Mode) -> Vec<El> {
+    mode.footer()
+        .split("   ")
+        .filter_map(|hint| {
+            let (keys, action) = hint.trim().split_once(' ')?;
+            let mut item = row().gap(6.0).items_center();
+            for key in footer_keys(keys) {
+                item = item.child(theme.keycap(key));
+            }
+            Some(
+                item.child(
+                    text(action.to_owned())
+                        .font(theme.palette_footer())
+                        .color(theme.text_faint)
+                        .nowrap(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Splits a footer key group such as `↑↓` or `⇧↵` into one cap per key. `esc` stays whole.
+fn footer_keys(keys: &str) -> Vec<String> {
+    if keys.chars().all(|c| c.is_ascii_alphabetic()) {
+        return vec![keys.to_owned()];
+    }
+    keys.chars().map(String::from).collect()
 }
 
 /// The "Enter to create ..." row under a switcher query that matches no note.
@@ -311,9 +353,9 @@ fn text_row(theme: &Theme, content: El, key: &str) -> El {
         .key(key)
         .w_full()
         .h(theme::PALETTE_ROW_HEIGHT)
-        .px(10.0)
+        .px(12.0)
         .items_center()
-        .child(content.font(theme::palette_meta()).color(theme.text_faint))
+        .child(content.font(theme.palette_meta()).color(theme.text_faint))
 }
 
 fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El {
@@ -322,7 +364,15 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
         Entry::Note(note) => note.title.as_str(),
         Entry::Command(id) => state.command(id).map_or(*id, |command| command.title()),
     };
-    let spans = highlight_spans(name, query, theme.accent);
+    let spans = highlight_spans(
+        name,
+        query,
+        if theme.dark {
+            theme.accent.mix(Color::WHITE, 0.25)
+        } else {
+            theme.accent
+        },
+    );
     let title = match entry {
         Entry::Note(note) => {
             let mut value = note.title.clone();
@@ -333,7 +383,7 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
                 value.push_str(&folder);
                 spans.push(
                     Span::new(start, value.len())
-                        .size(13.0)
+                        .size(theme.palette_meta().size)
                         .color(theme.text_faint),
                 );
             }
@@ -347,10 +397,10 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
         .h_full()
         .min_w(0.0)
         .items_center()
-        .gap(6.0)
+        .gap(4.0)
         .child(
             title
-                .font(theme::palette_row())
+                .font(theme.palette_row())
                 .color(theme.text_normal)
                 .grow(1.0)
                 .min_w(0.0)
@@ -361,21 +411,7 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
         if !caps.is_empty() {
             content = content.child(spacer());
             for cap in caps {
-                content = content.child(
-                    el().h(20.0)
-                        .min_w(20.0)
-                        .px(5.0)
-                        .radius(4.0)
-                        .fill(theme.tint)
-                        .border_sides([1.0, 1.0, 2.0, 1.0], theme.border)
-                        .center()
-                        .child(
-                            text(cap)
-                                .font(theme::palette_meta())
-                                .color(theme.text_muted)
-                                .nowrap(),
-                        ),
-                );
+                content = content.child(theme.keycap(cap));
             }
         }
     }
@@ -387,16 +423,30 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
         .focus_selected(selected)
         .w_full()
         .h(theme::PALETTE_ROW_HEIGHT)
-        .px(10.0)
+        .px(12.0)
         .radius(theme::PALETTE_ROW_RADIUS)
         .fill(if selected {
             theme.item_active
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
-        .items_center()
-        .child(content);
+        .hover_fill(if selected {
+            theme.item_active
+        } else {
+            theme.item_hover
+        })
+        .items_center();
+    if selected {
+        row = row.child(
+            el().absolute(0.0, 8.0)
+                .w(3.0)
+                .h(theme::PALETTE_ROW_HEIGHT - 16.0)
+                .radius(1.5)
+                .fill(theme.accent)
+                .a11y_hidden(),
+        );
+    }
+    row = row.child(content);
     match entry {
         Entry::Note(note) => {
             let path = note.path.as_str().to_owned();

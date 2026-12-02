@@ -416,17 +416,26 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         } else {
             Color::TRANSPARENT
         })
+        .border(
+            1.0,
+            if match_case {
+                theme.accent.alpha(0.35)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.toggle_match_case(tx))
         .child(
             text("Aa")
                 .font(theme.ui_at(11.5, 500.0))
                 .color(if match_case {
-                    theme.text_normal
+                    theme.accent
                 } else {
                     theme.text_faint
                 }),
         );
 
+    let missing = found.is_empty() && !state.find.query.text.is_empty();
     let find_row = row()
         .gap(4.0)
         .items_center()
@@ -434,17 +443,28 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         .child(find_field)
         .child(case_toggle)
         .child(
-            text(counter)
-                .key(pane_key(pane, "find-counter"))
-                .role("status")
-                .font(theme.ui(400.0))
-                .color(if found.is_empty() && !state.find.query.text.is_empty() {
-                    theme.text_error
-                } else {
-                    theme.text_muted
-                })
-                .min_w(64.0)
-                .nowrap(),
+            row().min_w(64.0).justify_center().child(
+                text(counter)
+                    .key(pane_key(pane, "find-counter"))
+                    .role("status")
+                    .font(theme.ui_small(500.0).tracking(0.2))
+                    .color(if missing {
+                        theme.text_error
+                    } else {
+                        theme.text_muted
+                    })
+                    .fill(if state.find.query.text.is_empty() {
+                        Color::TRANSPARENT
+                    } else if missing {
+                        theme.text_error.alpha(0.12)
+                    } else {
+                        theme.tint
+                    })
+                    .px(7.0)
+                    .py(2.0)
+                    .radius(9.0)
+                    .nowrap(),
+            ),
         )
         .child(
             small_button(
@@ -471,11 +491,11 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         .role("search")
         .label(t(Msg::FindInNote))
         .pin(None, Some(BAR_TOP), Some(16.0), None)
-        .padding(4.0)
-        .gap(4.0)
+        .padding(6.0)
+        .gap(6.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
-        .radius(8.0)
+        .radius(10.0)
         .box_shadow(theme.menu_shadow())
         // Escape from any control in the bar, not only its fields.
         .on_key(|state: &mut State, event: &KeyEvent, tx: &mut Tx| {
@@ -526,10 +546,13 @@ fn field(theme: &Theme, edit: &TextEdit, key: String, label: &str, placeholder: 
         .label(label)
         .single_line()
         .w(FIELD_WIDTH)
-        .h(theme::SEARCH_FIELD_HEIGHT - 4.0)
-        .px(8.0)
-        .radius(4.0)
+        .h(theme::SEARCH_FIELD_HEIGHT - 2.0)
+        .px(9.0)
+        .radius(theme::CONTROL_RADIUS)
         .fill(theme.input_bg)
+        .border(1.0, theme.border)
+        .hover_border(theme.text_faint)
+        .focus_border(theme.accent)
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .placeholder(placeholder, theme.text_faint)
@@ -540,7 +563,11 @@ fn small_button(theme: &Theme, key: String, label: &str) -> El {
         .role("button")
         .label(label)
         .focusable(true)
-        .size(theme::SEARCH_OPTION_SIZE, theme::SEARCH_OPTION_SIZE)
+        .press_on_return()
+        .size(
+            theme::SEARCH_OPTION_SIZE + 2.0,
+            theme::SEARCH_OPTION_SIZE + 2.0,
+        )
         .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(Color::TRANSPARENT)

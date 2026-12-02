@@ -1,9 +1,10 @@
 //! The tab strip's chevron menu and the pane's more menu: both close on an outside click or
 //! Escape and hand focus back to the control that opened them.
 
-use rune::{Color, El, Tx, col, el, text};
+use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
 
 use crate::i18n::{self, Lang, Msg, t};
+use crate::icons;
 use crate::study::{Mode, Scope};
 use crate::theme::{self, Theme};
 use crate::{Pane, State, pane_key};
@@ -61,34 +62,55 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
         let active = index == pane.active;
         let title = tab.title();
         menu = menu.child(
-            el().key(format!("pane:{pane_index}:tab-menu:{}", tab.id))
+            row()
+                .key(format!("pane:{pane_index}:tab-menu:{}", tab.id))
                 .role("menuitem")
                 .label(title.clone())
                 .focusable(true)
+                .press_on_return()
                 .w_full()
-                .px(10.0)
-                .py(6.0)
+                .h(theme::MENU_ROW_HEIGHT + 2.0)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
                 .radius(theme::CONTROL_RADIUS)
                 .fill(if active {
                     theme.item_active
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(theme.item_hover)
+                .hover_fill(if active {
+                    theme.item_active
+                } else {
+                    theme.item_hover
+                })
+                .press_scale(0.98)
+                .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.activate_tab(pane_index, index, tx);
                     state.close_tab_menu();
                     tx.focus(active_tab_key(state, pane_index), true);
                 })
                 .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(if active {
+                            theme.accent
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .a11y_hidden(),
+                )
+                .child(
                     text(title)
-                        .font(theme.ui(400.0))
+                        .font(theme.ui(if active { 500.0 } else { 400.0 }))
                         .color(if active {
                             theme.text_normal
                         } else {
                             theme.text_muted
                         })
-                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .truncate(),
                 ),
         );
@@ -105,7 +127,7 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
         .role("menu")
         .label(t(Msg::PaneOptions))
         .pin(None, Some(84.0), Some(8.0), None)
-        .w(theme::MENU_WIDTH)
+        .w(theme::MENU_WIDTH + 30.0)
         .padding(4.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
@@ -115,23 +137,38 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
             state.close_more();
             tx.focus(pane_key(pane, "view-more"), true);
         });
+    use core_config::commands as ids;
     if note_path.is_some() {
-        let reading = match tab.editor.mode {
-            crate::editor_view::Mode::Live => t(Msg::ReadingView),
-            crate::editor_view::Mode::Reading => t(Msg::LivePreview),
+        let (reading, glyph) = match tab.editor.mode {
+            crate::editor_view::Mode::Live => (t(Msg::ReadingView), &icons::BOOK_OPEN),
+            crate::editor_view::Mode::Reading => (t(Msg::LivePreview), &icons::PENCIL),
         };
-        menu = menu.child(item(theme, pane, "more-mode", reading, move |state, tx| {
-            state.close_more();
-            state.toggle_editor_mode(pane, tx);
-        }));
+        menu = menu.child(item(
+            theme,
+            state,
+            pane,
+            "more-mode",
+            reading,
+            glyph,
+            ids::TOGGLE_READING_VIEW,
+            Danger::No,
+            move |state, tx| {
+                state.close_more();
+                state.toggle_editor_mode(pane, tx);
+            },
+        ));
     }
     if let Some(path) = note_path {
         let review_path = path.to_owned();
-        menu = menu.child(item(
+        menu = menu.child(separator(theme)).child(item(
             theme,
+            state,
             pane,
             "more-study-note",
             label("Review flashcards", "Repasar tarjetas"),
+            &icons::CARDS,
+            "",
+            Danger::No,
             move |state, _| {
                 state.close_more();
                 state.start_study(Scope::Note(review_path.clone()));
@@ -140,20 +177,28 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
         let quick_path = path.to_owned();
         menu = menu.child(item(
             theme,
+            state,
             pane,
             "more-study-quick",
             label("Quick review", "Repaso rápido"),
+            &icons::FLASHCARDS,
+            "",
+            Danger::No,
             move |state, _| {
                 state.close_more();
                 state.start_session(Scope::Note(quick_path.clone()), Mode::Quick);
             },
         ));
     }
-    menu = menu.child(item(
+    menu = menu.child(separator(theme)).child(item(
         theme,
+        state,
         pane,
         "split-right",
         t(Msg::SplitRight),
+        &icons::SPLIT,
+        ids::SPLIT_RIGHT,
+        Danger::No,
         move |state, tx| {
             state.split_right(pane, tx);
         },
@@ -162,9 +207,13 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
         menu = menu
             .child(item(
                 theme,
+                state,
                 pane,
                 "more-rename",
                 t(Msg::RenameFile),
+                &icons::PENCIL,
+                ids::RENAME,
+                Danger::No,
                 move |state, tx| {
                     state.close_more();
                     state.begin_rename(tx);
@@ -172,20 +221,28 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
             ))
             .child(item(
                 theme,
+                state,
                 pane,
                 "more-delete",
                 t(Msg::DeleteFile),
+                &icons::TRASH,
+                ids::DELETE,
+                Danger::Yes,
                 move |state, tx| {
                     state.close_more();
                     state.begin_delete(tx);
                 },
             ));
     }
-    menu.child(item(
+    menu.child(separator(theme)).child(item(
         theme,
+        state,
         pane,
         "more-close",
         t(Msg::CloseCurrentTab),
+        &icons::CLOSE,
+        ids::CLOSE_TAB,
+        Danger::No,
         move |state, tx| {
             state.close_more();
             state.close_active_tab(tx);
@@ -193,33 +250,82 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
     ))
 }
 
+/// One menu row: a leading glyph, the action and the keys bound to `command`, if any.
+#[allow(clippy::too_many_arguments)]
 fn item(
     theme: &Theme,
+    state: &State,
     pane: usize,
     suffix: &str,
     label: &str,
+    glyph: &'static Icon,
+    command: &str,
+    tier: Danger,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    el().key(pane_key(pane, suffix))
+    let ink = match tier {
+        Danger::No => theme.text_normal,
+        Danger::Yes => theme.danger,
+    };
+    let mut row = row()
+        .key(pane_key(pane, suffix))
         .role("menuitem")
         .label(label)
         .focusable(true)
         .press_on_return()
+        .hover_group_pointer()
         .w_full()
-        .px(10.0)
-        .py(6.0)
+        .h(theme::MENU_ROW_HEIGHT + 2.0)
+        .px(8.0)
+        .gap(10.0)
+        .items_center()
         .radius(theme::CONTROL_RADIUS)
-        .hover_fill(theme.item_hover)
+        .hover_fill(match tier {
+            Danger::No => theme.item_hover,
+            Danger::Yes => theme.danger.alpha(0.12),
+        })
         .press_fill(theme.item_active)
         .press_scale(0.98)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
         .on_press_tx(on_press)
+        .child(
+            icon(glyph, 15.0)
+                .color(match tier {
+                    Danger::No => theme.text_faint,
+                    Danger::Yes => theme.danger,
+                })
+                .group_color(ink),
+        )
         .child(
             text(label.to_owned())
                 .font(theme.ui(400.0))
-                .color(theme.text_normal)
-                .w_full()
+                .color(ink)
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
-        )
+        );
+    if !command.is_empty() {
+        for cap in crate::commands::hotkey(state, command) {
+            row = row.child(theme.keycap(cap));
+        }
+    }
+    row
+}
+
+/// Whether a menu row destroys something and reads in the danger color.
+#[derive(Clone, Copy)]
+enum Danger {
+    No,
+    Yes,
+}
+
+/// A hairline between groups of menu rows.
+fn separator(theme: &Theme) -> El {
+    el().w_full()
+        .h(1.0)
+        .my(4.0)
+        .fill(theme.border)
+        .a11y_hidden()
 }
 
 /// Headless scene: eight notes in eight tabs, the last one active.

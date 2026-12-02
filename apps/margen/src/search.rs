@@ -20,7 +20,9 @@ use rune::{
 };
 
 use crate::icons;
+use crate::notes_ops::localized;
 use crate::theme::{self, Theme};
+use crate::widgets;
 use crate::{LineTarget, State, pane_viewport};
 
 /// How long typing rests before the query runs.
@@ -345,10 +347,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
     }
     if let Some(summary) = summary(state) {
         panel = panel.child(
-            row().w_full().px(12.0).pt(8.0).pb(4.0).child(
+            row().w_full().px(12.0).pt(4.0).pb(6.0).child(
                 text(summary)
                     .key("search-summary")
-                    .font(theme::status())
+                    .font(theme.section_header())
                     .color(theme.text_faint),
             ),
         );
@@ -361,27 +363,28 @@ fn field(theme: &Theme, state: &State) -> El {
     let mut box_row = row()
         .key("search-field")
         .w_full()
-        .h(theme::SEARCH_FIELD_HEIGHT)
-        .px(6.0)
-        .gap(4.0)
+        .h(theme::SEARCH_FIELD_HEIGHT + 2.0)
+        .pl(9.0)
+        .pr(4.0)
+        .gap(6.0)
         .items_center()
         .fill(theme.input_bg)
-        .radius(6.0)
+        .radius(theme::CONTROL_RADIUS)
         .border(1.0, theme.border)
-        .hover_border(theme.modal_border)
+        .hover_border(theme.text_faint)
         .focus_within_ring(1.5, 0.0, theme.accent)
         .child(icon(&icons::SEARCH, 14.0).color(theme.text_faint))
         .child(
             text_input(&state.search.edit, theme.ui(400.0))
                 .key("search-input")
                 .role("searchbox")
-                .label("Search vault")
+                .label(localized("Search vault", "Buscar en la bóveda"))
                 .on_focus_change(|state: &mut State, focused, _| {
                     if !focused {
                         state.search.submitted = None;
                     }
                 })
-                .placeholder("Search...", theme.text_faint)
+                .placeholder(localized("Search...", "Buscar..."), theme.text_faint)
                 .single_line()
                 .h_full()
                 .align_y(Align::Center)
@@ -403,20 +406,29 @@ fn field(theme: &Theme, state: &State) -> El {
         box_row = box_row.child(
             el().key("search-clear")
                 .role("button")
-                .label("Clear search")
+                .label(localized("Clear search", "Borrar búsqueda"))
                 .focusable(true)
-                .size(18.0, 18.0)
-                .radius(3.0)
+                .press_on_return()
+                .hover_group_pointer()
+                .size(theme::SEARCH_OPTION_SIZE, theme::SEARCH_OPTION_SIZE)
+                .radius(theme::CONTROL_RADIUS)
                 .center()
                 .hover_fill(theme.item_hover)
+                .press_fill(theme.item_active)
+                .press_scale(0.92)
+                .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
                 .on_press_tx(|state: &mut State, tx: &mut Tx| {
                     state.search.clear();
                     tx.focus("search-input", true);
                 })
-                .child(icon(&icons::CLOSE, 13.0).color(theme.text_faint)),
+                .child(
+                    icon(&icons::CLOSE, 13.0)
+                        .color(theme.text_faint)
+                        .group_color(theme.text_normal),
+                ),
         );
     }
-    row().w_full().px(8.0).pt(8.0).pb(6.0).child(box_row)
+    row().w_full().px(8.0).pt(6.0).pb(6.0).child(box_row)
 }
 
 /// Match case, drawn as Obsidian's `Aa` toggle inside the search box.
@@ -424,7 +436,7 @@ fn match_case(theme: &Theme, state: &State) -> El {
     let active = state.search.match_case;
     el().key("search-match-case")
         .role("switch")
-        .label("Match case")
+        .label(localized("Match case", "Distinguir mayúsculas"))
         .checked(active)
         .focusable(true)
         .focus_selected(active)
@@ -436,6 +448,14 @@ fn match_case(theme: &Theme, state: &State) -> El {
         } else {
             Color::TRANSPARENT
         })
+        .border(
+            1.0,
+            if active {
+                theme.accent.alpha(0.35)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .hover_fill(if active {
             theme.accent.alpha(if theme.dark { 0.22 } else { 0.15 })
         } else {
@@ -462,11 +482,15 @@ fn summary(state: &State) -> Option<String> {
     }
     let count = state.search.results.len();
     if count == 0 {
-        return Some("No results".to_owned());
+        return Some(localized("No results", "Sin resultados").to_owned());
     }
-    let plural = if count == 1 { "" } else { "s" };
     let mark = if state.search.truncated() { "+" } else { "" };
-    Some(format!("{count}{mark} result{plural}"))
+    let noun = if count == 1 {
+        localized("result", "resultado")
+    } else {
+        localized("results", "resultados")
+    };
+    Some(format!("{count}{mark} {noun}"))
 }
 
 /// The matches, one collapsible group per file with its matching lines under it.
@@ -564,18 +588,13 @@ fn file_row(theme: &Theme, state: &State, hit: &SearchHit) -> El {
     }
     header = header.child(
         text(hit.title.clone())
-            .font(theme.ui(400.0))
+            .font(theme.ui(500.0))
             .color(theme.text_normal)
             .grow(1.0)
             .truncate(),
     );
     if expandable {
-        header = header.child(
-            text(hit.snippets.len().to_string())
-                .font(theme.ui_at(11.0, 400.0))
-                .color(theme.text_faint)
-                .pr(4.0),
-        );
+        header = header.child(widgets::count_pill(theme, hit.snippets.len()).mr(2.0));
     }
     header
 }
@@ -596,9 +615,10 @@ fn line_row(theme: &Theme, path: &str, snippet: &Snippet) -> El {
         .w_full()
         .pl(24.0)
         .pr(6.0)
-        .py(2.0)
+        .py(4.0)
         .radius(theme::TREE_ROW_RADIUS)
         .hover_fill(theme.item_hover)
+        .hover_group_pointer()
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             state.open_search_match(&target, Some(line_target.clone()), tx);
         })
@@ -613,7 +633,15 @@ fn line_row(theme: &Theme, path: &str, snippet: &Snippet) -> El {
             rich(shown, marks)
                 .font(theme.ui(400.0))
                 .color(theme.text_muted)
+                .group_color(theme.text_normal)
                 .w_full(),
+        )
+        .child(
+            el().absolute(10.0, 0.0)
+                .w(1.0)
+                .h_full()
+                .fill(theme.border)
+                .a11y_hidden(),
         )
 }
 
@@ -716,7 +744,7 @@ fn marks(theme: &Theme, text: &str, ranges: &[Range<usize>]) -> Vec<Span> {
         cursor = range.end;
         spans.push(
             Span::new(range.start, range.end)
-                .bg(theme.search_match, 0.0)
+                .bg(theme.search_match, 1.0)
                 .color(theme.text_normal),
         );
     }

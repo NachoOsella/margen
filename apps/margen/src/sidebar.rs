@@ -10,7 +10,7 @@ use crate::icons;
 use crate::search;
 use crate::theme::{self, Theme};
 use crate::vault::{TreeIndex, attachment_badge, build_tree_index, display_name};
-use crate::widgets::icon_button;
+use crate::widgets::{icon_button, icon_toggle, segment_tab, segment_track};
 
 /// The sidebar's commands, listed by the command palette.
 pub fn commands() -> Vec<Command> {
@@ -129,13 +129,10 @@ fn header(theme: &Theme, state: &State) -> El {
         .px(6.0)
         .items_center()
         .child(
-            row()
+            segment_track(theme)
                 .key("sidebar-views")
                 .role("tablist")
                 .label("Sidebar views")
-                .gap(2.0)
-                .items_center()
-                .focus_group()
                 .child(view_tab(
                     theme,
                     state,
@@ -186,35 +183,9 @@ fn view_tab(
     glyph: &'static Icon,
 ) -> El {
     let active = state.sidebar_panel == panel;
-    el().key(key)
-        .role("tab")
-        .label(label)
-        .focusable(true)
-        .focus_selected(active)
+    segment_tab(theme, label, glyph, active)
+        .key(key)
         .controls("sidebar-panel")
-        .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
-        .radius(theme::CONTROL_RADIUS)
-        .center()
-        .fill(if active {
-            theme.raised
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if active {
-                theme.border
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover_fill(if active {
-            theme.raised
-        } else {
-            theme.item_hover
-        })
-        .press_fill(theme.item_active)
-        .press_scale(0.94)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             s.sidebar_panel = panel;
             // A pointer press on Search goes straight into the field, as Obsidian's does; the
@@ -223,11 +194,6 @@ fn view_tab(
                 tx.focus("search-input", true);
             }
         })
-        .child(icon(glyph, theme::ICON_SIZE).color(if active {
-            theme.text_normal
-        } else {
-            theme.text_faint
-        }))
 }
 
 fn toolbar(theme: &Theme, state: &State) -> El {
@@ -259,17 +225,23 @@ fn toolbar(theme: &Theme, state: &State) -> El {
             .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.new_folder(tx)),
         )
         .child(
-            icon_button(theme, "explorer-sort", t(Msg::SortFiles), &icons::SORT)
-                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
-                .on_press(|state: &mut State| {
-                    let next = match state.explorer_sort {
-                        SortOrder::NameAsc => SortOrder::NameDesc,
-                        SortOrder::NameDesc => SortOrder::ModifiedDesc,
-                        SortOrder::ModifiedDesc => SortOrder::ModifiedAsc,
-                        SortOrder::ModifiedAsc => SortOrder::NameAsc,
-                    };
-                    state.set_explorer_sort(next);
-                }),
+            icon_toggle(
+                theme,
+                "explorer-sort",
+                t(Msg::SortFiles),
+                &icons::SORT,
+                state.explorer_sort != SortOrder::default(),
+            )
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+            .on_press(|state: &mut State| {
+                let next = match state.explorer_sort {
+                    SortOrder::NameAsc => SortOrder::NameDesc,
+                    SortOrder::NameDesc => SortOrder::ModifiedDesc,
+                    SortOrder::ModifiedDesc => SortOrder::ModifiedAsc,
+                    SortOrder::ModifiedAsc => SortOrder::NameAsc,
+                };
+                state.set_explorer_sort(next);
+            }),
         )
         .child(
             icon_button(
@@ -310,11 +282,12 @@ fn explorer(theme: &Theme, state: &State) -> El {
 
 fn footer(theme: &Theme, state: &State) -> El {
     row()
-        .h(theme::SIDEBAR_FOOTER_HEIGHT)
+        .h(theme::SIDEBAR_FOOTER_HEIGHT + 6.0)
         .w_full()
-        .px(12.0)
+        .pl(10.0)
+        .pr(6.0)
         .items_center()
-        .gap(6.0)
+        .gap(4.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .child(
             el().key("vault-switcher")
@@ -328,7 +301,7 @@ fn footer(theme: &Theme, state: &State) -> El {
         )
         .child(
             text(state.vault_name())
-                .font(theme.ui(400.0).tracking(0.4))
+                .font(theme.ui(500.0))
                 .color(theme.text_muted)
                 .min_w(0.0)
                 .truncate(),
@@ -348,6 +321,9 @@ fn footer(theme: &Theme, state: &State) -> El {
                 .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.open_settings(tx)),
         )
 }
+
+/// Room before the first chevron, so it never touches the row's rounded edge.
+const TREE_PAD: f32 = 4.0;
 
 fn append_nodes(parent: &mut El, theme: &Theme, state: &State, nodes: &[Node], depth: usize) {
     for node in nodes {
@@ -391,14 +367,17 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     );
     if let Some(badge) = attachment_badge(&path) {
         content = content.child(
-            el().border(1.0, theme.border)
-                .radius(2.0)
-                .px(3.0)
-                .py(1.0)
+            el().radius(3.0)
+                .px(4.0)
+                .h(14.0)
+                .center()
+                .fill(theme.tint)
+                .mr(4.0)
                 .child(
                     text(badge)
-                        .font(theme.ui_at(8.0, 500.0))
-                        .color(theme.text_faint),
+                        .font(theme.ui_at(9.0, 600.0).lh(12.0).tracking(0.3))
+                        .color(theme.text_faint)
+                        .nowrap(),
                 ),
         );
     }
@@ -411,6 +390,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         .level(depth as u32 + 1)
         .w_full()
         .h(theme::TREE_ROW_HEIGHT)
+        .pl(TREE_PAD)
         .radius(theme::TREE_ROW_RADIUS)
         .fill(if selected {
             theme.item_active
@@ -450,17 +430,25 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     }
 
     if selected {
-        row = row.current(Current::Page).focus_selected(true);
+        row = row.current(Current::Page).focus_selected(true).child(
+            el().absolute(0.0, 5.0)
+                .w(2.0)
+                .h(theme::TREE_ROW_HEIGHT - 10.0)
+                .radius(1.0)
+                .fill(theme.accent)
+                .a11y_hidden(),
+        );
     }
     for level in 0..depth {
         row = row.child(
             el().absolute(
-                theme::TREE_ICON / 2.0 + level as f32 * theme::TREE_INDENT,
+                TREE_PAD + (theme::TREE_ICON - 1.0) / 2.0 + level as f32 * theme::TREE_INDENT,
                 0.0,
             )
             .w(1.0)
             .h_full()
-            .fill(theme.border.alpha(0.7)),
+            .fill(theme.border.alpha(if theme.dark { 0.8 } else { 0.6 }))
+            .a11y_hidden(),
         );
     }
     row.child(content.ml(indent))

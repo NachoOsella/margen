@@ -5,6 +5,7 @@ use rune::{
     text, text_input,
 };
 
+use crate::notes_ops::localized;
 use crate::theme::{self, Theme};
 use crate::{State, pane_key, pane_viewport};
 
@@ -317,15 +318,19 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
 fn filters(theme: &Theme, state: &State, pane: usize) -> El {
     let field = text_input(&state.graph.filter, theme.ui(400.0))
         .key(pane_key(pane, "graph-filter"))
-        .label("Search files")
-        .placeholder("Search files...", theme.text_faint)
+        .label(localized("Search files", "Buscar archivos"))
+        .placeholder(
+            localized("Search files...", "Buscar archivos..."),
+            theme.text_faint,
+        )
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.3))
         .single_line()
-        .h(28.0)
-        .px(8.0)
-        .fill(theme.bg_primary)
+        .h(theme::CONTROL_HEIGHT)
+        .px(9.0)
+        .fill(theme.input_bg)
         .border(1.0, theme.border)
+        .hover_border(theme.text_faint)
         .focus_border(theme.accent)
         .radius(theme::CONTROL_RADIUS)
         .on_edit(|state: &mut State| {
@@ -337,7 +342,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
     let orphans = row()
         .key(pane_key(pane, "graph-orphans"))
         .role("switch")
-        .label("Orphans")
+        .label(localized("Orphans", "Huérfanas"))
         .checked(on)
         .focusable(true)
         .w_full()
@@ -357,7 +362,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
             state.graph.show_orphans = !state.graph.show_orphans;
         })
         .child(
-            text("Orphans")
+            text(localized("Orphans", "Huérfanas"))
                 .font(theme.ui(400.0))
                 .color(theme.text_normal),
         )
@@ -387,19 +392,22 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
     col()
         .key(pane_key(pane, "graph-filters"))
         .role("group")
-        .label("Graph filters")
+        .label(localized("Graph filters", "Filtros del grafo"))
         .pin(None, Some(12.0), Some(12.0), None)
         .w(232.0)
         .padding(12.0)
-        .gap(8.0)
+        .gap(10.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
-        .radius(8.0)
+        .radius(10.0)
         .box_shadow(theme.menu_shadow())
         .child(
-            text("Filters")
-                .font(theme.ui_small(600.0))
-                .color(theme.text_faint),
+            text(localized("Filters", "Filtros"))
+                .font(theme.section_header())
+                .color(theme.text_muted)
+                .pb(6.0)
+                .w_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border),
         )
         .child(field)
         .child(orphans)

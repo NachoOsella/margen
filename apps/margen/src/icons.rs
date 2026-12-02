@@ -220,13 +220,12 @@ pub static GRAPH: Icon = Icon {
         <path d="m4.5 4.3 2.7 7M11.5 4.3l-2.7 7M4.8 3.2h6.4" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
-pub static LAYOUT_GRID: Icon = Icon {
-    name: "margen-layout-grid",
+/// Two stacked cards: the study glyph for flashcards and the exam planner.
+pub static CARDS: Icon = Icon {
+    name: "margen-cards",
     view: 16.0,
-    body: r#"<rect x="2.5" y="2.5" width="4.6" height="4.6" rx="1" stroke="currentColor"/>
-        <rect x="8.9" y="2.5" width="4.6" height="4.6" rx="1" stroke="currentColor"/>
-        <rect x="2.5" y="8.9" width="4.6" height="4.6" rx="1" stroke="currentColor"/>
-        <rect x="8.9" y="8.9" width="4.6" height="4.6" rx="1" stroke="currentColor"/>"#,
+    body: r#"<rect x="5.4" y="2.4" width="8.2" height="9.4" rx="1.4" stroke="currentColor"/>
+        <path d="M3.6 4.6H3A1.4 1.4 0 0 0 1.6 6v6.2A1.4 1.4 0 0 0 3 13.6h6.2A1.4 1.4 0 0 0 10.6 12.2v-.6" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
 pub static CALENDAR: Icon = Icon {
@@ -333,4 +332,24 @@ pub static CALLOUT_QUOTE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3 6h3v3l-2 3H2l2-3H3Z" fill="currentColor"/>
         <path d="M9 6h3v3l-2 3H8l2-3H9Z" fill="currentColor"/>"#,
+};
+
+pub static SPLIT: Icon = Icon {
+    name: "margen-split",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="3.5" width="11" height="9" rx="1.5" stroke="currentColor"/>
+        <path d="M8 3.5V12.5" stroke="currentColor"/>"#,
+};
+
+pub static PENCIL: Icon = Icon {
+    name: "margen-pencil",
+    view: 16.0,
+    body: r#"<path d="M10.6 3.1a1.4 1.4 0 0 1 2 2L5.9 11.8l-2.7.7.7-2.7Z" stroke="currentColor" stroke-linejoin="round"/>
+        <path d="m9.6 4.1 2 2" stroke="currentColor"/>"#,
+};
+
+pub static TRASH: Icon = Icon {
+    name: "margen-trash",
+    view: 16.0,
+    body: r#"<path d="M2.8 4.4h10.4M6.3 4.4V3.2a.8.8 0 0 1 .8-.8h1.8a.8.8 0 0 1 .8.8v1.2M4.2 4.4l.6 8.3a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-8.3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
