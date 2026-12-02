@@ -18,7 +18,35 @@ Conventional Commits, one logical change per commit:
 - Scopes: `workspace`, `vault`, `markdown`, `index`, `config`, `sync`, `ui`, `editor`, `explorer`, `tabs`, `theme`, `palette`, `search`, `fixtures`, `docs`.
 - Example: `feat(explorer): collapse and expand folders with arrow keys`.
 
-## Latest shutdown checkpoint
+## Latest checkpoint — Phase 3 Margen Web & pairing (`e5e1ef2`)
+
+Last code commit on `main`: `e5e1ef2` (ahead of `origin/main` `7e5ec29`; nothing pushed to remote). Wave 5 (`9301f5e` scaffold, `26503fb` DeepSeek 5A pairing/QR/FetchHttp, `3d68cc1` DeepSeek 5B `core-web`, `51ca677` DeepSeek 5C `scripts/web-build.sh` & `.github/workflows/pages.yml`, `672220d` `sync-pair` preview scenes) and Wave 6 (`e5e1ef2` GPT-6.2 Sol `apps/margen-web`) are integrated into `main`, followed by CI wasm checks and documentation updates. All temporary Wave 5 & Wave 6 `t3-*` worktrees were removed and pruned; only the 3 pre-existing `Margen-wt` worktrees remain.
+
+### Integrated in Phase 3
+
+| Area | What landed |
+| --- | --- |
+| Pairing & Fetch transport (`26503fb`, `672220d`) | `core-github` `PairingPayload` (`#token=&repo=&branch=` fragment builder/parser with redacted `Debug` and HTTPS/loopback URL checks), `QrMatrix` (`qrcodegen` ECC Medium), `FetchHttp` (`web_sys::fetch` on `wasm32`), and `apps/margen` desktop **Pair a browser** modal (`sync:pair-browser`, strictly gated on `PairingScopeReport::SafeSingleRepo`) plus `sync-pair` / `sync-pair-light` snapshots. |
+| Browser engine `crates/core-web` (`3d68cc1`) | Rune-free engine with `wasm32` `js_sys::Date` wall-clock adapter, `CacheBackend` trait (`MemoryCache` + `IndexedDbCache` for `margen-web-v1` with atomic `clear_all`), `read_and_clear_location_fragment`, `WebVaultStore` (offline warm start, ETag `304`, truncated tree walks, `merge3` + lossless `merge_jsonl`, conflict copies, guarded `NotFastForward` retries, `sign_out` full wipe), and FSRS `study` queue/overview helpers. |
+| Margen Web app `apps/margen-web` (`e5e1ef2`) | Mobile-first responsive Rune shell (`< 720px` bottom navigation vs. wide sidebar, safe-area padding, EN/ES + Dark/Light, pill-free typography), boot fragment consumption via `history.replaceState`, PAT sign-in, vault tree, Markdown reader with syntax highlight, Unicode math, wikilinks & backlinks, Markdown source edit + offline save, search, FSRS review card stage with touch rating buttons, conflict copy resolution, and cache-wiping sign-out. |
+| Web build & Pages CI (`51ca677`) | `scripts/web-build.sh` (reading pinned `wasm-bindgen 0.2.130` from `Cargo.lock`, preserving `snippets/`, copying full Inter fonts, generating `.nojekyll` and zero-CDN subpath-safe `index.html` with EN/ES fallback) and `.github/workflows/pages.yml`. |
+
+### Verification at `e5e1ef2`
+
+- `cargo fmt --all --check`: **exit 0**.
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- Targeted workspace crates after integration: `core-github` (**24 unit + 35 api + 10 device + 7 doc** passed), `core-web` (**16 unit + 11 sync_tests** passed), `margen-web` (**8 headless tests** passed), and `margen` (**609 passed, 0 failed, 2 ignored**). Note: the 4 pre-existing fixture-count tests in `core-index`/`core-study`/`core-vault` from commit `e6a490b` were not rerun as part of the targeted post-integration command above.
+- `wasm32-unknown-unknown`: `check` passed cleanly across all `crates/core-*` (only the pre-existing `build_part` dead-code warning at `crates/core-index/src/lib.rs:74`), `core-github --features fetch`, and `margen-web --lib`; `--no-deps` `clippy --target wasm32-unknown-unknown -- -D warnings` exited 0 for `core-github --features fetch`, `core-web`, and `margen-web --lib`.
+- End-to-end release bundle `./scripts/web-build.sh --out /tmp/margen-web-dist` (`wasm-bindgen 0.2.130`): **exit 0** in 95 s (`app_bg.wasm`: `13,553,032` bytes raw / `4,880,915` gzip; `app.js`: `195,443` bytes raw / `27,839` gzip, `node --check` passed; `snippets/`, `Inter-*.ttf`, `.nojekyll`, and `index.html` verified).
+- Headless PNG snapshots visually inspected: `margen` (`sync-pair`, `sync-pair-light`) and `margen-web-preview` (`signin`, `mobile-files`, `mobile-note-light`, `mobile-edit`, `mobile-search`, `mobile-study`, `mobile-study-card`, `mobile-study-light`, `desktop-note`).
+
+### Still unverified
+
+- Real browser runtime testing on phone and desktop (Chrome/Safari/Firefox WebGPU, WebGL2 fallback, IndexedDB persistence across reloads, touch keyboards, safe-area insets).
+- End-to-end QR pairing + review sync between desktop and Margen Web against a real private GitHub repository (`#token=...` immediate removal and sign-out access revocation).
+- Live GitHub Pages deployment via `.github/workflows/pages.yml` and subpath hosting under `/<repo>/`.
+
+## Previous shutdown checkpoint (`4dd0759`, historical)
 
 Last code commit on `main`: `4dd0759` (ahead of `origin/main` `e6a490b`; nothing pushed to remote). Wave 3 core/plumbing (`ed3aeb2`, `0ae7e42`, `fd8fd5d`) + Step 3 seams/scene wiring (`cdc5cdd`) + Wave 4 UI/UX (`800bfa2`, `4720c75`, `4dd0759`) were integrated into `main`. All Wave 1–4 `t3-*` worktrees (29 total) plus 11 clean `Margen-wt/*` worktrees were removed and pruned (`708G` free); 3 pre-existing dirty `Margen-wt` worktrees were preserved. Note: user commit `e6a490b` on `origin/main` tracked 3 generated notes (`2026-12-02.md`, `Untitled.md`, `Untitled 1.md`) and `.trash/` inside `fixtures/sample-vault/`, causing the 32-note fixture contract tests in `core-index`, `core-study`, and `core-vault` to fail on `main` even with `git ls-files` isolation.
 

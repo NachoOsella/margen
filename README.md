@@ -31,6 +31,8 @@ cargo check -p core-vault -p core-markdown -p core-index -p core-config -p core-
 cargo run -p margen                             # the window
 cargo run -p margen -- --snap target/snap.png   # headless render, no window
 cargo run -p gen-vault -- /tmp/vault --check    # synthetic vault, indexed after writing
+cargo run -p margen-web --bin margen-web-preview -- --scene mobile-note --snap target/web-mobile.png
+./scripts/web-build.sh --out dist/web           # static Margen Web bundle (requires matching wasm-bindgen-cli)
 ```
 
 Debug builds always accept Rune's headless flags (`--snap`, `--tree`, `--script`); release builds need Rune's `tooling` feature. The core crates under `crates/` must not depend on Rune and must keep building for `wasm32-unknown-unknown`.
@@ -69,7 +71,7 @@ cargo run -p gen-vault -- /tmp/vault-500 --notes 500 --seed 7 --check
 - `fmt`: `cargo fmt --all --check`.
 - `clippy`: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 - `test`: `cargo test --workspace --locked`.
-- `wasm`: checks every package under `crates/core-*` for `wasm32-unknown-unknown`. The list comes from `cargo metadata`, so a new core crate joins the check without editing the workflow.
+- `wasm`: checks every package under `crates/core-*` plus `core-github --features fetch` and `margen-web --lib` for `wasm32-unknown-unknown`. The core list comes from `cargo metadata`, so a new core crate joins automatically.
 - `app`: `cargo build -p margen --locked`.
 
-Margen Web and the Pages deploy are not part of this workflow.
+[Pages workflow](.github/workflows/pages.yml) builds and deploys Margen Web via `./scripts/web-build.sh` on `push` to `main` (and `workflow_dispatch`).

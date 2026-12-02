@@ -1,21 +1,26 @@
 # Architecture and development
 
-The Rust core does not depend on Rune. `apps/margen` contains the views and connects the core to desktop or browser capabilities. It is a single Rune app with two build targets. The crates marked *Exists* below are empty skeletons today; the rest are planned. The [README Development](../README.md#development) section lists the build, test, wasm check and headless snapshot commands.
+The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`tokio`, `reqwest`, `notify`, native filesystem), and `apps/margen-web` holds the browser/mobile WebAssembly shell built on `core-web` and `core-github`'s `fetch` transport; both share the same Rune-free `core-*` crates. The [README Development](../README.md#development) section lists the build, test, wasm check, web bundle, and headless snapshot commands.
 
 ## Workspace
 
 | Path | Responsibility | State |
 | --- | --- | --- |
 | `crates/core-vault` | Open vaults, manage files and paths, save atomically, and receive external changes. | Exists |
-| `crates/core-markdown` | Parse Markdown and extensions such as wikilinks, tags, callouts, and cloze independently of rendering. | Exists |
-| `crates/core-editor` | Edit Markdown: rope buffer, selections, undoable commands, live-preview decorations, and find/replace. | Exists |
+| `crates/core-markdown` | Parse Markdown, syntax highlight code, format math, and handle extensions such as wikilinks, tags, callouts, and cloze independently of rendering. | Exists |
+| `crates/core-editor` | Edit Markdown: rope buffer, selections, undoable commands, live-preview decorations, folding, and find/replace. | Exists |
 | `crates/core-index` | Maintain the search and backlinks indexes and support the quick switcher. Indexes are rebuildable. | Exists |
-| `crates/core-github` | Call GitHub's REST API: Git Data blobs, trees, commits and refs, ETag polling, repository metadata, and the OAuth device flow, over a transport trait. | Exists |
-| `crates/core-sync` | Track synced blobs, classify changes, merge text and build sync plans with conflict safety. | Exists |
-| `crates/core-study` | Extract cards, schedule reviews with FSRS, and plan exams. | Planned |
+| `crates/core-github` | Call GitHub's REST API, pairing payload codec, QR encoder, and `reqwest`/`fetch` transports. | Exists |
+| `crates/core-sync` | Track synced blobs, classify changes, merge text/`reviews.jsonl`/`exams.jsonl`, and build sync plans with conflict safety. | Exists |
+| `crates/core-study` | Extract flashcards from Markdown notes cleanly on native and wasm. | Exists |
+| `crates/core-review` | Schedule reviews with FSRS-5, manage append-only logs, exam plans, and study calendar data. | Exists |
 | `crates/core-config` | Load and validate vault and device TOML configuration. | Exists |
-| `apps/margen` | Editor, views, navigation, commands, and platform adapters. | Exists |
-| `.github/workflows/pages.yml` | Build and deploy Margen Web in Phase 3. | Planned |
+| `crates/core-workspace` | Desktop filesystem vault operations, mention linking, templates, bookmarks, and trash recovery. | Exists |
+| `crates/core-web` | Browser-compatible IndexedDB/memory cache, wasm clock, ETag sync reconciliation, and study queue for Margen Web. | Exists |
+| `apps/margen` | Desktop editor, views, graph, PDF, Mermaid, navigation, sync pairing QR UI, and native adapters. | Exists |
+| `apps/margen-web` | Mobile-first Margen Web Rune reader, Markdown source editor, search, and FSRS review companion. | Exists |
+| `scripts/web-build.sh` | Release/debug `wasm-bindgen` static bundler for Margen Web (matching `Cargo.lock` pin, fonts, `snippets/`). | Exists |
+| `.github/workflows/pages.yml` | Build and deploy Margen Web static bundle to GitHub Pages. | Exists |
 
 ## Persistence and platforms
 
