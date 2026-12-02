@@ -1,9 +1,11 @@
-//! Percent-encoding for the URL path segments the client builds.
+//! Percent-encoding for the URL segments and query values the client builds.
 //!
 //! Repository names and branch names are validated, but a branch may still contain characters
 //! that mean something in a URL: `#` would start a fragment, so a raw `notes#draft` would poll or
 //! move the branch `notes`. Every segment the client puts in a path goes through
-//! [`encode_path`], which keeps `/` as the separator and encodes everything else it must.
+//! [`encode_path`], which keeps `/` as the separator and encodes everything else it must. Query
+//! values go through [`encode_query`], which encodes `/` as well so one value cannot look like
+//! two.
 
 /// Encodes each `/`-separated segment of a path, preserving the separators.
 ///
@@ -17,6 +19,18 @@ pub(crate) fn encode_path(path: &str) -> String {
         }
         encode_segment(segment, &mut encoded);
     }
+    encoded
+}
+
+/// Encodes one query value.
+///
+/// A query separates parameters with `&` and `=` and has no path segments, so `/` is encoded
+/// here too: a branch such as `feat/sync` must arrive as one value, not two path-looking pieces
+/// that a proxy or log could confuse. Everything [`encode_path`] keeps, minus `/`, stays
+/// readable.
+pub(crate) fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    encode_segment(value, &mut encoded);
     encoded
 }
 
@@ -52,5 +66,14 @@ mod tests {
         assert_eq!(encode_path("feat/one#two"), "feat/one%23two");
         assert_eq!(encode_path("a b"), "a%20b");
         assert_eq!(encode_path("100%/ñ"), "100%25/%C3%B1");
+    }
+
+    #[test]
+    fn query_values_encode_the_separators_and_keep_them_in_one_value() {
+        assert_eq!(encode_query("main"), "main");
+        assert_eq!(encode_query("feat/sync#1"), "feat%2Fsync%231");
+        assert_eq!(encode_query("Notes/Two words.md"), "Notes%2FTwo%20words.md");
+        assert_eq!(encode_query("a&b=c"), "a%26b%3Dc");
+        assert_eq!(encode_query("100%/ñ"), "100%25%2F%C3%B1");
     }
 }

@@ -62,6 +62,63 @@ impl CommitInfo {
     }
 }
 
+/// One commit that touched a path, as a note's history lists it.
+///
+/// The commits API nests the message and the author under `commit`; this is the flattened view a
+/// history panel needs. The author fields are optional because a commit can carry an author
+/// GitHub does not report.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "PathCommitBody")]
+pub struct PathCommit {
+    /// The commit SHA. Pass it to [`GithubClient::get_file_at_ref`] to read the note as it was.
+    ///
+    /// [`GithubClient::get_file_at_ref`]: crate::GithubClient::get_file_at_ref
+    pub sha: String,
+    /// The commit message, as written.
+    pub message: String,
+    /// The Git author's name, when GitHub reported one.
+    pub author_name: Option<String>,
+    /// The author date as the API's ISO 8601 timestamp, such as `2026-11-29T10:00:00Z`.
+    pub date: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PathCommitBody {
+    sha: String,
+    commit: PathCommitDetails,
+}
+
+#[derive(Deserialize)]
+struct PathCommitDetails {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author: Option<PathCommitAuthor>,
+}
+
+#[derive(Deserialize)]
+struct PathCommitAuthor {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+impl From<PathCommitBody> for PathCommit {
+    fn from(body: PathCommitBody) -> Self {
+        let (author_name, date) = match body.commit.author {
+            Some(author) => (author.name, author.date),
+            None => (None, None),
+        };
+        Self {
+            sha: body.sha,
+            message: body.commit.message,
+            author_name,
+            date,
+        }
+    }
+}
+
 /// A tree, recursively listed when fetched through [`GithubClient::get_tree`].
 ///
 /// [`GithubClient::get_tree`]: crate::GithubClient::get_tree

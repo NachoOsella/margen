@@ -35,6 +35,27 @@
 //! [`Tree::truncated`]; [`GithubClient::get_tree_shallow`] reads one level so the caller can walk
 //! the subtrees it still needs.
 //!
+//! # Note history
+//!
+//! [`GithubClient::list_path_commits`] lists the commits that touched one note, newest first, and
+//! [`GithubClient::get_file_at_ref`] reads the note's bytes at any of those commits, so the app can
+//! diff a version and restore it through a normal batch commit. Both send their branch, ref and
+//! path as encoded query values, so a note named `Notas #1.md` names itself and not a fragment.
+//!
+//! # Creating a branch
+//!
+//! [`GithubClient::create_branch`] creates `refs/heads/{branch}` at a commit the caller already
+//! read. A branch that exists is [`GithubError::ReferenceExists`], never a moved ref.
+//!
+//! # Pairing a browser
+//!
+//! Margen Web receives its credential through a pairing QR code, so the desktop verifies the
+//! token before exporting it. [`GithubClient::check_pairing_scope`] reads the `X-OAuth-Scopes`
+//! header and the repository permissions: only [`PairingScopeReport::SafeSingleRepo`], a
+//! fine-grained token that can push to a private repository, is safe to transfer. A token from
+//! the device flow carries classic scopes such as `repo`, which reach every private repository
+//! the account can see, and is reported as [`PairingScopeReport::BroadClassicScopes`].
+//!
 //! # Polling a branch
 //!
 //! [`GithubClient::get_ref`] takes the ETag from the previous answer. GitHub replies
@@ -61,6 +82,7 @@ mod device;
 mod error;
 mod git;
 mod http;
+mod pairing;
 mod rate_limit;
 mod repo;
 mod token;
@@ -75,9 +97,10 @@ pub use device::{DeviceCode, DeviceFlow, TokenPoll};
 pub use error::{DeviceFlowError, GithubError, Result, TransportError};
 pub use git::{
     Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, FileChange, GitObject, GitRef, InitialCommit,
-    NewCommit, NewTree, NewTreeEntry, Tree, TreeEntry,
+    NewCommit, NewTree, NewTreeEntry, PathCommit, Tree, TreeEntry,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, Method};
+pub use pairing::PairingScopeReport;
 pub use rate_limit::RateLimit;
 pub use repo::Repo;
 pub use token::Token;

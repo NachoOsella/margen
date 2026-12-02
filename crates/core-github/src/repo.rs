@@ -96,3 +96,14 @@ pub(crate) fn validate_ref_part(branch: &str) -> crate::error::Result<&str> {
         Err(GithubError::InvalidBranch(branch.to_owned()))
     }
 }
+
+/// Checks a path before it becomes a request value. A vault path is relative to the repository
+/// root and is never empty: an empty `path` parameter would ask GitHub for the whole history
+/// instead of one note's.
+pub(crate) fn validate_path(path: &str) -> Result<&str> {
+    if path.is_empty() {
+        Err(GithubError::InvalidPath(path.to_owned()))
+    } else {
+        Ok(path)
+    }
+}

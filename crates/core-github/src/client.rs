@@ -10,17 +10,22 @@ use crate::account::{RepoInfo, User};
 use crate::error::{GithubError, Result, from_response};
 use crate::git::{
     Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, CreatedObject, GitObject, GitRef,
-    InitialCommit, NewCommit, NewTree, NewTreeEntry, Tree,
+    InitialCommit, NewCommit, NewTree, NewTreeEntry, PathCommit, Tree,
 };
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
+use crate::pairing::{PairingScopeReport, parse_scopes};
 use crate::rate_limit::RateLimit;
-use crate::repo::{Repo, validate_ref_part};
+use crate::repo::{Repo, validate_path, validate_ref_part};
 use crate::token::Token;
-use crate::url::encode_path;
+use crate::url::{encode_path, encode_query};
 
 const API_URL: &str = "https://api.github.com";
 const USER_AGENT: &str = "margen";
 const API_VERSION: &str = "2022-11-28";
+/// The raw media type asks the Contents API for the file itself instead of base64 JSON.
+const RAW_MEDIA_TYPE: &str = "application/vnd.github.raw+json";
+/// GitHub caps a commits page at 100 entries.
+const MAX_PER_PAGE: u32 = 100;
 
 /// The answer to a branch poll.
 ///
@@ -103,6 +108,177 @@ impl<H: HttpClient> GithubClient<H> {
         let request = self.api_request(Method::Get, self.repo_url(repo, ""), None);
         let response = self.send(request).await?;
         parse_success(&response)
+    }
+
+    /// Checks whether this credential is safe to hand to Margen Web through a pairing QR code.
+    ///
+    /// The answer refuses a public repository, a token that cannot push, and a classic OAuth or
+    /// personal access token, whose scopes reach beyond one repository. Only
+    /// [`PairingScopeReport::SafeSingleRepo`] allows an automatic transfer; the caller asks the
+    /// person for a confirmation or a fine-grained token otherwise.
+    ///
+    /// ```
+    /// use core_github::{
+    ///     GithubClient, HttpClient, HttpRequest, HttpResponse, Repo, Token, TransportError,
+    /// };
+    ///
+    /// struct FineGrained;
+    ///
+    /// impl HttpClient for FineGrained {
+    ///     async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    ///         assert_eq!(request.url, "https://api.github.com/repos/margen/vault");
+    ///         Ok(HttpResponse {
+    ///             status: 200,
+    ///             // A fine-grained token has permissions but no classic scopes.
+    ///             headers: vec![("X-OAuth-Scopes".to_owned(), String::new())],
+    ///             body: br#"{
+    ///                 "name": "vault",
+    ///                 "full_name": "margen/vault",
+    ///                 "private": true,
+    ///                 "default_branch": "main",
+    ///                 "permissions": { "admin": false, "push": true, "pull": true }
+    ///             }"#
+    ///             .to_vec(),
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// let client = GithubClient::new(FineGrained, Token::new("github_pat_secret"));
+    /// let repo = Repo::parse("margen/vault").expect("a repository");
+    /// let report = pollster::block_on(client.check_pairing_scope(&repo)).expect("the scope reads");
+    /// assert_eq!(report, core_github::PairingScopeReport::SafeSingleRepo);
+    /// ```
+    pub async fn check_pairing_scope(&self, repo: &Repo) -> Result<PairingScopeReport> {
+        let request = self.api_request(Method::Get, self.repo_url(repo, ""), None);
+        let response = self.send(request).await?;
+        let scopes = parse_scopes(response.header("x-oauth-scopes"));
+        let info: RepoInfo = parse_success(&response)?;
+        Ok(PairingScopeReport::classify(scopes, &info))
+    }
+
+    /// Lists the commits that touched one path on a branch, newest first.
+    ///
+    /// `branch` may also be a commit SHA or a tag. `per_page` is the page size GitHub returns and
+    /// is clamped to `1..=100`; GitHub orders commits newest first, so the first page is the most
+    /// recent history. A path the branch never contained answers an empty list, while an unknown
+    /// branch or repository is [`GithubError::NotFound`].
+    ///
+    /// ```
+    /// use core_github::{
+    ///     GithubClient, HttpClient, HttpRequest, HttpResponse, Repo, Token, TransportError,
+    /// };
+    ///
+    /// struct OneCommit;
+    ///
+    /// impl HttpClient for OneCommit {
+    ///     async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    ///         // The page size is clamped, and the path is one query value.
+    ///         assert_eq!(
+    ///             request.url,
+    ///             "https://api.github.com/repos/margen/vault/commits?sha=main&path=Notes%2FOne.md&per_page=100"
+    ///         );
+    ///         Ok(HttpResponse {
+    ///             status: 200,
+    ///             headers: Vec::new(),
+    ///             body: br#"[{
+    ///                 "sha": "commit-one",
+    ///                 "commit": {
+    ///                     "message": "write the note",
+    ///                     "author": { "name": "Nacho", "date": "2026-11-29T10:00:00Z" }
+    ///                 }
+    ///             }]"#
+    ///             .to_vec(),
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// let client = GithubClient::new(OneCommit, Token::new("ghp_secret"));
+    /// let repo = Repo::parse("margen/vault").expect("a repository");
+    /// let history = pollster::block_on(client.list_path_commits(&repo, "main", "Notes/One.md", 500))
+    ///     .expect("the history reads");
+    /// assert_eq!(history.len(), 1);
+    /// assert_eq!(history[0].message, "write the note");
+    /// assert_eq!(history[0].author_name.as_deref(), Some("Nacho"));
+    /// ```
+    pub async fn list_path_commits(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        path: &str,
+        per_page: u32,
+    ) -> Result<Vec<PathCommit>> {
+        let branch = validate_ref_part(branch)?;
+        let path = validate_path(path)?;
+        let per_page = per_page.clamp(1, MAX_PER_PAGE);
+        let url = self.repo_url(
+            repo,
+            &format!(
+                "commits?sha={}&path={}&per_page={per_page}",
+                encode_query(branch),
+                encode_query(path)
+            ),
+        );
+        let request = self.api_request(Method::Get, url, None);
+        let response = self.send(request).await?;
+        parse_success(&response)
+    }
+
+    /// Reads a file's raw bytes at a branch, tag or commit SHA.
+    ///
+    /// The Contents API answers with the raw media type, so the bytes arrive exactly as Git
+    /// stores them and a file above the 1 MB JSON limit is still readable. A path that does not
+    /// exist at that ref is [`GithubError::NotFound`]; the default branch is never substituted.
+    ///
+    /// ```
+    /// use core_github::{
+    ///     GithubClient, HttpClient, HttpRequest, HttpResponse, Repo, Token, TransportError,
+    /// };
+    ///
+    /// struct OneFile;
+    ///
+    /// impl HttpClient for OneFile {
+    ///     async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    ///         assert_eq!(
+    ///             request.url,
+    ///             "https://api.github.com/repos/margen/vault/contents/Notes/One.md?ref=commit-one"
+    ///         );
+    ///         Ok(HttpResponse {
+    ///             status: 200,
+    ///             headers: Vec::new(),
+    ///             body: b"# One\n".to_vec(),
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// let client = GithubClient::new(OneFile, Token::new("ghp_secret"));
+    /// let repo = Repo::parse("margen/vault").expect("a repository");
+    /// let was = pollster::block_on(client.get_file_at_ref(&repo, "Notes/One.md", "commit-one"))
+    ///     .expect("the note reads at that commit");
+    /// assert_eq!(was, b"# One\n");
+    /// ```
+    pub async fn get_file_at_ref(
+        &self,
+        repo: &Repo,
+        path: &str,
+        reference: &str,
+    ) -> Result<Vec<u8>> {
+        let path = validate_path(path)?;
+        let reference = validate_ref_part(reference)?;
+        let url = self.repo_url(
+            repo,
+            &format!(
+                "contents/{}?ref={}",
+                encode_path(path),
+                encode_query(reference)
+            ),
+        );
+        let mut request = self.api_request(Method::Get, url, None);
+        set_accept(&mut request, RAW_MEDIA_TYPE);
+        let response = self.send(request).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(from_response(&response));
+        }
+        Ok(response.body)
     }
 
     /// Polls a branch.
@@ -259,6 +435,65 @@ impl<H: HttpClient> GithubClient<H> {
             self.repo_url(repo, &format!("git/refs/heads/{}", encode_path(branch))),
             Some(body),
         );
+        let response = self.send(request).await?;
+        parse_success(&response)
+    }
+
+    /// Creates a branch at an existing commit.
+    ///
+    /// `branch` may include the `refs/heads/` prefix and is validated like every other ref. A
+    /// branch that already exists answers [`GithubError::ReferenceExists`] (`422`): this call
+    /// never moves a ref, so the caller reuses it or picks another name. An invalid ref name from
+    /// GitHub is [`GithubError::Unprocessable`].
+    ///
+    /// ```
+    /// use core_github::{
+    ///     GithubClient, HttpClient, HttpRequest, HttpResponse, Repo, Token, TransportError,
+    /// };
+    ///
+    /// struct Created;
+    ///
+    /// impl HttpClient for Created {
+    ///     async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+    ///         assert_eq!(request.url, "https://api.github.com/repos/margen/vault/git/refs");
+    ///         assert_eq!(
+    ///             request.body.as_deref(),
+    ///             Some(br#"{"ref":"refs/heads/history","sha":"base-sha"}"#.as_slice())
+    ///         );
+    ///         Ok(HttpResponse {
+    ///             status: 201,
+    ///             headers: Vec::new(),
+    ///             body: br#"{
+    ///                 "ref": "refs/heads/history",
+    ///                 "object": { "sha": "base-sha", "type": "commit" }
+    ///             }"#
+    ///             .to_vec(),
+    ///         })
+    ///     }
+    /// }
+    ///
+    /// let client = GithubClient::new(Created, Token::new("ghp_secret"));
+    /// let repo = Repo::parse("margen/vault").expect("a repository");
+    /// let git_ref = pollster::block_on(client.create_branch(&repo, "refs/heads/history", "base-sha"))
+    ///     .expect("the branch is created");
+    /// assert_eq!(git_ref.name, "refs/heads/history");
+    /// assert_eq!(git_ref.commit_sha(), "base-sha");
+    /// ```
+    pub async fn create_branch(&self, repo: &Repo, branch: &str, base: &str) -> Result<GitRef> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(rename = "ref")]
+            name: String,
+            sha: &'a str,
+        }
+
+        let branch = validate_ref_part(branch)?;
+        let body = serde_json::to_vec(&Body {
+            name: format!("refs/heads/{branch}"),
+            sha: base,
+        })
+        .map_err(GithubError::Json)?;
+        let request = self.api_request(Method::Post, self.repo_url(repo, "git/refs"), Some(body));
         let response = self.send(request).await?;
         parse_success(&response)
     }
@@ -427,6 +662,20 @@ impl<H: HttpClient> GithubClient<H> {
 struct BlobBody {
     sha: String,
     content: String,
+}
+
+/// Replaces the default `Accept` value for the calls that ask for a raw body.
+fn set_accept(request: &mut HttpRequest, media_type: &str) {
+    match request
+        .headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("accept"))
+    {
+        Some((_, value)) => *value = media_type.to_owned(),
+        None => request
+            .headers
+            .push(("Accept".to_owned(), media_type.to_owned())),
+    }
 }
 
 fn parse_success<T: DeserializeOwned>(response: &HttpResponse) -> Result<T> {

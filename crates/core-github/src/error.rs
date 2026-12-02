@@ -77,6 +77,8 @@ pub enum GithubError {
     InvalidRepoSlug(String),
     /// The string is not a branch name this client can put in a URL.
     InvalidBranch(String),
+    /// The string is not a non-empty repository path.
+    InvalidPath(String),
     /// GitHub rejected the token (`401`).
     Unauthorized { message: String },
     /// The token is valid but lacks access (`403`). A rate limit also answers with this status;
@@ -97,6 +99,11 @@ pub enum GithubError {
     ///
     /// The caller re-reads the ref, reconciles, and builds a new commit on the fetched head.
     NotFastForward { message: String },
+    /// The ref a create call named already exists (`422`).
+    ///
+    /// GitHub's ref creation never moves an existing ref, so the caller either reuses the branch
+    /// or picks another name.
+    ReferenceExists { message: String },
     /// GitHub rejected the request body (`422`) for another reason.
     Unprocessable { message: String },
     /// Any other non-success status.
@@ -121,7 +128,9 @@ impl GithubError {
             Self::Forbidden { .. } => Some(403),
             Self::NotFound { .. } => Some(404),
             Self::EmptyRepository { .. } | Self::Conflict { .. } => Some(409),
-            Self::NotFastForward { .. } | Self::Unprocessable { .. } => Some(422),
+            Self::NotFastForward { .. }
+            | Self::ReferenceExists { .. }
+            | Self::Unprocessable { .. } => Some(422),
             Self::Api { status, .. } => Some(*status),
             _ => None,
         }
@@ -136,6 +145,7 @@ impl GithubError {
             | Self::EmptyRepository { message }
             | Self::Conflict { message }
             | Self::NotFastForward { message }
+            | Self::ReferenceExists { message }
             | Self::Unprocessable { message }
             | Self::Api { message, .. } => Some(message),
             _ => None,
@@ -150,6 +160,7 @@ impl fmt::Display for GithubError {
                 write!(f, "{slug:?} is not an owner/name repository")
             }
             Self::InvalidBranch(branch) => write!(f, "{branch:?} is not a valid branch name"),
+            Self::InvalidPath(path) => write!(f, "{path:?} is not a valid vault path"),
             Self::Unauthorized { message } => {
                 write!(f, "GitHub rejected the token: {message}")
             }
@@ -161,6 +172,9 @@ impl fmt::Display for GithubError {
             Self::Conflict { message } => write!(f, "GitHub refused the operation: {message}"),
             Self::NotFastForward { message } => {
                 write!(f, "the branch moved while pushing: {message}")
+            }
+            Self::ReferenceExists { message } => {
+                write!(f, "the reference already exists: {message}")
             }
             Self::Unprocessable { message } => {
                 write!(f, "GitHub rejected the request: {message}")
@@ -213,6 +227,7 @@ pub(crate) fn from_response(response: &crate::HttpResponse) -> GithubError {
         409 if is_empty_repository(&message) => GithubError::EmptyRepository { message },
         409 => GithubError::Conflict { message },
         422 if is_not_fast_forward(&message) => GithubError::NotFastForward { message },
+        422 if reference_exists(&message) => GithubError::ReferenceExists { message },
         422 => GithubError::Unprocessable { message },
         status => GithubError::Api { status, message },
     }
@@ -227,6 +242,12 @@ fn is_empty_repository(message: &str) -> bool {
 fn is_not_fast_forward(message: &str) -> bool {
     let folded = message.to_ascii_lowercase();
     folded.contains("fast forward") || folded.contains("fast-forward")
+}
+
+/// GitHub answers a ref create with `Reference already exists`. A missing base is `Object does
+/// not exist`, which stays [`GithubError::Unprocessable`].
+fn reference_exists(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("already exists")
 }
 
 fn message_of(body: &[u8]) -> String {
@@ -272,6 +293,29 @@ mod tests {
         let message = message_of(body.as_bytes());
         assert_eq!(message.chars().count(), 303);
         assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn an_existing_reference_rejection_is_typed() {
+        let response = crate::HttpResponse {
+            status: 422,
+            headers: Vec::new(),
+            body: br#"{"message":"Reference already exists"}"#.to_vec(),
+        };
+        let error = from_response(&response);
+        assert!(matches!(error, GithubError::ReferenceExists { .. }));
+        assert_eq!(error.status(), Some(422));
+        assert_eq!(error.message(), Some("Reference already exists"));
+
+        let missing_base = crate::HttpResponse {
+            status: 422,
+            headers: Vec::new(),
+            body: br#"{"message":"Object does not exist"}"#.to_vec(),
+        };
+        assert!(matches!(
+            from_response(&missing_base),
+            GithubError::Unprocessable { .. }
+        ));
     }
 
     #[test]

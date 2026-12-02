@@ -3,8 +3,8 @@ mod support;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use core_github::{
-    Batch, BlobWrite, FileChange, GithubClient, GithubError, InitialCommit, Method, Permissions,
-    RateLimit, Repo, Token, User,
+    Batch, BlobWrite, FileChange, GithubClient, GithubError, HttpResponse, InitialCommit, Method,
+    PairingScopeReport, PathCommit, Permissions, RateLimit, Repo, Token, User,
 };
 use serde_json::json;
 use support::{MockHttp, body, header, json, json_with_headers, text};
@@ -601,4 +601,412 @@ fn rate_limit_headers_are_parsed_case_insensitively() {
             .remaining,
         None
     );
+}
+
+#[test]
+fn a_path_history_lists_typed_commits_newest_first() {
+    let http = MockHttp::new();
+    http.push(json(
+        200,
+        json!([
+            {
+                "sha": "commit-two",
+                "commit": {
+                    "message": "edit the note",
+                    "author": {
+                        "name": "Nacho",
+                        "email": "nacho@example.com",
+                        "date": "2026-11-29T10:00:00Z",
+                    },
+                    "committer": {
+                        "name": "GitHub",
+                        "date": "2026-11-29T10:00:01Z",
+                    },
+                },
+                "parents": [{ "sha": "commit-one" }],
+            },
+            {
+                "sha": "commit-one",
+                "commit": {
+                    "message": "write the note",
+                    "author": { "name": "Nacho", "date": "2026-11-28T09:00:00Z" },
+                },
+            },
+        ]),
+    ));
+
+    let commits =
+        pollster::block_on(client(&http).list_path_commits(&repo(), "main", "Notes/One.md", 30))
+            .expect("the history reads");
+
+    assert_eq!(
+        commits,
+        [
+            PathCommit {
+                sha: "commit-two".to_owned(),
+                message: "edit the note".to_owned(),
+                author_name: Some("Nacho".to_owned()),
+                date: Some("2026-11-29T10:00:00Z".to_owned()),
+            },
+            PathCommit {
+                sha: "commit-one".to_owned(),
+                message: "write the note".to_owned(),
+                author_name: Some("Nacho".to_owned()),
+                date: Some("2026-11-28T09:00:00Z".to_owned()),
+            },
+        ]
+    );
+
+    let calls = http.calls();
+    assert_eq!(calls[0].method, Method::Get);
+    assert_eq!(
+        calls[0].url,
+        format!("{BASE}/repos/margen/vault/commits?sha=main&path=Notes%2FOne.md&per_page=30")
+    );
+}
+
+#[test]
+fn a_path_history_encodes_its_query_and_clamps_the_page_size() {
+    let http = MockHttp::new();
+    for _ in 0..3 {
+        http.push(json(200, json!([])));
+    }
+    let client = client(&http);
+
+    pollster::block_on(client.list_path_commits(
+        &repo(),
+        "notes#draft",
+        "Notes/Two words#1.md",
+        500,
+    ))
+    .expect("the page size is capped, not rejected");
+    pollster::block_on(client.list_path_commits(&repo(), "main", "Notes/One.md", 0))
+        .expect("a zero page size asks for at least one");
+    pollster::block_on(client.list_path_commits(&repo(), "main", "Notes/One.md", 7))
+        .expect("an ordinary page size is kept");
+
+    let urls: Vec<String> = http.calls().into_iter().map(|call| call.url).collect();
+    assert_eq!(
+        urls,
+        [
+            format!(
+                "{BASE}/repos/margen/vault/commits?sha=notes%23draft&path=Notes%2FTwo%20words%231.md&per_page=100"
+            ),
+            format!("{BASE}/repos/margen/vault/commits?sha=main&path=Notes%2FOne.md&per_page=1"),
+            format!("{BASE}/repos/margen/vault/commits?sha=main&path=Notes%2FOne.md&per_page=7"),
+        ]
+    );
+}
+
+#[test]
+fn a_path_history_without_a_match_is_empty() {
+    let http = MockHttp::new();
+    http.push(json(200, json!([])));
+
+    let commits =
+        pollster::block_on(client(&http).list_path_commits(&repo(), "main", "Notes/Never.md", 30))
+            .expect("an empty history is an answer");
+    assert!(commits.is_empty());
+}
+
+#[test]
+fn a_path_history_for_an_unknown_repository_is_not_found() {
+    let http = MockHttp::new();
+    http.push(json(404, json!({ "message": "Not Found" })));
+
+    let error =
+        pollster::block_on(client(&http).list_path_commits(&repo(), "main", "Notes/One.md", 30))
+            .expect_err("the repository is invisible to this token");
+    assert!(matches!(error, GithubError::NotFound { .. }));
+    assert_eq!(error.status(), Some(404));
+    assert_eq!(error.message(), Some("Not Found"));
+}
+
+#[test]
+fn a_path_history_on_an_empty_repository_reports_the_state() {
+    let http = MockHttp::new();
+    http.push(json(409, json!({ "message": "Git Repository is empty." })));
+
+    let error =
+        pollster::block_on(client(&http).list_path_commits(&repo(), "main", "Notes/One.md", 30))
+            .expect_err("an empty repository has no commits");
+    assert!(matches!(error, GithubError::EmptyRepository { .. }));
+    assert_eq!(error.status(), Some(409));
+}
+
+#[test]
+fn invalid_history_arguments_never_reach_the_transport() {
+    let http = MockHttp::new();
+    let client = client(&http);
+
+    assert!(matches!(
+        pollster::block_on(client.list_path_commits(&repo(), "a..b", "Notes/One.md", 30)),
+        Err(GithubError::InvalidBranch(_))
+    ));
+    assert!(matches!(
+        pollster::block_on(client.list_path_commits(&repo(), "main", "", 30)),
+        Err(GithubError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        pollster::block_on(client.get_file_at_ref(&repo(), "Notes/One.md", "")),
+        Err(GithubError::InvalidBranch(_))
+    ));
+    assert!(matches!(
+        pollster::block_on(client.get_file_at_ref(&repo(), "", "commit-one")),
+        Err(GithubError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        pollster::block_on(client.create_branch(&repo(), "a b", "base-sha")),
+        Err(GithubError::InvalidBranch(_))
+    ));
+    assert_eq!(http.len(), 0, "no rejected argument becomes a request");
+}
+
+#[test]
+fn a_file_at_a_ref_returns_the_raw_bytes() {
+    let content = "# Nota histórica\n\nTexto con ñ.\n";
+    let http = MockHttp::new();
+    http.push(HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+        body: content.as_bytes().to_vec(),
+    });
+
+    let bytes = pollster::block_on(client(&http).get_file_at_ref(
+        &repo(),
+        "Notes/One two#3.md",
+        "feature/history#1",
+    ))
+    .expect("the note reads at that ref");
+
+    assert_eq!(bytes, content.as_bytes());
+    let call = &http.calls()[0];
+    assert_eq!(call.method, Method::Get);
+    assert_eq!(
+        call.url,
+        format!(
+            "{BASE}/repos/margen/vault/contents/Notes/One%20two%233.md?ref=feature%2Fhistory%231"
+        )
+    );
+    assert_eq!(
+        header(call, "accept"),
+        Some("application/vnd.github.raw+json"),
+        "the raw media type returns the file itself, not base64 JSON"
+    );
+}
+
+#[test]
+fn a_file_missing_at_a_ref_is_not_found() {
+    let http = MockHttp::new();
+    http.push(json(404, json!({ "message": "Not Found" })));
+
+    let error =
+        pollster::block_on(client(&http).get_file_at_ref(&repo(), "Notes/Gone.md", "commit-one"))
+            .expect_err("the note is absent at that commit");
+    assert!(matches!(error, GithubError::NotFound { .. }));
+    assert_eq!(error.status(), Some(404));
+    assert_eq!(
+        http.calls()[0].url,
+        format!("{BASE}/repos/margen/vault/contents/Notes/Gone.md?ref=commit-one"),
+        "the default branch is never substituted for the requested ref"
+    );
+}
+
+#[test]
+fn a_branch_is_created_at_a_commit() {
+    let http = MockHttp::new();
+    http.push(json(
+        201,
+        json!({
+            "ref": "refs/heads/history",
+            "object": { "sha": "base-sha", "type": "commit" },
+        }),
+    ));
+
+    let git_ref =
+        pollster::block_on(client(&http).create_branch(&repo(), "refs/heads/history", "base-sha"))
+            .expect("the branch is created");
+
+    assert_eq!(git_ref.name, "refs/heads/history");
+    assert_eq!(git_ref.commit_sha(), "base-sha");
+    let call = &http.calls()[0];
+    assert_eq!(call.method, Method::Post);
+    assert_eq!(call.url, format!("{BASE}/repos/margen/vault/git/refs"));
+    assert_eq!(
+        body(call),
+        json!({ "ref": "refs/heads/history", "sha": "base-sha" })
+    );
+}
+
+#[test]
+fn an_existing_branch_and_an_invalid_ref_are_typed() {
+    let http = MockHttp::new();
+    http.push(json(422, json!({ "message": "Reference already exists" })));
+    let error = pollster::block_on(client(&http).create_branch(&repo(), "history", "base-sha"))
+        .expect_err("the branch exists");
+    assert!(matches!(error, GithubError::ReferenceExists { .. }));
+    assert_eq!(error.status(), Some(422));
+    assert_eq!(error.message(), Some("Reference already exists"));
+
+    let http = MockHttp::new();
+    http.push(json(422, json!({ "message": "Invalid ref name" })));
+    let error = pollster::block_on(client(&http).create_branch(&repo(), "history", "base-sha"))
+        .expect_err("GitHub refuses the ref name");
+    assert!(matches!(error, GithubError::Unprocessable { .. }));
+    assert_eq!(error.status(), Some(422));
+    assert_eq!(error.message(), Some("Invalid ref name"));
+}
+
+fn repository_json(private: bool, push: bool) -> serde_json::Value {
+    json!({
+        "name": "vault",
+        "full_name": "margen/vault",
+        "private": private,
+        "default_branch": "main",
+        "permissions": { "admin": false, "push": push, "pull": true },
+    })
+}
+
+#[test]
+fn a_fine_grained_token_with_write_access_is_safe_to_pair() {
+    let http = MockHttp::new();
+    http.push(json_with_headers(
+        200,
+        repository_json(true, true),
+        &[("X-OAuth-Scopes", "")],
+    ));
+
+    let report =
+        pollster::block_on(client(&http).check_pairing_scope(&repo())).expect("the scope reads");
+
+    assert_eq!(report, PairingScopeReport::SafeSingleRepo);
+    assert!(report.is_safe());
+    let call = &http.calls()[0];
+    assert_eq!(call.method, Method::Get);
+    assert_eq!(call.url, format!("{BASE}/repos/margen/vault"));
+    assert!(!call.url.contains(TOKEN), "the token never reaches a URL");
+}
+
+#[test]
+fn a_missing_scope_header_is_a_fine_grained_token() {
+    let http = MockHttp::new();
+    http.push(json(200, repository_json(true, true)));
+
+    let report =
+        pollster::block_on(client(&http).check_pairing_scope(&repo())).expect("the scope reads");
+    assert_eq!(report, PairingScopeReport::SafeSingleRepo);
+}
+
+#[test]
+fn a_classic_token_is_broad_even_when_it_can_push() {
+    for (header_value, expected) in [
+        ("repo", vec!["repo".to_owned()]),
+        (
+            "repo, workflow",
+            vec!["repo".to_owned(), "workflow".to_owned()],
+        ),
+        (
+            "repo, , read:org ",
+            vec!["repo".to_owned(), "read:org".to_owned()],
+        ),
+    ] {
+        let http = MockHttp::new();
+        http.push(json_with_headers(
+            200,
+            repository_json(true, true),
+            &[("X-OAuth-Scopes", header_value)],
+        ));
+
+        let report = pollster::block_on(client(&http).check_pairing_scope(&repo()))
+            .expect("the scope reads");
+        assert_eq!(report, PairingScopeReport::BroadClassicScopes(expected));
+        assert!(!report.is_safe(), "{header_value:?} must not pair");
+    }
+}
+
+#[test]
+fn a_read_only_token_cannot_pair() {
+    let http = MockHttp::new();
+    http.push(json_with_headers(
+        200,
+        repository_json(true, false),
+        &[("X-OAuth-Scopes", "")],
+    ));
+    http.push(json(
+        200,
+        json!({
+            "name": "vault",
+            "full_name": "margen/vault",
+            "private": true,
+            "default_branch": "main",
+        }),
+    ));
+    let client = client(&http);
+
+    let read_only =
+        pollster::block_on(client.check_pairing_scope(&repo())).expect("the scope reads");
+    assert_eq!(read_only, PairingScopeReport::MissingWritePermission);
+    assert!(!read_only.is_safe());
+
+    let unknown = pollster::block_on(client.check_pairing_scope(&repo())).expect("the scope reads");
+    assert_eq!(
+        unknown,
+        PairingScopeReport::MissingWritePermission,
+        "missing permissions prove nothing, so they cannot allow pairing"
+    );
+}
+
+#[test]
+fn a_public_repository_cannot_pair() {
+    let http = MockHttp::new();
+    http.push(json_with_headers(
+        200,
+        repository_json(false, true),
+        &[("X-OAuth-Scopes", "repo")],
+    ));
+    http.push(json_with_headers(
+        200,
+        repository_json(false, false),
+        &[("X-OAuth-Scopes", "")],
+    ));
+    let client = client(&http);
+
+    for _ in 0..2 {
+        let report =
+            pollster::block_on(client.check_pairing_scope(&repo())).expect("the scope reads");
+        assert_eq!(
+            report,
+            PairingScopeReport::PublicRepository,
+            "a public repository is refused whatever the token can do"
+        );
+        assert!(!report.is_safe());
+    }
+}
+
+#[test]
+fn a_pairing_scope_failure_keeps_the_token_out_of_the_error() {
+    let http = MockHttp::new();
+    http.push(text(401, "Bad credentials"));
+    let client = client(&http);
+
+    let error =
+        pollster::block_on(client.check_pairing_scope(&repo())).expect_err("the token is rejected");
+    assert!(matches!(error, GithubError::Unauthorized { .. }));
+
+    let rendered = format!("{error}\n{error:?}\n{client:?}");
+    assert!(!rendered.contains(TOKEN), "no rendering may leak the token");
+}
+
+#[test]
+fn a_failed_history_read_never_echoes_the_token() {
+    let http = MockHttp::new();
+    http.push(text(502, "bad gateway"));
+    let client = client(&http);
+
+    let error = pollster::block_on(client.list_path_commits(&repo(), "main", "Notes/One.md", 30))
+        .expect_err("the gateway fails");
+    assert!(matches!(error, GithubError::Api { status: 502, .. }));
+
+    let rendered = format!("{error}\n{error:?}\n{client:?}");
+    assert!(!rendered.contains(TOKEN), "no rendering may leak the token");
 }
