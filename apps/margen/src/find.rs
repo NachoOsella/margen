@@ -222,7 +222,8 @@ impl State {
             return;
         };
         if let Some(tab) = self.tab_with_id_mut(id) {
-            tab.editor.text.set_selection(range.start, range.end);
+            // A match inside a collapsed block opens the fold, so the selection is on screen.
+            tab.editor.select_body_range(range.clone());
         }
         reveal(pane, range.start, tx);
     }

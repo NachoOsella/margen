@@ -89,6 +89,10 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::OPEN_DAILY_NOTE => Msg::OpenDailyNote,
         ids::SETTINGS => Msg::OpenSettings,
         ids::TOGGLE_READING_VIEW => Msg::ToggleReadingView,
+        "editor:fold" => Msg::FoldSection,
+        "editor:unfold" => Msg::UnfoldSection,
+        "editor:fold-all" => Msg::FoldAllSections,
+        "editor:unfold-all" => Msg::UnfoldAllSections,
         ids::NEW_TAB => Msg::NewTab,
         ids::CLOSE_TAB => Msg::CloseCurrentTab,
         ids::NEXT_TAB => Msg::NextTab,
@@ -480,6 +484,10 @@ catalog! {
     HotkeyNewNote => "File explorer: Create new note", "Explorador de archivos: Crear nota nueva";
     HotkeySearch => "Search: Search in all files", "Buscar: Buscar en todos los archivos";
     ToggleReadingView => "Toggle reading view", "Alternar la vista de lectura";
+    FoldSection => "Fold section", "Contraer la sección";
+    UnfoldSection => "Unfold section", "Expandir la sección";
+    FoldAllSections => "Fold all sections", "Contraer todas las secciones";
+    UnfoldAllSections => "Unfold all sections", "Expandir todas las secciones";
     ToggleStatusBar => "Toggle status bar", "Mostrar u ocultar la barra de estado";
 
     // Right sidebar

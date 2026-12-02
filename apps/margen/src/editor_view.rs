@@ -7,7 +7,12 @@
 //! list continuation, indentation, inline toggles and line moves.
 //!
 //! Syntax markers cannot be hidden in a Rune text field (a `Span` can restyle but not remove
-//! bytes), so a marker that is concealed on every other line draws in `text_faint`.
+//! bytes), so a marker that is concealed on every other line draws in `text_faint`. The same
+//! limit applies to folding: `core_editor::fold` reports the foldable blocks and `FoldState`
+//! remembers the ones the user collapsed, but a collapsed body keeps its lines. They fade, the
+//! start line takes a tint, and a chevron pill on the block's marker folds and unfolds it. A jump
+//! or a caret move into a collapsed block opens it first, so the caret never edits text the fold
+//! claims to hide.
 //!
 //! The frontmatter is not editable: the reading view's Properties block draws above the field and
 //! the raw YAML bytes are kept aside and written back untouched. A frontmatter-only file without a
@@ -17,11 +22,18 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use core_editor::{Buffer, Command, Decorator, EditSpan, Editor, Selection, Selections, Syntax};
+use core_editor::{
+    Buffer, Command, Decorator, EditSpan, Editor, FoldRange, FoldState, Selection, Selections,
+    Syntax, compute_fold_ranges,
+};
 use core_markdown::{char_count, parse, word_count};
-use rune::{Caret, Color, El, Key, KeyEvent, LineFill, Mods, Span, TextEdit, Tx, col, text_input};
+use rune::{
+    Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle, PointerPress,
+    Span, TextEdit, Tx, col, text_input,
+};
 
 use crate::i18n::{self, Msg};
+use crate::icons;
 use crate::reading;
 use crate::save::{self, SaveJob, SaveMessage, SaveResult};
 use crate::theme::{self, Theme};
@@ -39,6 +51,13 @@ const RETRY_CAP: f64 = 30.0;
 const PENDING_TIMEOUT: f64 = 5.0;
 /// How long closing the window or replacing a note waits for a save already running.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
+/// The command ids of the fold actions, as the palette and the hotkey table name them.
+pub const FOLD_SECTION: &str = "editor:fold";
+pub const UNFOLD_SECTION: &str = "editor:unfold";
+pub const FOLD_ALL: &str = "editor:fold-all";
+pub const UNFOLD_ALL: &str = "editor:unfold-all";
+/// The id prefix of a fold chevron's pill: `fold:<line>`.
+const FOLD_PILL: &str = "fold:";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -85,6 +104,9 @@ pub struct EditorTab {
     buffer: Buffer,
     decorator: RefCell<Decorator>,
     pending_edit: Cell<Option<EditSpan>>,
+    /// The blocks the user collapsed, and the ranges that place their chevrons.
+    folds: FoldState,
+    fold_ranges: Vec<FoldRange>,
 }
 
 impl EditorTab {
@@ -113,6 +135,8 @@ impl EditorTab {
             buffer: Buffer::new(""),
             decorator: RefCell::new(Decorator::new()),
             pending_edit: Cell::new(None),
+            folds: FoldState::new(),
+            fold_ranges: Vec::new(),
         }
     }
 
@@ -132,6 +156,9 @@ impl EditorTab {
         self.buffer = Buffer::new(body);
         *self.decorator.get_mut() = Decorator::new();
         self.pending_edit.set(None);
+        self.folds = FoldState::new();
+        self.fold_ranges = compute_fold_ranges(&self.buffer);
+        self.refresh_fold_marks();
         self.saved = note.source.clone();
         self.epoch += 1;
         self.dirty = false;
@@ -225,6 +252,8 @@ impl EditorTab {
             self.words = word_count(self.body());
             self.chars = char_count(self.body());
         }
+        // A command or an undo may have left the caret inside a block the user folded earlier.
+        self.sync_folds_to_caret();
         self.dirty = self.dirty_now();
         if !self.dirty {
             self.save_due = None;
@@ -252,6 +281,9 @@ impl EditorTab {
         let inserted = new[start..new_end].to_owned();
         let old_lines = self.buffer.line_count();
         let first_line = self.buffer.byte_to_line(start);
+        let at_line_start = start == self.buffer.line_start(first_line);
+        let removed_newlines = old[start..old_end].matches('\n').count();
+        let added_newlines = inserted.matches('\n').count();
         self.buffer.replace(start..old_end, &inserted);
         let last_line = self.buffer.byte_to_line(start + inserted.len());
         let span = EditSpan {
@@ -265,7 +297,247 @@ impl EditorTab {
             Some(_) => EditSpan::whole(self.buffer.line_count()),
         };
         self.pending_edit.set(Some(span));
+        // An edit that starts at a line boundary moves the lines themselves, so a fold on that
+        // line moves too; one inside a line leaves the line where it is, so only the boundaries
+        // it removed take their start lines with them and the folds below move with the lines.
+        let from = if at_line_start {
+            first_line
+        } else {
+            first_line + 1
+        };
+        self.folds
+            .adjust_for_edit(from, removed_newlines, added_newlines);
+        self.fold_ranges = compute_fold_ranges(&self.buffer);
+        self.prune_folds();
+        self.refresh_fold_marks();
         true
+    }
+
+    /// The foldable blocks in the current body, ordered by start line.
+    pub fn fold_ranges(&self) -> &[FoldRange] {
+        &self.fold_ranges
+    }
+
+    /// Start lines of the collapsed blocks, ascending.
+    pub fn folded_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.folds.folded_lines()
+    }
+
+    /// How many collapsed blocks the note has.
+    pub fn folded_count(&self) -> usize {
+        self.folds.folded_lines().count()
+    }
+
+    /// Whether the block that starts at `line` is collapsed.
+    pub fn is_folded(&self, line: usize) -> bool {
+        self.folds.is_folded(line)
+    }
+
+    /// Every line a collapsed block keeps visible, ascending.
+    pub fn visible_lines(&self) -> Vec<usize> {
+        self.folds
+            .visible_lines(self.buffer.line_count(), &self.fold_ranges)
+    }
+
+    /// How many lines the collapsed blocks hide.
+    pub fn hidden_line_count(&self) -> usize {
+        self.buffer.line_count() - self.visible_lines().len()
+    }
+
+    /// Folds or unfolds the block that starts at `line`. Returns whether it is folded after.
+    ///
+    /// A fold never leaves the caret inside the block it just hid: the caret moves to the end of
+    /// the start line, where the chevron sits.
+    pub fn toggle_fold(&mut self, line: usize) -> bool {
+        let folded = self.folds.toggle(line, &self.fold_ranges);
+        if folded {
+            self.rescue_caret_from_folds();
+        }
+        self.refresh_fold_marks();
+        folded
+    }
+
+    /// Unfolds every collapsed block the caret or the selection touches.
+    pub fn sync_folds_to_caret(&mut self) -> bool {
+        if self.folds.is_empty() || self.fold_ranges.is_empty() {
+            return false;
+        }
+        let (first, last) = self.caret_lines();
+        let mut changed = false;
+        for line in first..=last {
+            changed |= self.folds.unfold_containing(line, &self.fold_ranges);
+        }
+        if changed {
+            self.refresh_fold_marks();
+        }
+        changed
+    }
+
+    /// Folds the innermost block around the caret, its heading or list item. Returns whether a
+    /// block folded.
+    pub fn fold_section_at_caret(&mut self) -> bool {
+        let (_, line) = self.caret_lines();
+        let Some(range) = self.fold_around(line) else {
+            return false;
+        };
+        if !self.folds.fold(range.start_line, &self.fold_ranges) {
+            return false;
+        }
+        self.rescue_caret_from_folds();
+        self.refresh_fold_marks();
+        true
+    }
+
+    /// Unfolds the block the caret is in, and the one that starts on its line.
+    pub fn unfold_section_at_caret(&mut self) -> bool {
+        let (first, last) = self.caret_lines();
+        let mut changed = false;
+        for line in first..=last {
+            changed |= self.folds.unfold(line);
+            changed |= self.folds.unfold_containing(line, &self.fold_ranges);
+        }
+        if changed {
+            self.refresh_fold_marks();
+        }
+        changed
+    }
+
+    /// Collapses every foldable block.
+    pub fn fold_all_sections(&mut self) {
+        if self.fold_ranges.is_empty() {
+            return;
+        }
+        self.folds.fold_all(&self.fold_ranges);
+        self.rescue_caret_from_folds();
+        self.refresh_fold_marks();
+    }
+
+    /// Opens every collapsed block.
+    pub fn unfold_all_sections(&mut self) {
+        self.folds.unfold_all();
+        self.refresh_fold_marks();
+    }
+
+    /// The first and last line a caret or a selection touches, extra carets included.
+    fn caret_lines(&self) -> (usize, usize) {
+        let anchor = self.buffer.byte_to_line(self.text.anchor);
+        let focus = self.buffer.byte_to_line(self.text.focus);
+        let mut first = anchor.min(focus);
+        let mut last = anchor.max(focus);
+        for (anchor, focus, _) in self.text.secondary_carets() {
+            first = first.min(self.buffer.byte_to_line(anchor.min(focus)));
+            last = last.max(self.buffer.byte_to_line(anchor.max(focus)));
+        }
+        (first, last)
+    }
+
+    /// The innermost foldable block that holds `line`: the latest start, then the shortest one.
+    fn fold_around(&self, line: usize) -> Option<FoldRange> {
+        self.fold_ranges
+            .iter()
+            .filter(|range| range.start_line <= line && line <= range.end_line)
+            .max_by_key(|range| (range.start_line, std::cmp::Reverse(range.end_line)))
+            .copied()
+    }
+
+    /// Moves a caret that a fold hides to the end of the outermost block hiding it, so the caret
+    /// never sits in text that reads as collapsed.
+    fn rescue_caret_from_folds(&mut self) {
+        let (_, last) = self.caret_lines();
+        if !self.folds.is_hidden(last, &self.fold_ranges) {
+            return;
+        }
+        let start = self
+            .fold_ranges
+            .iter()
+            .filter(|range| {
+                self.folds.is_folded(range.start_line)
+                    && range.start_line < last
+                    && last <= range.end_line
+            })
+            .map(|range| range.start_line)
+            .min();
+        let Some(start) = start else {
+            return;
+        };
+        let at = self.buffer.line_end(start);
+        self.text.set_caret(at);
+    }
+
+    /// Drops collapsed starts whose block no longer exists, so an edit that removed a heading
+    /// never leaves a chevron pointing at a line that is not foldable.
+    fn prune_folds(&mut self) {
+        let starts: BTreeSet<usize> = self
+            .fold_ranges
+            .iter()
+            .map(|range| range.start_line)
+            .collect();
+        let stale: Vec<usize> = self
+            .folds
+            .folded_lines()
+            .filter(|line| !starts.contains(line))
+            .collect();
+        for line in stale {
+            self.folds.unfold(line);
+        }
+    }
+
+    /// Places one chevron pill on the marker of every foldable block. The marks live in the
+    /// field's model, so the runtime draws them and routes presses back through the pill id.
+    fn refresh_fold_marks(&mut self) {
+        let starts: BTreeSet<usize> = self
+            .fold_ranges
+            .iter()
+            .map(|range| range.start_line)
+            .collect();
+        let mut marks = Vec::with_capacity(starts.len());
+        for line in starts {
+            let Some(marker) = self.fold_marker(line) else {
+                continue;
+            };
+            marks.push(MarkRange::new(
+                marker,
+                Mark::Pill(format!("{FOLD_PILL}{line}")),
+            ));
+        }
+        self.text.set_marks(marks);
+    }
+
+    /// The marker a fold chevron sits on: the `#` run of a heading, the digits and delimiter of
+    /// an ordered item, or the single character that opens a bullet or a quote.
+    fn fold_marker(&self, line: usize) -> Option<std::ops::Range<usize>> {
+        let start = self.buffer.line_start(line);
+        let text = self.buffer.slice(start..self.buffer.line_end(line));
+        let mut chars = text.char_indices();
+        let (offset, first) = chars.find(|(_, c)| !c.is_whitespace())?;
+        let mut len = first.len_utf8();
+        match first {
+            '#' => {
+                for (at, c) in chars {
+                    if c != '#' {
+                        break;
+                    }
+                    len = at + 1 - offset;
+                }
+            }
+            c if c.is_ascii_digit() => {
+                for (at, c) in chars {
+                    len = at + c.len_utf8() - offset;
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(start + offset..start + offset + len)
+    }
+
+    /// Opens every fold that hides `line`, so a jump lands on text the fold does not hide.
+    fn reveal_line(&mut self, line: usize) {
+        if self.folds.unfold_containing(line, &self.fold_ranges) {
+            self.refresh_fold_marks();
+        }
     }
 
     /// Runs a Markdown command from `core_editor` and applies the result as one undo step,
@@ -330,25 +602,35 @@ impl EditorTab {
     /// Select `range`, bytes of the whole file, so the caret sits on a search match. Frontmatter
     /// is not part of the editable body, so a range inside it lands at the top.
     pub(crate) fn select_source_range(&mut self, range: std::ops::Range<usize>) {
-        let shift = |at: usize| {
-            at.saturating_sub(self.prefix.len())
-                .min(self.text.text.len())
-        };
-        self.text
-            .set_selection(shift(range.start), shift(range.end));
+        let shift = |at: usize| at.saturating_sub(self.prefix.len());
+        let (start, end) = (shift(range.start), shift(range.end));
+        self.select_body_range(start..end);
+    }
+
+    /// Selects `range`, bytes of the body, after opening every fold it touches, as a search hit
+    /// or a find step does.
+    pub(crate) fn select_body_range(&mut self, range: std::ops::Range<usize>) {
+        let start = range.start.min(self.text.text.len());
+        let end = range.end.min(self.text.text.len()).max(start);
+        self.reveal_line(self.buffer.byte_to_line(start));
+        self.reveal_line(self.buffer.byte_to_line(end));
+        self.text.set_selection(start, end);
     }
 
     /// Puts the caret at `offset` of the whole file, as the outline does. Offsets inside the
-    /// frontmatter land at the start of the body.
+    /// frontmatter land at the start of the body, and a collapsed block around the target opens.
     pub fn reveal_source_offset(&mut self, offset: usize) {
         let skipped = self.prefix.len() + usize::from(self.needs_fence_newline());
-        self.text.set_caret(offset.saturating_sub(skipped));
+        let at = offset.saturating_sub(skipped).min(self.text.text.len());
+        self.reveal_line(self.buffer.byte_to_line(at));
+        self.text.set_caret(at);
     }
 
     fn caret_on_heading(&mut self, needle: &str) {
         let body = self.text.text.clone();
         if let Some(at) = body.find(needle) {
             let start = body[..at].rfind('\n').map_or(0, |index| index + 1);
+            self.reveal_line(self.buffer.byte_to_line(start));
             self.text.set_caret(start);
         }
         self.text.focused = true;
@@ -386,7 +668,50 @@ fn active_lines(range: (usize, usize), buffer: &Buffer) -> BTreeSet<usize> {
     BTreeSet::from([buffer.byte_to_line(range.1.max(range.0))])
 }
 
+/// The line a fold chevron's pill id names, or `None` for a pill this editor does not own.
+fn fold_pill_line(id: &str) -> Option<usize> {
+    id.strip_prefix(FOLD_PILL)?.parse().ok()
+}
+
 impl State {
+    /// The active tab's id when it shows a note in the live editor.
+    pub fn active_editor_tab_id(&self) -> Option<u64> {
+        let pane = self.panes.get(self.active_pane)?;
+        let tab = pane.tabs.get(pane.active)?;
+        (!tab.graph && !tab.editor.path.is_empty()).then_some(tab.id)
+    }
+
+    /// Folds or unfolds the block that starts at `line` in tab `id`. Returns whether the press
+    /// was taken, so a chevron never falls through to caret placement.
+    pub fn toggle_editor_fold(&mut self, id: u64, line: usize, _tx: &mut Tx) -> bool {
+        let Some(tab) = self.tab_with_id_mut(id) else {
+            return false;
+        };
+        if tab.editor.mode != Mode::Live || tab.editor.path.is_empty() {
+            return false;
+        }
+        tab.editor.toggle_fold(line);
+        true
+    }
+
+    /// Opens every fold the caret moved into, after a click, an arrow key or a command.
+    pub fn editor_caret_changed(&mut self, id: u64) {
+        if let Some(tab) = self.tab_with_id_mut(id) {
+            tab.editor.sync_folds_to_caret();
+        }
+    }
+
+    /// Runs a fold action on the active tab's editor. Returns whether it changed the folds.
+    fn edit_folds(&mut self, action: impl FnOnce(&mut EditorTab) -> bool) -> bool {
+        let Some(id) = self.active_editor_tab_id() else {
+            return false;
+        };
+        let Some(tab) = self.tab_with_id_mut(id) else {
+            return false;
+        };
+        action(&mut tab.editor)
+    }
+
     pub(crate) fn tab_position(&self, id: u64) -> Option<(usize, usize)> {
         for (pane, pane_state) in self.panes.iter().enumerate() {
             if let Some(tab) = pane_state.tabs.iter().position(|tab| tab.id == id) {
@@ -933,6 +1258,16 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
     let mut strikes = Vec::new();
     let mut fills = Vec::new();
     let active = active_lines((editor.text.anchor, editor.text.focus), &editor.buffer);
+    // Every line is drawn, so the hidden set is a mask once per frame instead of a fold scan
+    // per line: a note with thousands of collapsed blocks would otherwise be quadratic.
+    let visible: Option<Vec<bool>> = (!editor.folds.is_empty()).then(|| {
+        let line_count = editor.buffer.line_count();
+        let mut visible = vec![false; line_count];
+        for line in editor.folds.visible_lines(line_count, &editor.fold_ranges) {
+            visible[line] = true;
+        }
+        visible
+    });
     let mut decorator = editor.decorator.borrow_mut();
     let lines = match editor.pending_edit.take() {
         Some(edit) => decorator.decorate_after_edit(&editor.buffer, &active, edit),
@@ -941,6 +1276,18 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
     for line in lines {
         let base = editor.buffer.line_start(line.line);
         let end = editor.buffer.line_end(line.line);
+        let folded = editor.folds.is_folded(line.line);
+        let hidden = visible
+            .as_ref()
+            .and_then(|visible| visible.get(line.line))
+            .is_some_and(|visible| !visible);
+        if folded && end > base {
+            fills.push(
+                LineFill::new(base, end)
+                    .bg(theme.accent.alpha(0.07))
+                    .radius(3.0),
+            );
+        }
         if line.in_code {
             if end > base {
                 fills.push(LineFill::new(base, end).bg(theme.code_bg).radius(0.0));
@@ -1012,6 +1359,11 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                 spans.push(Span::new(start, stop).color(theme.text_faint));
             }
         }
+        if hidden && end > base {
+            // A collapsed body stays in the field, because Rune cannot elide its lines, so it
+            // reads as inactive text until the chevron opens it.
+            spans.push(Span::new(base, end).color(theme.text_faint));
+        }
     }
     if let Some((found, current)) = crate::find::highlights(state, tab.id) {
         for (index, range) in found.into_iter().enumerate() {
@@ -1046,6 +1398,10 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let key = pane_key(pane, "editor");
     let tab_id = tab.id;
     let press_key = key.clone();
+    let folded: Vec<usize> = editor.folds.folded_lines().collect();
+    let pill_folded = folded.clone();
+    let style_folded = folded;
+    let (accent, faint, chip) = (theme.accent, theme.text_faint, theme.control_bg);
     let field = text_input(&editor.text, theme.note(400.0))
         .key(key)
         .role("textbox")
@@ -1057,6 +1413,42 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .spans(spans)
         .strikes(strikes)
         .line_fills(fills)
+        .pill_icon(move |id| {
+            fold_pill_line(id).map(|line| {
+                if pill_folded.contains(&line) {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
+                }
+            })
+        })
+        .pill_style(move |id| {
+            let folded = fold_pill_line(id).is_some_and(|line| style_folded.contains(&line));
+            if folded {
+                PillStyle::new()
+                    .bg(chip)
+                    .fg(accent)
+                    .radius(5.0)
+                    .pad_x(3.0)
+                    .margin_x(2.0)
+            } else {
+                // Unfolded chevrons keep no chip: only the small glyph marks the foldable lines.
+                PillStyle::new()
+                    .bg(chip.alpha(0.0))
+                    .fg(faint)
+                    .radius(5.0)
+                    .pad_x(3.0)
+                    .margin_x(2.0)
+            }
+        })
+        .on_pill_press(
+            move |state: &mut State, id, _press: PointerPress, tx: &mut Tx| {
+                let Some(line) = fold_pill_line(id) else {
+                    return false;
+                };
+                state.toggle_editor_fold(tab_id, line, tx)
+            },
+        )
         .on_edit(move |state: &mut State| state.editor_text_mut(tab_id))
         .on_input_key(move |state: &mut State, event: &KeyEvent, tx: &mut Tx| {
             input_key(state, tab_id, event, tx)
@@ -1066,6 +1458,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
             state.link_complete_changed(tab_id, true);
         })
         .on_input_selection(move |state: &mut State, _: &mut Tx| {
+            state.editor_caret_changed(tab_id);
             state.link_complete_changed(tab_id, false);
         })
         .on_focus_change(move |state: &mut State, focused, _: &mut Tx| {
@@ -1237,14 +1630,325 @@ pub fn scene(state: &mut State, needle: &str) {
     let _ = state.sync_editors();
 }
 
-/// The commands the editor registers: `Mod+E` and the palette toggle the same mode per tab.
+/// The commands the editor registers: `Mod+E` and the palette toggle the same mode per tab, and
+/// the fold commands work on the blocks `core_editor::fold` reports for the open note.
 pub fn commands() -> Vec<crate::commands::Command> {
-    vec![crate::commands::Command::new(
-        core_config::commands::TOGGLE_READING_VIEW,
-        "Toggle reading view",
-        |state, tx| {
-            let pane = state.active_pane;
-            state.toggle_editor_mode(pane, tx);
-        },
-    )]
+    use crate::commands::Command;
+    vec![
+        Command::new(
+            core_config::commands::TOGGLE_READING_VIEW,
+            "Toggle reading view",
+            |state, tx| {
+                let pane = state.active_pane;
+                state.toggle_editor_mode(pane, tx);
+            },
+        ),
+        Command::new(FOLD_SECTION, "Fold section", |state, _tx| {
+            state.edit_folds(EditorTab::fold_section_at_caret);
+        })
+        .when(|state| state.active_editor_tab_id().is_some()),
+        Command::new(UNFOLD_SECTION, "Unfold section", |state, _tx| {
+            state.edit_folds(EditorTab::unfold_section_at_caret);
+        })
+        .when(|state| state.active_editor_tab_id().is_some()),
+        Command::new(FOLD_ALL, "Fold all sections", |state, _tx| {
+            state.edit_folds(|editor| {
+                if editor.fold_ranges().is_empty() {
+                    return false;
+                }
+                editor.fold_all_sections();
+                true
+            });
+        })
+        .when(|state| state.active_editor_tab_id().is_some()),
+        Command::new(UNFOLD_ALL, "Unfold all sections", |state, _tx| {
+            state.edit_folds(|editor| {
+                if editor.folded_count() == 0 {
+                    return false;
+                }
+                editor.unfold_all_sections();
+                true
+            });
+        })
+        .when(|state| state.active_editor_tab_id().is_some()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rune::Tx;
+
+    use super::{EditorTab, FOLD_ALL, FOLD_SECTION, UNFOLD_ALL, UNFOLD_SECTION, fold_pill_line};
+    use crate::State;
+
+    /// A vault in the system temp directory, removed on drop. Never the repository's fixtures.
+    struct Vault(PathBuf);
+
+    impl Vault {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after 1970")
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "margen-editor-fold-{}-{unique}",
+                std::process::id()
+            ));
+            for (path, source) in files {
+                let file = root.join(path);
+                std::fs::create_dir_all(file.parent().expect("a parent")).expect("the folder");
+                std::fs::write(file, source).expect("the note");
+            }
+            Self(root)
+        }
+    }
+
+    impl Drop for Vault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open(vault: &Vault, note: &str) -> State {
+        let mut state = State::open(vec![vault.0.clone()], true);
+        state.open_sync(note).expect("the note opens");
+        state.sync_editors();
+        state
+    }
+
+    fn editor(state: &State) -> &EditorTab {
+        &state.panes[0].tabs[0].editor
+    }
+
+    fn editor_mut(state: &mut State) -> &mut EditorTab {
+        &mut state.panes[0].tabs[0].editor
+    }
+
+    fn tab_id(state: &State) -> u64 {
+        state.panes[0].tabs[0].id
+    }
+
+    fn line_of(editor: &EditorTab, needle: &str) -> usize {
+        let at = editor.body().find(needle).expect("the needle");
+        editor.buffer.byte_to_line(at)
+    }
+
+    #[test]
+    fn a_folded_section_marks_its_body_and_keeps_the_rest() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\naquí\n\n# Dos\ntexto\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let editor = editor_mut(&mut state);
+        assert_eq!(editor.fold_ranges().len(), 2);
+        assert_eq!(editor.visible_lines(), (0..8).collect::<Vec<usize>>());
+        assert_eq!(editor.folded_count(), 0);
+
+        assert!(editor.toggle_fold(0));
+        assert!(editor.is_folded(0));
+        assert_eq!(editor.visible_lines(), vec![0, 4, 5, 6, 7]);
+        assert_eq!(editor.hidden_line_count(), 3);
+
+        // The chevron pill sits on the heading marker, so the runtime draws it there.
+        let pill = editor
+            .text
+            .pills()
+            .find(|(_, id)| fold_pill_line(id) == Some(0))
+            .expect("a chevron on the heading");
+        assert_eq!(pill.0, 0..1);
+
+        assert!(!editor.toggle_fold(0));
+        assert_eq!(editor.visible_lines(), (0..8).collect::<Vec<usize>>());
+        assert_eq!(editor.hidden_line_count(), 0);
+    }
+
+    #[test]
+    fn a_chevron_press_folds_and_unfolds_its_section() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\ncuerpo\nmás\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+
+        assert!(state.toggle_editor_fold(id, 0, &mut tx));
+        assert!(editor(&state).is_folded(0));
+        assert!(state.toggle_editor_fold(id, 0, &mut tx));
+        assert!(!editor(&state).is_folded(0));
+
+        // A tab that does not hold a note has no chevrons to press.
+        assert!(!state.toggle_editor_fold(id + 1, 0, &mut tx));
+        assert!(!editor(&state).is_folded(0));
+    }
+
+    #[test]
+    fn a_jump_into_a_folded_section_opens_it() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\naquí\n\n# Dos\ntexto\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let offset = editor(&state).body().find("aquí").expect("the body line");
+        let line = editor(&state).buffer.byte_to_line(offset);
+        assert!(line > 0);
+
+        // An outline click, a search hit or a `[[Note#heading]]` jump uses these two.
+        editor_mut(&mut state).toggle_fold(0);
+        editor_mut(&mut state).reveal_source_offset(offset);
+        assert!(!editor(&state).is_folded(0));
+        assert_eq!(editor(&state).text.focus, offset);
+
+        editor_mut(&mut state).toggle_fold(0);
+        let end = offset + "aquí".len();
+        editor_mut(&mut state).select_source_range(offset..end);
+        assert!(!editor(&state).is_folded(0));
+        assert_eq!(editor(&state).text.range(), (offset, end));
+
+        // A find step selects a body range, which also opens the fold around it.
+        editor_mut(&mut state).toggle_fold(0);
+        editor_mut(&mut state).select_body_range(offset..end);
+        assert!(!editor(&state).is_folded(0));
+        assert_eq!(editor(&state).text.range(), (offset, end));
+
+        // A caret move by mouse or keyboard opens the fold it lands in.
+        editor_mut(&mut state).toggle_fold(0);
+        editor_mut(&mut state).text.set_caret(offset);
+        state.editor_caret_changed(id);
+        assert!(!editor(&state).is_folded(0));
+    }
+
+    #[test]
+    fn edits_move_folds_and_drop_the_ones_whose_start_is_gone() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\n\n# Dos\n\ntexto\notro\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+        let dos = line_of(editor(&state), "# Dos");
+        editor_mut(&mut state).toggle_fold(dos);
+        assert!(editor(&state).is_folded(dos));
+
+        // Two lines typed above everything move the section and its fold with it.
+        let body = editor(&state).body().to_owned();
+        editor_mut(&mut state)
+            .text
+            .replace_text(format!("nueva\nnueva\n{body}"));
+        state.editor_changed(id, &mut tx);
+        assert!(editor(&state).is_folded(dos + 2));
+        assert!(
+            editor(&state)
+                .text
+                .pills()
+                .any(|(_, id)| fold_pill_line(id) == Some(dos + 2)),
+            "the chevron follows the shifted heading"
+        );
+        assert!(editor(&state).source().starts_with("nueva\nnueva\n# Uno"));
+
+        // Deleting a line above the fold moves it up instead of leaving it on the next line.
+        editor_mut(&mut state)
+            .text
+            .set_selection(0, "nueva\n".len());
+        editor_mut(&mut state).text.insert("");
+        state.editor_changed(id, &mut tx);
+        assert!(editor(&state).is_folded(dos + 1));
+
+        // Removing the folded heading drops the fold instead of pointing at other text.
+        let start = editor(&state).body().find("# Dos").expect("the heading");
+        let end = start + editor(&state).body()[start..].find('\n').expect("its end") + 1;
+        editor_mut(&mut state).text.set_selection(start, end);
+        editor_mut(&mut state).text.insert("");
+        state.editor_changed(id, &mut tx);
+        assert_eq!(editor(&state).folded_count(), 0);
+        assert!(editor(&state).body().contains("texto"));
+        assert!(editor(&state).source().contains("texto"));
+    }
+
+    #[test]
+    fn typing_inside_a_folded_body_opens_it_and_keeps_the_edit() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\nmás\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+        editor_mut(&mut state).toggle_fold(0);
+        assert_eq!(editor(&state).hidden_line_count(), 3);
+
+        // The caret lands in the collapsed body, which opens it before the text changes.
+        let at = editor(&state).body().find("cuerpo").expect("the body") + "cuerpo".len();
+        editor_mut(&mut state).text.set_caret(at);
+        editor_mut(&mut state).text.insert(" nuevo");
+        state.editor_changed(id, &mut tx);
+        assert!(!editor(&state).is_folded(0));
+        assert!(editor(&state).body().contains("cuerpo nuevo"));
+        assert!(editor(&state).source().contains("cuerpo nuevo"));
+    }
+
+    #[test]
+    fn the_palette_folds_and_unfolds_sections() {
+        let vault = Vault::new(&[(
+            "Nota.md",
+            "# Uno\n\ncuerpo\n\n# Dos\ntexto\n\n- item\n  - hijo\n",
+        )]);
+        let mut state = open(&vault, "Nota.md");
+        let mut tx = Tx::default();
+        let ranges = editor(&state).fold_ranges().len();
+        assert!(ranges > 2);
+
+        crate::commands::run(&mut state, FOLD_ALL, &mut tx);
+        assert_eq!(editor(&state).folded_count(), ranges);
+        assert!(editor(&state).hidden_line_count() > 0);
+
+        // A caret that a fold hides moves to the fold's start line instead of staying inside.
+        let focus = editor(&state)
+            .buffer
+            .byte_to_line(editor(&state).text.focus);
+        assert!(editor(&state).visible_lines().contains(&focus));
+
+        crate::commands::run(&mut state, UNFOLD_ALL, &mut tx);
+        assert_eq!(editor(&state).folded_count(), 0);
+        assert_eq!(editor(&state).hidden_line_count(), 0);
+
+        // Fold section takes the innermost block around the caret.
+        let at = editor(&state).body().find("hijo").expect("the nested item");
+        editor_mut(&mut state).text.set_caret(at);
+        crate::commands::run(&mut state, FOLD_SECTION, &mut tx);
+        assert_eq!(editor(&state).folded_count(), 1);
+
+        crate::commands::run(&mut state, UNFOLD_SECTION, &mut tx);
+        assert_eq!(editor(&state).folded_count(), 0);
+    }
+
+    #[test]
+    fn another_note_opens_unfolded() {
+        let vault = Vault::new(&[("Uno.md", "# Uno\ncuerpo\n"), ("Dos.md", "# Dos\ncuerpo\n")]);
+        let mut state = open(&vault, "Uno.md");
+        editor_mut(&mut state).toggle_fold(0);
+        assert!(editor(&state).is_folded(0));
+
+        state.open_sync("Dos.md").expect("the second note opens");
+        state.sync_editors();
+        assert_eq!(editor(&state).folded_count(), 0);
+        assert_eq!(editor(&state).body(), "# Dos\ncuerpo\n");
+        assert_eq!(editor(&state).fold_ranges().len(), 1);
+    }
+
+    #[test]
+    fn a_folded_note_renders_with_its_chevrons() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\n\n# Dos\n\ntexto\n")]);
+        let mut state = open(&vault, "Nota.md");
+        editor_mut(&mut state).toggle_fold(0);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1000.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.state.panes[0].tabs[0].editor.is_folded(0));
+        assert_eq!(rt.state.panes[0].tabs[0].editor.folded_count(), 1);
+    }
+
+    #[test]
+    fn only_fold_pill_ids_name_a_line() {
+        assert_eq!(fold_pill_line("fold:12"), Some(12));
+        assert_eq!(fold_pill_line("url:12"), None);
+        assert_eq!(fold_pill_line("fold:x"), None);
+    }
 }
