@@ -1,0 +1,129 @@
+use std::{cell::RefCell, collections::VecDeque};
+
+use core_github::{FetchHttp, PairingPayload};
+use core_web::{IndexedDbCache, WebVaultStore, clock::now_utc};
+use rune::{App, AppHandle, Tx};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    WebAppState,
+    engine::{Action, Command, execute},
+    spec,
+};
+
+#[derive(Default)]
+struct WebEngine {
+    store: Option<WebVaultStore<IndexedDbCache>>,
+    commands: VecDeque<Command>,
+    running: bool,
+    sync_requested: bool,
+}
+
+thread_local! {
+    static WEB_ENGINE: RefCell<WebEngine> = RefCell::new(WebEngine::default());
+}
+
+pub(crate) fn dispatch(command: Command, handle: AppHandle<WebAppState>) {
+    let start = WEB_ENGINE.with_borrow_mut(|engine| {
+        if matches!(command, Command::Sync) {
+            engine.sync_requested = true;
+        } else {
+            engine.commands.push_back(command);
+        }
+        !std::mem::replace(&mut engine.running, true)
+    });
+    if start {
+        spawn_local(drain(handle));
+    }
+}
+
+// The store is owned by one future. No RefCell borrow crosses an await, and local
+// writes waiting between syncs are persisted before sending the next batch.
+async fn drain(handle: AppHandle<WebAppState>) {
+    let mut store = WEB_ENGINE.with_borrow_mut(|e| {
+        e.store
+            .take()
+            .unwrap_or_else(|| WebVaultStore::new(IndexedDbCache::new()))
+    });
+    loop {
+        let command = WEB_ENGINE.with_borrow_mut(|e| {
+            e.commands.pop_front().or_else(|| {
+                (std::mem::take(&mut e.sync_requested) && store.session.is_some())
+                    .then_some(Command::Sync)
+            })
+        });
+        let Some(command) = command else {
+            break;
+        };
+        let restored = matches!(command, Command::Boot(Ok(None)));
+        if matches!(command, Command::Sync) {
+            handle.update(|state, _| state.syncing = true);
+        }
+        let event = execute(&mut store, command, &FetchHttp, now_utc()).await;
+        if event.action == Action::SignOut && event.result.is_ok() {
+            WEB_ENGINE.with_borrow_mut(|e| {
+                e.commands.clear();
+                e.sync_requested = false;
+            });
+        }
+        if event.should_sync() || (restored && event.connected) {
+            WEB_ENGINE.with_borrow_mut(|e| e.sync_requested = true);
+        }
+        handle.update(move |state, tx| state.apply_web_event(event, tx));
+    }
+    WEB_ENGINE.with_borrow_mut(|e| {
+        e.store = Some(store);
+        e.running = false;
+    });
+}
+
+fn poll(state: &mut WebAppState, clock: f64, tx: &mut Tx) -> bool {
+    const POLL_SECONDS: f64 = 60.0;
+    if state.next_poll == 0.0 {
+        state.next_poll = clock + POLL_SECONDS;
+    }
+    let due = clock >= state.next_poll;
+    if due {
+        state.next_poll = clock + POLL_SECONDS;
+    }
+    tx.wake_at(state.next_poll);
+    if due
+        && state.handle.as_ref().is_some_and(AppHandle::is_visible)
+        && state.connected
+        && !state.syncing
+        && !matches!(state.local_action, Some(Action::SignOut))
+    {
+        state.sync(tx);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn run(pairing: Result<Option<PairingPayload>, ()>) {
+    let app = App::new(rune::AppSpec {
+        poll: Some(poll),
+        ..spec()
+    });
+    let handle = app.handle();
+    let initial_handle = handle.clone();
+    let fallback_handle = handle.clone();
+    let mut pairing = Some(pairing);
+    app.init(move || {
+        let spanish = core_web::load_ui_pref("margen-language").as_deref() == Some("es");
+        rune::text::set_language(Some(if spanish { "es" } else { "en" }));
+        WebAppState {
+            handle: Some(initial_handle),
+            connecting: true,
+            spanish,
+            light: core_web::load_ui_pref("margen-theme").as_deref() == Some("light"),
+            ..WebAppState::default()
+        }
+    })
+    .on_ready(move |_| {
+        if let Some(pairing) = pairing.take() {
+            dispatch(Command::Boot(pairing), handle.clone());
+        }
+    })
+    .on_gpu_fallback(move |_| fallback_handle.update(|state, _| state.gpu_fallback = true))
+    .run();
+}

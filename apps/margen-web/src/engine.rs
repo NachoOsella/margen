@@ -1,0 +1,278 @@
+use std::collections::BTreeMap;
+
+use core_github::{GithubError, HttpClient, PairingPayload};
+use core_index::Index;
+use core_review::{QueueConfig, Rating, Scheduler};
+use core_vault::{VaultPath, VaultTree};
+use core_web::{CacheBackend, SessionQueue, WebStoreError, WebStudyOverview, WebVaultStore};
+use time::{Date, OffsetDateTime};
+
+#[derive(Default)]
+pub(crate) struct Vault {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub tree: VaultTree,
+    pub index: Index,
+    pub overview: WebStudyOverview,
+    pub queue: SessionQueue,
+    pub pending: usize,
+    pub conflicts: Vec<String>,
+}
+
+impl Vault {
+    pub fn from_store<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> Self {
+        let scheduler = Scheduler::new();
+        let states = core_web::states(&store.review_records, &scheduler);
+        let queue = core_web::session_queue(
+            store.vault_cards.all(),
+            &store.index,
+            &states,
+            &scheduler,
+            today,
+            &QueueConfig::default(),
+        );
+        Self {
+            files: store.files.clone(),
+            tree: store.tree.clone(),
+            index: store.index.clone(),
+            overview: core_web::overview(store, today),
+            queue,
+            pending: store.dirty_paths().len() + store.deleted_paths().len(),
+            conflicts: store.conflict_copies().to_vec(),
+        }
+    }
+
+    pub fn note(&self, path: &VaultPath) -> Option<&str> {
+        std::str::from_utf8(self.files.get(path.as_str())?).ok()
+    }
+}
+
+pub(crate) enum Command {
+    #[cfg(any(target_arch = "wasm32", test))]
+    Boot(Result<Option<PairingPayload>, ()>),
+    Connect(PairingPayload),
+    Sync,
+    Save {
+        path: VaultPath,
+        base: String,
+        draft: String,
+    },
+    Review {
+        id: String,
+        rating: Rating,
+    },
+    Resolve {
+        path: String,
+        use_copy: bool,
+    },
+    SignOut,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Issue {
+    Fields,
+    Coordinates,
+    #[cfg(any(target_arch = "wasm32", test))]
+    Pairing,
+    OtherVault,
+    Denied,
+    Public,
+    Offline,
+    Sync,
+    Cache,
+    Changed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Session,
+    Sync,
+    Save,
+    Review,
+    Resolve,
+    SignOut,
+}
+
+pub(crate) struct WebEvent {
+    pub action: Action,
+    pub result: Result<(), Issue>,
+    pub vault: Option<Vault>,
+    pub connected: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebEvent {
+    pub fn should_sync(&self) -> bool {
+        self.connected
+            && self.result.is_ok()
+            && matches!(self.action, Action::Save | Action::Review | Action::Resolve)
+    }
+}
+
+pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
+    store: &mut WebVaultStore<C>,
+    command: Command,
+    http: &H,
+    now: OffsetDateTime,
+) -> WebEvent {
+    let (action, result) = match command {
+        #[cfg(any(target_arch = "wasm32", test))]
+        Command::Boot(pair) => {
+            let restored = store.load_from_cache().await;
+            if restored.is_err() {
+                // A partial cache read must not expose a partially restored vault.
+                *store = WebVaultStore::new(std::mem::take(&mut store.cache));
+                return WebEvent {
+                    action: Action::Session,
+                    result: Err(Issue::Cache),
+                    vault: None,
+                    connected: false,
+                };
+            }
+            let result = match pair {
+                Ok(Some(pair)) => connect(store, pair, http, now).await,
+                Ok(None) => Ok(()),
+                Err(()) => Err(Issue::Pairing),
+            };
+            (Action::Session, result)
+        }
+        Command::Connect(pair) => {
+            let result = if store.load_from_cache().await.is_ok() {
+                connect(store, pair, http, now).await
+            } else {
+                *store = WebVaultStore::new(std::mem::take(&mut store.cache));
+                Err(Issue::Cache)
+            };
+            (Action::Session, result)
+        }
+        Command::Sync => (
+            Action::Sync,
+            sync_result(store.sync(http, now.unix_timestamp()).await),
+        ),
+        Command::Save { path, base, draft } => {
+            let current = store.files.get(path.as_str()).map(Vec::as_slice);
+            let result = if current != Some(base.as_bytes()) && current != Some(draft.as_bytes()) {
+                Err(Issue::Changed)
+            } else {
+                store.save_note(&path, &draft).await.map_err(issue)
+            };
+            (Action::Save, result)
+        }
+        Command::Review { id, rating } => (
+            Action::Review,
+            store
+                .record_review(&id, rating, now)
+                .await
+                .map(|_| ())
+                .map_err(issue),
+        ),
+        Command::Resolve { path, use_copy } => (
+            Action::Resolve,
+            store
+                .resolve_conflict_keep(&path, use_copy)
+                .await
+                .map_err(issue),
+        ),
+        Command::SignOut => (Action::SignOut, store.sign_out().await.map_err(issue)),
+    };
+    let connected = store.session.is_some();
+    let vault = (connected && (result.is_ok() || matches!(action, Action::Session | Action::Sync)))
+        .then(|| Vault::from_store(store, now.date()));
+    WebEvent {
+        action,
+        result,
+        vault,
+        connected,
+    }
+}
+
+async fn connect<C: CacheBackend, H: HttpClient>(
+    store: &mut WebVaultStore<C>,
+    pair: PairingPayload,
+    http: &H,
+    now: OffsetDateTime,
+) -> Result<(), Issue> {
+    let previous = store.session.clone();
+    if previous
+        .as_ref()
+        .is_some_and(|s| s.repo_slug != pair.repo.slug() || s.branch != pair.branch)
+    {
+        return Err(Issue::OtherVault);
+    }
+    let result = store
+        .connect(
+            pair.token,
+            pair.repo,
+            pair.branch,
+            http,
+            now.unix_timestamp(),
+            false,
+        )
+        .await;
+    if matches!(&result, Err(WebStoreError::Cache(_))) {
+        // Do not enter a new session if the store could not finish persisting its credentials.
+        store.session = previous;
+    }
+    sync_result(result)
+}
+
+fn sync_result(result: Result<core_web::SyncReport, WebStoreError>) -> Result<(), Issue> {
+    match result {
+        Ok(report) if report.offline_queued => Err(Issue::Offline),
+        Ok(_) => Ok(()),
+        Err(error) => Err(issue(error)),
+    }
+}
+
+fn issue(error: WebStoreError) -> Issue {
+    match error {
+        WebStoreError::InvalidRepo | WebStoreError::InvalidBranch => Issue::Coordinates,
+        WebStoreError::PublicRepository => Issue::Public,
+        WebStoreError::MissingWritePermission
+        | WebStoreError::Github(
+            GithubError::Unauthorized { .. }
+            | GithubError::Forbidden { .. }
+            | GithubError::NotFound { .. },
+        ) => Issue::Denied,
+        WebStoreError::Github(GithubError::Transport(_)) => Issue::Offline,
+        WebStoreError::Cache(_) => Issue::Cache,
+        _ => Issue::Sync,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod preview {
+    use core_github::{HttpRequest, HttpResponse, TransportError};
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::*;
+
+    pub(crate) struct DemoHttp;
+
+    impl HttpClient for DemoHttp {
+        async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            let body = if req.url.ends_with("/repos/demo/vault") {
+                br#"{"name":"vault","full_name":"demo/vault","private":true,"default_branch":"main","permissions":{"admin":false,"pull":true,"push":true}}"#.as_slice()
+            } else {
+                return Err(TransportError::new("the preview has no network"));
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: body.to_vec(),
+            })
+        }
+    }
+
+    pub(crate) fn ready<F: Future>(future: F) -> F::Output {
+        match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => {
+                unreachable!("preview operations only use synchronous memory and fixture responses")
+            }
+        }
+    }
+}

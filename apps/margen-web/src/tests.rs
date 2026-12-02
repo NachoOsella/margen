@@ -1,0 +1,282 @@
+use core_github::PairingPayload;
+use core_vault::VaultPath;
+use core_web::{CacheBackend, SESSION_META_KEY};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+use super::*;
+use crate::{
+    engine::{Command, preview::ready},
+    state::Pane,
+};
+
+fn runtime(name: &str, size: (f32, f32)) -> Runtime<WebAppState> {
+    let mut state = WebAppState::default();
+    scene(name, &mut state);
+    let mut rt = Runtime::new(state, app_view, size, Env::new(true, 1.0));
+    rt.on_key = Some(key);
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn click(rt: &mut Runtime<WebAppState>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+}
+
+fn press(rt: &mut Runtime<WebAppState>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+}
+
+fn type_text(rt: &mut Runtime<WebAppState>, value: &str) {
+    press(rt, Key::Text(value.to_owned()));
+}
+
+fn has_text(rt: &Runtime<WebAppState>, expected: &str) -> bool {
+    rt.elements().iter().any(|el| {
+        el.text
+            .as_deref()
+            .is_some_and(|text| text.contains(expected))
+    })
+}
+
+#[test]
+fn signin_validates_fields_and_switches_language_and_theme() {
+    let mut rt = runtime("signin", (390.0, 844.0));
+    click(&mut rt, "connect");
+    assert!(has_text(&rt, "Enter a repository, branch, and token."));
+    click(&mut rt, "language");
+    assert!(has_text(&rt, "Conectar"));
+    assert!(has_text(
+        &rt,
+        "Introduce el repositorio, la rama y el token."
+    ));
+    click(&mut rt, "theme");
+    assert!(rt.state.light);
+    assert!(has_text(&rt, "Oscuro"));
+    click(&mut rt, "theme");
+    assert!(!rt.state.light);
+}
+
+#[test]
+fn pairing_masks_credentials_and_sign_out_wipes_the_cache() {
+    const SECRET: &str = "synthetic-secret-for-headless";
+    let mut rt = runtime("signin", (390.0, 844.0));
+    click(&mut rt, "token");
+    type_text(&mut rt, SECRET);
+    assert_eq!(rt.state.token.text, SECRET);
+    assert!(!format!("{:?}", rt.elements()).contains(SECRET));
+    rt.state.token.clear();
+
+    ready(
+        rt.state
+            .preview
+            .cache
+            .put_file("Example.md", b"# Example\n"),
+    )
+    .unwrap();
+    rt.update(|state, _| state.connecting = true);
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Connecting…"));
+    let fragment = "#token=synthetic-secret-for-headless&repo=demo%2Fvault&branch=main";
+    let payload = PairingPayload::parse_fragment(fragment).unwrap();
+    assert!(!format!("{payload:?}").contains(SECRET));
+    rt.update(|state, tx| state.dispatch(Command::Boot(Ok(Some(payload))), tx));
+    rt.frame(0.0);
+    assert!(rt.find("workspace").is_some());
+    assert!(has_text(&rt, "Example"));
+    assert!(!format!("{:?}", rt.elements()).contains(SECRET));
+    assert!(
+        ready(rt.state.preview.cache.get_meta(SESSION_META_KEY))
+            .unwrap()
+            .is_some()
+    );
+
+    click(&mut rt, "sign-out");
+    assert!(rt.find("signin").is_some());
+    assert!(rt.state.token.text.is_empty());
+    assert!(rt.state.vault.files.is_empty());
+    assert!(rt.state.vault.index.is_empty());
+    assert!(rt.state.preview.session.is_none());
+    assert!(
+        ready(rt.state.preview.cache.get_meta(SESSION_META_KEY))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ready(rt.state.preview.cache.list_files())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn mobile_switches_panes_and_saves_multiline_markdown_locally() {
+    let mut rt = runtime("mobile-files", (390.0, 844.0));
+    assert!(rt.find("sidebar").is_none());
+    assert!(rt.find("files-body").is_some());
+    click(&mut rt, "file:Welcome.md");
+    assert!(rt.find("note-body").is_some());
+    click(&mut rt, "edit");
+    assert!(rt.find("editor").is_some());
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "Offline edit.");
+    click(&mut rt, "save");
+    let path = VaultPath::new("Welcome.md").unwrap();
+    let bytes = ready(rt.state.preview.cache.get_file(path.as_str()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("\n\nOffline edit.")
+    );
+    assert!(rt.state.preview.dirty_paths().contains(path.as_str()));
+    assert!(has_text(&rt, "Offline edit."));
+    click(&mut rt, "nav-search");
+    type_text(&mut rt, "Offline edit");
+    click(&mut rt, "result:Welcome.md");
+    assert!(rt.state.pane == Pane::Note);
+    click(&mut rt, "nav-study");
+    assert!(rt.find("start-review").is_some());
+}
+
+#[test]
+fn saving_an_outdated_draft_does_not_overwrite_the_new_version() {
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    click(&mut rt, "edit");
+    type_text(&mut rt, "Draft change.");
+    let path = VaultPath::new("Welcome.md").unwrap();
+    ready(
+        rt.state
+            .preview
+            .save_note(&path, "# Changed on another device\n"),
+    )
+    .unwrap();
+    click(&mut rt, "save");
+    assert!(has_text(&rt, "The note changed during editing."));
+    assert!(
+        rt.state
+            .draft
+            .as_ref()
+            .unwrap()
+            .edit
+            .text
+            .contains("Draft change.")
+    );
+    assert_eq!(
+        rt.state.preview.read_note(path.as_str()).as_deref(),
+        Some("# Changed on another device\n")
+    );
+}
+
+#[test]
+fn resizing_switches_at_the_workspace_breakpoint() {
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    for (width, wide) in [(720.0, true), (719.0, false)] {
+        rt.set_viewport((width, 844.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.find("sidebar").is_some(), wide);
+        assert_eq!(rt.find("nav-note").is_none(), wide);
+    }
+}
+
+#[test]
+fn desktop_wikilink_and_backlink_navigate_with_the_sidebar_visible() {
+    let mut rt = runtime("desktop-note", (1280.0, 800.0));
+    assert!(rt.find("sidebar").is_some());
+    let link = rt
+        .elements()
+        .into_iter()
+        .find_map(|element| {
+            element
+                .key
+                .filter(|key| key.starts_with("note-md-") && key.ends_with("-link-0"))
+        })
+        .expect("wikilink");
+    click(&mut rt, &link);
+    assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Notes/Rust.md");
+    let backlink = rt
+        .elements()
+        .into_iter()
+        .find_map(|element| {
+            element
+                .key
+                .filter(|key| key.starts_with("backlink:Welcome.md:"))
+        })
+        .expect("backlink");
+    click(&mut rt, &backlink);
+    assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Welcome.md");
+    assert!(rt.find("sidebar").is_some());
+}
+
+#[test]
+fn using_a_conflict_copy_updates_the_original_and_closes_the_list() {
+    const COPY: &str = "Welcome (conflict 2026-01-05).md";
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    let path = VaultPath::new(COPY).unwrap();
+    ready(rt.state.preview.save_note(&path, "# Remote welcome\n")).unwrap();
+    rt.state.preview.meta.conflict_copies.push(COPY.to_owned());
+    rt.update(|state, _| {
+        state.vault = engine::Vault::from_store(&state.preview, demo_now().date())
+    });
+    rt.frame(0.0);
+    click(&mut rt, "conflicts");
+    assert!(has_text(&rt, "Remote welcome"));
+    click(&mut rt, &format!("use:{COPY}"));
+    assert!(!rt.state.conflicts_open);
+    assert!(rt.state.vault.conflicts.is_empty());
+    assert!(has_text(&rt, "Remote welcome"));
+    assert!(
+        ready(rt.state.preview.cache.get_file(COPY))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ready(rt.state.preview.cache.get_file("Welcome.md"))
+            .unwrap()
+            .as_deref(),
+        Some(b"# Remote welcome\n".as_slice())
+    );
+}
+
+#[test]
+fn study_review_is_persisted_before_advancing_and_supports_keyboard() {
+    let mut rt = runtime("mobile-study", (390.0, 844.0));
+    click(&mut rt, "start-review");
+    assert!(rt.find("rate-good").is_none());
+    click(&mut rt, "reveal");
+    assert!(rt.presented("rate-good").unwrap().0[3] >= 48.0);
+    let first_id = rt.state.vault.queue.due[0].card_id.clone();
+    click(&mut rt, "rate-good");
+    let bytes = ready(rt.state.preview.cache.get_file(".app/study/reviews.jsonl"))
+        .unwrap()
+        .unwrap();
+    let (log, rejected) = core_review::ReviewLog::parse(std::str::from_utf8(&bytes).unwrap());
+    assert!(rejected.is_empty());
+    assert!(log.records().any(|record| record.card_id == first_id
+        && record.rating == core_review::Rating::Good
+        && record.device == core_web::WEB_DEVICE));
+    assert!(rt.find("reveal").is_some());
+    type_text(&mut rt, " ");
+    assert!(rt.find("rate-easy").is_some());
+    type_text(&mut rt, "4");
+    let remaining = match &rt.state.study {
+        state::Study::Session { remaining, .. } => remaining.len(),
+        _ => 0,
+    };
+    for _ in 0..remaining {
+        type_text(&mut rt, "s");
+    }
+    assert!(has_text(&rt, "Session complete"));
+    assert!(has_text(&rt, "2 cards reviewed"));
+}
