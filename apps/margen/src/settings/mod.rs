@@ -1981,7 +1981,8 @@ mod tests {
 
     #[test]
     fn one_font_field_per_role_edits_lists_and_previews_typing() {
-        let mut rt = shell();
+        let root = temp_vault("font-fields");
+        let mut rt = runtime(State::open(vec![root.clone()], true), (1500.0, 844.0));
         click(&mut rt, "settings");
         click(&mut rt, "settings:nav:appearance");
         click(&mut rt, "settings:typography");
@@ -2048,6 +2049,7 @@ mod tests {
             rt.find("settings:font-specimen").is_some(),
             "the specimen renders below the fields"
         );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
