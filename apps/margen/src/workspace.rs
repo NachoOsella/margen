@@ -6,8 +6,8 @@ use crate::editor_view;
 use crate::i18n::{Msg, fill, t};
 use crate::icons;
 use crate::reading;
-use crate::splitter;
 use crate::rightpanel;
+use crate::splitter;
 use crate::statusbar;
 use crate::theme::{self, Theme};
 use crate::vault;
@@ -54,11 +54,12 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .label(t(Msg::CouldNotOpenNote))
                 .pin(None, Some(52.0), Some(12.0), None)
                 .max_w(420.0)
-                .px(12.0)
-                .py(8.0)
-                .fill(theme.bg_secondary)
-                .border(1.0, theme.border)
-                .radius(6.0)
+                .px(14.0)
+                .py(10.0)
+                .fill(theme.bg_elevated)
+                .border(1.0, theme.modal_border)
+                .radius(8.0)
+                .box_shadow(theme.menu_shadow())
                 .child(
                     text(notice)
                         .font(theme.ui(400.0))
@@ -144,7 +145,9 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
         .w_full()
         .h(theme::TAB_STRIP_HEIGHT)
         .pr(10.0)
+        .pt(6.0)
         .fill(theme.bg_secondary)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .items_center()
         .child(
             row()
@@ -237,6 +240,19 @@ fn tab_view(
         } else {
             Color::TRANSPARENT
         })
+        .border_sides(
+            if active {
+                [1.0, 1.0, 0.0, 1.0]
+            } else {
+                [0.0; 4]
+            },
+            theme.border,
+        )
+        .hover_fill(if active {
+            theme.tab_active
+        } else {
+            theme.item_hover
+        })
         .items_center()
         .child(
             row()
@@ -271,10 +287,10 @@ fn tab_view(
                 .role("button")
                 .label(fill(Msg::CloseTabNamed, &title))
                 .size(20.0, 20.0)
-                .radius(3.0)
+                .radius(4.0)
                 .center()
                 .fill(Color::TRANSPARENT)
-                .hover_fill(theme.item_hover)
+                .hover_fill(theme.item_active)
                 .mr(8.0)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.close_tab(pane_index, index, tx);

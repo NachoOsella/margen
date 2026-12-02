@@ -356,6 +356,8 @@ fn field(theme: &Theme, state: &State) -> El {
         .items_center()
         .fill(theme.input_bg)
         .radius(6.0)
+        .border(1.0, theme.border)
+        .hover_border(theme.modal_border)
         .focus_within_ring(1.5, 0.0, theme.accent)
         .child(icon(&icons::SEARCH, 14.0).color(theme.text_faint))
         .child(

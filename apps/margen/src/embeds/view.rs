@@ -165,8 +165,9 @@ fn card(
         .px(12.0)
         .py(10.0)
         .fill(theme.bg_secondary)
-        .radius(4.0)
+        .radius(6.0)
         .border(1.0, theme.border)
+        .hover_border(theme.modal_border)
         .child(icon(glyph, 18.0).color(theme.text_muted))
         .child(
             col()

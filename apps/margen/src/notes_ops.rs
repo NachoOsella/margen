@@ -24,7 +24,7 @@ use core_index::Index;
 use core_vault::{LocalFs, Storage, TreeOptions, VaultPath, VaultTree};
 use core_workspace::watch::{WatchOptions, Watcher};
 use core_workspace::{Change, Timestamp, Workspace, WorkspaceError};
-use rune::{Color, El, Shadow, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use rune::{Color, El, TextEdit, Tx, Waker, col, el, row, text, text_input};
 
 use crate::State;
 use crate::commands::Command;
@@ -1397,14 +1397,7 @@ fn dialog_view(theme: &Theme, state: &State, dialog: &Dialog) -> El {
         .radius(theme::DIALOG_RADIUS)
         .fill(theme.bg_primary)
         .border(1.0, theme.modal_border)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 16.0,
-            blur: 48.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(0.55),
-            inset: false,
-        })
+        .box_shadow(theme.modal_shadow())
         .child(
             text(title)
                 .font(theme.ui(600.0))
@@ -1535,7 +1528,7 @@ fn dialog_button(
             theme.item_hover
         })
         .hover_fill(if primary {
-            theme.accent
+            theme.accent.mix(Color::WHITE, 0.1)
         } else {
             theme.item_active
         })
@@ -1566,18 +1559,11 @@ fn menu_view(theme: &Theme, menu: &Menu) -> El {
         .label(i18n::t(Msg::FileActions))
         .absolute(menu.x, menu.y)
         .w(theme::MENU_WIDTH)
-        .py(4.0)
-        .radius(6.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 8.0,
-            blur: 24.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(if theme.dark { 0.5 } else { 0.2 }),
-            inset: false,
-        })
+        .padding(4.0)
+        .radius(8.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .box_shadow(theme.menu_shadow())
         .modal_tx(true, |state: &mut State, _: &mut Tx| {
             state.notes.menu = None;
         })

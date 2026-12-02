@@ -36,7 +36,7 @@ fn modal(theme: &Theme, state: &State) -> El {
         .clip_rounded(theme::SYNC_RADIUS)
         .fill(theme.bg_primary)
         .border(1.0, theme.modal_border)
-        .shadow(2.0, 24.0, Color::BLACK.alpha(0.4))
+        .box_shadow(theme.modal_shadow())
         .child(header(theme, state))
         .child(body(theme, state))
         .child(close_button(theme))

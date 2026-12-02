@@ -261,20 +261,24 @@ fn property_pill(theme: &Theme, value: &str) -> El {
         Some((target, _, alias)) => (alias.unwrap_or(target).to_owned(), !target.is_empty()),
         None => (value.to_owned(), false),
     };
-    el().fill(Color::WHITE.alpha(0.06))
-        .radius(4.0)
-        .px(6.0)
-        .py(1.0)
-        .child(
-            text(label)
-                .font(theme.ui(400.0))
-                .color(if is_link {
-                    theme.link
-                } else {
-                    theme.text_normal
-                })
-                .nowrap(),
-        )
+    el().fill(if is_link {
+        theme.accent_soft
+    } else {
+        theme.tint
+    })
+    .radius(4.0)
+    .px(6.0)
+    .py(1.0)
+    .child(
+        text(label)
+            .font(theme.ui(400.0))
+            .color(if is_link {
+                theme.link
+            } else {
+                theme.text_normal
+            })
+            .nowrap(),
+    )
 }
 
 fn property_flow(
@@ -526,9 +530,9 @@ fn quote_view(
     let mut quote = col().key(key).w_full();
     if scope().indent < MAX_INDENT_DEPTH {
         quote = quote
-            .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent)
-            .pl(14.0)
-            .py(2.0);
+            .border_sides([0.0, 0.0, 0.0, 3.0], theme.accent.alpha(0.7))
+            .pl(16.0)
+            .py(4.0);
     }
     quote.child(blocks_view(
         theme,
@@ -602,7 +606,7 @@ fn callout_view(
         .w_full()
         .fill(tint.alpha(0.10))
         .border_sides([0.0, 0.0, 0.0, 3.0], tint)
-        .radius(4.0)
+        .radius(6.0)
         .child(header);
     if !folded {
         container = container.child(col().w_full().px(12.0).pt(2.0).pb(10.0).gap(6.0).child(
@@ -738,10 +742,11 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
 fn code_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
     el().key(format!("pane:{pane}:code-{start}"))
         .w_full()
-        .fill(theme.bg_secondary)
-        .radius(4.0)
-        .px(12.0)
-        .py(10.0)
+        .fill(theme.code_bg)
+        .border(1.0, theme.border)
+        .radius(6.0)
+        .px(14.0)
+        .py(12.0)
         .child(
             text(source.to_owned())
                 .font(theme::mono(14.0))
@@ -755,10 +760,11 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
     row()
         .key(format!("pane:{pane}:math-{start}"))
         .w_full()
-        .fill(theme.bg_secondary)
-        .radius(4.0)
-        .px(12.0)
-        .py(10.0)
+        .fill(theme.code_bg)
+        .border(1.0, theme.border)
+        .radius(6.0)
+        .px(14.0)
+        .py(12.0)
         .justify_center()
         .child(
             text(source.to_owned())
@@ -790,7 +796,7 @@ fn table_block(
     let mut headers = Vec::with_capacity(columns);
     for (index, cell) in table.header.iter().enumerate() {
         headers.push(
-            render_cell(cell, theme::table(500.0), theme.text_muted)
+            render_cell(cell, theme::table(600.0), theme.text_normal)
                 .align(alignment(table.alignments.get(index).copied())),
         );
     }

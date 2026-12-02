@@ -36,10 +36,11 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
         .label(t(Msg::OpenTabs))
         .pin(None, Some(44.0), Some(8.0), None)
         .w(240.0)
-        .py(4.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .radius(6.0)
+        .padding(4.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .radius(8.0)
+        .box_shadow(theme.menu_shadow())
         .modal_tx(true, move |state: &mut State, tx: &mut Tx| {
             dismiss_tab_menu(state, pane_index, tx);
         });
@@ -54,6 +55,7 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
                 .w_full()
                 .px(10.0)
                 .py(6.0)
+                .radius(4.0)
                 .fill(if active {
                     theme.item_active
                 } else {
@@ -87,10 +89,11 @@ pub fn more_menu(theme: &Theme, pane: usize) -> El {
         .label(t(Msg::PaneOptions))
         .pin(None, Some(84.0), Some(8.0), None)
         .w(180.0)
-        .py(4.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .radius(6.0)
+        .padding(4.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .radius(8.0)
+        .box_shadow(theme.menu_shadow())
         .modal_tx(true, move |state: &mut State, tx: &mut Tx| {
             state.close_more();
             tx.focus(pane_key(pane, "view-more"), true);
@@ -103,6 +106,7 @@ pub fn more_menu(theme: &Theme, pane: usize) -> El {
                 .w_full()
                 .px(10.0)
                 .py(6.0)
+                .radius(4.0)
                 .hover_fill(theme.item_hover)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.split_right(pane, tx);

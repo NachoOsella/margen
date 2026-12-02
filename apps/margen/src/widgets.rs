@@ -15,6 +15,7 @@ pub fn icon_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) 
         .center()
         .fill(Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
         .child(icon(glyph, theme::ICON_SIZE).color(theme.text_faint))
 }
 

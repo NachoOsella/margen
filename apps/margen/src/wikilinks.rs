@@ -6,7 +6,7 @@
 
 use core_index::Index;
 use core_vault::{LocalFs, Storage, VaultError, VaultPath};
-use rune::{col, el, row, text, Align, Color, El, Shadow, Side, Tx};
+use rune::{Align, El, Side, Tx, col, el, row, text};
 
 use crate::theme::{self, Theme};
 use crate::vault::block_on;
@@ -369,17 +369,10 @@ fn preview_view(theme: &Theme, preview: &Preview) -> El {
         .key("wikilink-preview")
         .role("tooltip")
         .label(format!("Preview of {}", preview.title))
-        .fill(theme.bg_secondary)
+        .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
-        .radius(6.0)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 8.0,
-            blur: 24.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(0.4),
-            inset: false,
-        })
+        .radius(8.0)
+        .box_shadow(theme.menu_shadow())
         .hover_passes_below()
         .anchored_fit("wikilink-preview-anchor", Side::Bottom, Align::Start, 6.0);
     el().key("wikilink-preview-layer")
@@ -410,6 +403,7 @@ fn create_view(theme: &Theme, target: &str) -> El {
         .radius(theme::PALETTE_RADIUS)
         .fill(theme.bg_primary)
         .border(1.0, theme.modal_border)
+        .box_shadow(theme.modal_shadow())
         .child(
             text(format!("\"{target}\" does not exist."))
                 .font(theme.ui(600.0))
@@ -620,12 +614,14 @@ mod ui_tests {
         rt.frame(0.0);
         assert!(rt.find("wikilink-preview").is_some());
         let preview = rt.state.wikilinks.preview.as_ref().unwrap();
-        assert!(preview
-            .lines
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|line| line.starts_with("For three years")));
+        assert!(
+            preview
+                .lines
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("For three years"))
+        );
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
@@ -689,11 +685,12 @@ mod ui_tests {
             rt.state.active_path(),
             Some("Pitches/Local LLMs make note-taking private again.md")
         );
-        assert!(rt
-            .state
-            .notice
-            .as_deref()
-            .is_some_and(|n| n.contains("Nope")));
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Nope"))
+        );
         assert!(rt.find("note-notice").is_some());
     }
 }

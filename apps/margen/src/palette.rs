@@ -13,8 +13,8 @@ use core_index::QuickMatch;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rune::{
-    AutoComplete, Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Shadow, Span, TextEdit, Tx,
-    col, el, rich, row, spacer, text, text_input,
+    AutoComplete, Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col,
+    el, rich, row, spacer, text, text_input,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -277,14 +277,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .clip_rounded(theme::PALETTE_RADIUS)
         .fill(theme.bg_primary)
         .border(1.0, theme.modal_border)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 16.0,
-            blur: 48.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(0.55),
-            inset: false,
-        })
+        .box_shadow(theme.modal_shadow())
         .child(input_row)
         .child(list)
         .child(footer);
@@ -373,8 +366,8 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
                         .min_w(20.0)
                         .px(5.0)
                         .radius(4.0)
-                        .fill(theme.item_hover)
-                        .border(1.0, theme.border)
+                        .fill(theme.tint)
+                        .border_sides([1.0, 1.0, 2.0, 1.0], theme.border)
                         .center()
                         .child(
                             text(cap)

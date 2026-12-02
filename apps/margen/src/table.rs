@@ -24,9 +24,11 @@ pub fn view(
         .key(key)
         .w_full()
         .border(1.0, theme.border)
+        .radius(6.0)
+        .clip_rounded(6.0)
         .fill(theme.bg_primary);
 
-    let mut head = row().w_full();
+    let mut head = row().w_full().fill(theme.tint);
     for (i, cell) in headers.into_iter().enumerate() {
         head = head.child(cell_at(theme, shares[i], i + 1 != columns, true, cell));
     }
@@ -68,8 +70,8 @@ fn shares(columns: usize, weights: &[f32]) -> Vec<f32> {
 fn cell_at(theme: &Theme, share: f32, right: bool, bottom: bool, child: El) -> El {
     el().w_frac(share)
         .min_w(0.0)
-        .px(9.0)
-        .py(6.0)
+        .px(10.0)
+        .py(7.0)
         .border_sides(
             [
                 0.0,

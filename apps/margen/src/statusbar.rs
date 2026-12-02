@@ -45,7 +45,7 @@ pub fn view_counts(
         .gap(10.0)
         .items_center()
         .fill(theme.bg_secondary)
-        .border_sides([1.0, 0.0, 0.0, 1.0], theme.border)
+        .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
         .child(item(
             theme,

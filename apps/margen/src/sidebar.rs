@@ -277,7 +277,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
     });
     content = content.child(
         text(display_name(&path, node.is_dir))
-            .font(theme.ui(400.0))
+            .font(theme.ui(if selected { 500.0 } else { 400.0 }))
             .color(if selected {
                 theme.text_normal
             } else {
@@ -314,7 +314,11 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .hover_fill(if selected {
+            theme.item_active
+        } else {
+            theme.item_hover
+        })
         .items_center();
 
     // The context menu is the explorer's own command list: create beside this row, open the
@@ -353,7 +357,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
             )
             .w(1.0)
             .h_full()
-            .fill(theme.border),
+            .fill(theme.border.alpha(0.7)),
         );
     }
     row.child(content.ml(indent))

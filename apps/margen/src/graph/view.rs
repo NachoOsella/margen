@@ -371,9 +371,10 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .w(232.0)
         .padding(12.0)
         .gap(8.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
         .radius(8.0)
+        .box_shadow(theme.menu_shadow())
         .child(
             text("Filters")
                 .font(theme::ui_small(600.0))

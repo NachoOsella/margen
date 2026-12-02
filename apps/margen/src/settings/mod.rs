@@ -434,8 +434,8 @@ fn modal(theme: &Theme, state: &State) -> El {
         .radius(theme::SETTINGS_RADIUS)
         .clip_rounded(theme::SETTINGS_RADIUS)
         .fill(theme.bg_primary)
-        .border(1.0, theme.border)
-        .shadow(2.0, 24.0, rune::Color::BLACK.alpha(0.4))
+        .border(1.0, theme.modal_border)
+        .box_shadow(theme.modal_shadow())
         .child(
             row()
                 .grow(1.0)
