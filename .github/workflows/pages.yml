@@ -1,0 +1,112 @@
+name: Pages
+
+# Build Margen Web for wasm and publish the static folder to GitHub Pages. The desktop app and
+# the workspace checks live in ci.yml; this workflow only runs for files the web build reads.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/margen-web/**"
+      - "scripts/web-build.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Add the wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # The CLI must match the wasm-bindgen build dependency exactly, and Cargo.lock is the only
+      # place that version is written down.
+      - name: Read the wasm-bindgen version from Cargo.lock
+        id: bindgen
+        run: |
+          version=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock).get("package", [])
+          versions = sorted({p["version"] for p in packages if p.get("name") == "wasm-bindgen"})
+          if len(versions) != 1:
+              raise SystemExit(f"expected one wasm-bindgen package in Cargo.lock, found {len(versions)}")
+          print(versions[0])
+          PY
+          )
+          echo "wasm-bindgen $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-${{ steps.bindgen.outputs.version }}
+
+      - name: Install wasm-bindgen-cli
+        run: |
+          version="${{ steps.bindgen.outputs.version }}"
+          if command -v wasm-bindgen >/dev/null 2>&1 && [[ "$(wasm-bindgen --version)" == "wasm-bindgen $version" ]]; then
+            echo "wasm-bindgen $version is already installed"
+            exit 0
+          fi
+          cargo install --locked wasm-bindgen-cli --version "$version"
+
+      - name: Build the web app
+        run: ./scripts/web-build.sh --out dist/web
+
+      - name: Check the static output
+        run: |
+          set -euo pipefail
+          for file in index.html app.js app_bg.wasm .nojekyll Inter-Regular.ttf; do
+            if [[ ! -s "dist/web/$file" ]]; then
+              echo "missing or empty: dist/web/$file" >&2
+              exit 1
+            fi
+          done
+          if [[ -d dist/web/snippets ]]; then
+            echo "wasm-bindgen snippets:"
+            find dist/web/snippets -type f
+          fi
+          # The page must never load a third-party script, font or stylesheet.
+          if grep -qE 'https?://' dist/web/index.html; then
+            echo "dist/web/index.html references a remote URL" >&2
+            exit 1
+          fi
+          du -h dist/web/app.js dist/web/app_bg.wasm
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/web
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
