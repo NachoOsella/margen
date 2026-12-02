@@ -3,7 +3,7 @@
 use rune::{Color, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::editor_view;
-use crate::i18n::{Msg, fill, t};
+use crate::i18n::{Lang, Msg, fill, t};
 use crate::icons;
 use crate::reading;
 use crate::rightpanel;
@@ -30,7 +30,9 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .min_w(0.0)
         .fill(theme.bg_primary)
         .child(panes);
-    if let (true, Some(note)) = (state.status_bar_open, state.active_note()) {
+    if let (true, Some(note)) = (state.status_bar_open, state.active_note())
+        && !state.zen.active
+    {
         let backlinks = state.backlink_count(&note.path);
         let counts = match state.active_editor() {
             Some(editor) if state.active_mode() == editor_view::Mode::Live => Some(editor.counts()),
@@ -119,7 +121,7 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
     }
     if state.more_menu == Some(index) {
         view = view.child(crate::motion::popover(crate::tab_menu::more_menu(
-            theme, index,
+            theme, state, index,
         )));
     }
     if state.tab_menu == Some(index) {
@@ -314,7 +316,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
         .justify_center();
     if tab.graph {
         crumbs = crumbs.child(
-            text("Graph view")
+            text(t(Msg::GraphView))
                 .font(theme.ui(400.0))
                 .color(theme.text_muted)
                 .nowrap(),
@@ -342,7 +344,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
             });
         }
     }
-    row()
+    let mut header = row()
         .key(pane_key(pane_index, "view-header"))
         .w_full()
         .h(theme::VIEW_HEADER_HEIGHT)
@@ -371,36 +373,105 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     move |state: &mut State, tx: &mut Tx| state.go_forward(pane_index, tx),
                 )),
         )
-        .child(crumbs)
-        .child({
-            let mut actions = row().w(110.0).gap(2.0).items_center().justify_end();
-            if tab.pdf.is_none() {
-                actions = actions.child(
-                    icon_button(
-                        theme,
-                        &pane_key(pane_index, "reading-mode"),
-                        t(Msg::ToggleReadingView),
-                        &icons::BOOK_OPEN,
-                    )
-                    .size(24.0, 24.0)
-                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                        state.toggle_editor_mode(pane_index, tx);
-                    }),
-                );
-            }
-            actions.child(
+        .child(crumbs);
+    if let Some(badge) = flashcards_badge(theme, pane_index, tab) {
+        header = header.child(badge);
+    }
+    header.child({
+        let mut actions = row().w(110.0).gap(2.0).items_center().justify_end();
+        if tab.pdf.is_none() {
+            actions = actions.child(
                 icon_button(
                     theme,
-                    &pane_key(pane_index, "view-more"),
-                    t(Msg::MoreOptions),
-                    &icons::MORE,
+                    &pane_key(pane_index, "reading-mode"),
+                    t(Msg::ToggleReadingView),
+                    &icons::BOOK_OPEN,
                 )
                 .size(24.0, 24.0)
-                .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                    state.toggle_more(pane_index);
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.toggle_editor_mode(pane_index, tx);
                 }),
+            );
+        }
+        actions.child(
+            icon_button(
+                theme,
+                &pane_key(pane_index, "view-more"),
+                t(Msg::MoreOptions),
+                &icons::MORE,
             )
-        })
+            .size(24.0, 24.0)
+            .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                state.toggle_more(pane_index);
+            }),
+        )
+    })
+}
+
+/// The cards the active note holds, read from the text the tab already has: no disk access.
+///
+/// The tag check runs first because most notes hold no cards at all.
+fn flashcard_count(tab: &crate::Tab) -> usize {
+    let Some(note) = &tab.note else {
+        return 0;
+    };
+    let source = if tab.editor.mode == editor_view::Mode::Live && !tab.editor.text.text.is_empty() {
+        tab.editor.text.text.as_str()
+    } else {
+        note.source.as_str()
+    };
+    if !source.contains("flashcards") {
+        return 0;
+    }
+    let Ok(path) = core_vault::VaultPath::new(&note.path) else {
+        return 0;
+    };
+    core_study::extract(source, &path).len()
+}
+
+/// A pill in the view header counting the note's flashcards; pressing it starts a review.
+fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Option<El> {
+    let note = tab.note.as_ref()?;
+    let count = flashcard_count(tab);
+    if count == 0 {
+        return None;
+    }
+    let label = fill(
+        if count == 1 {
+            Msg::StudyCardOne
+        } else {
+            Msg::StudyCardMany
+        },
+        &count.to_string(),
+    );
+    let path = note.path.clone();
+    Some(
+        el().key(pane_key(pane_index, "flashcards-badge"))
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .press_on_return()
+            .h(22.0)
+            .px(8.0)
+            .gap(4.0)
+            .mr(4.0)
+            .items_center()
+            .radius(11.0)
+            .fill(theme.accent_soft)
+            .hover_fill(theme.raised)
+            .press_fill(theme.item_active)
+            .press_scale(0.97)
+            .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                state.start_study(crate::study::Scope::Note(path.clone()));
+            })
+            .child(icon(&icons::LAYOUT_GRID, 12.0).color(theme.accent))
+            .child(
+                text(label)
+                    .font(theme.ui_small(600.0))
+                    .color(theme.accent)
+                    .nowrap(),
+            ),
+    )
 }
 
 fn nav_button(
@@ -521,15 +592,29 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
             theme,
             pane_key(pane_index, "empty-new-note"),
             t(Msg::CreateNewNoteShortcut),
-            false,
-            |_, _| {},
+            true,
+            |state, tx| state.new_note(tx),
         ))
         .child(empty_action(
             theme,
             pane_key(pane_index, "empty-go-to-file"),
             t(Msg::GoToFileShortcut),
-            false,
-            |_, _| {},
+            true,
+            |state, _| state.open_palette(crate::palette::Mode::Switcher),
+        ))
+        .child(empty_action(
+            theme,
+            pane_key(pane_index, "empty-daily-note"),
+            t(Msg::OpenDailyNote),
+            true,
+            |state, tx| state.open_daily_note(tx),
+        ))
+        .child(empty_action(
+            theme,
+            pane_key(pane_index, "empty-study"),
+            quick_study_label(),
+            true,
+            |state, _| state.open_planner(),
         ))
         .child(empty_action(
             theme,
@@ -538,6 +623,14 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
             true,
             |state, tx| state.close_active_tab(tx),
         ))
+}
+
+/// The empty tab's study action, which opens the planner rather than a review.
+fn quick_study_label() -> &'static str {
+    match crate::i18n::active() {
+        Lang::En => "Study and exams",
+        Lang::Es => "Estudio y exámenes",
+    }
 }
 
 fn empty_action(
@@ -568,4 +661,119 @@ fn empty_action(
         action = action.disabled(true);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::LoadedNote;
+    use rune::{Env, Runtime};
+
+    fn runtime_with(state: State) -> Runtime<State> {
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn shell() -> Runtime<State> {
+        runtime_with(State::open(vec![crate::fixture::root()], true))
+    }
+
+    fn synthetic(source: &str) -> Runtime<State> {
+        let mut state = State::open(vec![crate::fixture::root()], true);
+        state.panes[0].tabs[0].note = Some(LoadedNote {
+            path: "Cards.md".to_owned(),
+            source: source.to_owned(),
+            document: core_markdown::parse(source),
+        });
+        state.panes[0].tabs[0].editor.mode = editor_view::Mode::Reading;
+        runtime_with(state)
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn texts(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_empty_tab_actions_are_live() {
+        let mut rt = shell();
+        rt.update(|state, tx| state.new_empty_tab(0, tx));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        for suffix in [
+            "empty-new-note",
+            "empty-go-to-file",
+            "empty-daily-note",
+            "empty-study",
+        ] {
+            let element = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(&pane_key(0, suffix)[..]))
+                .unwrap_or_else(|| panic!("{suffix} is in the empty tab"));
+            assert!(element.focusable, "{suffix} is enabled");
+        }
+
+        click(&mut rt, &pane_key(0, "empty-go-to-file"));
+        assert!(rt.state.palette.is_open(), "the switcher opens");
+        assert_eq!(rt.state.palette.mode, Some(crate::palette::Mode::Switcher));
+
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, &pane_key(0, "empty-study"));
+        assert!(rt.state.study.is_open(), "the planner opens");
+    }
+
+    #[test]
+    fn the_flashcards_badge_counts_the_open_note_and_starts_a_review() {
+        let mut rt = synthetic(
+            "#flashcards\n\nWhat is a mutex? :: A mutual exclusion lock\n\nWhich call? ::: Which caller?\n",
+        );
+        let badge = pane_key(0, "flashcards-badge");
+        let elements = rt.elements();
+        let element = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(&badge[..]))
+            .expect("the badge is in the header");
+        assert_eq!(element.role, "button");
+        assert_eq!(element.label.as_deref(), Some("3 cards"));
+        assert!(texts(&rt).iter().any(|text| text == "3 cards"));
+
+        click(&mut rt, &badge);
+        assert!(rt.state.study.is_open(), "the badge starts a review");
+    }
+
+    #[test]
+    fn a_note_without_cards_has_no_badge() {
+        let rt = synthetic("# Notes\n\nNo cards here.\n");
+        assert!(
+            rt.find(&pane_key(0, "flashcards-badge")).is_none(),
+            "the pill only shows for notes with cards"
+        );
+    }
+
+    #[test]
+    fn a_graph_tab_names_itself_in_the_header() {
+        let mut rt = shell();
+        rt.update(|state, _| state.panes[0].tabs[0].graph = true);
+        rt.frame(0.0);
+        assert!(
+            texts(&rt).iter().any(|text| text == "Graph view"),
+            "the breadcrumb reads the localized name"
+        );
+    }
 }

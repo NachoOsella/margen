@@ -14,6 +14,7 @@ mod editor_view;
 mod embeds;
 mod find;
 mod graph;
+mod help;
 mod hotkeys;
 mod i18n;
 mod icons;
@@ -44,6 +45,7 @@ mod vault;
 mod widgets;
 mod wikilinks;
 mod workspace;
+mod zen;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -201,7 +203,7 @@ impl Tab {
 
     pub fn title(&self) -> String {
         if self.graph {
-            return "Graph view".to_owned();
+            return i18n::t(i18n::Msg::GraphView).to_owned();
         }
         if let Some(pdf) = &self.pdf {
             return pdf.title();
@@ -263,6 +265,10 @@ pub struct State {
     pub more_menu: Option<usize>,
     pub tab_menu: Option<usize>,
     pub graph: graph::GraphState,
+    /// Zen mode: the note alone, with the panels it hid remembered.
+    pub zen: zen::ZenState,
+    /// Whether the shortcuts and flashcard-syntax reference is on screen.
+    pub help_open: bool,
 
     pub tree: VaultTree,
     pub expanded: HashSet<String>,
@@ -367,6 +373,8 @@ impl State {
             more_menu: None,
             tab_menu: None,
             graph: graph::GraphState::default(),
+            zen: zen::ZenState::default(),
+            help_open: false,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -445,6 +453,8 @@ impl State {
             more_menu: None,
             tab_menu: None,
             graph: graph::GraphState::default(),
+            zen: zen::ZenState::default(),
+            help_open: false,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -2285,7 +2295,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_layout(|state: &mut State, [_, _, width, height]| {
             state.set_window_size(width, height);
         });
-    if state.sidebar_open {
+    if state.sidebar_open && !state.zen.active {
         shell = shell
             .child(ribbon::view(&theme, true))
             .child(sidebar::view(&theme, state))
@@ -2304,14 +2314,17 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 },
                 |state: &mut State, width| state.drag_sidebar(width),
             ));
-    } else {
+    } else if !state.zen.active {
         shell = shell.child(ribbon::view(&theme, false));
     }
     shell = shell.child(workspace::view(&theme, state));
-    if state.right.open {
+    if state.right.open && !state.zen.active {
         shell = shell
             .child(rightpanel::divider(&theme, state))
             .child(rightpanel::view(&theme, state));
+    }
+    if state.zen.active {
+        shell = shell.child(zen::exit_pill(&theme));
     }
     if state.palette.is_open() {
         shell = shell.child(palette::view(&theme, state));
@@ -2345,6 +2358,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = trash_ui::view(&theme, state) {
         root = root.child(layer);
     }
+    if let Some(layer) = help::view(&theme, state) {
+        root = root.child(layer);
+    }
     motion::root(root)
 }
 
@@ -2369,11 +2385,23 @@ fn command_registry() -> Vec<Command> {
     commands.extend(sync::commands());
     commands.extend(graph::commands());
     commands.extend(rightpanel::commands());
+    commands.extend(zen::commands());
+    commands.extend(help::commands());
     commands
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.template_picker.is_open() || state.trash_dialog.is_some() {
+        return false;
+    }
+    // The reference is a modal: Escape dismisses it and every other key belongs to it, so no
+    // shell shortcut fires behind it.
+    if state.help_open {
+        if event.key == Key::Escape {
+            state.close_help();
+            tx.focus(pane_viewport(state.active_pane), true);
+            return true;
+        }
         return false;
     }
     if wikilinks::on_key(state, event, tx) {

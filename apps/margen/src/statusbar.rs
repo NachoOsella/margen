@@ -1,7 +1,8 @@
 //! The status bar: a small secondary box anchored to the bottom-right of the workspace.
 
-use rune::{El, row, text};
+use rune::{Color, El, Tx, el, row, text};
 
+use crate::State;
 use crate::commands::Command;
 use crate::i18n::{self, Msg, fill};
 use crate::theme::{self, Theme};
@@ -47,10 +48,7 @@ pub fn view_counts(
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
-        .child(item(
-            theme,
-            &counted(backlinks, Msg::BacklinkOne, Msg::BacklinkMany),
-        ))
+        .child(backlink_count(theme, backlinks))
         .child(item(
             theme,
             &counted(properties, Msg::PropertyOne, Msg::PropertyMany),
@@ -60,6 +58,33 @@ pub fn view_counts(
             theme,
             &counted(characters, Msg::CharacterOne, Msg::CharacterMany),
         ))
+}
+
+/// The backlinks count is the box's one control: it opens the right sidebar on them.
+fn backlink_count(theme: &Theme, backlinks: usize) -> El {
+    let label = counted(backlinks, Msg::BacklinkOne, Msg::BacklinkMany);
+    el().key("status-backlinks")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .press_on_return()
+        .h(theme::STATUS_HEIGHT - 4.0)
+        .px(5.0)
+        .center()
+        .radius(4.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.97)
+        .on_press_tx(|state: &mut State, _: &mut Tx| {
+            state.show_right_view(crate::rightpanel::View::Backlinks);
+        })
+        .child(
+            text(label)
+                .font(theme::status())
+                .color(theme.text_faint)
+                .nowrap(),
+        )
 }
 
 fn item(theme: &Theme, label: &str) -> El {
@@ -87,7 +112,64 @@ fn grouped(value: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use core_markdown::parse;
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn shell() -> Runtime<State> {
+        let state = State::open(vec![crate::fixture::root()], true);
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn the_box_stays_pinned_to_the_bottom_right_corner() {
+        let rt = shell();
+        let (status, _) = rt.presented("status-bar").expect("status bar is laid out");
+        assert_eq!(
+            status[0] + status[2],
+            1500.0,
+            "the box meets the right edge"
+        );
+        assert_eq!(
+            status[1] + status[3],
+            844.0,
+            "the box meets the bottom edge"
+        );
+        assert!(status[2] > 0.0 && status[3] > 0.0);
+    }
+
+    #[test]
+    fn the_backlink_count_is_a_button_that_opens_the_right_sidebar() {
+        let mut rt = shell();
+        assert!(!rt.state.right.open);
+        let elements = rt.elements();
+        let element = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("status-backlinks"))
+            .expect("the backlinks count is in the box");
+        assert_eq!(element.role, "button");
+        assert!(
+            element
+                .label
+                .as_deref()
+                .is_some_and(|label| label.contains("backlink")),
+            "the button is named by its count"
+        );
+
+        click(&mut rt, "status-backlinks");
+        assert!(rt.state.right.open, "the click opens the right sidebar");
+        assert_eq!(rt.state.right.view, crate::rightpanel::View::Backlinks);
+    }
 
     const PITCH: &str = include_str!(
         "../../../fixtures/sample-vault/Pitches/Local LLMs make note-taking private again.md"
@@ -95,7 +177,7 @@ mod tests {
 
     #[test]
     fn counts_match_obsidian_on_the_pitch_note() {
-        let document = parse(PITCH);
+        let document = core_markdown::parse(PITCH);
         assert_eq!(document.properties.len(), 6);
         assert_eq!(document.word_count(PITCH), 297);
         assert_eq!(document.char_count(PITCH), 1710);
@@ -103,7 +185,7 @@ mod tests {
         // The reference screenshot shows 1,726: its copy of the note has CRLF line endings, and
         // Obsidian counts the stored text, so each of the body's 16 line breaks adds one.
         let crlf = PITCH.replace('\n', "\r\n");
-        assert_eq!(parse(&crlf).char_count(&crlf), 1726);
-        assert_eq!(parse(&crlf).word_count(&crlf), 297);
+        assert_eq!(core_markdown::parse(&crlf).char_count(&crlf), 1726);
+        assert_eq!(core_markdown::parse(&crlf).word_count(&crlf), 297);
     }
 }
