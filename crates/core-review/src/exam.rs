@@ -107,6 +107,10 @@ pub struct Exam {
     pub name: String,
     pub date: Date,
     pub subject: Subject,
+    /// Vault-relative notes whose cards a session shows first. An exam without priority notes
+    /// keeps the ordinary due order. Build it with [`Exam::with_priority_notes`] so paths are
+    /// trimmed and deduplicated.
+    pub priority_notes: Vec<String>,
 }
 
 /// One line of the exam file: an exam, or the removal of one.
@@ -117,19 +121,58 @@ struct Line {
     name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     date: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    priority_notes: Vec<String>,
     #[serde(default, flatten)]
     subject: Subject,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     deleted: bool,
 }
 
+/// A note path as the exam file holds it: trimmed, without a leading `./` or surrounding `/`.
+fn normalize_note(note: &str) -> Option<String> {
+    let note = note.trim().trim_start_matches("./").trim_matches('/');
+    (!note.is_empty()).then(|| note.to_owned())
+}
+
+/// Note paths trimmed and deduplicated, keeping the caller's order.
+fn normalize_notes(notes: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for note in notes {
+        let Some(note) = normalize_note(&note) else {
+            continue;
+        };
+        if !normalized.contains(&note) {
+            normalized.push(note);
+        }
+    }
+    normalized
+}
+
 impl Exam {
+    /// The same exam prioritizing `notes`, trimmed, without a leading `./` or surrounding `/`,
+    /// and deduplicated. Empty paths are dropped.
+    pub fn with_priority_notes<S: Into<String>>(
+        mut self,
+        notes: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.priority_notes = normalize_notes(notes.into_iter().map(Into::into));
+        self
+    }
+
+    /// Whether `note`, a vault-relative path, is one of this exam's priority notes.
+    pub fn prioritizes(&self, note: &str) -> bool {
+        let note = note.trim().trim_start_matches("./").trim_matches('/');
+        !note.is_empty() && self.priority_notes.iter().any(|known| known == note)
+    }
+
     /// The line that records this exam. A later line with the same id replaces it.
     pub fn to_jsonl(&self) -> String {
         let line = Line {
             id: self.id.clone(),
             name: self.name.clone(),
             date: format_date(self.date),
+            priority_notes: self.priority_notes.clone(),
             subject: self.subject.clone(),
             deleted: false,
         };
@@ -142,6 +185,7 @@ impl Exam {
             id: id.to_owned(),
             name: String::new(),
             date: String::new(),
+            priority_notes: Vec::new(),
             subject: Subject::default(),
             deleted: true,
         };
@@ -160,6 +204,7 @@ impl Exam {
     ///     name: "Midterm".to_string(),
     ///     date: date!(2025-03-14),
     ///     subject: Subject::parse("Biology/"),
+    ///     priority_notes: Vec::new(),
     /// };
     /// let file = format!("{}\nnot json\n", exam.to_jsonl());
     /// assert_eq!(Exam::parse_all(&file), [exam.clone()]);
@@ -185,6 +230,7 @@ impl Exam {
                 name: line.name,
                 date,
                 subject: line.subject,
+                priority_notes: normalize_notes(line.priority_notes),
             });
         }
         exams.sort_by(|a, b| a.date.cmp(&b.date).then_with(|| a.name.cmp(&b.name)));
@@ -268,12 +314,14 @@ mod tests {
             name: "Final".into(),
             date: date!(2025 - 06 - 01),
             subject: Subject::parse("#bio"),
+            priority_notes: Vec::new(),
         };
         let second = Exam {
             id: "b".into(),
             name: "Midterm".into(),
             date: date!(2025 - 04 - 01),
             subject: Subject::parse("Chem/"),
+            priority_notes: Vec::new(),
         };
         let mut text = format!("{}\n{}\n", first.to_jsonl(), second.to_jsonl());
         first.name = "Final exam".into();
@@ -293,6 +341,7 @@ mod tests {
         let exams = Exam::parse_all(text);
         assert_eq!(exams.len(), 1);
         assert_eq!(exams[0].subject.tags, ["t"]);
+        assert!(exams[0].priority_notes.is_empty());
         assert_eq!(format_date(exams[0].date), "2025-01-02");
     }
 }

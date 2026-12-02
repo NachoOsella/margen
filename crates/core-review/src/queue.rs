@@ -16,6 +16,10 @@ pub struct QueueConfig {
     /// When set, the session shows only these cards. The app resolves a subject, exam or note
     /// filter to card ids before asking.
     pub filter: Option<BTreeSet<CardId>>,
+    /// Cards to show before the rest of their list, such as the cards of an exam's priority notes.
+    /// The app resolves note paths to card ids before asking. Within the priority cards and
+    /// within the rest, a due card keeps its due order and a new card its id order.
+    pub priority: Option<BTreeSet<CardId>>,
 }
 
 impl Default for QueueConfig {
@@ -23,6 +27,7 @@ impl Default for QueueConfig {
         Self {
             new_limit: DEFAULT_NEW_PER_DAY,
             filter: None,
+            priority: None,
         }
     }
 }
@@ -37,6 +42,12 @@ impl QueueConfig {
     /// The same config restricted to `ids`.
     pub fn with_filter(mut self, ids: impl IntoIterator<Item = CardId>) -> Self {
         self.filter = Some(ids.into_iter().collect());
+        self
+    }
+
+    /// The same config showing `ids` before the rest of their list.
+    pub fn with_priority(mut self, ids: impl IntoIterator<Item = CardId>) -> Self {
+        self.priority = Some(ids.into_iter().collect());
         self
     }
 }
@@ -60,9 +71,11 @@ impl QueueConfig {
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DailyQueue {
-    /// Reviewed cards due before the day ended, most overdue first, then by id.
+    /// Reviewed cards due before the day ended, most overdue first, then by id. With
+    /// [`QueueConfig::priority`] set, the priority cards come first as a group.
     pub due: Vec<CardId>,
-    /// Cards with no review, at most [`QueueConfig::new_limit`], by id.
+    /// Cards with no review, at most [`QueueConfig::new_limit`], by id. With
+    /// [`QueueConfig::priority`] set, the priority cards come first as a group.
     pub new: Vec<CardId>,
 }
 
@@ -104,8 +117,17 @@ impl DailyQueue {
             }
         }
 
-        due.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        new.sort();
+        due.sort_by(|left, right| {
+            priority_rank(config, &left.1)
+                .cmp(&priority_rank(config, &right.1))
+                .then_with(|| left.0.cmp(&right.0))
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        new.sort_by(|left, right| {
+            priority_rank(config, left)
+                .cmp(&priority_rank(config, right))
+                .then_with(|| left.cmp(right))
+        });
         new.truncate(config.new_limit);
 
         Self {
@@ -122,5 +144,13 @@ impl DailyQueue {
     /// Whether the session has nothing to show.
     pub fn is_empty(&self) -> bool {
         self.due.is_empty() && self.new.is_empty()
+    }
+}
+
+/// `0` for a card in the priority set, `1` for the rest, so a plain sort puts priority first.
+fn priority_rank(config: &QueueConfig, id: &str) -> u8 {
+    match &config.priority {
+        Some(priority) if priority.contains(id) => 0,
+        _ => 1,
     }
 }

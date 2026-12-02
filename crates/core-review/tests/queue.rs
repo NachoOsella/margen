@@ -243,3 +243,104 @@ fn separates_due_cards_from_new_ones_in_one_session() {
     assert_eq!(queue.due, ids(&["Seen.md#^c-1"]));
     assert_eq!(queue.new, ids(&["Fresh.md#^c-2"]));
 }
+
+fn state(due: time::OffsetDateTime) -> core_review::CardState {
+    core_review::CardState {
+        stability: 1.0,
+        difficulty: 5.0,
+        reps: 1,
+        lapses: 0,
+        due,
+        last_review: due - time::Duration::days(1),
+    }
+}
+
+#[test]
+fn priority_cards_come_first_and_keep_the_due_order_within_each_tier() {
+    let states = BTreeMap::from([
+        (
+            "A.md#^c-1".to_string(),
+            state(datetime!(2025-01-02 09:00 UTC)),
+        ),
+        (
+            "B.md#^c-2".to_string(),
+            state(datetime!(2025-01-03 09:00 UTC)),
+        ),
+        (
+            "P.md#^c-3".to_string(),
+            state(datetime!(2025-01-04 09:00 UTC)),
+        ),
+        (
+            "Q.md#^c-4".to_string(),
+            state(datetime!(2025-01-05 09:00 UTC)),
+        ),
+    ]);
+    let cards = ids(&["Q.md#^c-4", "A.md#^c-1", "P.md#^c-3", "B.md#^c-2"]);
+    let cutoff = datetime!(2025-01-11 00:00 UTC);
+
+    let plain = DailyQueue::build(&cards, &states, cutoff, &QueueConfig::default());
+    assert_eq!(
+        plain.due,
+        ids(&["A.md#^c-1", "B.md#^c-2", "P.md#^c-3", "Q.md#^c-4"])
+    );
+
+    let prioritized = DailyQueue::build(
+        &cards,
+        &states,
+        cutoff,
+        &QueueConfig::default().with_priority(ids(&["Q.md#^c-4", "P.md#^c-3"])),
+    );
+    assert_eq!(
+        prioritized.due,
+        ids(&["P.md#^c-3", "Q.md#^c-4", "A.md#^c-1", "B.md#^c-2"])
+    );
+}
+
+#[test]
+fn priority_new_cards_come_first_before_the_limit_truncates() {
+    let cards = ids(&["A.md#^c-1", "B.md#^c-2", "C.md#^c-3", "P.md#^c-4"]);
+    let config = QueueConfig::default()
+        .with_new_limit(3)
+        .with_priority(ids(&["P.md#^c-4"]));
+
+    let queue = DailyQueue::build(
+        &cards,
+        &BTreeMap::new(),
+        datetime!(2025-01-02 00:00 UTC),
+        &config,
+    );
+    assert_eq!(queue.new, ids(&["P.md#^c-4", "A.md#^c-1", "B.md#^c-2"]));
+}
+
+#[test]
+fn an_empty_or_missing_priority_set_keeps_the_plain_order() {
+    let cards = ids(&["B.md#^c-1", "A.md#^c-2"]);
+    let cutoff = datetime!(2025-01-02 00:00 UTC);
+    let plain = DailyQueue::build(&cards, &BTreeMap::new(), cutoff, &QueueConfig::default());
+
+    let empty = DailyQueue::build(
+        &cards,
+        &BTreeMap::new(),
+        cutoff,
+        &QueueConfig::default().with_priority(Vec::new()),
+    );
+    assert_eq!(empty, plain);
+    assert_eq!(empty.new, ids(&["A.md#^c-2", "B.md#^c-1"]));
+}
+
+#[test]
+fn a_priority_card_outside_the_filter_or_scope_does_not_appear() {
+    let cards = ids(&["A.md#^c-1", "B.md#^c-2"]);
+    let filter = BTreeSet::from(["A.md#^c-1".to_string()]);
+    let config = QueueConfig::default()
+        .with_filter(filter)
+        .with_priority(ids(&["B.md#^c-2"]));
+
+    let queue = DailyQueue::build(
+        &cards,
+        &BTreeMap::new(),
+        datetime!(2025-01-02 00:00 UTC),
+        &config,
+    );
+    assert_eq!(queue.new, ids(&["A.md#^c-1"]));
+}

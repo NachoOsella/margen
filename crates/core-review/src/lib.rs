@@ -95,7 +95,17 @@
 //! [`Exam`] is one line of `.app/study/exams.jsonl`: an id, a name, a date and the [`Subject`]
 //! it covers (folders, tags and notes). The file is only appended to: editing an exam appends
 //! its new line and removing one appends a removal, so two devices' files merge like the review
-//! log. [`ExamPlan`] turns an exam's cards and their states into the daily new-card target.
+//! log. [`ExamPlan`] turns an exam's cards and their states into the daily new-card target. An
+//! exam may name priority notes: [`DailyQueue`] shows their cards before the rest when the app
+//! passes them as [`QueueConfig::priority`].
+//!
+//! # Progress and forecast
+//!
+//! [`Progress`] summarizes a vault's states, streak and recent retention. [`ActivityDay`] counts
+//! reviews per UTC day for the heatmap, [`SubjectRetention`] gives the observed pass rate of each
+//! subject the caller attributes cards to, and [`ForecastDay`] projects the cards due on each of
+//! the coming days. All three take the instant or date they work from as an argument, so they are
+//! exact in tests, and all three count a review written twice once.
 //!
 //! # Clock
 //!
@@ -104,6 +114,7 @@
 //! are exact.
 
 mod exam;
+mod forecast;
 mod log;
 mod plan;
 mod progress;
@@ -113,9 +124,12 @@ mod record;
 mod scheduler;
 
 pub use exam::{EXAMS_PATH, Exam, Subject, format_date, parse_date};
+pub use forecast::{FORECAST_DAYS, ForecastDay};
 pub use log::{Conflict, LineProblem, ReviewLog};
 pub use plan::{EXAM_RETENTION, EXAM_WINDOW_DAYS, ExamPlan, PlanConfig, PlanStatus};
-pub use progress::{MATURE_DAYS, Progress, RETENTION_DAYS};
+pub use progress::{
+    ActivityDay, MATURE_DAYS, Progress, RETENTION_DAYS, RetentionWindow, SubjectRetention,
+};
 pub use queue::{DEFAULT_NEW_PER_DAY, DailyQueue, QueueConfig};
 pub use rating::Rating;
 pub use record::{MAX_REVIEW_YEAR, MIN_REVIEW_YEAR, Record, TimestampError};
