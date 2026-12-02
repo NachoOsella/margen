@@ -5,6 +5,8 @@ use std::fmt;
 use core_config::ConfigError;
 use core_vault::{VaultError, VaultPath};
 
+use crate::bookmarks::BookmarksError;
+
 /// Result of a workspace operation.
 pub type Result<T> = std::result::Result<T, WorkspaceError>;
 
@@ -15,6 +17,8 @@ pub enum WorkspaceError {
     Vault(VaultError),
     /// `.app/settings.toml` is not valid TOML.
     Config(ConfigError),
+    /// `.app/bookmarks.toml` is not the format this build understands.
+    Bookmarks(BookmarksError),
     /// A template insertion offset does not land between two characters.
     NotCharBoundary { path: VaultPath, offset: usize },
     /// A rewritten link target cannot be written safely in its wikilink or YAML scalar syntax.
@@ -32,6 +36,7 @@ impl fmt::Display for WorkspaceError {
         match self {
             Self::Vault(error) => error.fmt(f),
             Self::Config(error) => error.fmt(f),
+            Self::Bookmarks(error) => error.fmt(f),
             Self::NotCharBoundary { path, offset } => {
                 write!(f, "byte {offset} is not a character boundary in {path}")
             }
@@ -55,6 +60,7 @@ impl std::error::Error for WorkspaceError {
         match self {
             Self::Vault(error) => Some(error),
             Self::Config(error) => Some(error),
+            Self::Bookmarks(error) => Some(error),
             Self::NotCharBoundary { .. }
             | Self::UnsafeLinkTarget { .. }
             | Self::ChangedOnDisk { .. } => None,
@@ -71,5 +77,11 @@ impl From<VaultError> for WorkspaceError {
 impl From<ConfigError> for WorkspaceError {
     fn from(error: ConfigError) -> Self {
         Self::Config(error)
+    }
+}
+
+impl From<BookmarksError> for WorkspaceError {
+    fn from(error: BookmarksError) -> Self {
+        Self::Bookmarks(error)
     }
 }

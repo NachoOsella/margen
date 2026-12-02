@@ -1,6 +1,10 @@
 //! Template variables for new notes and inserted templates.
 
+use core_vault::{Storage, VaultPath};
+
 use crate::Timestamp;
+use crate::error::Result;
+use crate::workspace::Workspace;
 
 /// Replaces the template variables Margen supports, as Obsidian does:
 ///
@@ -11,6 +15,16 @@ use crate::Timestamp;
 ///
 /// A placeholder that is not one of these stays as written, so a template can carry other
 /// `{{...}}` text. An unclosed `{{` is copied to the end.
+///
+/// ```
+/// use core_workspace::{Timestamp, render_template};
+///
+/// let now = Timestamp::from_unix_seconds(0);
+/// assert_eq!(
+///     render_template("# {{title}} on {{date}}", "Daily", now),
+///     "# Daily on 1970-01-01"
+/// );
+/// ```
 pub fn render_template(source: &str, title: &str, now: Timestamp) -> String {
     let mut rendered = String::with_capacity(source.len() + 32);
     let mut rest = source;
@@ -39,6 +53,48 @@ pub fn render_template(source: &str, title: &str, now: Timestamp) -> String {
     }
     rendered.push_str(rest);
     rendered
+}
+
+impl<S: Storage> Workspace<S> {
+    /// Lists the Markdown templates directly inside `folder`, sorted by path.
+    ///
+    /// `None` means the vault root. A missing folder is an empty list, so the command palette
+    /// opens cleanly before the first template exists. Subfolders are not templates themselves;
+    /// call the method with the subfolder to list its contents.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `folder` is an existing file.
+    pub async fn list_templates(&self, folder: Option<&VaultPath>) -> Result<Vec<VaultPath>> {
+        self.check_folder(folder)?;
+        Ok(self
+            .entries
+            .iter()
+            .filter(|(path, is_dir)| {
+                !**is_dir && path.is_markdown() && path.parent() == folder.map(VaultPath::as_str)
+            })
+            .map(|(path, _)| path.clone())
+            .collect())
+    }
+
+    /// Reads `template` and renders it for insertion into a note titled `title`.
+    ///
+    /// `{{date}}`, `{{time}}`, `{{title}}` and `{{date:FORMAT}}` use `now`, exactly as
+    /// [`render_template`] does. The template is read before anything is written, so a missing
+    /// file fails without touching the note.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the template cannot be read or is not valid UTF-8.
+    pub async fn render_template_file(
+        &self,
+        template: &VaultPath,
+        title: &str,
+        now: Timestamp,
+    ) -> Result<String> {
+        let source = self.storage.read_to_string(template).await?;
+        Ok(render_template(&source, title, now))
+    }
 }
 
 #[cfg(test)]

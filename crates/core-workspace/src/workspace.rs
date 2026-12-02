@@ -446,7 +446,7 @@ pub(crate) fn rebase(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Opti
 }
 
 /// Whether `path` is `root` or lies below it.
-fn is_within(path: &VaultPath, root: &VaultPath) -> bool {
+pub(crate) fn is_within(path: &VaultPath, root: &VaultPath) -> bool {
     path == root
         || path
             .as_str()
