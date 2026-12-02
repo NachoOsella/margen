@@ -114,6 +114,9 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
         .child(tab_strip(theme, state, index, pane))
         .child(view_header(theme, state, index, pane))
         .child(note(theme, state, index, pane));
+    if let Some(bar) = crate::find::view(theme, state, index) {
+        view = view.child(bar);
+    }
     if state.more_menu == Some(index) {
         view = view.child(crate::motion::popover(crate::tab_menu::more_menu(
             theme, index,

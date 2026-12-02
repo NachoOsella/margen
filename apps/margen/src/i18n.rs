@@ -104,6 +104,8 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "study:due" => Msg::StudyCommandDue,
         "study:retry" => Msg::StudyCommandRetry,
         "study:discard" => Msg::StudyCommandDiscard,
+        ids::FIND => Msg::FindCommand,
+        ids::REPLACE => Msg::ReplaceCommand,
         _ => return english,
     };
     t(key)
@@ -500,6 +502,22 @@ catalog! {
     StudyCommandDue => "Study: Show due card count", "Estudio: Mostrar tarjetas pendientes";
     StudyCommandRetry => "Study: Retry unsaved ratings", "Estudio: Reintentar calificaciones sin guardar";
     StudyCommandDiscard => "Study: Discard unsaved ratings", "Estudio: Descartar calificaciones sin guardar";
+
+    // Find and replace, wikilink suggestions
+    FindCommand => "Find in current note", "Buscar en la nota actual";
+    ReplaceCommand => "Find and replace in current note", "Buscar y reemplazar en la nota actual";
+    FindInNote => "Find in note", "Buscar en la nota";
+    Find => "Find", "Buscar";
+    ReplaceWith => "Replace", "Reemplazar";
+    ReplaceOne => "Replace", "Reemplazar";
+    ReplaceAll => "Replace all", "Reemplazar todo";
+    ToggleReplace => "Toggle replace", "Mostrar u ocultar reemplazar";
+    MatchCase => "Match case", "Coincidir mayúsculas y minúsculas";
+    PreviousMatch => "Previous match", "Coincidencia anterior";
+    NextMatch => "Next match", "Coincidencia siguiente";
+    CloseFind => "Close find", "Cerrar la búsqueda";
+    NoMatches => "No matches", "Sin coincidencias";
+    LinkSuggestions => "Link suggestions", "Sugerencias de enlaces";
 }
 
 #[cfg(test)]

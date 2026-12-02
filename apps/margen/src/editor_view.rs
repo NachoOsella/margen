@@ -271,6 +271,13 @@ impl EditorTab {
     /// Runs a Markdown command from `core_editor` and applies the result as one undo step,
     /// keeping every caret and each selection's direction.
     fn apply(&mut self, command: Command, now_ms: u64) -> bool {
+        self.apply_editor(|editor| editor.apply(command, now_ms))
+    }
+
+    /// Runs `edit` on a `core_editor::Editor` over the field's text and carets, then applies the
+    /// difference to the field as one `TextEdit` undo step, so undo, dirty tracking and autosave
+    /// see it as they see typing. Returns whether the text changed.
+    pub(crate) fn apply_editor(&mut self, edit: impl FnOnce(&mut Editor) -> bool) -> bool {
         let old = self.text.text.clone();
         let carets = self.text.carets();
         let Some(primary) = carets.first().copied() else {
@@ -283,7 +290,7 @@ impl EditorTab {
         }
         let mut editor = Editor::new(&old);
         editor.set_selections(Selections::with_primary(selections, 0));
-        if !editor.apply(command, now_ms) {
+        if !edit(&mut editor) {
             return false;
         }
         let new = editor.text();
@@ -920,7 +927,8 @@ type Decorations = (Vec<Span>, Vec<(usize, usize, Option<Color>)>, Vec<LineFill>
 
 /// The spans, strike ranges and line fills for one editor: `core_editor` decorations mapped
 /// onto Rune's byte offsets, with concealed markers drawn faint instead of hidden.
-fn decorate(theme: &Theme, state: &State, note: &LoadedNote, editor: &EditorTab) -> Decorations {
+fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decorations {
+    let editor = &tab.editor;
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut fills = Vec::new();
@@ -1005,13 +1013,23 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, editor: &EditorTab)
             }
         }
     }
+    if let Some((found, current)) = crate::find::highlights(state, tab.id) {
+        for (index, range) in found.into_iter().enumerate() {
+            let fill = if Some(index) == current {
+                theme.search_match.alpha(0.75)
+            } else {
+                theme.search_match
+            };
+            spans.push(Span::new(range.start, range.end).bg(fill, 2.0));
+        }
+    }
     (spans, strikes, fills)
 }
 
 /// The live preview: the inline title, the Properties block and the editable body.
 pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &Tab) -> El {
     let editor = &tab.editor;
-    let (spans, strikes, fills) = decorate(theme, state, note, editor);
+    let (spans, strikes, fills) = decorate(theme, state, note, tab);
     let links = reading::LinkSeq::default();
     let mut content = col()
         .key(pane_key(pane, "note-content"))
@@ -1043,7 +1061,18 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_input_key(move |state: &mut State, event: &KeyEvent, tx: &mut Tx| {
             input_key(state, tab_id, event, tx)
         })
-        .on_input_change(move |state: &mut State, tx: &mut Tx| state.editor_changed(tab_id, tx))
+        .on_input_change(move |state: &mut State, tx: &mut Tx| {
+            state.editor_changed(tab_id, tx);
+            state.link_complete_changed(tab_id, true);
+        })
+        .on_input_selection(move |state: &mut State, _: &mut Tx| {
+            state.link_complete_changed(tab_id, false);
+        })
+        .on_focus_change(move |state: &mut State, focused, _: &mut Tx| {
+            if !focused {
+                state.link_complete_blur(tab_id);
+            }
+        })
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             let _ = press(state, tab_id, &press_key, tx);
         });
@@ -1080,6 +1109,9 @@ fn command_for(event: &KeyEvent) -> Option<Command> {
 }
 
 fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if crate::link_complete::input_key(state, tab_id, event, tx) {
+        return true;
+    }
     let Some(command) = command_for(event) else {
         return false;
     };

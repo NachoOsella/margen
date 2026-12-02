@@ -173,6 +173,14 @@ const COMMANDS: &[Command] = &[
         id: command_ids::SPLIT_RIGHT,
         name: Msg::SplitRight,
     },
+    Command {
+        id: command_ids::FIND,
+        name: Msg::FindCommand,
+    },
+    Command {
+        id: command_ids::REPLACE,
+        name: Msg::ReplaceCommand,
+    },
 ];
 
 /// The commands this module knows, until a shared `commands.rs` owns the registry.

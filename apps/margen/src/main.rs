@@ -11,10 +11,12 @@ mod commands;
 mod device;
 mod editor_view;
 mod embeds;
+mod find;
 mod graph;
 mod hotkeys;
 mod i18n;
 mod icons;
+mod link_complete;
 mod motion;
 mod notes_ops;
 mod palette;
@@ -275,6 +277,8 @@ pub struct State {
     pub commands: Vec<Command>,
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
+    pub find: find::Find,
+    pub link_complete: link_complete::Completion,
     pub study: study::Study,
     pub props: properties::PropsUi,
     hotkeys: Hotkeys,
@@ -356,6 +360,8 @@ impl State {
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
+            find: find::Find::default(),
+            link_complete: link_complete::Completion::default(),
             study: study::Study::new(sync),
             props: properties::PropsUi::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
@@ -424,6 +430,8 @@ impl State {
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
+            find: find::Find::default(),
+            link_complete: link_complete::Completion::default(),
             study: study::Study::new(true),
             props: properties::PropsUi::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
@@ -2233,6 +2241,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = wikilinks::overlay(&theme, state) {
         shell = shell.child(layer);
     }
+    if let Some(layer) = link_complete::overlay(&theme, state, |key| cx.caret(key)) {
+        shell = shell.child(layer);
+    }
     if state.sync_ui.open {
         shell = shell.child(sync::view::view(&theme, state));
     }
@@ -2262,6 +2273,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(palette::commands());
     commands.extend(sidebar::commands());
     commands.extend(editor_view::commands());
+    commands.extend(find::commands());
     commands.extend(search::commands());
     commands.extend(statusbar::commands());
     commands.extend(study::commands());
@@ -2813,3 +2825,5 @@ mod fixture;
 mod perf;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_editor_tools;

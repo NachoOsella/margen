@@ -139,6 +139,18 @@ pub static ARROW_RIGHT: Icon = Icon {
     body: r#"<path d="M3.5 8h9M9 3.5 13.5 8 9 12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static ARROW_UP: Icon = Icon {
+    name: "margen-arrow-up",
+    view: 16.0,
+    body: r#"<path d="M8 12.5v-9M3.5 7 8 2.5 12.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static ARROW_DOWN: Icon = Icon {
+    name: "margen-arrow-down",
+    view: 16.0,
+    body: r#"<path d="M8 3.5v9M3.5 9 8 13.5 12.5 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static BOOK_OPEN: Icon = Icon {
     name: "margen-book-open",
     view: 16.0,
