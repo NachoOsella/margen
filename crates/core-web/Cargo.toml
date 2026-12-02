@@ -1,0 +1,28 @@
+[package]
+name = "core-web"
+description = "Browser-compatible vault store, IndexedDB cache backend, sync reconciliation, and study queue for Margen Web."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-config = { workspace = true }
+core-github = { workspace = true }
+core-index = { workspace = true }
+core-markdown = { workspace = true }
+core-review = { workspace = true }
+core-study = { workspace = true }
+core-sync = { workspace = true }
+core-vault = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing"] }
+
+[dev-dependencies]
+pollster = "1.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Location", "History", "Storage"] }

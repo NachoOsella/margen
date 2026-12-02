@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/margen", "tools/*"]
+members = ["crates/*", "apps/margen", "apps/margen-web", "tools/*"]
 
 [workspace.package]
 version = "0.0.1"
@@ -18,7 +18,12 @@ core-review = { path = "crates/core-review" }
 core-study = { path = "crates/core-study" }
 core-sync = { path = "crates/core-sync" }
 core-vault = { path = "crates/core-vault" }
+core-web = { path = "crates/core-web" }
 core-workspace = { path = "crates/core-workspace" }
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = "0.3.107"
 
 # Rune is pre-release and has no API compatibility policy: pin one `dev` revision for the UI.
 rune = { git = "https://github.com/anomalyco/rune", rev = "3592b1e33c4ffd62162c47ad71128a3109956df9" }

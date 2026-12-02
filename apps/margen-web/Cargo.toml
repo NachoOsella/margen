@@ -1,0 +1,33 @@
+[package]
+name = "margen-web"
+description = "Margen Web: mobile-first Rune reader, study companion, and note editor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "margen-web-preview"
+path = "src/main.rs"
+
+[dependencies]
+core-config = { workspace = true }
+core-github = { workspace = true }
+core-index = { workspace = true }
+core-markdown = { workspace = true }
+core-review = { workspace = true }
+core-study = { workspace = true }
+core-sync = { workspace = true }
+core-vault = { workspace = true }
+core-web = { workspace = true }
+rune = { workspace = true, default-features = true }
+time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+core-github = { workspace = true, features = ["fetch"] }
+rune = { workspace = true, default-features = true, features = ["webgl"] }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Location", "History"] }
