@@ -1,5 +1,68 @@
 use core_config::{ColorError, DEFAULT_THEME, Rgba, Theme, WarningKind, load_theme};
 
+#[test]
+fn gruvbox_material_is_dark_and_its_foregrounds_meet_aa() {
+    let theme = Theme::gruvbox_material_dark_hard();
+    assert_eq!(theme.bg_primary, color("#1d2021"));
+    assert_eq!(theme.text_normal, color("#d4be98"));
+    assert!(theme.is_dark());
+    assert!(!Theme::obsidian_light().is_dark());
+    for foreground in [
+        theme.text_normal,
+        theme.text_muted,
+        theme.text_faint,
+        theme.accent,
+        theme.link,
+    ] {
+        let ratio = foreground.contrast_ratio(theme.bg_primary);
+        assert!(ratio >= 4.5, "{foreground} only has {ratio}:1 contrast");
+    }
+    assert!((color("#fff").contrast_ratio(color("#000")) - 21.0).abs() < 0.0001);
+    assert_eq!(color("#fff0").contrast_ratio(color("#000")), 1.0);
+    for preset in Theme::presets() {
+        assert_eq!(Theme::builtin(preset.id).unwrap().is_dark(), preset.dark);
+    }
+}
+
+#[test]
+fn a_theme_round_trips_with_or_without_a_base() {
+    let mut theme = Theme::gruvbox_material_dark_hard();
+    *theme.token_mut("accent").unwrap() = color("#a9b665cc");
+    for base in [None, Some("gruvbox-material-dark-hard")] {
+        let source = theme.to_toml(base);
+        let (loaded, declared) =
+            core_config::load_theme_with_base(&source, &Theme::obsidian_light()).unwrap();
+        assert!(loaded.warnings.is_empty(), "{source}");
+        assert_eq!(loaded.value, theme);
+        assert_eq!(declared.as_deref(), base);
+        if base.is_some() {
+            assert!(
+                !source.contains("bg_primary"),
+                "unchanged tokens are omitted"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explicit_preset_overrides_the_mode_but_obsidian_follows_it() {
+    let mut appearance = core_config::Appearance {
+        theme: "gruvbox-material-dark-hard".into(),
+        mode: core_config::ThemeMode::Light,
+        ..Default::default()
+    };
+    assert_eq!(
+        appearance.builtin_theme(false),
+        Theme::gruvbox_material_dark_hard()
+    );
+    assert!(appearance.is_dark(false));
+    assert_eq!(appearance.custom_theme(), None);
+    for id in ["", "obsidian-dark", "obsidian-light"] {
+        appearance.theme = id.into();
+        assert_eq!(appearance.builtin_theme(false), Theme::obsidian_light());
+    }
+}
+
 fn color(value: &str) -> Rgba {
     Rgba::parse(value).unwrap_or_else(|error| panic!("`{value}`: {error}"))
 }

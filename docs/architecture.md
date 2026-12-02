@@ -23,6 +23,12 @@ The Rust core does not depend on Rune. `apps/margen` contains the views and conn
 - Markdown is the source of truth. Desktop saves to a temporary file and renames it. Saving, indexing, and network requests stay off the rendering path. The desktop watcher detects changes made in other editors.
 - `.app/` holds vault state. TOML settings, exams, and study progress sync with the notes. Window size, recent vaults, and credentials are device-specific. Search indexes do not sync.
 
+### Vault appearance
+
+`[appearance].theme` in `.app/settings.toml` names a built-in palette or a file at `.app/themes/<name>.toml`. Empty names and the Obsidian names follow `[appearance].mode`. Other built-in palettes use their own colors. A custom theme can declare a built-in `base` and override tokens under `[colors]`. Without a base, missing colors follow the Obsidian mode. The palette editor fixes the base to the one shown when the first edit is made, so saved edits look the same when reopened.
+
+Theme names use lowercase ASCII letters, numbers, hyphens, and underscores. Palette edits preview in memory until **Save theme** writes the file. A save refuses to overwrite a file changed since it was loaded. Deleting a theme moves its file to the vault trash. Font preferences store family names or comma-separated fallback lists, not font files. The fonts need to be installed on each device.
+
 ## Dependency evaluation
 
 The [PRD](prd.md#technical-decisions) proposes `ropey` and Parley for the editor; `comrak` or `pulldown-cmark` for parsing; tree-sitter for highlighting; `tantivy` and `nucleo` for search; `notify` for desktop file watching; `reqwest` for GitHub; `keyring` for desktop credentials; `fsrs` for reviews; and `serde` with `toml` for configuration. Before pinning a core dependency, check that it builds for wasm. If the search engine does not fit that target, evaluate an in-memory web index.

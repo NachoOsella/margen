@@ -116,7 +116,9 @@ pub use settings::{
     Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, NewNoteLocation,
     Settings, ThemeMode, ViewMode,
 };
-pub use theme::{ColorError, DEFAULT_THEME, Rgba, Theme, load_theme};
+pub use theme::{
+    ColorError, DEFAULT_THEME, Rgba, Theme, ThemePreset, load_theme, load_theme_with_base,
+};
 pub use warn::{Loaded, Warning, WarningKind};
 
 /// Vault settings path, relative to the vault root. The file syncs with the notes.

@@ -86,6 +86,27 @@ impl Rgba {
         })
     }
 
+    /// WCAG relative luminance of the RGB channels in sRGB.
+    pub fn luminance(self) -> f32 {
+        fn linear(channel: u8) -> f32 {
+            let channel = f32::from(channel) / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(self.red) + 0.7152 * linear(self.green) + 0.0722 * linear(self.blue)
+    }
+
+    /// WCAG contrast of a foreground (`self`) over `background`. A translucent foreground
+    /// is composited in linear light, as in the app. The background is treated as opaque.
+    pub fn contrast_ratio(self, background: Self) -> f32 {
+        let bg = background.luminance();
+        let fg = bg + (self.luminance() - bg) * (f32::from(self.alpha) / 255.0);
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    }
+
     /// The color as `#rrggbb`, or `#rrggbbaa` when it is not opaque.
     pub fn to_hex(self) -> String {
         if self.alpha == 255 {
@@ -159,7 +180,55 @@ impl Default for Theme {
     }
 }
 
+/// Metadata for a palette shipped with Margen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub dark: bool,
+}
+
+macro_rules! palette_tokens {
+    ($($token:ident),+ $(,)?) => {
+        /// The complete set of palette keys, in editor order.
+        pub const fn tokens() -> &'static [&'static str] {
+            &[$(stringify!($token)),+]
+        }
+
+        /// Reads one token by its TOML key.
+        pub fn token(&self, name: &str) -> Option<Rgba> {
+            match name {
+                $(stringify!($token) => Some(self.$token),)+
+                _ => None,
+            }
+        }
+
+        /// Edits one token by its TOML key.
+        pub fn token_mut(&mut self, name: &str) -> Option<&mut Rgba> {
+            match name {
+                $(stringify!($token) => Some(&mut self.$token),)+
+                _ => None,
+            }
+        }
+    };
+}
+
 impl Theme {
+    palette_tokens!(
+        bg_primary,
+        bg_secondary,
+        code_bg,
+        tab_active,
+        text_normal,
+        text_muted,
+        text_faint,
+        accent,
+        link,
+        border,
+        item_hover,
+        item_active
+    );
+
     /// Obsidian's default dark theme, the values Margen's shell was built against. Faint text is
     /// `#858585` rather than Obsidian's `#666666`, so it keeps 4.5:1 contrast on the note surface.
     pub fn obsidian_dark() -> Self {
@@ -202,31 +271,79 @@ impl Theme {
         }
     }
 
+    /// Gruvbox Material's hard dark surfaces and material foregrounds.
+    pub fn gruvbox_material_dark_hard() -> Self {
+        Self {
+            bg_primary: Rgba::rgb(0x1d, 0x20, 0x21),
+            bg_secondary: Rgba::rgb(0x18, 0x1a, 0x1b),
+            code_bg: Rgba::rgb(0x28, 0x28, 0x28),
+            border: Rgba::rgb(0x3c, 0x38, 0x36),
+            text_normal: Rgba::rgb(0xd4, 0xbe, 0x98),
+            text_muted: Rgba::rgb(0xa8, 0x99, 0x84),
+            // Material gray #928374 is 4.47:1 on hard dark; lift it slightly for AA.
+            text_faint: Rgba::rgb(0x94, 0x85, 0x76),
+            accent: Rgba::rgb(0xd8, 0xa6, 0x57),
+            link: Rgba::rgb(0x7d, 0xae, 0xa3),
+            item_active: Rgba::rgb(0x3c, 0x38, 0x36),
+            item_hover: Rgba::rgb(0x28, 0x28, 0x28),
+            tab_active: Rgba::rgb(0x1d, 0x20, 0x21),
+        }
+    }
+
+    pub const fn presets() -> &'static [ThemePreset] {
+        &[
+            ThemePreset {
+                id: DEFAULT_THEME,
+                name: "Obsidian Dark",
+                dark: true,
+            },
+            ThemePreset {
+                id: "obsidian-light",
+                name: "Obsidian Light",
+                dark: false,
+            },
+            ThemePreset {
+                id: "gruvbox-material-dark-hard",
+                name: "Gruvbox Material Dark Hard",
+                dark: true,
+            },
+        ]
+    }
+
     /// A built-in palette by the name a settings file uses, or `None` for a custom theme.
     pub fn builtin(name: &str) -> Option<Self> {
         match name {
             DEFAULT_THEME => Some(Self::obsidian_dark()),
             "obsidian-light" => Some(Self::obsidian_light()),
+            "gruvbox-material-dark-hard" => Some(Self::gruvbox_material_dark_hard()),
             _ => None,
         }
     }
 
-    fn token_mut(&mut self, name: &str) -> Option<&mut Rgba> {
-        Some(match name {
-            "bg_primary" => &mut self.bg_primary,
-            "bg_secondary" => &mut self.bg_secondary,
-            "code_bg" => &mut self.code_bg,
-            "border" => &mut self.border,
-            "text_normal" => &mut self.text_normal,
-            "text_muted" => &mut self.text_muted,
-            "text_faint" => &mut self.text_faint,
-            "accent" => &mut self.accent,
-            "link" => &mut self.link,
-            "item_active" => &mut self.item_active,
-            "item_hover" => &mut self.item_hover,
-            "tab_active" => &mut self.tab_active,
-            _ => return None,
-        })
+    /// Picks dark chrome when white has more contrast on the main surface than black.
+    pub fn is_dark(&self) -> bool {
+        self.bg_primary.luminance() < 0.179
+    }
+
+    /// Writes a theme as TOML. With a recognized base, only differing tokens are written.
+    pub fn to_toml(&self, base: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let mut source = String::new();
+        let base = base.and_then(|id| {
+            let palette = Self::builtin(id)?;
+            let _ = writeln!(source, "base = \"{id}\"\n");
+            Some(palette)
+        });
+        source.push_str("[colors]\n");
+        for key in Self::tokens() {
+            let Some(value) = self.token(key) else {
+                continue;
+            };
+            if base.as_ref().and_then(|palette| palette.token(key)) != Some(value) {
+                let _ = writeln!(source, "{key} = \"{value}\"");
+            }
+        }
+        source
     }
 }
 
@@ -246,6 +363,16 @@ impl Theme {
 /// mode. An unknown base, an unknown token and a malformed color become warnings instead of
 /// failing the load.
 pub fn load_theme(source: &str, fallback: &Theme) -> Result<Loaded<Theme>> {
+    let (theme, _) = load_theme_with_base(source, fallback)?;
+    Ok(theme)
+}
+
+/// Also returns the name of the explicitly declared base, if it is a built-in palette.
+/// Editors can use it to reset a token to its original built-in value.
+pub fn load_theme_with_base(
+    source: &str,
+    fallback: &Theme,
+) -> Result<(Loaded<Theme>, Option<String>)> {
     let mut root: Table =
         toml::from_str(source).map_err(|error| ConfigError::Parse(error.to_string()))?;
     let mut warnings = Warnings::default();
@@ -288,8 +415,12 @@ pub fn load_theme(source: &str, fallback: &Theme) -> Result<Loaded<Theme>> {
     }
 
     reader::unknown(&mut warnings, "", &root);
-    Ok(Loaded {
-        value: theme,
-        warnings: warnings.finish(),
-    })
+    let known_base = base.filter(|name| Theme::builtin(name).is_some());
+    Ok((
+        Loaded {
+            value: theme,
+            warnings: warnings.finish(),
+        },
+        known_base,
+    ))
 }

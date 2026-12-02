@@ -293,8 +293,9 @@ impl Files {
 ///
 /// The note text size is [`Editor::font_size`]; the sizes here are for UI text and code.
 /// [`Self::theme`] names a palette. The two built-in names, `obsidian-dark` and
-/// `obsidian-light`, mean "no custom theme", and [`ThemeMode`] then picks between them. Any
-/// other name refers to a custom theme file the caller loads with
+/// `obsidian-light`, and an empty name let [`ThemeMode`] choose between the Obsidian palettes.
+/// Other built-in names resolve directly. A name that is not built in refers to a custom file
+/// the caller loads with
 /// [`load_theme`](crate::load_theme), passing [`Self::builtin_theme`] as the fallback. A `base`
 /// in the theme file wins over that fallback.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -330,13 +331,22 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    /// Whether the palette should be dark. `system_dark` is the operating system's preference
-    /// and is only consulted when the mode is [`ThemeMode::System`].
+    /// Whether the resolved built-in palette is dark.
     pub fn is_dark(&self, system_dark: bool) -> bool {
-        match self.mode {
+        self.builtin_theme(system_dark).is_dark()
+    }
+
+    /// Obsidian palette for the mode, also used as the fallback for custom themes.
+    pub fn mode_theme_id(&self, system_dark: bool) -> &'static str {
+        let dark = match self.mode {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => system_dark,
+        };
+        if dark {
+            DEFAULT_THEME
+        } else {
+            "obsidian-light"
         }
     }
 
@@ -352,13 +362,13 @@ impl Appearance {
         }
     }
 
-    /// The built-in palette for the configured mode.
+    /// The explicitly selected built-in palette, or the Obsidian palette for the mode.
     pub fn builtin_theme(&self, system_dark: bool) -> Theme {
-        if self.is_dark(system_dark) {
-            Theme::obsidian_dark()
-        } else {
-            Theme::obsidian_light()
+        match self.theme.as_str() {
+            DEFAULT_THEME | "obsidian-light" => None,
+            id => Theme::builtin(id),
         }
+        .unwrap_or_else(|| Theme::builtin(self.mode_theme_id(system_dark)).unwrap_or_default())
     }
 
     fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
