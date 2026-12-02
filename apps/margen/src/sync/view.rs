@@ -6,7 +6,7 @@
 //! reporting the phase the machine is in.
 
 use core_sync::DiffLine;
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, Shape, Tx, col, el, icon, row, text};
 
 use super::history::restore_blocker;
 use super::strings::{self, Label};
@@ -31,11 +31,7 @@ fn modal(theme: &Theme, state: &State) -> El {
     col()
         .key("sync:panel")
         .role("dialog")
-        .label(if state.sync_ui.history.open {
-            strings::label(Label::NoteHistory)
-        } else {
-            "GitHub sync"
-        })
+        .label(title(state))
         .modal_tx(true, |state: &mut State, tx: &mut Tx| {
             state.close_sync_panel(tx)
         })
@@ -62,21 +58,31 @@ fn header(theme: &Theme, state: &State) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(icon(&icons::SYNC, 16.0).color(theme.accent))
         .child(
-            text(if state.sync_ui.history.open {
-                strings::label(Label::NoteHistory)
-            } else {
-                "GitHub sync"
-            })
-            .font(theme.ui_at(theme.ui_size + 1.0, 600.0))
-            .color(theme.text_normal),
+            text(title(state))
+                .font(theme.ui_at(theme.ui_size + 1.0, 600.0))
+                .color(theme.text_normal),
         )
         .child(
-            if state.sync_ui.phase == Phase::SignedOut || state.sync_ui.history.open {
+            if state.sync_ui.phase == Phase::SignedOut
+                || state.sync_ui.history.open
+                || state.sync_ui.pairing.open
+            {
                 el().w(0.0).h(0.0)
             } else {
                 phase(theme, state.sync_ui.phase)
             },
         )
+}
+
+/// The dialog's title: the view on top names itself, and the connection is the default.
+fn title(state: &State) -> &'static str {
+    if state.sync_ui.pairing.open {
+        strings::label(Label::PairTitle)
+    } else if state.sync_ui.history.open {
+        strings::label(Label::NoteHistory)
+    } else {
+        "GitHub sync"
+    }
 }
 
 /// The machine's phase beside the title: a small dot in the phase's color and its name.
@@ -119,6 +125,9 @@ fn body(theme: &Theme, state: &State) -> El {
     }
     if ui.conflict.open {
         return body.child(conflict_view(theme, state));
+    }
+    if ui.pairing.open {
+        return body.child(pairing_view(theme, state));
     }
 
     if let Some(error) = &ui.error {
@@ -360,9 +369,10 @@ fn connected(theme: &Theme, state: &State) -> El {
     if let Some(action) = branch_action(theme, state) {
         body = body.child(action);
     }
-    if ui.is_linked() && state.active_path().is_some() {
-        body = body.child(
-            row().w_full().child(
+    if ui.is_linked() {
+        let mut actions = row().key("sync:actions").w_full().gap(8.0).items_center();
+        if state.active_path().is_some() {
+            actions = actions.child(
                 widgets::button(
                     theme,
                     "sync:history",
@@ -371,8 +381,25 @@ fn connected(theme: &Theme, state: &State) -> El {
                 )
                 .cursor(Cursor::Pointer)
                 .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_note_history(tx)),
-            ),
-        );
+            );
+        }
+        let mut pair = widgets::button(
+            theme,
+            "sync:pair-browser",
+            strings::label(Label::PairBrowser),
+            widgets::Tier::Secondary,
+        )
+        .cursor(Cursor::Pointer);
+        if ui.can_pair_browser() {
+            pair = pair.on_press_tx(|state: &mut State, tx: &mut Tx| {
+                if state.sync_ui.open_pairing() {
+                    tx.focus("sync:pair-back", true);
+                }
+            });
+        } else {
+            pair = pair.disabled(true);
+        }
+        body = body.child(actions.child(pair));
     }
     if let Some(repository) = &ui.public_repository {
         body = body.child(
@@ -657,6 +684,119 @@ fn conflict_view(theme: &Theme, state: &State) -> El {
                 ConflictChoice::KeepConflictCopy,
             )),
     )
+}
+
+/// The pairing view: the address Margen Web opens, the QR code, and the target it carries.
+///
+/// The code is built from the stored credential on every paint and never kept: the matrix holds
+/// modules, not the link, and the caption names only the repository and branch.
+fn pairing_view(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let mut view = col().key("sync:pairing").w_full().gap(12.0);
+
+    view = view.child(
+        row()
+            .key("sync:pair-bar")
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(
+                widgets::button(
+                    theme,
+                    "sync:pair-back",
+                    strings::label(Label::Back),
+                    widgets::Tier::Ghost,
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    state.sync_ui.close_pairing();
+                    tx.focus("sync:pair-browser", true);
+                }),
+            ),
+    );
+
+    view = view.child(field_row(
+        theme,
+        strings::label(Label::PairWebUrl),
+        controls::text_field(
+            theme,
+            "sync:pair-url",
+            strings::label(Label::PairWebUrl),
+            &ui.pairing.web_url,
+            core_github::DEFAULT_MARGEN_WEB_URL,
+            true,
+            |state| &mut state.sync_ui.pairing.web_url,
+            |_| {},
+        ),
+    ));
+
+    let caption = format!("{} · {}", ui.repository(), ui.branch());
+    match ui.pairing_qr() {
+        Ok(matrix) => view = view.child(qr_card(&matrix, &caption)),
+        Err(message) => {
+            view = view.child(banner(theme, "sync:pair-error", &message, theme.warning));
+        }
+    }
+    view.child(
+        text(caption)
+            .key("sync:pair-target")
+            .font(theme.mono_at(11.5))
+            .color(theme.text_muted)
+            .w_full()
+            .wrap(),
+    )
+    .child(
+        text(strings::label(Label::PairWarning))
+            .key("sync:pair-warning")
+            .font(theme.palette_footer())
+            .color(theme.text_faint)
+            .w_full()
+            .wrap(),
+    )
+}
+
+/// The QR code on a white card: a four-module quiet zone and crisp dark modules.
+fn qr_card(matrix: &core_github::QrMatrix, caption: &str) -> El {
+    const CARD: f32 = 220.0;
+    /// The white margin the QR standard asks for, in modules.
+    const QUIET: usize = 4;
+
+    let size = matrix.size();
+    let span = size + QUIET * 2;
+    // An integer module size keeps every edge on a whole point, so the code stays crisp.
+    let module = (CARD / span as f32).floor().max(1.0);
+    let extent = module * span as f32;
+    let ink = ink();
+    let mut shape = Shape::new();
+    for y in 0..size {
+        for x in 0..size {
+            if matrix.get(x, y) {
+                shape = shape.rect(
+                    [
+                        (x + QUIET) as f32 * module,
+                        (y + QUIET) as f32 * module,
+                        module,
+                        module,
+                    ],
+                    ink,
+                );
+            }
+        }
+    }
+    col().w_full().items_center().py(4.0).child(
+        el().key("sync:pair-qr")
+            .role("img")
+            .label(format!("{}: {caption}", strings::label(Label::PairTitle)))
+            .size(extent, extent)
+            .radius(8.0)
+            .fill(Color::WHITE)
+            .shape(shape),
+    )
+}
+
+/// The dark module color: nearly black, so a phone camera reads contrast without glare.
+fn ink() -> Color {
+    rune::color::hex("#111111").expect("the QR ink is valid sRGB hex")
 }
 
 /// The note-history view: the commit list, one version's diff and the restore action.

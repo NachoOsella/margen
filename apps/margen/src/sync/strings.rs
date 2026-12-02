@@ -108,6 +108,17 @@ labels! {
     ScopePublic => "This repository is public; anyone can read these notes. Pairing is not allowed.",
         "Este repositorio es público; cualquiera puede leer estas notas. No se permite el emparejamiento.";
     ScopeFailed => "Could not check the token scope", "No se pudo comprobar el alcance del token";
+    PairBrowser => "Pair browser", "Emparejar navegador";
+    PairTitle => "Pair a browser", "Empareja un navegador";
+    PairWebUrl => "Web address", "Dirección web";
+    PairWarning => "Scan with your phone. Never share or screenshot this QR code.",
+        "Escanea con tu teléfono. Nunca compartas ni captures este código QR.";
+    PairRequiresSafeScope => "Pairing needs a fine-grained token limited to this repository.",
+        "El emparejamiento requiere un token de grano fino limitado a este repositorio.";
+    PairInvalidUrl => "Enter an https address, or http://localhost for a local build.",
+        "Introduce una dirección https, o http://localhost para una compilación local.";
+    PairCodeFailed => "Could not build the pairing code.",
+        "No se pudo crear el código de emparejamiento.";
     CreateBranch => "Create branch", "Crear rama";
     CreatingBranch => "Creating branch", "Creando la rama";
     BranchCreated => "Created branch {}", "Se creó la rama {}";

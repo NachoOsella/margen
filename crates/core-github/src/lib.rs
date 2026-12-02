@@ -56,6 +56,11 @@
 //! the device flow carries classic scopes such as `repo`, which reach every private repository
 //! the account can see, and is reported as [`PairingScopeReport::BroadClassicScopes`].
 //!
+//! [`PairingPayload`] builds the link that carries a safe credential: `token`, `repo` and
+//! `branch` are percent-encoded into the URL fragment, which a browser keeps to itself.
+//! [`QrMatrix`] turns that link into modules the desktop paints as a QR code, and
+//! [`PairingPayload::parse_fragment`] reads the link back on Margen Web.
+//!
 //! # Polling a branch
 //!
 //! [`GithubClient::get_ref`] takes the ETag from the previous answer. GitHub replies
@@ -73,8 +78,8 @@
 //! # Transport
 //!
 //! Native builds enable the `reqwest` feature for `ReqwestHttp`, which uses rustls and no
-//! OpenSSL. The wasm build compiles the client without any transport so the app can supply
-//! `fetch`; only the transport is feature-gated, not the API.
+//! OpenSSL. The wasm build enables `fetch` for `FetchHttp`, which sends the same requests through
+//! the browser. Only the transport is feature-gated, not the API.
 
 mod account;
 mod client;
@@ -83,6 +88,7 @@ mod error;
 mod git;
 mod http;
 mod pairing;
+mod qr;
 mod rate_limit;
 mod repo;
 mod token;
@@ -90,6 +96,9 @@ mod url;
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 mod reqwest_http;
+
+#[cfg(all(feature = "fetch", target_arch = "wasm32"))]
+mod fetch_http;
 
 pub use account::{Permissions, RepoInfo, User};
 pub use client::{GithubClient, RefResponse};
@@ -100,10 +109,16 @@ pub use git::{
     NewCommit, NewTree, NewTreeEntry, PathCommit, Tree, TreeEntry,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, Method};
-pub use pairing::PairingScopeReport;
+pub use pairing::{
+    DEFAULT_MARGEN_WEB_URL, PairingError, PairingPayload, PairingScopeReport, validate_base_url,
+};
+pub use qr::{QrError, QrMatrix};
 pub use rate_limit::RateLimit;
 pub use repo::Repo;
 pub use token::Token;
 
 #[cfg(all(feature = "reqwest", not(target_arch = "wasm32")))]
 pub use reqwest_http::ReqwestHttp;
+
+#[cfg(all(feature = "fetch", target_arch = "wasm32"))]
+pub use fetch_http::FetchHttp;

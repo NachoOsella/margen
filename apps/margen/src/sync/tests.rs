@@ -911,6 +911,197 @@ fn the_scope_badge_paints_each_classification_without_the_token() {
 }
 
 #[test]
+fn only_a_safe_scope_may_pair_a_browser() {
+    let refused = [
+        Scope::Unknown,
+        Scope::Checking,
+        Scope::Checked(PairingScopeReport::BroadClassicScopes(vec![
+            "repo".to_owned(),
+        ])),
+        Scope::Checked(PairingScopeReport::MissingWritePermission),
+        Scope::Checked(PairingScopeReport::PublicRepository),
+    ];
+    for scope in refused {
+        let mut ui = linked();
+        ui.scope = scope.clone();
+        assert!(!ui.can_pair_browser(), "{scope:?}");
+        assert!(!ui.open_pairing(), "{scope:?}");
+        assert!(!ui.pairing.open, "{scope:?}");
+        assert_eq!(
+            ui.pairing_qr(),
+            Err(strings::label(Label::PairRequiresSafeScope).to_owned()),
+            "{scope:?}"
+        );
+    }
+
+    let mut ui = linked();
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(ui.can_pair_browser());
+    assert!(ui.open_pairing());
+    assert!(ui.pairing.open);
+    assert!(ui.pairing_qr().is_ok());
+    ui.close_pairing();
+    assert!(!ui.pairing.open);
+}
+
+#[test]
+fn a_running_or_waiting_panel_cannot_pair() {
+    for phase in [
+        Phase::Running,
+        Phase::RequestingCode,
+        Phase::Awaiting,
+        Phase::Saving,
+    ] {
+        let mut ui = linked();
+        ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+        ui.phase = phase;
+        assert!(!ui.can_pair_browser(), "{phase:?}");
+        assert!(!ui.open_pairing(), "{phase:?}");
+        assert!(ui.pairing_qr().is_err(), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_pairing_link_opens_only_https_or_loopback_http() {
+    let mut ui = linked();
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(ui.open_pairing());
+
+    ui.pairing.web_url = edit_of("http://example.com/");
+    assert_eq!(
+        ui.pairing_qr(),
+        Err(strings::label(Label::PairInvalidUrl).to_owned())
+    );
+
+    ui.pairing.web_url = edit_of("http://localhost:8000/");
+    assert!(ui.pairing_qr().is_ok(), "a local web build may pair");
+
+    ui.pairing.web_url = edit_of(core_github::DEFAULT_MARGEN_WEB_URL);
+    assert!(ui.pairing_qr().is_ok());
+}
+
+#[test]
+fn leaving_the_pairing_view_closes_it() {
+    let mut ui = linked();
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(ui.open_pairing());
+    ui.open_history(Some("Notes/One.md".to_owned()));
+    assert!(!ui.pairing.open, "the history takes the panel");
+
+    assert!(ui.open_pairing());
+    assert!(!ui.request_sign_out().is_empty());
+    assert!(!ui.pairing.open, "signing out drops the code");
+
+    let mut ui = linked();
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(ui.open_pairing());
+    ui.attach(sample_vault(), false);
+    assert!(!ui.pairing.open, "another vault starts closed");
+}
+
+#[test]
+fn the_pairing_view_paints_the_code_but_never_the_token() {
+    let mut state = State::open(vec![sample_vault()], true);
+    let mut tx = rune::Tx::default();
+    state.open_sync_panel(&mut tx);
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state
+        .sync_ui
+        .apply(Event::ScopeChecked(Ok(PairingScopeReport::SafeSingleRepo)));
+    assert!(state.sync_ui.open_pairing());
+    let rt = runtime(state);
+
+    assert!(rt.find("sync:pair-qr").is_some(), "the code is painted");
+    assert!(rt.find("sync:pair-back").is_some());
+    assert!(rt.find("sync:pair-url").is_some());
+    assert!(rt.find("sync:pair-warning").is_some());
+    assert!(
+        rt.find("sync:pair-error").is_none(),
+        "a safe scope with a valid address has no failure"
+    );
+
+    let code = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("sync:pair-qr"))
+        .expect("the code is an element");
+    assert_eq!(code.role, "img");
+    assert_eq!(code.rect[2], code.rect[3], "the matrix is square");
+    assert!(code.rect[2] >= 21.0, "a version 1 code is 21 modules");
+    let name = code.label.clone().expect("the code has a name");
+    assert!(name.contains("margen/notes"), "{name}");
+    assert!(!name.contains("gho_test_secret_value"), "{name}");
+
+    let texts = texts(&rt);
+    assert!(
+        texts.iter().any(|text| text == "margen/notes · main"),
+        "the caption names the target: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("Never share")),
+        "the warning is shown: {texts:?}"
+    );
+    for text in &texts {
+        assert!(
+            !text.contains("gho_test_secret_value"),
+            "the token is not painted: {text}"
+        );
+        assert!(
+            !text.contains("token="),
+            "the pairing link is not painted: {text}"
+        );
+    }
+    let debug = format!(
+        "{:?} {:?}",
+        rt.state.sync_ui.pairing, rt.state.sync_ui.credential
+    );
+    assert!(!debug.contains("gho_test_secret_value"), "{debug}");
+}
+
+#[test]
+fn the_pair_button_opens_the_view_and_back_returns_to_it() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state
+        .sync_ui
+        .apply(Event::ScopeChecked(Ok(PairingScopeReport::SafeSingleRepo)));
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+
+    click(&mut rt, "sync:pair-browser");
+    assert!(rt.state.sync_ui.pairing.open, "the button opens the view");
+    assert!(rt.find("sync:pair-qr").is_some());
+
+    click(&mut rt, "sync:pair-back");
+    assert!(!rt.state.sync_ui.pairing.open);
+    assert!(rt.find("sync:pair-qr").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("sync:pair-browser"));
+}
+
+#[test]
+fn an_unsafe_scope_disables_the_pair_button_and_shows_the_reason() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state.sync_ui.apply(Event::ScopeChecked(Ok(
+        PairingScopeReport::BroadClassicScopes(vec!["repo".to_owned()]),
+    )));
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+
+    assert!(rt.find("sync:pair-browser").is_some());
+    click(&mut rt, "sync:pair-browser");
+    assert!(
+        !rt.state.sync_ui.pairing.open,
+        "a broad token cannot open the pairing view"
+    );
+
+    rt.update(|state, _| assert!(!state.sync_ui.open_pairing()));
+    assert!(rt.find("sync:pair-qr").is_none());
+}
+
+#[test]
 fn every_history_failure_masks_the_stored_token() {
     let mut ui = linked();
     ui.open_history(Some("Notes/One.md".to_owned()));

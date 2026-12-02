@@ -193,6 +193,52 @@ impl NoteHistory {
     }
 }
 
+/// The pairing view inside the sync panel: the address Margen Web opens and the QR code.
+///
+/// Nothing here holds the pairing link or the token. The matrix is built from the stored
+/// credential each time the panel paints, so closing the view leaves no copy of the credential
+/// behind in the UI state, and the address field stays editable for a local build of Margen Web.
+#[derive(Clone, Default, PartialEq)]
+pub struct PairingView {
+    /// Whether the panel is showing the pairing view instead of the connection.
+    pub open: bool,
+    /// The address the link opens, editable.
+    pub web_url: TextEdit,
+    /// A localized, redacted failure.
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for PairingView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingView")
+            .field("open", &self.open)
+            .field("web_url_len", &self.web_url.text.len())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl PairingView {
+    /// A closed view pointing at the default address, or at `MARGEN_WEB_URL` when it is valid.
+    fn new() -> Self {
+        let configured = std::env::var("MARGEN_WEB_URL").ok();
+        let valid = configured
+            .as_deref()
+            .filter(|url| core_github::validate_base_url(url).is_ok());
+        Self {
+            open: false,
+            web_url: edit_of(valid.unwrap_or(core_github::DEFAULT_MARGEN_WEB_URL)),
+            error: None,
+        }
+    }
+
+    /// Leaves the view and forgets its failure, keeping the address the person typed.
+    fn close(&mut self) {
+        self.open = false;
+        self.error = None;
+    }
+}
+
 /// How far the local change count has got.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Pending {
@@ -391,6 +437,8 @@ pub struct SyncUi {
     pub creating_branch: bool,
     /// The note-history view inside the panel.
     pub history: NoteHistory,
+    /// The pairing view inside the panel.
+    pub pairing: PairingView,
     /// Set when the last sync changed files in the vault, so the app reloads its tree and index.
     refresh_wanted: bool,
     /// Unresolved conflict copies reported by sync.
@@ -464,6 +512,7 @@ impl SyncUi {
             scope_error: None,
             creating_branch: false,
             history: NoteHistory::default(),
+            pairing: PairingView::new(),
             refresh_wanted: false,
             copies: Vec::new(),
             conflict: ConflictView::default(),
@@ -525,6 +574,7 @@ impl SyncUi {
         self.conflict = ConflictView::default();
         self.public_repository = None;
         self.history.close();
+        self.pairing.close();
         self.scope = Scope::Unknown;
         self.scope_error = None;
         self.creating_branch = false;
@@ -1164,6 +1214,7 @@ impl SyncUi {
         if self.phase.is_running() || self.phase == Phase::Saving {
             return vec![];
         }
+        self.pairing.close();
         self.phase = Phase::Saving;
         vec![Effect::Forget]
     }
@@ -1244,6 +1295,7 @@ impl SyncUi {
     /// A path is required: the command and the panel both pass the active note. Without a link
     /// or a note the view explains why in the active language and starts no request.
     pub fn open_history(&mut self, path: Option<String>) -> Vec<Effect> {
+        self.pairing.close();
         self.history = NoteHistory {
             open: true,
             ..NoteHistory::default()
@@ -1264,6 +1316,58 @@ impl SyncUi {
     /// Leaves the history view. The commit list and its selected version are dropped.
     pub fn close_history(&mut self) {
         self.history.close();
+    }
+
+    /// Whether the panel may offer the pairing QR code.
+    ///
+    /// Only a fine-grained token that can push to this private repository may travel to a
+    /// browser, and only while nothing else is running or waiting on GitHub.
+    pub fn can_pair_browser(&self) -> bool {
+        self.is_linked()
+            && !self.phase.is_running()
+            && !self.phase.is_waiting()
+            && matches!(
+                self.scope,
+                Scope::Checked(PairingScopeReport::SafeSingleRepo)
+            )
+    }
+
+    /// Opens the pairing view. A credential or phase that may not pair leaves it closed.
+    pub fn open_pairing(&mut self) -> bool {
+        if !self.can_pair_browser() {
+            return false;
+        }
+        self.history.close();
+        self.pairing.open = true;
+        self.pairing.error = None;
+        true
+    }
+
+    /// Leaves the pairing view and forgets the QR code it showed.
+    pub fn close_pairing(&mut self) {
+        self.pairing.close();
+    }
+
+    /// The QR matrix for the current link.
+    ///
+    /// The link is built here and dropped here: nothing keeps the address or the token, and the
+    /// failure is a localized line that cannot quote either.
+    pub fn pairing_qr(&self) -> Result<core_github::QrMatrix, String> {
+        if !self.can_pair_browser() {
+            return Err(strings::label(Label::PairRequiresSafeScope).to_owned());
+        }
+        let repo = Repo::parse(self.credential.repository.trim())
+            .map_err(|_| strings::label(Label::PairRequiresSafeScope).to_owned())?;
+        let payload = core_github::PairingPayload {
+            token: Token::new(self.credential.token.clone()),
+            repo,
+            branch: self.credential.branch.trim().to_owned(),
+        };
+        let url = payload
+            .to_url(self.pairing.web_url.text.trim())
+            .map_err(|_| strings::label(Label::PairInvalidUrl).to_owned())?;
+        core_github::QrMatrix::encode(&url)
+            .map_err(|_| strings::label(Label::PairCodeFailed).to_owned())
     }
 
     /// Selects one commit's version, starting a worker read. A version already being read or a
@@ -1577,6 +1681,16 @@ impl SyncUi {
         self.now = now;
     }
 
+    /// A pairing view for a headless snapshot or a layout test.
+    ///
+    /// Nothing is written and no link is kept: the QR code is built at paint time from the
+    /// placeholder credential [`SyncUi::preview_demo`] installs.
+    pub fn preview_pairing(&mut self) {
+        self.preview_demo();
+        self.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+        self.open_pairing();
+    }
+
     /// A panel waiting for the device code, for a headless snapshot.
     pub fn preview_device_code(&mut self) {
         self.set_credential(GithubCredential {
@@ -1597,6 +1711,7 @@ impl SyncUi {
         self.credential = credential;
         self.reset_target_sync();
         self.history.close();
+        self.pairing.close();
         self.scope = Scope::Unknown;
         self.scope_error = None;
         self.creating_branch = false;
@@ -1743,6 +1858,7 @@ impl State {
             return;
         }
         self.sync_ui.open = false;
+        self.sync_ui.close_pairing();
         let target = self
             .sync_ui
             .previous_focus
