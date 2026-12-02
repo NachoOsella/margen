@@ -1,17 +1,19 @@
 //! The graph pane: a canvas of dots and edges, node labels, and the filter overlay.
 
 use rune::{
-    Align, El, LineCap, MagnifyEvent, PointerEvent, Shape, Tx, WheelEvent, canvas, col, el, row,
-    text, text_input,
+    Align, El, LineCap, MagnifyEvent, PointerEvent, ScrollSpec, Shape, Tx, WheelEvent, canvas, col,
+    el, icon, row, text, text_input,
 };
 
+use crate::i18n::{Msg, t};
+use crate::icons;
 use crate::notes_ops::localized;
 use crate::theme::{self, Theme};
 use crate::{State, pane_key, pane_viewport};
 
 use super::{
-    ANIMATE_LIMIT, LABEL_LIMIT, drawn_radius, edge_color, label_alpha, label_style, node_color,
-    normalized_filter,
+    ANIMATE_LIMIT, GraphScope, LABEL_LIMIT, drawn_radius, edge_color, label_alpha, label_style,
+    node_color, normalized_filter,
 };
 
 pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
@@ -239,6 +241,7 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
             .then_with(|| a.cmp(b))
     });
 
+    let panel_bottom = filters_bottom(graph, show_filter_lists(width));
     let mut placed: Vec<[f32; 4]> = Vec::new();
     let mut labels = Vec::new();
     for index in order {
@@ -269,7 +272,8 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
         let fits = |[left, top]: [f32; 2]| {
             let rect = [left - 3.0, top - 1.0, label_width + 6.0, 16.0];
             // The filter card floats over the canvas; keep labels out from under it.
-            let under_panel = rect[0] + rect[2] > width - 252.0 && rect[1] < 160.0;
+            let under_panel =
+                rect[0] + rect[2] > width - FILTERS_WIDTH - 20.0 && rect[1] < panel_bottom;
             let inside = rect[0] + rect[2] <= width + 8.0 && rect[1] <= height + 4.0;
             (inside && !under_panel).then_some(rect)
         };
@@ -315,8 +319,60 @@ fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
+/// The filter card's width, and the band at the top right that node labels keep clear of.
+const FILTERS_WIDTH: f32 = 240.0;
+/// Minimum pane width before inline folder/tag scroll lists expand inside the filter card.
+const SHOW_LISTS_MIN_WIDTH: f32 = 480.0;
+/// The tallest a folder or tag list grows before it scrolls.
+const OPTION_LIST_HEIGHT: f32 = 120.0;
+const OPTION_ROW_HEIGHT: f32 = 24.0;
+/// Depths the local graph offers. `GraphState::set_scope` clamps deeper requests to two.
+const LOCAL_DEPTHS: [u8; 2] = [1, 2];
+
+fn show_filter_lists(width: f32) -> bool {
+    width <= 0.0 || width >= SHOW_LISTS_MIN_WIDTH
+}
+
+/// Where the filter card ends, from the controls it shows, so labels can stay clear of it
+/// without waiting for a layout pass.
+fn filters_bottom(graph: &super::GraphState, show_lists: bool) -> f32 {
+    let list = |count: usize| {
+        if !show_lists || count == 0 {
+            0.0
+        } else {
+            // Hairline, title and the list, capped where it starts to scroll.
+            let rows = (count + 1) as f32 * OPTION_ROW_HEIGHT;
+            1.0 + 10.0 + 15.0 + 4.0 + rows.min(OPTION_LIST_HEIGHT) + 10.0
+        }
+    };
+    let depth = if matches!(graph.scope, GraphScope::Local { .. }) {
+        24.0 + 10.0
+    } else {
+        0.0
+    };
+    // Margin, padding, heading, field, scope switch, depth, lists, then two switches.
+    12.0 + 12.0
+        + 26.0
+        + 10.0
+        + theme::CONTROL_HEIGHT
+        + 10.0
+        + 28.0
+        + 10.0
+        + depth
+        + list(graph.available_folders().len())
+        + list(graph.available_tags().len())
+        + 1.0
+        + 10.0
+        + 26.0
+        + 10.0
+        + 26.0
+        + 12.0
+        + 8.0
+}
+
 fn filters(theme: &Theme, state: &State, pane: usize) -> El {
-    let field = text_input(&state.graph.filter, theme.ui(400.0))
+    let graph = &state.graph;
+    let field = text_input(&graph.filter, theme.ui(400.0))
         .key(pane_key(pane, "graph-filter"))
         .label(localized("Search files", "Buscar archivos"))
         .placeholder(
@@ -338,11 +394,336 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
             &mut state.graph.filter
         });
 
-    let on = state.graph.show_orphans;
-    let orphans = row()
-        .key(pane_key(pane, "graph-orphans"))
+    let mut card = col()
+        .key(pane_key(pane, "graph-filters"))
+        .role("group")
+        .label(localized("Graph filters", "Filtros del grafo"))
+        .pin(None, Some(12.0), Some(12.0), None)
+        .w(FILTERS_WIDTH)
+        .padding(12.0)
+        .gap(10.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .radius(10.0)
+        .box_shadow(theme.menu_shadow())
+        .child(
+            text(localized("Filters", "Filtros"))
+                .font(theme.section_header())
+                .color(theme.text_muted)
+                .pb(6.0)
+                .w_full()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border),
+        )
+        .child(field)
+        .child(scope_switch(theme, graph.scope, pane));
+    if let GraphScope::Local { depth } = graph.scope {
+        card = card.child(depth_row(theme, depth, pane));
+    }
+
+    let show_lists = show_filter_lists(graph.view_size_for(pane)[0]);
+    let folders = graph.available_folders();
+    if show_lists && !folders.is_empty() {
+        let options = folders
+            .iter()
+            .map(|folder| {
+                let depth = folder.matches('/').count();
+                let name = folder.rsplit('/').next().unwrap_or(folder);
+                (folder.clone(), name.to_owned(), depth)
+            })
+            .collect();
+        card = card.child(hairline(theme)).child(option_list(
+            theme,
+            pane,
+            "graph-folder",
+            t(Msg::GraphFolder),
+            graph.folder_filter.as_deref(),
+            options,
+            |state, folder| state.graph.set_folder_filter(folder),
+        ));
+    }
+    let tags = graph.available_tags();
+    if show_lists && !tags.is_empty() {
+        let options = tags
+            .iter()
+            .map(|tag| (tag.clone(), format!("#{tag}"), 0))
+            .collect();
+        card = card.child(hairline(theme)).child(option_list(
+            theme,
+            pane,
+            "graph-tag",
+            t(Msg::GraphTag),
+            graph.tag_filter.as_deref(),
+            options,
+            |state, tag| state.graph.set_tag_filter(tag),
+        ));
+    }
+
+    card.child(hairline(theme))
+        .child(switch_row(
+            theme,
+            pane_key(pane, "graph-orphans"),
+            localized("Orphans", "Huérfanas"),
+            graph.show_orphans,
+            |state| {
+                state.graph.reset_hover();
+                state.graph.show_orphans = !state.graph.show_orphans;
+            },
+        ))
+        .child(switch_row(
+            theme,
+            pane_key(pane, "graph-color-by-folder"),
+            t(Msg::GraphColorByFolder),
+            graph.color_by_folder,
+            |state| state.graph.toggle_color_by_folder(),
+        ))
+}
+
+fn hairline(theme: &Theme) -> El {
+    el().w_full().h(1.0).fill(theme.border).a11y_hidden()
+}
+
+/// Global or Local as one recessed track, the active half raised.
+fn scope_switch(theme: &Theme, scope: GraphScope, pane: usize) -> El {
+    let local = matches!(scope, GraphScope::Local { .. });
+    let segment = |key: &str, label: &str, active: bool, next: GraphScope| {
+        row()
+            .key(pane_key(pane, key))
+            .role("radio")
+            .label(label)
+            .checked(active)
+            .focusable(true)
+            .press_on_return()
+            .grow(1.0)
+            .h(24.0)
+            .center()
+            .radius(6.0)
+            .fill(if active {
+                theme.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    theme.border
+                } else {
+                    rune::Color::TRANSPARENT
+                },
+            )
+            .hover_fill(if active {
+                theme.raised
+            } else {
+                theme.item_hover
+            })
+            .press_scale(0.97)
+            .focus_border(theme.accent)
+            .on_press(move |state: &mut State| {
+                // Pressing the active half keeps the current depth.
+                if !active {
+                    state.graph.set_scope(next);
+                }
+            })
+            .child(
+                text(label.to_owned())
+                    .font(theme.ui(if active { 500.0 } else { 400.0 }))
+                    .color(if active {
+                        theme.text_normal
+                    } else {
+                        theme.text_muted
+                    })
+                    .nowrap(),
+            )
+    };
+    row()
+        .key(pane_key(pane, "graph-scope"))
+        .role("radiogroup")
+        .label(localized("Graph scope", "Alcance del grafo"))
+        .w_full()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(theme.track)
+        .child(segment(
+            "graph-scope-global",
+            t(Msg::GraphGlobal),
+            !local,
+            GraphScope::Global,
+        ))
+        .child(segment(
+            "graph-scope-local",
+            t(Msg::GraphLocal),
+            local,
+            GraphScope::Local { depth: 1 },
+        ))
+}
+
+/// How many links out the local graph reaches: quiet figures, the chosen one in full ink and
+/// underlined in the accent.
+fn depth_row(theme: &Theme, depth: u8, pane: usize) -> El {
+    let mut choices = row()
+        .role("radiogroup")
+        .label(t(Msg::GraphDepth))
+        .gap(2.0)
+        .items_center();
+    for value in LOCAL_DEPTHS {
+        let active = value == depth;
+        choices = choices.child(
+            col()
+                .key(pane_key(pane, &format!("graph-depth-{value}")))
+                .role("radio")
+                .label(value.to_string())
+                .checked(active)
+                .focusable(true)
+                .press_on_return()
+                .w(24.0)
+                .h(24.0)
+                .center()
+                .radius(theme::CONTROL_RADIUS)
+                .hover_fill(theme.item_hover)
+                .press_fill(theme.item_active)
+                .focus_border(theme.accent)
+                .on_press(move |state: &mut State| state.graph.set_local_depth(value))
+                .child(
+                    text(value.to_string())
+                        .font(
+                            theme
+                                .ui(if active { 600.0 } else { 400.0 })
+                                .features("'tnum' 1"),
+                        )
+                        .color(if active {
+                            theme.text_normal
+                        } else {
+                            theme.text_muted
+                        })
+                        .pb(1.0)
+                        .border_sides(
+                            [0.0, 0.0, if active { 1.0 } else { 0.0 }, 0.0],
+                            theme.accent,
+                        )
+                        .nowrap(),
+                ),
+        );
+    }
+    row()
+        .w_full()
+        .h(24.0)
+        .items_center()
+        .justify_between()
+        .child(
+            text(t(Msg::GraphDepth))
+                .font(theme.ui(400.0))
+                .color(theme.text_normal),
+        )
+        .child(choices)
+}
+
+/// A labelled single-choice list: `All`, then every option. Long lists scroll inside a fixed
+/// height so the card never outgrows the pane.
+#[allow(clippy::too_many_arguments)]
+fn option_list(
+    theme: &Theme,
+    pane: usize,
+    prefix: &str,
+    title: &str,
+    selected: Option<&str>,
+    options: Vec<(String, String, usize)>,
+    pick: fn(&mut State, Option<String>),
+) -> El {
+    let selected = selected.map(str::to_lowercase);
+    let mut list = col()
+        .key(pane_key(pane, &format!("{prefix}s")))
+        .role("radiogroup")
+        .label(title.to_owned())
+        .w_full()
+        .min_h(0.0)
+        .max_h(OPTION_LIST_HEIGHT)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(option_row(
+            theme,
+            pane_key(pane, &format!("{prefix}-all")),
+            t(Msg::GraphAll),
+            None,
+            0,
+            selected.is_none(),
+            pick,
+        ));
+    for (index, (value, name, depth)) in options.into_iter().enumerate() {
+        let active = selected.as_deref() == Some(value.to_lowercase().as_str());
+        list = list.child(option_row(
+            theme,
+            pane_key(pane, &format!("{prefix}-{index}")),
+            &name,
+            Some(value),
+            depth,
+            active,
+            pick,
+        ));
+    }
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(title.to_owned())
+                .font(theme.ui_small(600.0))
+                .color(theme.text_muted)
+                .w_full(),
+        )
+        .child(list)
+}
+
+fn option_row(
+    theme: &Theme,
+    key: String,
+    name: &str,
+    value: Option<String>,
+    depth: usize,
+    active: bool,
+    pick: fn(&mut State, Option<String>),
+) -> El {
+    let label = value.clone().unwrap_or_else(|| name.to_owned());
+    let mut line = row()
+        .key(key)
+        .role("radio")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .h(OPTION_ROW_HEIGHT)
+        .pl(6.0 + depth as f32 * 10.0)
+        .pr(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .focus_border(theme.accent)
+        .on_press(move |state: &mut State| pick(state, value.clone()))
+        .child(
+            text(name.to_owned())
+                .font(theme.ui(if active { 600.0 } else { 400.0 }))
+                .color(if active {
+                    theme.text_normal
+                } else {
+                    theme.text_muted
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .nowrap()
+                .truncate(),
+        );
+    if active {
+        line = line.child(icon(&icons::CHECK, 12.0).color(theme.accent));
+    }
+    line
+}
+
+fn switch_row(theme: &Theme, key: String, label: &str, on: bool, toggle: fn(&mut State)) -> El {
+    row()
+        .key(key)
         .role("switch")
-        .label(localized("Orphans", "Huérfanas"))
+        .label(label)
         .checked(on)
         .focusable(true)
         .w_full()
@@ -357,12 +738,9 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .press_fill(theme.item_active)
         .press_scale(0.99)
         .focus_border(theme.accent)
-        .on_press(|state: &mut State| {
-            state.graph.reset_hover();
-            state.graph.show_orphans = !state.graph.show_orphans;
-        })
+        .on_press(toggle)
         .child(
-            text(localized("Orphans", "Huérfanas"))
+            text(label.to_owned())
                 .font(theme.ui(400.0))
                 .color(theme.text_normal),
         )
@@ -387,28 +765,72 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
                             2.0
                         }),
                 ),
-        );
-
-    col()
-        .key(pane_key(pane, "graph-filters"))
-        .role("group")
-        .label(localized("Graph filters", "Filtros del grafo"))
-        .pin(None, Some(12.0), Some(12.0), None)
-        .w(232.0)
-        .padding(12.0)
-        .gap(10.0)
-        .fill(theme.bg_elevated)
-        .border(1.0, theme.modal_border)
-        .radius(10.0)
-        .box_shadow(theme.menu_shadow())
-        .child(
-            text(localized("Filters", "Filtros"))
-                .font(theme.section_header())
-                .color(theme.text_muted)
-                .pb(6.0)
-                .w_full()
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border),
         )
-        .child(field)
-        .child(orphans)
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::super::*;
+    use rune::{Env, Runtime};
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing graph control {key}"))
+            .rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn graph_filter_controls_switch_scope_depth_folder_tag_and_coloring() {
+        let state = State::open(vec![crate::fixture::root()], true);
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt.update(|state, tx| {
+            let pane = open(state);
+            tx.focus(canvas_key(pane), true);
+        });
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+
+        click(&mut rt, "pane:0:graph-scope-local");
+        assert_eq!(rt.state.graph.scope, GraphScope::Local { depth: 1 });
+        assert!(rt.find("pane:0:graph-depth-2").is_some());
+
+        click(&mut rt, "pane:0:graph-depth-2");
+        assert_eq!(rt.state.graph.scope, GraphScope::Local { depth: 2 });
+
+        click(&mut rt, "pane:0:graph-scope-global");
+        assert_eq!(rt.state.graph.scope, GraphScope::Global);
+
+        assert!(!rt.state.graph.color_by_folder);
+        click(&mut rt, "pane:0:graph-color-by-folder");
+        assert!(rt.state.graph.color_by_folder);
+        click(&mut rt, "pane:0:graph-color-by-folder");
+        assert!(!rt.state.graph.color_by_folder);
+
+        let folders = rt.state.graph.available_folders();
+        assert!(!folders.is_empty());
+        click(&mut rt, "pane:0:graph-folder-0");
+        assert_eq!(
+            rt.state.graph.folder_filter.as_deref(),
+            Some(folders[0].as_str())
+        );
+        click(&mut rt, "pane:0:graph-folder-all");
+        assert!(rt.state.graph.folder_filter.is_none());
+
+        let tags = rt.state.graph.available_tags();
+        assert!(!tags.is_empty());
+        click(&mut rt, "pane:0:graph-tag-0");
+        assert_eq!(rt.state.graph.tag_filter.as_deref(), Some(tags[0].as_str()));
+        click(&mut rt, "pane:0:graph-tag-all");
+        assert!(rt.state.graph.tag_filter.is_none());
+    }
 }

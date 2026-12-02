@@ -74,6 +74,11 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
         core_config::ViewMode::Live => "settings:view-mode:live",
         core_config::ViewMode::Reading => "settings:view-mode:reading",
     };
+    let motion_focus = match state.settings.config.appearance.motion {
+        core_config::MotionPreference::Full => "settings:motion:full",
+        core_config::MotionPreference::Reduced => "settings:motion:reduced",
+        core_config::MotionPreference::Off => "settings:motion:off",
+    };
     let mut hits = vec![
         entry(
             Page::General,
@@ -187,6 +192,14 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
             "settings:theme:create",
             "theme, palette, custom, tema, paleta, personalizado",
         ),
+        // Motion sits under both Appearance tabs; the jump opens the gallery, never the studio.
+        themes(
+            Page::Appearance,
+            Msg::SettingsMotion,
+            Msg::SettingsMotion,
+            motion_focus,
+            "motion, animation, reduced, movimiento, animacion",
+        ),
         typography(
             Page::Appearance,
             Msg::TypographyFonts,
@@ -244,6 +257,13 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
             "exam, retention, examen, retencion",
         ),
     ];
+    hits.push(entry(
+        Page::Hotkeys,
+        Msg::HotkeyPresetLabel,
+        Msg::HotkeyPresetLabel,
+        "settings:hotkeys-preset:obsidian",
+        "preset, obsidian, vscode, atajos, preajuste",
+    ));
     for (id, name) in pages::hotkey_commands(state) {
         let label = name
             .split_once(": ")

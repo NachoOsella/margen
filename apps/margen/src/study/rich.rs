@@ -390,7 +390,7 @@ fn math_block(theme: &Theme, source: &str, key: &str) -> El {
         .py(16.0)
         .justify_center()
         .child(
-            text(source.trim().to_owned())
+            text(core_markdown::format_math(source.trim()))
                 .font(theme.mono_at(theme.code_size + 1.0))
                 .color(theme.text_normal)
                 .align(Align::Center)
@@ -793,7 +793,7 @@ impl Flow {
                 }
                 Inline::Math { text, .. } => {
                     let start = self.len();
-                    self.text.push_str(text.trim());
+                    self.text.push_str(&core_markdown::format_math(text.trim()));
                     let range = start..self.len();
                     self.spans.push(
                         Span::new(range.start, range.end)
@@ -1214,9 +1214,12 @@ mod tests {
         let block = element(&rt, "card:block-0");
         assert_eq!(block.fill, rt.state.theme(true).code_bg);
         assert!(
-            texts(&rt).iter().any(|text| text == "x = \\frac{1}{2}"),
-            "the formula draws in monospace"
+            texts(&rt).iter().any(|text| text == "x = 1/2"),
+            "the display formula draws formatted, not as LaTeX source"
         );
+
+        let (flow, _) = plan("area $\\pi r^2$ and $\\alpha_i$");
+        assert_eq!(flow.text, "area π r² and αᵢ");
     }
 
     #[test]

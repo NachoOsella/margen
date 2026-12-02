@@ -68,6 +68,8 @@ const RETENTION_SHOWN: usize = 8;
 /// Observed retention at or above this reads as healthy, and below the second as at risk.
 const RETENTION_HEALTHY: f64 = 0.85;
 const RETENTION_AT_RISK: f64 = 0.70;
+/// The shortest a day of the exam calendar grows: its number, a due count and one exam.
+const CALENDAR_CELL_HEIGHT: f32 = 50.0;
 
 pub fn view(theme: &Theme, state: &State) -> El {
     let content = match &state.study.overlay {
@@ -1177,6 +1179,11 @@ fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
 /// One hub section: its heading line over the content, under a full-bleed hairline when it is
 /// not the first. A trailing count reads as quiet figures beside the title.
 fn hub_section(theme: &Theme, key: &str, title: &str, count: Option<usize>, first: bool) -> El {
+    hub_frame(theme, key, first).child(section_title(theme, title, count))
+}
+
+/// A hub section without its heading line, for a section that adds controls beside its title.
+fn hub_frame(theme: &Theme, key: &str, first: bool) -> El {
     let section = col()
         .key(key)
         .w_full()
@@ -1184,12 +1191,11 @@ fn hub_section(theme: &Theme, key: &str, title: &str, count: Option<usize>, firs
         .pt(20.0)
         .pb(4.0)
         .gap(12.0);
-    let section = if first {
+    if first {
         section
     } else {
         section.border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
-    };
-    section.child(section_title(theme, title, count))
+    }
 }
 
 fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
@@ -1359,12 +1365,11 @@ fn exams_section(theme: &Theme, state: &State, planner: &Planner) -> El {
         Some(Ok(overview)) => Some(overview.exams.len()),
         _ => None,
     };
-    let mut section = hub_section(
-        theme,
-        "study:exams-card",
-        i18n::t(Msg::StudyExams),
-        trailing,
-        false,
+    let calendar = state.study.calendar_open;
+    let mut section = hub_frame(theme, "study:exams-card", false).child(
+        section_title(theme, i18n::t(Msg::StudyExams), trailing)
+            .child(spacer())
+            .child(exams_view_toggle(theme, calendar)),
     );
     let final_week = state
         .settings
@@ -1375,6 +1380,11 @@ fn exams_section(theme: &Theme, state: &State, planner: &Planner) -> El {
     match &planner.overview {
         None => section = section.child(hint(theme, i18n::t(Msg::StudyLoading))),
         Some(Err(error)) => section = section.child(warning_banner(theme, None, error)),
+        Some(Ok(_)) if calendar => {
+            if let Some(month) = state.study.calendar_month_model() {
+                section = section.child(exam_calendar(theme, planner, &month));
+            }
+        }
         Some(Ok(overview)) => {
             if overview.exams.is_empty() {
                 section = section.child(hint(theme, i18n::t(Msg::StudyNoExams)));
@@ -1386,6 +1396,285 @@ fn exams_section(theme: &Theme, state: &State, planner: &Planner) -> El {
         }
     }
     section.child(exam_form(theme, planner)).pb(PAD)
+}
+
+/// List or Calendar beside the exams title: two quiet words, the shown one in full ink.
+fn exams_view_toggle(theme: &Theme, calendar: bool) -> El {
+    let choice = |key: &'static str, label: &str, active: bool| {
+        el().key(key)
+            .role("radio")
+            .label(label.to_owned())
+            .checked(active)
+            .focusable(true)
+            .press_on_return()
+            .h(24.0)
+            .px(6.0)
+            .center()
+            .radius(theme::CONTROL_RADIUS)
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .focus_border(theme.accent)
+            .on_press(move |state: &mut State| {
+                if !active {
+                    state.study.toggle_calendar();
+                }
+            })
+            .child(
+                text(label.to_owned())
+                    .font(small(theme, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        theme.text_normal
+                    } else {
+                        theme.text_muted
+                    })
+                    .nowrap(),
+            )
+    };
+    row()
+        .key("study:exams-view")
+        .role("radiogroup")
+        .label(i18n::t(Msg::StudyExams))
+        .gap(2.0)
+        .items_center()
+        .child(choice(
+            "study:exams-list-toggle",
+            i18n::t(Msg::StudyList),
+            !calendar,
+        ))
+        .child(separator(theme))
+        .child(choice(
+            "study:exams-calendar-toggle",
+            i18n::t(Msg::StudyCalendar),
+            calendar,
+        ))
+}
+
+/// The month heading in the interface language.
+fn month_title(year: i32, month: u8) -> String {
+    const EN: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const ES: [&str; 12] = [
+        "Enero",
+        "Febrero",
+        "Marzo",
+        "Abril",
+        "Mayo",
+        "Junio",
+        "Julio",
+        "Agosto",
+        "Septiembre",
+        "Octubre",
+        "Noviembre",
+        "Diciembre",
+    ];
+    let index = usize::from(month.clamp(1, 12)) - 1;
+    match i18n::active() {
+        i18n::Lang::Es => format!("{} {year}", ES[index]),
+        i18n::Lang::En => format!("{} {year}", EN[index]),
+    }
+}
+
+/// The weekday heading of the calendar, Monday first.
+fn weekday_short(index: usize) -> &'static str {
+    const EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const ES: [&str; 7] = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
+    match i18n::active() {
+        i18n::Lang::Es => ES[index % 7],
+        i18n::Lang::En => EN[index % 7],
+    }
+}
+
+/// The exam calendar: the month with quiet arrows, the weekday row, then a hairline grid of
+/// days with their due cards and exams.
+fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::CalendarMonth) -> El {
+    let arrow = |key: &'static str, label: Msg, glyph: &'static rune::Icon, delta: i32| {
+        el().key(key)
+            .role("button")
+            .label(i18n::t(label))
+            .focusable(true)
+            .press_on_return()
+            .size(24.0, 24.0)
+            .center()
+            .radius(theme::CONTROL_RADIUS)
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .focus_border(theme.accent)
+            .on_press(move |state: &mut State| state.study.shift_calendar_month(delta))
+            .child(icon(glyph, 13.0).color(theme.text_muted))
+    };
+    let heading = row()
+        .w_full()
+        .gap(4.0)
+        .items_center()
+        .child(
+            text(month_title(month.year, month.month))
+                .key("study:calendar-month")
+                .font(theme.ui(600.0))
+                .color(theme.text_normal)
+                .nowrap(),
+        )
+        .child(spacer())
+        .child(arrow(
+            "study:calendar-prev",
+            Msg::PrevMonth,
+            &icons::ARROW_LEFT,
+            -1,
+        ))
+        .child(arrow(
+            "study:calendar-next",
+            Msg::NextMonth,
+            &icons::ARROW_RIGHT,
+            1,
+        ));
+    let mut weekdays = row().w_full().a11y_hidden();
+    for index in 0..7 {
+        weekdays = weekdays.child(
+            text(weekday_short(index))
+                .font(small(theme, 500.0))
+                .color(theme.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .nowrap(),
+        );
+    }
+    let exams: &[ExamRow] = match &planner.overview {
+        Some(Ok(overview)) => &overview.exams,
+        _ => &[],
+    };
+    let mut grid = col()
+        .key("study:calendar")
+        .role("grid")
+        .label(month_title(month.year, month.month))
+        .w_full()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.6));
+    for week in month.days.chunks(7) {
+        let mut line = row()
+            .w_full()
+            .items_stretch()
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.6));
+        for (index, day) in week.iter().enumerate() {
+            line = line.child(calendar_day(theme, day, exams, index > 0));
+        }
+        grid = grid.child(line);
+    }
+    col()
+        .w_full()
+        .gap(8.0)
+        .pb(6.0)
+        .child(heading)
+        .child(weekdays)
+        .child(grid)
+}
+
+/// One day: its number, the cards due and the exams dated on it. Days of the neighbouring months
+/// fade; today reads in the accent with a short rule under its number.
+fn calendar_day(
+    theme: &Theme,
+    day: &core_review::CalendarDay,
+    exams: &[ExamRow],
+    divided: bool,
+) -> El {
+    let ink = if day.in_month {
+        theme.text_muted
+    } else {
+        theme.text_faint
+    };
+    let number = text(day.date.day().to_string())
+        .font(small(theme, if day.is_today { 700.0 } else { 500.0 }).features("'tnum' 1"))
+        .color(if day.is_today { theme.accent } else { ink })
+        .nowrap();
+    let number = if day.is_today {
+        number
+            .pb(1.0)
+            .border_sides([0.0, 0.0, 1.5, 0.0], theme.accent)
+    } else {
+        number
+    };
+    let mut head = row().w_full().gap(4.0).items_center().child(number);
+    if day.due_cards > 0 {
+        head = head.child(spacer()).child(
+            text(day.due_cards.to_string())
+                .label(strings::due_count(day.due_cards))
+                .font(small(theme, 400.0).features("'tnum' 1"))
+                .color(if day.in_month {
+                    theme.text_normal
+                } else {
+                    theme.text_faint
+                })
+                .nowrap(),
+        );
+    }
+    let mut cell = col()
+        .key(format!("study:calendar-day:{}", format_date(day.date)))
+        .role("gridcell")
+        .label(format_date(day.date))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(CALENDAR_CELL_HEIGHT)
+        .px(6.0)
+        .py(5.0)
+        .gap(3.0)
+        .child(head);
+    if divided {
+        cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], theme.border.alpha(0.6));
+    }
+    if day.is_today {
+        cell = cell.fill(theme.accent.alpha(if theme.dark { 0.06 } else { 0.05 }));
+    }
+    for exam in &day.exams {
+        let soon = (0..=7).contains(&exam.days_until);
+        let scope = exams
+            .iter()
+            .find(|row| row.exam.id == exam.id)
+            .map(|row| Scope::Exam(row.exam.clone()));
+        let mut label = el()
+            .key(format!("study:calendar-exam:{}", exam.id))
+            .role("button")
+            .label(exam.name.clone())
+            .focusable(true)
+            .press_on_return()
+            .w_full()
+            .min_w(0.0)
+            .mx(-3.0)
+            .px(3.0)
+            .radius(3.0)
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .focus_border(theme.accent)
+            .help(exam.name.clone())
+            .child(
+                text(exam.name.clone())
+                    .font(small(theme, if soon { 600.0 } else { 500.0 }))
+                    .color(if exam.days_until < 0 {
+                        theme.text_faint
+                    } else if soon {
+                        theme.accent
+                    } else {
+                        theme.text_normal
+                    })
+                    .w_full()
+                    .nowrap()
+                    .truncate(),
+            );
+        if let Some(scope) = scope {
+            label = label.on_press(move |state: &mut State| state.start_study(scope.clone()));
+        }
+        cell = cell.child(label);
+    }
+    cell
 }
 
 /// The add or edit form under the exam list.
@@ -2585,5 +2874,114 @@ mod tone_tests {
         assert!(small(&large, 400.0).size > small(&compact, 400.0).size);
         assert!(figure(&large, 9.0).size > figure(&compact, 9.0).size);
         assert_eq!(small(&large, 400.0).family, large.ui_family);
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rune::{Env, Runtime};
+
+    use super::super::*;
+
+    struct TempVault(PathBuf);
+
+    impl TempVault {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "margen-study-calendar-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("temp calendar vault");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing study control {key}"))
+            .rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn calendar_view_toggles_shifts_months_and_starts_exam_study() {
+        let vault = TempVault::new();
+        std::fs::write(
+            vault.0.join("Networks.md"),
+            "#flashcards\n\nTCP handshake :: 3-way\n",
+        )
+        .unwrap();
+
+        let mut state = State::open_with(vec![vault.0.clone()], true, false);
+        state.study = Study::new(true);
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+
+        rt.update(|state, _| state.open_planner());
+        rt.frame(0.0);
+        let today = rt.state.study.calendar_today;
+        let exam = core_review::Exam {
+            id: "cal-test".to_owned(),
+            name: "Networks midterm".to_owned(),
+            date: today,
+            subject: core_review::Subject::parse("Networks.md"),
+            priority_notes: Vec::new(),
+        };
+        std::fs::create_dir_all(vault.0.join(".app/study")).unwrap();
+        std::fs::write(
+            vault.0.join(core_review::EXAMS_PATH),
+            format!("{}\n", exam.to_jsonl()),
+        )
+        .unwrap();
+
+        rt.update(|state, _| state.open_planner());
+        rt.frame(0.0);
+
+        click(&mut rt, "study:exams-calendar-toggle");
+        assert!(rt.state.study.calendar_open);
+        assert!(rt.find("study:calendar").is_some());
+        assert!(rt.find("study:calendar-exam:cal-test").is_some());
+
+        let (year0, month0) = (rt.state.study.calendar_year, rt.state.study.calendar_month);
+        click(&mut rt, "study:calendar-next");
+        assert_eq!(
+            (rt.state.study.calendar_year, rt.state.study.calendar_month),
+            core_review::shift_month(year0, month0, 1)
+        );
+        click(&mut rt, "study:calendar-prev");
+        assert_eq!(
+            (rt.state.study.calendar_year, rt.state.study.calendar_month),
+            (year0, month0)
+        );
+
+        click(&mut rt, "study:calendar-exam:cal-test");
+        assert!(matches!(
+            &rt.state.study.overlay,
+            Some(Overlay::Card(session)) if matches!(&session.scope, Scope::Exam(found) if found.id == "cal-test")
+        ));
+
+        rt.update(|state, _| state.open_planner());
+        rt.frame(0.0);
+        click(&mut rt, "study:exams-list-toggle");
+        assert!(!rt.state.study.calendar_open);
+        assert!(rt.find("study:calendar").is_none());
     }
 }

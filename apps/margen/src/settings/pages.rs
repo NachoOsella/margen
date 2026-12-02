@@ -1,6 +1,8 @@
 //! The six settings pages, their open hairline sections and the dropdown menus they own.
 
-use core_config::{Language, LinkFormat, NewNoteLocation, Platform, ViewMode};
+use core_config::{
+    HotkeyPreset, Language, LinkFormat, MotionPreference, NewNoteLocation, Platform, ViewMode,
+};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::State;
@@ -31,6 +33,12 @@ const NEW_NOTE_LOCATIONS: [NewNoteLocation; 3] = [
 const LINK_FORMATS: [LinkFormat; 2] = [LinkFormat::Wikilink, LinkFormat::Markdown];
 const LANGUAGES: [Language; 3] = [Language::Auto, Language::En, Language::Es];
 const LANGUAGE: [&str; 2] = ["general", "language"];
+const PRESETS: [HotkeyPreset; 2] = [HotkeyPreset::Obsidian, HotkeyPreset::VsCode];
+const MOTIONS: [MotionPreference; 3] = [
+    MotionPreference::Full,
+    MotionPreference::Reduced,
+    MotionPreference::Off,
+];
 
 /// The content column: a page header that holds the page's own actions, then everything the
 /// page scrolls. While the global search holds a query, the results replace the page.
@@ -527,12 +535,44 @@ fn appearance(theme: &Theme, state: &State, system_dark: bool, studio: Option<El
     if let Some(body) = studio {
         return body;
     }
-    match state.settings.studio.section {
+    let page = match state.settings.studio.section {
         palette::Section::Typography => fonts::view(theme, state),
         palette::Section::Studio | palette::Section::Themes => {
             palette::gallery(theme, state, system_dark)
         }
-    }
+    };
+    col()
+        .w_full()
+        .gap(theme::SETTINGS_SECTION_GAP)
+        .child(page)
+        .child(motion(theme, state))
+}
+
+/// How much the interface animates, under both Appearance tabs.
+fn motion(theme: &Theme, state: &State) -> El {
+    let current = state.settings.config.appearance.motion;
+    controls::section(theme, t(Msg::SettingsMotion))
+        .row(
+            theme,
+            controls::setting_row(
+                theme,
+                "motion",
+                t(Msg::SettingsMotion),
+                t(Msg::SettingsMotionSummary),
+                controls::segments(
+                    theme,
+                    t(Msg::SettingsMotion),
+                    [
+                        ("settings:motion:full", t(Msg::MotionFull)),
+                        ("settings:motion:reduced", t(Msg::MotionReduced)),
+                        ("settings:motion:off", t(Msg::MotionOff)),
+                    ],
+                    MOTIONS.iter().position(|motion| *motion == current),
+                    |state, index| state.set_motion_preference(MOTIONS[index]),
+                ),
+            ),
+        )
+        .build()
 }
 
 fn hotkeys_actions(theme: &Theme, state: &State) -> El {
@@ -662,6 +702,8 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         view = view.child(notice);
     }
 
+    view = view.child(preset_section(theme, state));
+
     let groups = [
         Msg::HotkeyNavigation,
         Msg::HotkeyNotes,
@@ -725,6 +767,35 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         );
     }
     view
+}
+
+/// Replaces every shortcut with a preset. The preset the map matches reads as selected.
+fn preset_section(theme: &Theme, state: &State) -> El {
+    let current = &state.settings.config.hotkeys;
+    let selected = PRESETS
+        .iter()
+        .position(|preset| *current == core_config::Keybindings::for_preset(*preset));
+    controls::section(theme, t(Msg::HotkeyPresetLabel))
+        .row(
+            theme,
+            controls::setting_row(
+                theme,
+                "hotkeys-preset",
+                t(Msg::HotkeyPresetLabel),
+                t(Msg::HotkeyPresetSummary),
+                controls::segments(
+                    theme,
+                    t(Msg::HotkeyPresetLabel),
+                    [
+                        ("settings:hotkeys-preset:obsidian", t(Msg::PresetObsidian)),
+                        ("settings:hotkeys-preset:vscode", t(Msg::PresetVsCode)),
+                    ],
+                    selected,
+                    |state, index| state.apply_hotkey_preset(PRESETS[index]),
+                ),
+            ),
+        )
+        .build()
 }
 
 /// One command line: the name, then shortcut caps that record a replacement where they are
@@ -1101,5 +1172,107 @@ fn link_format_value(value: LinkFormat) -> &'static str {
     match value {
         LinkFormat::Wikilink => "wikilink",
         LinkFormat::Markdown => "markdown",
+    }
+}
+
+#[cfg(test)]
+mod preset_motion_tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use super::*;
+    use crate::settings::search;
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing settings control {key}"))
+            .rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.0);
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn motion_controls_hotkey_presets_and_search_work_end_to_end() {
+        let state = State::open_with(vec![crate::fixture::root()], true, false);
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+
+        click(&mut rt, "settings");
+        click(&mut rt, "settings:nav:appearance");
+        assert!(rt.find("settings:motion:full").is_some());
+        assert!(rt.find("settings:motion:reduced").is_some());
+        assert!(rt.find("settings:motion:off").is_some());
+
+        click(&mut rt, "settings:motion:reduced");
+        assert_eq!(
+            rt.state.settings.config.appearance.motion,
+            core_config::MotionPreference::Reduced
+        );
+        click(&mut rt, "settings:motion:off");
+        assert_eq!(
+            rt.state.settings.config.appearance.motion,
+            core_config::MotionPreference::Off
+        );
+
+        click(&mut rt, "settings:nav:hotkeys");
+        click(&mut rt, "settings:hotkeys-preset:vscode");
+        assert_eq!(
+            rt.state
+                .settings
+                .config
+                .hotkeys
+                .bindings_for(core_config::commands::COMMAND_PALETTE),
+            core_config::Keybindings::for_preset(core_config::HotkeyPreset::VsCode)
+                .bindings_for(core_config::commands::COMMAND_PALETTE)
+        );
+        click(&mut rt, "settings:hotkeys-preset:obsidian");
+        assert_eq!(
+            rt.state
+                .settings
+                .config
+                .hotkeys
+                .bindings_for(core_config::commands::COMMAND_PALETTE),
+            core_config::Keybindings::defaults()
+                .bindings_for(core_config::commands::COMMAND_PALETTE)
+        );
+
+        assert!(
+            search::matches(&rt.state, "movimiento")
+                .iter()
+                .any(|hit| hit.page == crate::settings::Page::Appearance)
+        );
+        assert!(
+            search::matches(&rt.state, "preajuste")
+                .iter()
+                .any(|hit| hit.page == crate::settings::Page::Hotkeys)
+        );
+
+        click(&mut rt, "settings:search");
+        for character in "motion".chars() {
+            press(&mut rt, Key::Text(character.to_string()));
+        }
+        assert!(rt.find("settings:search:motion:off").is_some());
+
+        click(&mut rt, "settings:search");
+        for _ in 0..6 {
+            press(&mut rt, Key::Backspace);
+        }
+        for character in "preset".chars() {
+            press(&mut rt, Key::Text(character.to_string()));
+        }
+        assert!(rt.find("settings:search:hotkeys-preset:obsidian").is_some());
     }
 }
