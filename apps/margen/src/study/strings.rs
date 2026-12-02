@@ -12,6 +12,9 @@
 
 use core_review::{ExamPlan, PlanStatus, Rating};
 
+use core_study::CardKind;
+
+use super::store::{CardMaturity, DeckSummary};
 use super::{Mode, RATINGS, Scope};
 use crate::i18n::{self, Lang, Msg};
 
@@ -407,6 +410,86 @@ pub fn priority_notes_placeholder() -> &'static str {
 }
 
 /// English or Spanish, whichever the thread is set to.
+pub fn interval(days: u32) -> String {
+    match days {
+        0..=13 => format!("{days}d"),
+        14..=59 => format!("{}{}", (days + 3) / 7, both("w", "sem")),
+        60..=364 => format!("{}{}", (days + 15) / 30, both("mo", "m")),
+        _ => {
+            let years = f64::from(days) / 365.0;
+            let value = format!("{years:.1}");
+            format!("{}{}", value.trim_end_matches(".0"), both("y", "a"))
+        }
+    }
+}
+
+pub fn card_kind(kind: CardKind) -> &'static str {
+    match kind {
+        CardKind::Line => both("Q&A", "Pregunta y respuesta"),
+        CardKind::Reversed => both("Reversed", "Invertida"),
+        CardKind::Multiline => both("Multiline", "Multilínea"),
+        CardKind::Cloze => both("Cloze", "Completar"),
+        CardKind::Heading => both("Heading", "Encabezado"),
+    }
+}
+
+pub fn maturity(maturity: CardMaturity) -> &'static str {
+    match maturity {
+        CardMaturity::New => both("New", "Nueva"),
+        CardMaturity::Learning => both("Learning", "En aprendizaje"),
+        CardMaturity::Mature => both("Mature", "Madura"),
+    }
+}
+
+pub fn skip_card() -> &'static str {
+    both("Skip (S)", "Posponer (S)")
+}
+
+pub fn hub_title() -> &'static str {
+    both("Study Hub", "Centro de estudio")
+}
+
+pub fn open_hub() -> &'static str {
+    both("Open Study Hub", "Abrir centro de estudio")
+}
+
+pub fn retry_quick() -> &'static str {
+    both("Quick Review Again", "Repetir repaso rápido")
+}
+
+pub fn start_daily() -> &'static str {
+    both("Start daily review", "Iniciar repaso diario")
+}
+
+pub fn edit_exam() -> &'static str {
+    both("Edit", "Editar")
+}
+
+pub fn save_exam() -> &'static str {
+    both("Save exam", "Guardar examen")
+}
+
+pub fn decks_title() -> &'static str {
+    both("Decks", "Mazos")
+}
+
+pub fn root_deck() -> &'static str {
+    both("Root notes", "Notas en la raíz")
+}
+
+pub fn deck_counts(deck: &DeckSummary) -> String {
+    [
+        cards(deck.total),
+        due_count(deck.due),
+        new_count(deck.new_cards),
+    ]
+    .join(" · ")
+}
+
+pub fn quick() -> &'static str {
+    both("Quick", "Rápido")
+}
+
 fn both(english: &'static str, spanish: &'static str) -> &'static str {
     match i18n::active() {
         Lang::Es => spanish,
@@ -516,6 +599,17 @@ mod tests {
             Lang::En => core_config::Language::En,
             Lang::Es => core_config::Language::Es,
         }
+    }
+
+    #[test]
+    fn intervals_use_compact_localized_units() {
+        let cases = [1, 3, 14, 90, 438];
+        in_language(Lang::En, || {
+            assert_eq!(cases.map(interval), ["1d", "3d", "2w", "3mo", "1.2y"])
+        });
+        in_language(Lang::Es, || {
+            assert_eq!(cases.map(interval), ["1d", "3d", "2sem", "3m", "1.2a"])
+        });
     }
 
     #[test]

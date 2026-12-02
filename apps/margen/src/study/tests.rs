@@ -55,6 +55,18 @@ fn press(rt: &mut Runtime<State>, text: &str) {
     rt.frame(0.0);
 }
 
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let [x, y, w, h] = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing button {key}"))
+        .rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+}
+
 fn read(vault: &Temp, relative: &str) -> String {
     std::fs::read_to_string(vault.0.join(relative)).unwrap_or_default()
 }
@@ -175,6 +187,44 @@ fn a_session_reviews_every_card_and_logs_each_rating() {
 }
 
 #[test]
+fn previews_survive_refresh_and_skipping_an_unrated_card_does_not_write() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state.start_study(Scope::Vault);
+    rt.frame(0.0);
+    let first = card(&rt).current().unwrap().key.clone();
+    press(&mut rt, " ");
+    assert_eq!(count_keys(&rt, "study:rate-interval:"), 4);
+    assert_eq!(card(&rt).current().unwrap().intervals, Some([1, 1, 3, 16]));
+    press(&mut rt, "s");
+    let session = card(&rt);
+    assert_eq!(session.index, 0);
+    assert_ne!(session.current().unwrap().key, first);
+    assert_eq!(session.cards[1].key, first);
+    assert!(!session.revealed);
+    assert_eq!(session.rated, [0; 4]);
+    assert!(log_text(&vault).is_empty());
+
+    click(&mut rt, "study:skip");
+    assert_eq!(card(&rt).current().unwrap().key, first);
+    assert!(log_text(&vault).is_empty());
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+    assert!(
+        rt.find("study:skip").is_none(),
+        "the last card cannot be deferred"
+    );
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+    assert!(rt.find("study:open-planner").is_some());
+    click(&mut rt, "study:retry-quick");
+    assert_eq!(card(&rt).scope, Scope::Vault);
+    assert_eq!(card(&rt).mode, Mode::Quick);
+    press(&mut rt, " ");
+    assert_eq!(count_keys(&rt, "study:rate-interval:"), 0);
+}
+
+#[test]
 fn a_vault_without_cards_shows_the_empty_state() {
     let vault = Temp::new("none");
     std::fs::write(vault.0.join("Plain.md"), "No cards\n").unwrap();
@@ -182,6 +232,8 @@ fn a_vault_without_cards_shows_the_empty_state() {
     rt.state.start_study(Scope::Vault);
     rt.frame(0.0);
     assert!(rt.find("study:empty").is_some());
+    click(&mut rt, "study:open-planner");
+    assert!(rt.find("study:start-vault").is_some());
     press(&mut rt, "esc");
     assert!(!rt.state.study.is_open());
 }
@@ -296,6 +348,10 @@ fn a_rating_waits_for_the_worker_and_blocks_a_second_rating_but_not_escape() {
     assert!(rt.state.study.current_pending().is_some());
     rt.frame(0.0);
     assert!(rt.find("study:saving").is_some());
+    assert!(rt.find("study:skip").is_none());
+    let saving = card(&rt).current().unwrap().key.clone();
+    press(&mut rt, "s");
+    assert_eq!(card(&rt).current().unwrap().key, saving);
     rt.state.rate_card(Rating::Again, 0.0);
     assert_eq!(rt.state.study.in_flight, 1, "a second rating is ignored");
 
@@ -627,6 +683,97 @@ fn the_planner_adds_lists_and_removes_exams() {
     assert!(exams().is_empty());
     assert!(rt.find(&format!("study:exam:{id}")).is_none());
     assert_eq!(read(&vault, "Locks.md").matches('^').count(), 0);
+}
+
+#[test]
+fn editing_an_exam_appends_the_replacement_under_the_existing_id() {
+    let vault = seeded();
+    let original = read(&vault, core_review::EXAMS_PATH);
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    click(&mut rt, "study:exam-edit:midterm");
+    assert_eq!(rt.state.study.planner.name.text, "Networks midterm");
+    assert_eq!(rt.state.study.planner.subject.text, "Bio/");
+    assert_eq!(rt.state.study.planner.priority.text, "Bio/Cells.md");
+    assert!(rt.find("study:exam-cancel").is_some());
+    rt.update(|state, _| state.cancel_edit_exam());
+    rt.frame(0.0);
+    assert!(rt.find("study:exam-cancel").is_none());
+    assert_eq!(read(&vault, core_review::EXAMS_PATH), original);
+
+    rt.update(|state, _| state.begin_edit_exam("midterm"));
+    rt.state.study.planner.name = TextEdit::new("Updated midterm");
+    rt.update(|state, _| state.add_exam());
+    rt.frame(0.0);
+    assert!(rt.state.study.planner.editing_id.is_none());
+    let log = read(&vault, core_review::EXAMS_PATH);
+    assert!(log.starts_with(&original));
+    assert_eq!(log.lines().count(), 2);
+    let exams = Exam::parse_all(&log);
+    assert_eq!(exams.len(), 1);
+    assert_eq!(exams[0].id, "midterm");
+    assert_eq!(exams[0].name, "Updated midterm");
+    assert_eq!(exams[0].priority_notes, ["Bio/Cells.md"]);
+}
+
+#[test]
+fn the_hub_starts_deck_reviews_and_opens_weak_notes() {
+    let vault = seeded();
+    let mut rt = session(&vault);
+    let open_hub = |rt: &mut Runtime<State>| {
+        rt.update(|state, _| state.open_planner());
+        rt.frame(0.0);
+    };
+    open_hub(&mut rt);
+    assert!(rt.find("study:decks").is_some());
+    assert_eq!(count_keys(&rt, "study:deck-review:"), 2);
+    assert_eq!(count_keys(&rt, "study:deck-quick:"), 2);
+    rt.update(|_, tx| tx.scroll_into_view_in("study:body", "study:decks"));
+    rt.frame(0.0);
+    click(&mut rt, "study:deck-review:Bio/");
+    assert_eq!(card(&rt).mode, Mode::Review);
+    assert!(
+        card(&rt)
+            .cards
+            .iter()
+            .all(|card| card.note == "Bio/Cells.md")
+    );
+
+    let show_weak_notes = |rt: &mut Runtime<State>| {
+        open_hub(rt);
+        rt.update(|_, tx| tx.scroll_to_instant("study:body", 0.0, 10_000.0));
+        rt.frame(0.0);
+    };
+    show_weak_notes(&mut rt);
+    click(&mut rt, "study:failed-review:Bio/Cells.md");
+    assert_eq!(card(&rt).mode, Mode::Quick);
+    assert_eq!(card(&rt).scope, Scope::Note("Bio/Cells.md".into()));
+    show_weak_notes(&mut rt);
+    click(&mut rt, "study:failed-open:Bio/Cells.md");
+    assert!(!rt.state.study.is_open());
+    assert_eq!(rt.state.active_path(), Some("Bio/Cells.md"));
+}
+
+#[test]
+fn the_flashcards_inspector_starts_either_session_for_the_active_note() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state.open_sync("Locks.md").unwrap();
+    rt.update(|state, tx| {
+        crate::commands::run(state, "study:flashcards-panel", tx);
+    });
+    rt.frame(0.0);
+    for (key, mode) in [
+        ("right-flashcards-review", Mode::Review),
+        ("right-flashcards-quick", Mode::Quick),
+    ] {
+        click(&mut rt, key);
+        assert_eq!(card(&rt).mode, mode);
+        assert_eq!(card(&rt).scope, Scope::Note("Locks.md".into()));
+        press(&mut rt, "esc");
+    }
+    assert!(log_text(&vault).is_empty());
 }
 
 #[test]

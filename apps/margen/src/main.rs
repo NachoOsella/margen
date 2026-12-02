@@ -1118,6 +1118,9 @@ impl State {
 
     /// Shows the palette on `mode` and computes its rows once.
     pub fn open_palette(&mut self, mode: Mode) {
+        if mode == Mode::Commands {
+            rightpanel::localize_flashcards_command(self);
+        }
         self.palette.open(mode);
         self.refresh_palette();
     }

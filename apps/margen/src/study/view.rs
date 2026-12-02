@@ -124,6 +124,7 @@ fn modal(theme: &Theme, label: &str, header: El, body: El, footer: Option<El>) -
 /// when the panel reaches [`MAX_HEIGHT`].
 fn scrolling(content: El) -> El {
     col()
+        .key("study:body")
         .w_full()
         .min_h(0.0)
         .max_h(MAX_BODY)
@@ -183,6 +184,16 @@ fn close_icon(theme: &Theme) -> El {
 // Loading, empty and error screens.
 
 fn notice(theme: &Theme, key: &str, title: &str, detail: &str) -> El {
+    notice_with_action(theme, key, title, detail, None)
+}
+
+fn notice_with_action(
+    theme: &Theme,
+    key: &str,
+    title: &str,
+    detail: &str,
+    action: Option<El>,
+) -> El {
     let mut content = col()
         .key(key)
         .w_full()
@@ -221,11 +232,13 @@ fn notice(theme: &Theme, key: &str, title: &str, detail: &str) -> El {
         scrolling(content),
         Some(footer_bar(
             theme,
-            primary(theme, "study:dismiss", i18n::t(Msg::Close), 38.0, |state| {
-                state.close_study()
-            })
-            .w_full()
-            .autofocus(),
+            action.unwrap_or_else(|| {
+                primary(theme, "study:dismiss", i18n::t(Msg::Close), 38.0, |state| {
+                    state.close_study()
+                })
+                .w_full()
+                .autofocus()
+            }),
         )),
     )
 }
@@ -245,7 +258,25 @@ fn empty(theme: &Theme, scope: &Scope, later: usize, skipped: usize) -> El {
         detail.push(' ');
         detail.push_str(&strings::notes_skipped(skipped));
     }
-    notice(theme, "study:empty", i18n::t(Msg::StudyNoCards), &detail)
+    notice_with_action(
+        theme,
+        "study:empty",
+        i18n::t(Msg::StudyNoCards),
+        &detail,
+        Some(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(hub_button(theme).grow(1.0).autofocus())
+                .child(secondary(
+                    theme,
+                    "study:dismiss",
+                    i18n::t(Msg::Close),
+                    38.0,
+                    State::close_study,
+                )),
+        ),
+    )
 }
 
 // The session card.
@@ -269,6 +300,28 @@ fn card(
         .fill(theme.bg_secondary)
         .border(1.0, theme.border)
         .child(source_chip(theme, &current.note))
+        .child(
+            row()
+                .gap(6.0)
+                .child(
+                    chip(
+                        theme.tint,
+                        theme.text_muted,
+                        theme.border,
+                        strings::card_kind(current.kind),
+                    )
+                    .key("study:card-kind"),
+                )
+                .child(
+                    chip(
+                        theme.tint,
+                        theme.text_muted,
+                        theme.border,
+                        strings::maturity(current.maturity),
+                    )
+                    .key("study:card-maturity"),
+                ),
+        )
         .child(front_body(theme, state, &current.note, &current.front));
     if session.revealed {
         surface = surface.child(reveal_rule(theme)).child(back_body(
@@ -291,7 +344,13 @@ fn card(
         i18n::t(Msg::StudySession),
         card_header(theme, session),
         scrolling(content),
-        Some(card_footer(theme, session, pending, save_error)),
+        Some(card_footer(
+            theme,
+            session,
+            pending,
+            save_error,
+            state.study.can_skip_card(),
+        )),
     )
 }
 
@@ -433,6 +492,7 @@ fn card_footer(
     session: &Session,
     pending: Option<&Pending>,
     save_error: Option<&str>,
+    can_skip: bool,
 ) -> El {
     let mut footer = col()
         .w_full()
@@ -453,16 +513,24 @@ fn card_footer(
     footer = footer.child(if session.revealed {
         match pending {
             Some(pending) if pending.failed.is_none() => saving_row(theme),
-            _ => rating_row(theme),
+            _ => rating_row(theme, session.current().and_then(|card| card.intervals)),
         }
     } else {
         reveal_button(theme)
     });
-    footer.child(
+    let mut keys = row().w_full().gap(8.0).items_center().child(
         text(i18n::t(Msg::StudyCardKeys))
             .font(theme::ui_small(400.0))
-            .color(theme.text_faint),
-    )
+            .color(theme.text_faint)
+            .grow(1.0),
+    );
+    if can_skip {
+        keys = keys.child(
+            crate::widgets::ghost_button(theme, "study:skip", strings::skip_card())
+                .on_press_tx(State::skip_card_from_input),
+        );
+    }
+    footer.child(keys)
 }
 
 fn reveal_button(theme: &Theme) -> El {
@@ -510,22 +578,42 @@ fn reveal_button(theme: &Theme) -> El {
         )
 }
 
-fn rating_row(theme: &Theme) -> El {
+fn rating_row(theme: &Theme, intervals: Option<[u32; 4]>) -> El {
     let mut buttons = row().w_full().gap(8.0);
-    for rating in RATINGS {
-        buttons = buttons.child(rating_button(theme, rating));
+    for (slot, rating) in RATINGS.into_iter().enumerate() {
+        buttons = buttons.child(rating_button(
+            theme,
+            rating,
+            intervals.map(|days| days[slot]),
+        ));
     }
     buttons
 }
 
-fn rating_button(theme: &Theme, rating: Rating) -> El {
+fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
     let tone = rating_tone(theme, rating);
     let name = strings::rating_name(rating);
+    let mut caption = col()
+        .items_start()
+        .child(text(name).font(theme.ui(600.0)).color(tone).nowrap());
+    let mut label = name.to_owned();
+    if let Some(days) = interval {
+        let interval = strings::interval(days);
+        label = format!("{name}, {interval}");
+        caption = caption.child(
+            text(interval)
+                .key(format!("study:rate-interval:{}", rating.level()))
+                .font(theme::ui_small(500.0))
+                .color(tone)
+                .nowrap(),
+        );
+    }
     row()
         .key(format!("study:rate:{}", rating.level()))
         .role("button")
-        .label(name)
+        .label(label)
         .focusable(true)
+        .press_on_return()
         .grow(1.0)
         .h(50.0)
         .gap(7.0)
@@ -540,7 +628,7 @@ fn rating_button(theme: &Theme, rating: Rating) -> El {
         .press_fill(theme.bg_elevated.mix(tone, 0.09))
         .press_scale(0.98)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.rate_card(rating, tx.clock()))
-        .child(text(name).font(theme.ui(600.0)).color(tone).nowrap())
+        .child(caption)
         .child(tone_keycap(rating.level().to_string(), tone))
 }
 
@@ -652,6 +740,7 @@ fn summary_view(theme: &Theme, summary: &Summary, state: &State) -> El {
         ));
     }
     let title = strings::mode_name(summary.mode);
+    let scope = summary.scope.clone();
     modal(
         theme,
         title,
@@ -659,16 +748,39 @@ fn summary_view(theme: &Theme, summary: &Summary, state: &State) -> El {
         scrolling(content),
         Some(footer_bar(
             theme,
-            primary(
-                theme,
-                "study:done",
-                i18n::t(Msg::StudyDone),
-                38.0,
-                |state| state.close_study(),
-            )
-            .w_full()
-            .autofocus(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(hub_button(theme))
+                .child(secondary(
+                    theme,
+                    "study:retry-quick",
+                    strings::retry_quick(),
+                    38.0,
+                    move |state| state.start_session(scope.clone(), Mode::Quick),
+                ))
+                .child(
+                    primary(
+                        theme,
+                        "study:done",
+                        i18n::t(Msg::StudyDone),
+                        38.0,
+                        |state| state.close_study(),
+                    )
+                    .grow(1.0)
+                    .autofocus(),
+                ),
         )),
+    )
+}
+
+fn hub_button(theme: &Theme) -> El {
+    secondary(
+        theme,
+        "study:open-planner",
+        strings::open_hub(),
+        38.0,
+        State::open_planner,
     )
 }
 
@@ -769,22 +881,93 @@ fn bar_row(theme: &Theme, label: El, value: String, fraction: f32, tone: Color) 
 
 fn planner(theme: &Theme, state: &State) -> El {
     let planner = &state.study.planner;
-    let content = col()
+    let mut content = col()
         .key("study:planner")
         .w_full()
         .px(PAD)
         .py(16.0)
         .gap(12.0)
+        .child(primary(
+            theme,
+            "study:start-vault",
+            strings::start_daily(),
+            38.0,
+            |state| state.start_study(Scope::Vault),
+        ))
         .child(subject_card(theme, planner))
-        .child(exams_card(theme, planner))
-        .child(progress_card(theme, planner.overview.as_ref()));
+        .child(exams_card(theme, planner));
+    if let Some(Ok(overview)) = &planner.overview
+        && !overview.decks.is_empty()
+    {
+        content = content.child(decks_card(theme, &overview.decks));
+    }
+    content = content.child(progress_card(theme, planner.overview.as_ref()));
     modal(
         theme,
-        i18n::t(Msg::StudyExams),
-        plain_header(theme, Some(&icons::CALENDAR), i18n::t(Msg::StudyExams)),
+        strings::hub_title(),
+        plain_header(theme, Some(&icons::CALENDAR), strings::hub_title()),
         scrolling(content),
         None,
     )
+}
+
+fn decks_card(theme: &Theme, decks: &[super::store::DeckSummary]) -> El {
+    let mut section = col()
+        .key("study:decks")
+        .w_full()
+        .px(CARD_PAD)
+        .py(14.0)
+        .gap(10.0)
+        .radius(RADIUS)
+        .fill(theme.bg_secondary)
+        .border(1.0, theme.border)
+        .child(section_title(theme, strings::decks_title(), None));
+    for deck in decks {
+        let name = if deck.name == super::store::ROOT_DECK {
+            strings::root_deck()
+        } else {
+            &deck.name
+        };
+        let review = Scope::Subject(deck.subject.clone());
+        let quick = review.clone();
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(name.to_owned())
+                                .font(theme.ui(500.0))
+                                .color(theme.text_normal)
+                                .truncate(),
+                        )
+                        .child(hint(theme, &strings::deck_counts(deck))),
+                )
+                .child(primary(
+                    theme,
+                    format!("study:deck-review:{}", deck.name),
+                    i18n::t(Msg::StudyReview),
+                    28.0,
+                    move |state| {
+                        state.start_study(review.clone());
+                    },
+                ))
+                .child(secondary(
+                    theme,
+                    format!("study:deck-quick:{}", deck.name),
+                    strings::quick(),
+                    28.0,
+                    move |state| {
+                        state.start_session(quick.clone(), Mode::Quick);
+                    },
+                )),
+        );
+    }
+    section
 }
 
 fn subject_card(theme: &Theme, planner: &Planner) -> El {
@@ -867,6 +1050,27 @@ fn exams_card(theme: &Theme, planner: &Planner) -> El {
             }
         }
     }
+    let save_label = if planner.editing_id.is_some() {
+        strings::save_exam()
+    } else {
+        i18n::t(Msg::StudyAddExam)
+    };
+    let mut actions = row().gap(8.0).items_center().child(primary(
+        theme,
+        "study:exam-add",
+        save_label,
+        30.0,
+        State::add_exam,
+    ));
+    if planner.editing_id.is_some() {
+        actions = actions.child(secondary(
+            theme,
+            "study:exam-cancel",
+            i18n::t(Msg::Cancel),
+            30.0,
+            State::cancel_edit_exam,
+        ));
+    }
     card = card
         .child(el().w_full().h(1.0).fill(theme.border))
         .child(
@@ -930,13 +1134,7 @@ fn exams_card(theme: &Theme, planner: &Planner) -> El {
                     )
                     .on_submit(|state: &mut State, _: &mut Tx| state.add_exam()),
                 )
-                .child(primary(
-                    theme,
-                    "study:exam-add",
-                    i18n::t(Msg::StudyAddExam),
-                    30.0,
-                    |state| state.add_exam(),
-                )),
+                .child(actions),
         );
     if let Some(error) = &planner.error {
         card = card.child(warning_banner(theme, Some("study:planner-error"), error));
@@ -1030,6 +1228,7 @@ fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
     let study = exam.clone();
     let mock = exam.clone();
     let id = exam.id.clone();
+    let edit_id = id.clone();
     row()
         .key(format!("study:exam:{}", exam.id))
         .w_full()
@@ -1054,6 +1253,18 @@ fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
             28.0,
             move |state| state.start_session(Scope::Exam(mock.clone()), Mode::Mock),
         ))
+        .child(
+            crate::widgets::ghost_button(
+                theme,
+                format!("study:exam-edit:{}", exam.id),
+                strings::edit_exam(),
+            )
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                state.begin_edit_exam(&edit_id);
+                tx.scroll_into_view_in("study:body", "study:exam-name");
+                tx.focus("study:exam-name", true);
+            }),
+        )
         .child(ghost(
             theme,
             format!("study:exam-remove:{}", exam.id),
@@ -1134,7 +1345,9 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                             .color(theme.text_faint),
                     )
                     .mt(2.0);
-                for (note, count) in notes.iter().take(FAILED_SHOWN) {
+                for (note, count) in notes.into_iter().take(FAILED_SHOWN) {
+                    let review = note.to_owned();
+                    let open = review.clone();
                     list = list.child(
                         row()
                             .key(format!("study:failed:{note}"))
@@ -1142,7 +1355,7 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                             .gap(8.0)
                             .items_center()
                             .child(
-                                text((*note).to_owned())
+                                text(note.to_owned())
                                     .font(theme.ui(400.0))
                                     .color(theme.text_muted)
                                     .grow(1.0)
@@ -1154,7 +1367,29 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                                 theme.warning,
                                 theme.warning.alpha(0.32),
                                 &count.to_string(),
-                            )),
+                            ))
+                            .child(secondary(
+                                theme,
+                                format!("study:failed-review:{note}"),
+                                strings::quick(),
+                                28.0,
+                                move |state| {
+                                    state.start_session(Scope::Note(review.clone()), Mode::Quick);
+                                },
+                            ))
+                            .child(
+                                crate::widgets::ghost_button(
+                                    theme,
+                                    format!("study:failed-open:{note}"),
+                                    i18n::t(Msg::StudyOpenNote),
+                                )
+                                .on_press_tx(
+                                    move |state: &mut State, tx: &mut Tx| {
+                                        state.close_study();
+                                        state.open_search_match(&open, None, tx);
+                                    },
+                                ),
+                            ),
                     );
                 }
                 card = card.child(list);

@@ -19,11 +19,13 @@ use rune::{
 };
 
 use crate::commands;
-use crate::i18n::{Msg, fill, t};
+use crate::i18n::{self, Lang, Msg, fill, t};
 use crate::splitter;
+use crate::study::{self, Mode, Scope, store::NoteCardPreview};
 use crate::theme::{self, Theme};
 use crate::vault::{self, LoadedNote};
-use crate::{State, pane_key};
+use crate::widgets::{self, Tier};
+use crate::{LineTarget, State, pane_key};
 
 /// Rows a list shows before its "Show more" row.
 const PAGE: usize = 200;
@@ -31,17 +33,46 @@ const PAGE: usize = 200;
 /// The command every entry point shares: the tab strip button, the header button, the palette
 /// and the hotkey.
 pub const TOGGLE: &str = core_config::commands::TOGGLE_RIGHT_SIDEBAR;
+const FLASHCARDS_COMMAND: &str = "study:flashcards-panel";
+
+fn flashcards_command_name() -> &'static str {
+    match i18n::active() {
+        Lang::En => "Study: Open flashcards panel",
+        Lang::Es => "Estudio: Abrir panel de tarjetas",
+    }
+}
+
+pub fn localize_flashcards_command(state: &mut State) {
+    if let Some(command) = state
+        .commands
+        .iter_mut()
+        .find(|command| command.id == FLASHCARDS_COMMAND)
+    {
+        i18n::set(state.settings.config.general.language);
+        command.name = flashcards_command_name();
+    }
+}
 
 /// The right sidebar's commands.
 pub fn commands() -> Vec<commands::Command> {
-    vec![commands::Command::new(
-        TOGGLE,
-        t(Msg::ToggleRightSidebar),
-        |state, tx| state.toggle_right_sidebar(tx),
-    )]
+    vec![
+        commands::Command::new(
+            TOGGLE,
+            t(Msg::ToggleRightSidebar),
+            State::toggle_right_sidebar,
+        ),
+        commands::Command::new(
+            FLASHCARDS_COMMAND,
+            flashcards_command_name(),
+            |state, tx| {
+                state.show_right_view(View::Flashcards);
+                tx.focus_when_shown(View::Flashcards.key(), tx.focus_visible());
+            },
+        ),
+    ]
 }
 
-/// The right sidebar's four views, in header order.
+/// The right sidebar's views, in header order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
     #[default]
@@ -49,10 +80,17 @@ pub enum View {
     Outgoing,
     Tags,
     Outline,
+    Flashcards,
 }
 
 impl View {
-    const ALL: [View; 4] = [Self::Backlinks, Self::Outgoing, Self::Tags, Self::Outline];
+    const ALL: [View; 5] = [
+        Self::Backlinks,
+        Self::Outgoing,
+        Self::Tags,
+        Self::Outline,
+        Self::Flashcards,
+    ];
 
     fn key(self) -> String {
         format!("right-tab-{}", self.slug())
@@ -64,6 +102,7 @@ impl View {
             View::Outgoing => "outgoing",
             View::Tags => "tags",
             View::Outline => "outline",
+            View::Flashcards => "flashcards",
         }
     }
 
@@ -73,6 +112,12 @@ impl View {
             View::Outgoing => Msg::RightOutgoing,
             View::Tags => Msg::RightTags,
             View::Outline => Msg::RightOutline,
+            View::Flashcards => {
+                return match i18n::active() {
+                    Lang::En => "Flashcards",
+                    Lang::Es => "Tarjetas",
+                };
+            }
         })
     }
 
@@ -82,6 +127,7 @@ impl View {
             View::Outgoing => &crate::icons::OUTGOING,
             View::Tags => &crate::icons::TAGS,
             View::Outline => &crate::icons::OUTLINE,
+            View::Flashcards => &crate::icons::FLASHCARDS,
         }
     }
 }
@@ -405,6 +451,7 @@ fn body(theme: &Theme, state: &State, note: Option<&LoadedNote>, cache: &Cache) 
             View::Outgoing => outgoing_view(theme, state, note),
             View::Tags => tags_view(theme, state, cache),
             View::Outline => outline_view(theme, cache),
+            View::Flashcards => flashcards_view(theme, note, cache),
         })
 }
 
@@ -1264,6 +1311,108 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
         })
 }
 
+fn flashcards_view(theme: &Theme, note: Option<&LoadedNote>, cache: &Cache) -> El {
+    let cards = cache.flashcards.as_deref().unwrap_or_default();
+    let list = col()
+        .key("right-flashcards")
+        .w_full()
+        .gap(6.0)
+        .child(section_header(
+            theme,
+            "right-flashcards-heading",
+            View::Flashcards.label(),
+            Some(cards.len()),
+        ));
+    let Some(note) = note.filter(|_| !cards.is_empty()) else {
+        let hint = match i18n::active() {
+            Lang::En => {
+                "Tag a note with #flashcards. Use Q :: A, ==cloze==, or ? on its own line between question and answer."
+            }
+            Lang::Es => {
+                "Etiqueta una nota con #flashcards. Usa P :: R, ==texto== o ? en una línea entre la pregunta y la respuesta."
+            }
+        };
+        return list.child(empty(theme, "right-flashcards-empty", hint));
+    };
+    let button = |key, label, tier, mode| {
+        let path = note.path.clone();
+        widgets::button_at(theme, key, label, tier, 28.0)
+            .grow(1.0)
+            .on_press(move |state: &mut State| state.start_session(Scope::Note(path.clone()), mode))
+    };
+    let mut list = list.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .child(button(
+                "right-flashcards-review",
+                t(Msg::StudyReview),
+                Tier::Primary,
+                Mode::Review,
+            ))
+            .child(button(
+                "right-flashcards-quick",
+                study::strings::quick(),
+                Tier::Secondary,
+                Mode::Quick,
+            )),
+    );
+    for (index, card) in cards.iter().enumerate() {
+        if index >= cache.shown.get(Page::Flashcards) {
+            return list.child(show_more(theme, Page::Flashcards));
+        }
+        let path = note.path.clone();
+        let kind = study::strings::card_kind(card.kind);
+        let front = card
+            .front
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or(&card.front);
+        let line = card.line + 1;
+        list = list.child(
+            col()
+                .key(format!("right-flashcards-card:{index}"))
+                .role("button")
+                .label(format!("{kind}: {front}"))
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .gap(4.0)
+                .padding(6.0)
+                .items_start()
+                .radius(theme::TREE_ROW_RADIUS)
+                .hover_fill(theme.item_hover)
+                .child(
+                    text(kind)
+                        .font(theme::ui_small(500.0))
+                        .color(theme.text_muted)
+                        .fill(theme.tint)
+                        .px(4.0)
+                        .radius(4.0)
+                        .nowrap(),
+                )
+                .child(
+                    text(front.to_owned())
+                        .font(theme.ui(400.0))
+                        .color(theme.text_normal)
+                        .w_full()
+                        .truncate(),
+                )
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.open_search_match(
+                        &path,
+                        Some(LineTarget {
+                            line,
+                            needle: String::new(),
+                        }),
+                        tx,
+                    );
+                }),
+        );
+    }
+    list
+}
+
 fn outline_view(theme: &Theme, cache: &Cache) -> El {
     let list = col().key("right-outline").w_full();
     let Some(outline) = cache.outline.as_ref() else {
@@ -1449,6 +1598,7 @@ enum Page {
     Unlinked,
     Tags,
     Outline,
+    Flashcards,
 }
 
 impl Page {
@@ -1458,6 +1608,7 @@ impl Page {
             Page::Unlinked => "unlinked",
             Page::Tags => "tags",
             Page::Outline => "outline",
+            Page::Flashcards => "flashcards",
         }
     }
 }
@@ -1468,6 +1619,7 @@ struct Shown {
     unlinked: usize,
     tags: usize,
     outline: usize,
+    flashcards: usize,
 }
 
 impl Default for Shown {
@@ -1477,6 +1629,7 @@ impl Default for Shown {
             unlinked: PAGE,
             tags: PAGE,
             outline: PAGE,
+            flashcards: PAGE,
         }
     }
 }
@@ -1488,6 +1641,7 @@ impl Shown {
             Page::Unlinked => self.unlinked,
             Page::Tags => self.tags,
             Page::Outline => self.outline,
+            Page::Flashcards => self.flashcards,
         }
     }
 
@@ -1497,6 +1651,7 @@ impl Shown {
             Page::Unlinked => self.unlinked += PAGE,
             Page::Tags => self.tags += PAGE,
             Page::Outline => self.outline += PAGE,
+            Page::Flashcards => self.flashcards += PAGE,
         }
     }
 }
@@ -1521,6 +1676,7 @@ struct Cache {
     backlinks: Option<Backlinks>,
     tags: Option<TagTree>,
     outline: Option<Vec<OutlineRow>>,
+    flashcards: Option<Vec<NoteCardPreview>>,
 }
 
 impl Cache {
@@ -1551,6 +1707,7 @@ impl Cache {
                 self.shown = Shown::default();
             }
             self.outline = None;
+            self.flashcards = None;
             self.stamp = stamp;
         }
         match view {
@@ -1572,6 +1729,19 @@ impl Cache {
                     self.outline = Some(match (editor, note) {
                         (Some(editor), _) => outline_rows(&core_markdown::parse(&editor.source())),
                         (None, Some(note)) => outline_rows(&note.document),
+                        _ => Vec::new(),
+                    });
+                }
+            }
+            View::Flashcards => {
+                if self.flashcards.is_none() {
+                    self.flashcards = Some(match (editor, note) {
+                        (Some(editor), _) => {
+                            study::store::extract_note_preview(&editor.source(), &editor.path)
+                        }
+                        (None, Some(note)) => {
+                            study::store::extract_note_preview(&note.source, &note.path)
+                        }
                         _ => Vec::new(),
                     });
                 }
@@ -2145,6 +2315,54 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("right-unlinked-group:Plain.md").is_some());
         assert!(rt.find("right-unlinked-group:Linked.md").is_none());
+    }
+
+    #[test]
+    fn the_flashcards_panel_reads_the_active_note_and_jumps_to_the_card() {
+        let source = "#flashcards\n\nCell :: Unit\nWall :: Membrane\n";
+        let mut rt = synthetic("Cards.md", source, &[], (1000.0, 800.0));
+        assert!(rt.state.command("study:flashcards-panel").is_some());
+        rt.update(|state, tx| {
+            crate::commands::run(state, "study:flashcards-panel", tx);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.right.view, View::Flashcards);
+        assert_eq!(
+            element(&rt, "right-tab-flashcards").label.as_deref(),
+            Some("Flashcards")
+        );
+        assert_eq!(count_keys(&rt, "right-flashcards-card:"), 2);
+        assert!(rt.find("right-flashcards-review").is_some());
+        assert!(rt.find("right-flashcards-quick").is_some());
+
+        rt.update(|state, _| {
+            let tab = &mut state.panes[0].tabs[0];
+            tab.editor.load(tab.note.as_ref().unwrap());
+        });
+        settle(&mut rt);
+        click(&mut rt, "right-flashcards-card:1");
+        settle(&mut rt);
+        let caret = rt.state.panes[0].tabs[0].editor.text.focus;
+        assert!(source[caret..].starts_with("Wall"));
+
+        rt.update(|state, _| {
+            set_note(state, "Plain.md", "No card :: No tag.\n");
+            state.settings.config.general.language = core_config::Language::Es;
+        });
+        settle(&mut rt);
+        assert_eq!(
+            element(&rt, "right-tab-flashcards").label.as_deref(),
+            Some("Tarjetas")
+        );
+        assert!(rt.find("right-flashcards-empty").is_some());
+        assert!(rt.find("right-flashcards-review").is_none());
+        assert_eq!(count_keys(&rt, "right-flashcards-card:"), 0);
+
+        rt.update(|state, _| state.open_palette(crate::palette::Mode::Commands));
+        assert_eq!(
+            rt.state.command(FLASHCARDS_COMMAND).unwrap().title(),
+            "Estudio: Abrir panel de tarjetas"
+        );
     }
 
     #[test]

@@ -50,6 +50,13 @@ pub static BACKLINKS: Icon = Icon {
         <path d="m8.4 11.6-1.1 1.1a2.6 2.6 0 0 1-3.7-3.7l1.1-1.1" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
+pub static FLASHCARDS: Icon = Icon {
+    name: "margen-flashcards",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="5" width="9.5" height="8" rx="1.5" stroke="currentColor"/>
+        <path d="M5 2.5h7a2 2 0 0 1 2 2v6M5 8h4.5M5 10.5h3" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
 pub static OUTGOING: Icon = Icon {
     name: "margen-outgoing",
     view: 16.0,

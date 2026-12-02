@@ -19,7 +19,7 @@
 //! The review log is private data. Nothing here logs card text, ratings or the log's contents.
 
 pub mod rich;
-mod store;
+pub(crate) mod store;
 pub mod strings;
 mod view;
 
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_review::{Exam, QueueConfig, Rating, Record, Subject, parse_date};
+use core_review::{Exam, QueueConfig, Rating, Record, Subject, format_date, parse_date};
 use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
 use time::OffsetDateTime;
 
@@ -266,6 +266,7 @@ pub struct Summary {
 #[derive(Default)]
 pub struct Planner {
     pub overview: Option<Result<Overview, String>>,
+    pub editing_id: Option<String>,
     pub name: TextEdit,
     pub date: TextEdit,
     pub subject: TextEdit,
@@ -339,6 +340,12 @@ impl Study {
             self.pending.len(),
             self.pending.iter().any(|pending| pending.failed.is_none()),
         )
+    }
+
+    fn can_skip_card(&self) -> bool {
+        self.in_flight == 0
+            && self.pending.is_empty()
+            && matches!(&self.overlay, Some(Overlay::Card(session)) if session.index + 1 < session.cards.len())
     }
 
     /// The unsaved rating of the session on screen.
@@ -432,6 +439,41 @@ impl State {
         self.study.submit(job);
     }
 
+    pub fn begin_edit_exam(&mut self, id: &str) {
+        let planner = &mut self.study.planner;
+        if planner.saving {
+            return;
+        }
+        let Some(exam) = planner
+            .overview
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(|overview| overview.exams.iter().find(|row| row.exam.id == id))
+            .map(|row| &row.exam)
+        else {
+            return;
+        };
+        planner.name = TextEdit::new(exam.name.clone());
+        planner.date = TextEdit::new(format_date(exam.date));
+        planner.subject = TextEdit::new(exam.subject.to_string());
+        planner.priority = TextEdit::new(exam.priority_notes.join(", "));
+        planner.editing_id = Some(exam.id.clone());
+        planner.error = None;
+    }
+
+    pub fn cancel_edit_exam(&mut self) {
+        let planner = &mut self.study.planner;
+        if planner.saving {
+            return;
+        }
+        planner.name = TextEdit::default();
+        planner.date = TextEdit::default();
+        planner.subject = TextEdit::default();
+        planner.priority = TextEdit::default();
+        planner.editing_id = None;
+        planner.error = None;
+    }
+
     /// Records the exam in the planner's form. The form stays filled when it is not valid.
     pub fn add_exam(&mut self) {
         let planner = &mut self.study.planner;
@@ -454,7 +496,10 @@ impl State {
             return;
         };
         let exam = Exam {
-            id: store::exam_id(&name, now()),
+            id: planner
+                .editing_id
+                .clone()
+                .unwrap_or_else(|| store::exam_id(&name, now())),
             name,
             date,
             subject,
@@ -594,6 +639,29 @@ impl State {
     pub fn reveal_card(&mut self) {
         if let Some(Overlay::Card(session)) = &mut self.study.overlay {
             session.revealed = true;
+        }
+    }
+
+    pub fn skip_card(&mut self, clock: f64) {
+        if !self.study.can_skip_card() {
+            return;
+        }
+        // Invalidate any refresh of the previous card, even when both cards share a note.
+        self.study.generation += 1;
+        let Some(Overlay::Card(session)) = &mut self.study.overlay else {
+            return;
+        };
+        session.cards[session.index..].rotate_left(1);
+        session.revealed = false;
+        session.confirmed = false;
+        session.shown_at = clock;
+        self.after_card_change();
+    }
+
+    fn skip_card_from_input(&mut self, tx: &mut Tx) {
+        if self.study.can_skip_card() {
+            self.skip_card(tx.clock());
+            tx.focus_when_shown("study:reveal", tx.focus_visible());
         }
     }
 
@@ -791,11 +859,7 @@ impl State {
                     self.study.planner.saving = false;
                     match result {
                         Ok(()) => {
-                            let planner = &mut self.study.planner;
-                            planner.name = TextEdit::default();
-                            planner.date = TextEdit::default();
-                            planner.subject = TextEdit::default();
-                            planner.priority = TextEdit::default();
+                            self.cancel_edit_exam();
                             if matches!(self.study.overlay, Some(Overlay::Planner)) {
                                 self.open_planner();
                             }
@@ -849,7 +913,11 @@ impl State {
             if position < session.index || card.note != note {
                 kept.push(card);
             } else if let Some(update) = fresh.iter().find(|candidate| candidate.key == card.key) {
-                kept.push(update.clone());
+                kept.push(CardView {
+                    maturity: card.maturity,
+                    intervals: card.intervals,
+                    ..update.clone()
+                });
             } else {
                 session.dropped += 1;
             }
@@ -900,7 +968,7 @@ fn count_notice(loaded: &Loaded) -> String {
 }
 
 /// Keys while the overlay is open: Space or Enter shows the answer, `1` to `4` rate, `o` opens the
-/// note and Escape closes. Every key is consumed so no shell shortcut acts behind the overlay.
+/// note, `s` defers a card, and Escape closes. Tab stays available for keyboard navigation.
 pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !state.study.is_open() {
         return false;
@@ -918,10 +986,12 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match &event.key {
         Key::Escape => state.close_study(),
+        Key::Tab => return false,
         Key::Enter if plain => state.reveal_card(),
         Key::Text(text) if plain => match text.as_str() {
             " " => state.reveal_card(),
             "o" => state.open_card_note(tx),
+            "s" => state.skip_card_from_input(tx),
             "r" => state.retry_unsaved(),
             digit => {
                 let rating = digit.parse::<u8>().ok().and_then(Rating::from_level);

@@ -13,9 +13,9 @@ use std::path::Path;
 use core_config::Study;
 use core_markdown::PropertyValue;
 use core_review::{
-    ActivityDay, DailyQueue, EXAM_WINDOW_DAYS, EXAMS_PATH, Exam, ExamPlan, FORECAST_DAYS,
-    ForecastDay, PlanConfig, Progress, QueueConfig, RETENTION_DAYS, REVIEWS_PATH, Rating, Record,
-    RetentionWindow, ReviewLog, Scheduler, Subject, SubjectRetention,
+    ActivityDay, CardState, DailyQueue, EXAM_WINDOW_DAYS, EXAMS_PATH, Exam, ExamPlan,
+    FORECAST_DAYS, ForecastDay, PlanConfig, Progress, QueueConfig, RETENTION_DAYS, REVIEWS_PATH,
+    Rating, Record, RetentionWindow, ReviewLog, Scheduler, Subject, SubjectRetention,
 };
 use core_study::{Card, CardKind, extract};
 use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultError, VaultPath};
@@ -26,6 +26,23 @@ use crate::vault::block_on;
 /// The device name every record carries until the app has a device setting.
 pub const DEVICE: &str = "desktop";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardMaturity {
+    New,
+    Learning,
+    Mature,
+}
+
+impl CardMaturity {
+    fn from_state(state: Option<&CardState>) -> Self {
+        match state {
+            None => Self::New,
+            Some(state) if state.interval_days() >= core_review::MATURE_DAYS => Self::Mature,
+            Some(_) => Self::Learning,
+        }
+    }
+}
+
 /// The card text a session shows. It is a snapshot: the note can change while the session runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CardView {
@@ -34,6 +51,9 @@ pub struct CardView {
     pub note: String,
     pub front: String,
     pub back: String,
+    pub kind: CardKind,
+    pub maturity: CardMaturity,
+    pub intervals: Option<[u32; 4]>,
     /// Zero-based line where the card starts in its note, to open the note there.
     pub line: usize,
 }
@@ -45,9 +65,42 @@ impl CardView {
             note: card.note.as_str().to_owned(),
             front: card.front.clone(),
             back: card.back.clone(),
+            kind: card.kind,
+            maturity: CardMaturity::New,
+            intervals: None,
             line: card.lines.start,
         })
     }
+}
+
+pub struct NoteCardPreview {
+    pub kind: CardKind,
+    pub front: String,
+    #[allow(
+        dead_code,
+        reason = "The inspector shows the front without revealing the answer."
+    )]
+    pub back: String,
+    pub line: usize,
+}
+
+/// Extracts cards from an in-memory note without assigning ids or opening the vault.
+pub fn extract_note_preview(source: &str, note: &str) -> Vec<NoteCardPreview> {
+    if !source.contains("flashcards") {
+        return Vec::new();
+    }
+    let Ok(path) = VaultPath::new(note) else {
+        return Vec::new();
+    };
+    extract(source, &path)
+        .into_iter()
+        .map(|card| NoteCardPreview {
+            kind: card.kind,
+            front: card.front,
+            back: card.back,
+            line: card.lines.start,
+        })
+        .collect()
 }
 
 /// Which notes a session draws from.
@@ -183,8 +236,11 @@ fn load_session(
     }
 
     let log = read_log(&fs)?;
-    let states =
-        log.rebuild(&Scheduler::new().with_desired_retention(session_retention(study, scope, now)));
+    let scheduler = Scheduler::new().with_desired_retention(session_retention(study, scope, now));
+    let states = log.rebuild(&scheduler);
+    for card in &mut ordered {
+        card.maturity = CardMaturity::from_state(states.get(&card.key));
+    }
     let mut cards: BTreeMap<String, CardView> = BTreeMap::new();
     for card in &ordered {
         cards
@@ -221,7 +277,11 @@ fn load_session(
             .due
             .iter()
             .chain(&queue.new)
-            .filter_map(|key| cards.remove(key))
+            .filter_map(|key| {
+                let mut card = cards.remove(key)?;
+                card.intervals = Some(scheduler.preview_intervals(states.get(key), now));
+                Some(card)
+            })
             .collect(),
         Mode::Quick => {
             let mut seen = HashSet::new();
@@ -876,10 +936,24 @@ pub struct ExamRow {
     pub due_today: usize,
 }
 
+/// A folder, nested flashcard tag, or the root notes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeckSummary {
+    pub name: String,
+    pub subject: Subject,
+    pub total: usize,
+    pub due: usize,
+    pub new_cards: usize,
+    pub mature: usize,
+}
+
+pub const ROOT_DECK: &str = "/";
+
 /// The exams and the vault's study progress.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overview {
     pub exams: Vec<ExamRow>,
+    pub decks: Vec<DeckSummary>,
     pub progress: Progress,
     /// Cards in the vault.
     pub cards: usize,
@@ -911,7 +985,7 @@ pub fn overview_with_config(
 ) -> Result<Overview, String> {
     let fs = open(root)?;
     let sidecar = read_sidecar(&fs)?;
-    let mut notes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut notes: Vec<NoteCards> = Vec::new();
     let mut overview = Overview::default();
     for note in list_notes(&fs)? {
         match note_cards(&fs, &note, &sidecar, &mut Vec::new()) {
@@ -926,6 +1000,7 @@ pub fn overview_with_config(
     let states = log.rebuild(&Scheduler::new().with_desired_retention(study.desired_retention));
     let all: Vec<String> = notes.iter().flat_map(|(_, _, keys)| keys.clone()).collect();
     overview.cards = all.len();
+    overview.decks = decks(&notes, &states, day_end(now));
     overview.progress = Progress::build(&log, &states, &all, now.date());
     overview.activity = ActivityDay::heatmap(&log, HEATMAP_DAYS, now);
     overview.forecast = ForecastDay::build(&all, &states, now, FORECAST_DAYS);
@@ -959,13 +1034,93 @@ pub fn overview_with_config(
     Ok(overview)
 }
 
+type NoteCards = (String, Vec<String>, Vec<String>);
+
+fn decks(
+    notes: &[NoteCards],
+    states: &BTreeMap<String, CardState>,
+    end: OffsetDateTime,
+) -> Vec<DeckSummary> {
+    let mut decks = BTreeMap::<String, DeckSummary>::new();
+    for (note, tags, _) in notes.iter().filter(|(_, _, keys)| !keys.is_empty()) {
+        let (name, folder) = match note.split_once('/') {
+            Some((folder, _)) => (format!("{folder}/"), Some(folder)),
+            None => (ROOT_DECK.to_owned(), None),
+        };
+        let deck = decks.entry(name.clone()).or_insert_with(|| DeckSummary {
+            name,
+            subject: Subject {
+                folders: folder.into_iter().map(str::to_owned).collect(),
+                ..Subject::default()
+            },
+            ..DeckSummary::default()
+        });
+        if folder.is_none() {
+            deck.subject.notes.push(note.clone());
+        }
+        for tag in tags.iter().map(|tag| tag.to_ascii_lowercase()) {
+            if tag
+                .strip_prefix("flashcards/")
+                .is_some_and(|suffix| !suffix.is_empty())
+            {
+                let name = format!("#{tag}");
+                decks.entry(name.clone()).or_insert_with(|| DeckSummary {
+                    name,
+                    subject: Subject {
+                        tags: vec![tag],
+                        ..Subject::default()
+                    },
+                    ..DeckSummary::default()
+                });
+            }
+        }
+    }
+    for (note, tags, keys) in notes.iter().filter(|(_, _, keys)| !keys.is_empty()) {
+        let folder = note
+            .split_once('/')
+            .map_or_else(|| ROOT_DECK.to_owned(), |(folder, _)| format!("{folder}/"));
+        let mut names = HashSet::from([folder]);
+        for tag in tags.iter().map(|tag| tag.to_ascii_lowercase()) {
+            if let Some(suffix) = tag.strip_prefix("flashcards/") {
+                let prefix_ends = suffix
+                    .match_indices('/')
+                    .map(|(end, _)| end)
+                    .chain([suffix.len()]);
+                names.extend(prefix_ends.map(|end| format!("#flashcards/{}", &suffix[..end])));
+            }
+        }
+        let (mut due, mut new_cards, mut mature) = (0, 0, 0);
+        for key in keys {
+            match states.get(key) {
+                Some(state) => {
+                    due += usize::from(state.due < end);
+                    mature += usize::from(state.interval_days() >= core_review::MATURE_DAYS);
+                }
+                None => new_cards += 1,
+            }
+        }
+        for name in names {
+            if let Some(deck) = decks.get_mut(&name) {
+                deck.total += keys.len();
+                deck.due += due;
+                deck.new_cards += new_cards;
+                deck.mature += mature;
+            }
+        }
+    }
+    let mut decks: Vec<_> = decks.into_values().collect();
+    decks.sort_by(|left, right| {
+        (right.due + right.new_cards)
+            .cmp(&(left.due + left.new_cards))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    decks
+}
+
 /// Which cards each subject of the retention table holds: the top folder of the card's note, and
 /// the name of every exam whose subject covers it. A card without a folder and outside every exam
 /// has no subject, and a card in two of them counts for both.
-fn card_subjects(
-    notes: &[(String, Vec<String>, Vec<String>)],
-    exams: &[Exam],
-) -> BTreeMap<String, Vec<String>> {
+fn card_subjects(notes: &[NoteCards], exams: &[Exam]) -> BTreeMap<String, Vec<String>> {
     let mut subjects: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (note, tags, keys) in notes {
         let folder = note.split_once('/').map(|(folder, _)| folder);
@@ -1781,6 +1936,23 @@ mod tests {
         let boosted =
             load_with_config(&vault.0, &scope, Mode::Review, later, &config, true, &study).unwrap();
         assert_eq!(boosted.due, 1, "the final week uses the exam retention");
+        let exam_scheduler = Scheduler::new().with_desired_retention(study.exam_retention);
+        assert_eq!(card.maturity, CardMaturity::New);
+        assert_eq!(
+            card.intervals,
+            Some(exam_scheduler.preview_intervals(None, NOW))
+        );
+        let previous = exam_scheduler.review(None, Rating::Good, NOW);
+        assert_eq!(boosted.cards[0].maturity, CardMaturity::Learning);
+        assert_eq!(
+            boosted.cards[0].intervals,
+            Some(exam_scheduler.preview_intervals(Some(&previous), later))
+        );
+        for mode in [Mode::Quick, Mode::Mock] {
+            let session =
+                load_with_config(&vault.0, &scope, mode, later, &config, false, &study).unwrap();
+            assert!(session.cards[0].intervals.is_none());
+        }
         let vault_scope = load_with_config(
             &vault.0,
             &Scope::Vault,
@@ -2027,6 +2199,41 @@ mod tests {
             due[1..].iter().all(|(note, _)| note == "Alpha.md"),
             "the rest keeps its overdue order"
         );
+    }
+
+    #[test]
+    fn decks_count_matching_cards_once_and_sort_by_workload() {
+        let vault = Temp::new("decks");
+        vault.write(
+            "Bio/Cells.md",
+            "#flashcards/bio #flashcards/bio/cells\n\nCell :: Unit ^c-ce11\n",
+        );
+        vault.write("Root.md", "#flashcards/bio/cells\n\nRoot :: Card ^c-1007\n");
+        vault.write("Other/Plain.md", "No flashcards here.\n");
+        let key = "Bio/Cells.md#^c-ce11";
+        review(&vault, key, Rating::Easy, NOW - time::Duration::days(70));
+        review(&vault, key, Rating::Good, NOW - time::Duration::days(45));
+
+        let overview = overview(&vault.0, NOW).unwrap();
+        let names: Vec<_> = overview
+            .decks
+            .iter()
+            .map(|deck| deck.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["#flashcards/bio", "#flashcards/bio/cells", "/", "Bio/"]
+        );
+        for deck in &overview.decks[..2] {
+            assert_eq!(
+                (deck.total, deck.due, deck.new_cards, deck.mature),
+                (2, 0, 1, 1)
+            );
+        }
+        let root = &overview.decks[2];
+        assert_eq!(root.subject.notes, ["Root.md"]);
+        assert_eq!(root.total, 1);
+        assert_eq!(overview.decks[3].subject.folders, ["Bio"]);
     }
 
     #[test]
