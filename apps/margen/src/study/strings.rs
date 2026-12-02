@@ -293,8 +293,8 @@ pub fn observed_retention(share: Option<f64>) -> String {
 /// What the retention table says while no folder or exam names a subject.
 pub fn retention_empty() -> &'static str {
     both(
-        "Add an exam, or keep notes in folders, to compare retention by subject.",
-        "Añade un examen o guarda notas en carpetas para comparar la retención por materia.",
+        "No subjects yet. Add an exam or use folders.",
+        "Aún no hay materias. Añade un examen o usa carpetas.",
     )
 }
 
@@ -349,10 +349,7 @@ pub fn forecast_overdue(count: usize) -> String {
 
 /// What the forecast says when no card comes due in the window.
 pub fn forecast_empty() -> &'static str {
-    both(
-        "Nothing is due in the next 30 days.",
-        "No hay nada pendiente en los próximos 30 días.",
-    )
+    both("Nothing due.", "Nada pendiente.")
 }
 
 /// One forecast bar's accessible name: its day and how many cards it holds.
@@ -468,25 +465,15 @@ pub fn kpi_streak() -> &'static str {
 }
 
 pub fn kpi_today() -> &'static str {
-    both("Reviewed today", "Repasadas hoy")
+    both("Today", "Hoy")
 }
 
 pub fn kpi_retention() -> &'static str {
-    both("30-day retention", "Retención a 30 días")
+    both("Retention", "Retención")
 }
 
 pub fn kpi_maturity() -> &'static str {
-    both("Card maturity", "Madurez")
-}
-
-/// A day count under the streak tile.
-pub fn days_unit(days: u32) -> &'static str {
-    match (i18n::active(), days == 1) {
-        (Lang::Es, true) => "día",
-        (Lang::Es, false) => "días",
-        (Lang::En, true) => "day",
-        (Lang::En, false) => "days",
-    }
+    both("Mature", "Maduras")
 }
 
 /// The share of the vault's cards that are mature, under the maturity tile.
@@ -523,19 +510,6 @@ pub fn maturity_count(count: usize, maturity: CardMaturity) -> String {
     format!("{} {word}", number(count))
 }
 
-/// The days of the heatmap with at least one review.
-pub fn active_days(active: usize, total: usize) -> String {
-    format!("{} / {}", number(active), number(total))
-}
-
-pub fn active_days_label() -> &'static str {
-    both("Active days", "Días activos")
-}
-
-pub fn best_day_label() -> &'static str {
-    both("Best day", "Mejor día")
-}
-
 /// The weekday initials beside the heatmap rows, Monday first.
 pub fn weekday_initial(index: usize) -> &'static str {
     const EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
@@ -549,8 +523,8 @@ pub fn weekday_initial(index: usize) -> &'static str {
 /// The pill an exam shows inside its final week, with the retention the sessions aim for.
 pub fn final_week(retention: f64) -> String {
     match i18n::active() {
-        Lang::Es => format!("Última semana · {}", percent(retention * 100.0)),
-        Lang::En => format!("Final week · {}", percent(retention * 100.0)),
+        Lang::Es => format!("Objetivo {}", percent(retention * 100.0)),
+        Lang::En => format!("{} target", percent(retention * 100.0)),
     }
 }
 
@@ -599,35 +573,6 @@ pub fn failures(count: usize) -> String {
     }
 }
 
-/// The summary's line over the headline.
-pub fn session_complete() -> &'static str {
-    both("Session complete", "Sesión completada")
-}
-
-/// The share of a session one rating took.
-pub fn share(count: usize, total: usize) -> String {
-    let total = total.max(1) as f64;
-    format!(
-        "{} · {}",
-        number(count),
-        percent(count as f64 * 100.0 / total)
-    )
-}
-
-/// The retention targets in one line, for the study settings note.
-pub fn retention_summary(desired: f64, exam: f64) -> String {
-    let desired = percent(desired * 100.0);
-    let exam = percent(exam.max(0.0) * 100.0);
-    match i18n::active() {
-        Lang::Es => format!(
-            "Cada tarjeta vuelve cuando su recuerdo baja al {desired}; en la última semana antes de un examen, al {exam}."
-        ),
-        Lang::En => format!(
-            "Each card comes back when its recall drops to {desired}; in the final week before an exam, to {exam}."
-        ),
-    }
-}
-
 pub fn hub_title() -> &'static str {
     both("Study Hub", "Centro de estudio")
 }
@@ -667,6 +612,11 @@ pub fn deck_counts(deck: &DeckSummary) -> String {
         new_count(deck.new_cards),
     ]
     .join(" · ")
+}
+
+/// The short action that opens a note from a list row.
+pub fn open_short() -> &'static str {
+    both("Open", "Abrir")
 }
 
 pub fn quick() -> &'static str {
