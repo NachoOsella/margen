@@ -1417,10 +1417,6 @@ impl SyncUi {
     }
 
     /// A last sync for queued local work, without waiting for the debounce or backoff.
-    #[allow(
-        dead_code,
-        reason = "called by the shell's shutdown handler when wired"
-    )]
     pub fn sync_on_close(&mut self) -> Option<Effect> {
         let pending = matches!(&self.pending, Pending::Known(changes) if changes.total() > 0);
         if self.is_linked()
@@ -1704,10 +1700,6 @@ impl State {
     }
 
     /// Runs the scheduler from the shell's monotonic frame clock after collecting worker events.
-    #[allow(
-        dead_code,
-        reason = "the shell supplies window focus when it wires auto-sync"
-    )]
     pub(crate) fn poll_sync_at(&mut self, now: f64, window_focused: bool, tx: &mut Tx) -> bool {
         self.sync_ui.clock = now;
         let mut changed = self.poll_sync();
@@ -1776,6 +1768,42 @@ impl State {
         for effect in self.sync_ui.request_sign_in() {
             self.run_sync_effect(effect);
         }
+    }
+
+    /// Validates and saves a pasted Fine-Grained PAT from the sign-in panel.
+    #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
+    pub fn submit_github_pat(&mut self) {
+        for effect in self.sync_ui.submit_pat() {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    /// Enables or pauses background auto-sync scheduling.
+    #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
+    pub fn set_auto_sync(&mut self, enabled: bool) {
+        self.sync_ui.set_auto_sync(enabled);
+    }
+
+    /// Loads diff bytes for a conflict copy so the panel can inspect both sides.
+    #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
+    pub fn inspect_sync_conflict(&mut self, copy_path: String) {
+        for effect in self.sync_ui.inspect_conflict(copy_path) {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    /// Resolves the open conflict copy cleanly without losing displaced content.
+    #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
+    pub fn resolve_sync_conflict(&mut self, choice: ConflictChoice) {
+        for effect in self.sync_ui.resolve_conflict(choice) {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    /// Closes the conflict resolution view back to the connection pane.
+    #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
+    pub fn close_sync_conflict(&mut self) {
+        self.sync_ui.close_conflict();
     }
 
     /// Forgets the stored token, unless a sync is running.
@@ -1896,6 +1924,48 @@ impl State {
             return Err(strings::label(Label::RestoreOtherNote).to_owned());
         }
         Ok(NoteBytes::new(tab.editor.source().into_bytes()))
+    }
+
+    /// Flushes queued auto-sync changes cleanly on close with a bounded wait so exit never stalls.
+    pub(crate) fn flush_sync_blocking(&mut self) {
+        if !self.persist {
+            return;
+        }
+        let Some(root) = self.sync_ui.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(Effect::Sync(credential)) = self.sync_ui.sync_on_close() else {
+            return;
+        };
+        let Ok(repo) = core_github::Repo::parse(&credential.repository) else {
+            return;
+        };
+        let run = engine::Run {
+            root,
+            repo,
+            branch: credential.branch.clone(),
+            device: engine::device_name(),
+            now: std::time::SystemTime::now(),
+        };
+        let token = Token::new(credential.token.clone());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("margen-sync-flush".to_owned())
+            .spawn(move || {
+                let _ = done_tx.send(sync_task(&run, token));
+            })
+            .is_ok()
+            && let Ok(result) = done_rx.recv_timeout(std::time::Duration::from_secs(3))
+        {
+            let event = match result {
+                Ok(summary) => Event::Synced(Box::new(summary)),
+                Err(engine::SyncFailure::PublicRepository(repository)) => {
+                    Event::PublicRepository(repository)
+                }
+                Err(failure) => Event::SyncFailed(redact_with(&credential, failure.to_string())),
+            };
+            let _ = self.sync_ui.apply(event);
+        }
     }
 
     /// Starts the work one effect names, unless this run must not touch disk or network.

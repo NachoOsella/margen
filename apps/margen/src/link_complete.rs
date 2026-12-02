@@ -9,7 +9,6 @@ use core_vault::VaultPath;
 use rune::{Align, Color, El, Key, KeyEvent, Mods, Side, Tx, col, el, row, text};
 
 use crate::commands::is_subsequence;
-use crate::editor_view::Mode;
 use crate::i18n::{Msg, t};
 use crate::theme::{self, Theme};
 use crate::vault;
@@ -75,7 +74,7 @@ impl State {
         let pane_state = &self.panes[pane];
         let tab = pane_state.tabs.get(index)?;
         if pane_state.active != index
-            || tab.editor.mode != Mode::Live
+            || !tab.editor.mode.is_editable()
             || tab.note.is_none()
             || !tab.editor.text.focused
         {

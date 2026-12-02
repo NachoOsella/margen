@@ -605,6 +605,49 @@ impl State {
         self.settings.studio.show_themes();
     }
 
+    /// Applies the user's animation intensity preference and saves it to `.app/settings.toml`.
+    #[allow(dead_code, reason = "called by the Appearance settings control")]
+    pub fn set_motion_preference(&mut self, pref: core_config::MotionPreference) {
+        let value = match pref {
+            core_config::MotionPreference::Full => "full",
+            core_config::MotionPreference::Reduced => "reduced",
+            core_config::MotionPreference::Off => "off",
+        };
+        self.set_setting(&["appearance", "motion"], value.into(), |config| {
+            config.appearance.motion = pref;
+        });
+    }
+
+    /// Replaces the vault's hotkeys with `preset` and persists them to `.app/settings.toml`.
+    #[allow(dead_code, reason = "called by the Hotkeys preset control")]
+    pub fn apply_hotkey_preset(&mut self, preset: core_config::HotkeyPreset) {
+        let bindings = core_config::Keybindings::for_preset(preset);
+        let mut commands: Vec<String> = self
+            .settings
+            .config
+            .hotkeys
+            .iter()
+            .map(|(command, _)| command.to_owned())
+            .collect();
+        for (command, _) in bindings.iter() {
+            if !commands.iter().any(|seen| seen == command) {
+                commands.push(command.to_owned());
+            }
+        }
+        self.settings.config.hotkeys = bindings.clone();
+        self.settings.hotkey_capture = None;
+        self.hotkeys.set_bindings(bindings.clone());
+        for command in &commands {
+            let written: Vec<String> = bindings
+                .bindings_for(command)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            self.settings
+                .persist(&["hotkeys", command], SettingValue::Strings(written));
+        }
+    }
+
     /// Applies one setting and writes its single key. `change` updates the parsed settings the
     /// next frame paints; `path` and `value` are the same change as it appears in the file.
     pub fn set_setting(
@@ -2064,5 +2107,40 @@ mod tests {
         let mut light = State::open(vec![sample_root()], true);
         crate::scene_settings_light(&mut light);
         assert!(!light.theme(true).dark);
+    }
+
+    #[test]
+    fn motion_preference_and_hotkey_presets_update_live_and_save() {
+        let root = temp_vault("motion-and-presets");
+        let mut rt = runtime(
+            State::open_with(vec![root.clone()], true, true),
+            (1500.0, 844.0),
+        );
+        rt.update(|state, _| {
+            state.set_motion_preference(core_config::MotionPreference::Reduced);
+            state.apply_hotkey_preset(core_config::HotkeyPreset::VsCode);
+        });
+        assert_eq!(
+            rt.state.settings.config.appearance.motion,
+            core_config::MotionPreference::Reduced
+        );
+        assert_eq!(
+            rt.state
+                .hotkeys
+                .bindings()
+                .bindings_for(command_ids::QUICK_SWITCHER)[0]
+                .to_string(),
+            "Mod+P"
+        );
+        wait_for(&mut rt, |_| {
+            settings_on_disk(&root).is_some_and(|s| {
+                s.appearance.motion == core_config::MotionPreference::Reduced
+                    && s.hotkeys
+                        .bindings_for(command_ids::QUICK_SWITCHER)
+                        .iter()
+                        .any(|seq| seq.to_string() == "Mod+P")
+            })
+        });
+        std::fs::remove_dir_all(root).ok();
     }
 }

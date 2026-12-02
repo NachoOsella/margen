@@ -34,19 +34,21 @@ pub fn view(theme: &Theme, state: &State) -> El {
         && !state.zen.active
     {
         let backlinks = state.backlink_count(&note.path);
+        let sync = state.sync_ui.status_summary();
         let counts = match state.active_editor() {
-            Some(editor) if state.active_mode() == editor_view::Mode::Live => Some(editor.counts()),
+            Some(editor) if state.active_mode().is_editable() => Some(editor.counts()),
             _ => None,
         };
         workspace = workspace.child(match counts {
-            Some((words, characters)) => statusbar::view_counts(
+            Some((words, characters)) => statusbar::view_counts_with_sync(
                 theme,
                 backlinks,
                 note.document.properties.len(),
                 words,
                 characters,
+                sync,
             ),
-            None => statusbar::view(theme, note, backlinks),
+            None => statusbar::view_with_sync(theme, note, backlinks, sync),
         });
     }
     if let Some(notice) = &state.notice {
@@ -474,7 +476,7 @@ fn flashcard_count(tab: &crate::Tab) -> usize {
     let Some(note) = &tab.note else {
         return 0;
     };
-    let source = if tab.editor.mode == editor_view::Mode::Live && !tab.editor.text.text.is_empty() {
+    let source = if tab.editor.mode.is_editable() && !tab.editor.text.text.is_empty() {
         tab.editor.text.text.as_str()
     } else {
         note.source.as_str()
@@ -615,7 +617,7 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
             .scroll_xy()
             .child(crate::pdf::view(theme, state, pane_index, tab));
     } else if let Some(note) = &tab.note {
-        viewport = viewport.child(if tab.editor.mode == editor_view::Mode::Live {
+        viewport = viewport.child(if tab.editor.mode.is_editable() {
             editor_view::view(theme, state, pane_index, note, tab)
         } else {
             reading::content(theme, state, pane_index, note)

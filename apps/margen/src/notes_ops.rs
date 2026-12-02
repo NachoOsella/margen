@@ -139,6 +139,12 @@ pub enum LibraryJob {
     RestoreTrash {
         item: TrashItem,
     },
+    LinkMention {
+        source: String,
+        target: String,
+        line: usize,
+        needle: String,
+    },
 }
 
 pub enum LibraryResult {
@@ -149,6 +155,11 @@ pub enum LibraryResult {
     Restored {
         item: TrashItem,
         result: Result<(VaultPath, Option<Box<VaultRefresh>>), String>,
+    },
+    MentionLinked {
+        source: String,
+        result: Result<Option<String>, String>,
+        refresh: Option<Box<VaultRefresh>>,
     },
 }
 
@@ -399,6 +410,45 @@ impl Ops {
                     (path, self.refresh().map(Box::new))
                 });
                 LibraryResult::Restored { item, result }
+            }
+            LibraryJob::LinkMention {
+                source,
+                target,
+                line,
+                needle,
+            } => {
+                let outcome =
+                    (|| -> Result<(Option<String>, Option<Box<VaultRefresh>>), String> {
+                        let workspace = self.ensure().map_err(|error| error.to_string())?;
+                        let source_path =
+                            VaultPath::new(&source).map_err(|error| error.to_string())?;
+                        let target_path =
+                            VaultPath::new(&target).map_err(|error| error.to_string())?;
+                        let updated = vault::block_on(workspace.link_unlinked_mention(
+                            &source_path,
+                            &target_path,
+                            line,
+                            &needle,
+                        ))
+                        .map_err(|error| error.to_string())?;
+                        if updated.is_some() {
+                            self.record_own(&source_path);
+                        }
+                        let refresh = updated.as_ref().and_then(|_| self.refresh().map(Box::new));
+                        Ok((updated, refresh))
+                    })();
+                match outcome {
+                    Ok((updated, refresh)) => LibraryResult::MentionLinked {
+                        source,
+                        result: Ok(updated),
+                        refresh,
+                    },
+                    Err(error) => LibraryResult::MentionLinked {
+                        source,
+                        result: Err(error),
+                        refresh: None,
+                    },
+                }
             }
         };
         self.send(NotesMessage::Library(message));
@@ -850,6 +900,42 @@ impl State {
         self.notes.send_job(Job::Library(job))
     }
 
+    /// Converts an unlinked mention in `source` at 1-based `line` into a link to the active note.
+    ///
+    /// Runs atomically on the notes worker so disk I/O never touches the UI thread and concurrent
+    /// edits in an open dirty tab are never overwritten.
+    #[allow(
+        dead_code,
+        reason = "called by the unlinked-mentions row in rightpanel"
+    )]
+    pub fn link_unlinked_mention(&mut self, source: String, line: usize, needle: String) {
+        let Some(target) = self.active_path().map(str::to_owned) else {
+            return;
+        };
+        let blocked = self.panes.iter().flat_map(|pane| &pane.tabs).any(|tab| {
+            tab.note.as_ref().is_some_and(|note| note.path == source)
+                && (tab.editor.dirty || tab.editor.conflict || tab.editor.in_flight > 0)
+        });
+        if blocked {
+            self.notice = Some(i18n::fill(Msg::UnsavedChangesKept, &source));
+            return;
+        }
+        if !self.request_library(LibraryJob::LinkMention {
+            source,
+            target,
+            line,
+            needle,
+        }) {
+            self.notice = Some(
+                localized(
+                    "Note operations are unavailable",
+                    "Las operaciones de notas no están disponibles",
+                )
+                .to_owned(),
+            );
+        }
+    }
+
     fn apply_notes_message(&mut self, message: NotesMessage, tx: &mut Tx) {
         match message {
             NotesMessage::Ready { error } => {
@@ -879,6 +965,7 @@ impl State {
                     }
                     LibraryResult::Trash(result) => crate::trash_ui::listed(self, result),
                     LibraryResult::Restored { item, result } => {
+                        let ok = result.is_ok();
                         let result = result.map(|(path, refresh)| {
                             if let Some(refresh) = refresh {
                                 self.adopt_refresh(*refresh);
@@ -886,6 +973,44 @@ impl State {
                             path
                         });
                         crate::trash_ui::restored(self, &item, result);
+                        if ok {
+                            self.note_vault_written();
+                        }
+                    }
+                    LibraryResult::MentionLinked {
+                        source,
+                        result,
+                        refresh,
+                    } => {
+                        if let Some(refresh) = refresh {
+                            self.adopt_refresh(*refresh);
+                        }
+                        match result {
+                            Ok(Some(_)) => {
+                                let touched: Vec<(usize, usize)> = self
+                                    .panes
+                                    .iter()
+                                    .enumerate()
+                                    .flat_map(|(pane_index, pane)| {
+                                        let target_path = &source;
+                                        pane.tabs.iter().enumerate().filter_map(
+                                            move |(tab_index, tab)| {
+                                                tab.note
+                                                    .as_ref()
+                                                    .is_some_and(|note| note.path == *target_path)
+                                                    .then_some((pane_index, tab_index))
+                                            },
+                                        )
+                                    })
+                                    .collect();
+                                for (pane_index, tab_index) in touched {
+                                    self.sync_tab_with_disk(pane_index, tab_index);
+                                }
+                                self.note_vault_written();
+                            }
+                            Ok(None) => {}
+                            Err(error) => self.notice = Some(error),
+                        }
                     }
                 }
             }
@@ -927,11 +1052,13 @@ impl State {
             OpKind::Note { path: Some(path) } => {
                 self.expand_ancestors(&path);
                 self.open_path(&path, false, tx);
+                self.note_vault_written();
             }
             OpKind::Folder { path: Some(path) } => {
                 self.expand_ancestors(&path);
                 self.expanded.insert(path.clone());
                 tx.focus(format!("tree:{path}"), true);
+                self.note_vault_written();
             }
             OpKind::Rename { from, to } => {
                 // Tabs follow the moved note, and an open note whose links were rewritten is
@@ -953,12 +1080,14 @@ impl State {
                 if let Some(report) = report {
                     self.notice = Some(rename_notice(&to, &report));
                 }
+                self.note_vault_written();
             }
             OpKind::Delete { path } => {
                 self.close_tabs_under(&path, tx);
                 self.recent.retain(|seen| !is_within(seen, &path));
                 self.expanded.retain(|folder| !is_within(folder, &path));
                 self.notice = Some(i18n::fill(Msg::MovedToTrash, &path));
+                self.note_vault_written();
             }
             OpKind::Daily {
                 path: Some(path),
@@ -968,6 +1097,7 @@ impl State {
                 self.open_path(&path, false, tx);
                 if created {
                     self.notice = Some(i18n::fill(Msg::CreatedNote, &path));
+                    self.note_vault_written();
                 }
             }
             OpKind::Note { path: None }
@@ -2080,5 +2210,47 @@ pub(crate) mod test_support {
     pub fn await_bookmarks(rt: &mut Runtime<State>, count: usize) {
         rt.update(|state, tx| state.await_notes(tx, |state| state.bookmarks.len() == count));
         rt.frame(0.0);
+    }
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::test_support::{TestVault, settle};
+
+    #[test]
+    fn linking_unlinked_mention_rewrites_disk_updates_index_and_protects_dirty_tab() {
+        let vault = TestVault::new(&[
+            ("Rust.md", "# Rust\n"),
+            ("Source.md", "Learning Rust every day.\n"),
+        ]);
+        let mut rt = vault.open("Source.md");
+        settle(&mut rt);
+
+        // Dirty buffer in an open Source.md tab must refuse the disk link mutation cleanly.
+        rt.update(|state, tx| {
+            let id = state.panes[0].tabs[0].id;
+            state.panes[0].tabs[0].editor.text.insert(" draft");
+            state.editor_changed(id, tx);
+            state.open_path("Rust.md", true, tx);
+            state.link_unlinked_mention("Source.md".to_owned(), 1, "Rust".to_owned());
+        });
+        assert!(rt.state.notice.is_some(), "dirty tab triggers notice");
+        assert_eq!(
+            std::fs::read_to_string(vault.path().join("Source.md")).unwrap(),
+            "Learning Rust every day.\n"
+        );
+
+        let mut rt2 = vault.open("Rust.md");
+        settle(&mut rt2);
+        rt2.update(|state, tx| {
+            state.link_unlinked_mention("Source.md".to_owned(), 1, "Rust".to_owned());
+            state.notes_settle(tx);
+        });
+        rt2.frame(0.0);
+
+        let disk = std::fs::read_to_string(vault.path().join("Source.md")).unwrap();
+        assert_eq!(disk, "Learning [[Rust]] every day.\n");
+        let rust_path = core_vault::VaultPath::new("Rust.md").unwrap();
+        assert_eq!(rt2.state.index().backlinks(&rust_path).len(), 1);
     }
 }

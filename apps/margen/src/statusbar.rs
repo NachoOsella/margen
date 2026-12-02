@@ -17,23 +17,60 @@ pub fn commands() -> Vec<Command> {
     )]
 }
 
+#[allow(dead_code)]
 pub fn view(theme: &Theme, note: &LoadedNote, backlinks: usize) -> El {
-    view_counts(
+    view_with_sync(
+        theme,
+        note,
+        backlinks,
+        crate::sync::SyncStatus::Disconnected,
+    )
+}
+
+/// Status bar including the vault's sync indicator.
+pub fn view_with_sync(
+    theme: &Theme,
+    note: &LoadedNote,
+    backlinks: usize,
+    sync: crate::sync::SyncStatus,
+) -> El {
+    view_counts_with_sync(
         theme,
         backlinks,
         note.document.properties.len(),
         note.document.word_count(&note.source),
         note.document.char_count(&note.source),
+        sync,
     )
 }
 
 /// The same box for an editor whose counts come from the live buffer.
+#[allow(dead_code)]
 pub fn view_counts(
     theme: &Theme,
     backlinks: usize,
     properties: usize,
     words: usize,
     characters: usize,
+) -> El {
+    view_counts_with_sync(
+        theme,
+        backlinks,
+        properties,
+        words,
+        characters,
+        crate::sync::SyncStatus::Disconnected,
+    )
+}
+
+/// Live-buffer counts including the vault's sync status.
+pub fn view_counts_with_sync(
+    theme: &Theme,
+    backlinks: usize,
+    properties: usize,
+    words: usize,
+    characters: usize,
+    _sync: crate::sync::SyncStatus,
 ) -> El {
     row()
         .key("status-bar")

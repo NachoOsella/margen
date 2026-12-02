@@ -104,10 +104,13 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "app:toggle-zen-mode" => Msg::ToggleZenMode,
         "app:help" => Msg::Help,
         "bookmarks:toggle" => Msg::ToggleBookmarks,
+        "bookmarks:toggle-note" => Msg::ToggleNoteBookmark,
+        "bookmarks:add-search" => Msg::PinCurrentSearch,
         "bookmarks:open" => Msg::OpenBookmarks,
         "templates:insert" => Msg::InsertTemplate,
         "trash:open" => Msg::OpenTrash,
         ids::SYNC => Msg::OpenSyncPanel,
+        "sync:history" => Msg::SyncHistoryCommand,
         "study:flashcards-panel" => Msg::OpenFlashcardsPanel,
         "markdown:source-mode" => Msg::ToggleSourceMode,
         "graph:local" => Msg::OpenLocalGraph,
@@ -715,10 +718,13 @@ catalog! {
     // Wave 1 commands
     ToggleZenMode => "Toggle Zen mode", "Alternar el modo Zen";
     ToggleBookmarks => "Toggle bookmarks", "Mostrar u ocultar marcadores";
+    ToggleNoteBookmark => "Toggle note bookmark", "Añadir o quitar marcador de la nota";
+    PinCurrentSearch => "Pin current search", "Guardar la búsqueda actual";
     OpenBookmarks => "Open bookmarks", "Abrir marcadores";
     InsertTemplate => "Insert template", "Insertar plantilla";
     OpenTrash => "Restore from trash", "Restaurar de la papelera";
     OpenSyncPanel => "Open the sync panel", "Abrir el panel de sincronización";
+    SyncHistoryCommand => "GitHub: Note history", "GitHub: Historial de la nota";
     OpenFlashcardsPanel => "Study: Open flashcards panel", "Estudio: Abrir panel de tarjetas";
 
     // Source mode

@@ -42,6 +42,7 @@ mod templates;
 mod theme;
 mod trash_ui;
 mod vault;
+mod vault_switcher;
 mod widgets;
 mod wikilinks;
 mod workspace;
@@ -309,6 +310,9 @@ pub struct State {
     pub bookmarks: core_workspace::Bookmarks,
     pub template_picker: templates::Picker,
     pub trash_dialog: Option<trash_ui::Dialog>,
+    pub recent_vaults: Vec<String>,
+    pub vault_switcher: vault_switcher::VaultSwitcherState,
+    last_clock: f64,
     command_language: i18n::Lang,
     /// Page rasters and page counts for PDF viewer tabs and inline previews.
     pub pdf: pdf::Viewer,
@@ -403,6 +407,9 @@ impl State {
             bookmarks: Default::default(),
             template_picker: Default::default(),
             trash_dialog: None,
+            recent_vaults: Vec::new(),
+            vault_switcher: vault_switcher::VaultSwitcherState::default(),
+            last_clock: 0.0,
             command_language: i18n::active(),
             pdf: pdf::Viewer::with_sync(sync),
             commands: command_registry(),
@@ -483,6 +490,9 @@ impl State {
             bookmarks: Default::default(),
             template_picker: Default::default(),
             trash_dialog: None,
+            recent_vaults: Vec::new(),
+            vault_switcher: vault_switcher::VaultSwitcherState::default(),
+            last_clock: 0.0,
             command_language: i18n::active(),
             pdf: pdf::Viewer::with_sync(true),
             commands: command_registry(),
@@ -823,6 +833,20 @@ impl State {
                 .split_ratio
                 .clamp(SPLIT_RATIO_MIN, 1.0 - SPLIT_RATIO_MIN);
         }
+        for path in settings.recent_vaults {
+            if self.recent_vaults.len() >= vault_switcher::MAX_RECENT_VAULTS {
+                break;
+            }
+            if !path.is_empty() && !self.recent_vaults.iter().any(|seen| seen == &path) {
+                self.recent_vaults.push(path);
+            }
+        }
+        if !self.root.as_os_str().is_empty() {
+            let root = self.root.clone();
+            if self.record_recent_vault(&root) && self.persist {
+                self.panels_changed();
+            }
+        }
     }
 
     /// The sizes this device remembers.
@@ -834,6 +858,7 @@ impl State {
             right_sidebar_collapsed: !self.right.open,
             split_ratio: self.split_ratio,
             window: (self.window_height > 0.0).then_some((self.window_width, self.window_height)),
+            recent_vaults: (!self.recent_vaults.is_empty()).then(|| self.recent_vaults.clone()),
         }
     }
 
@@ -1068,6 +1093,131 @@ impl State {
 
     pub fn show_notice(&mut self, message: String) {
         self.notice = Some(message);
+    }
+
+    /// Arms auto-sync debounce after a local note or vault write on disk.
+    pub(crate) fn note_vault_written(&mut self) {
+        if self.persist {
+            self.sync_ui.note_local_change(self.last_clock);
+        }
+    }
+
+    fn record_recent_vault(&mut self, root: &Path) -> bool {
+        let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let entry = resolved.to_string_lossy().into_owned();
+        if entry.is_empty() {
+            return false;
+        }
+        let prev = self.recent_vaults.clone();
+        self.recent_vaults.retain(|seen| {
+            if seen == &entry {
+                return false;
+            }
+            let seen_canon = std::fs::canonicalize(seen).ok();
+            seen_canon.as_ref() != Some(&resolved)
+        });
+        self.recent_vaults.insert(0, entry);
+        self.recent_vaults
+            .truncate(vault_switcher::MAX_RECENT_VAULTS);
+        self.recent_vaults != prev
+    }
+
+    /// Shows the vault switcher modal and remembers the prior focus key.
+    pub fn open_vault_switcher(&mut self, tx: &mut Tx) {
+        self.more_menu = None;
+        self.tab_menu = None;
+        self.vault_switcher.open = true;
+        self.vault_switcher.selected = 0;
+        self.vault_switcher.error = None;
+        self.vault_switcher.path_input = rune::TextEdit::new("");
+        self.vault_switcher.previous_focus = tx
+            .focused()
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        tx.focus("vault-switcher:input", true);
+    }
+
+    /// Closes the vault switcher and returns focus to where it opened from.
+    pub fn close_vault_switcher(&mut self, tx: &mut Tx) {
+        if !self.vault_switcher.open {
+            return;
+        }
+        self.vault_switcher.open = false;
+        self.vault_switcher.error = None;
+        let target = self
+            .vault_switcher
+            .previous_focus
+            .take()
+            .unwrap_or_else(|| pane_viewport(self.active_pane));
+        tx.focus(target, true);
+    }
+
+    /// Switches the open workspace to another vault folder on disk after securing edits.
+    pub fn switch_vault(&mut self, path: PathBuf, tx: &mut Tx) {
+        if !path.is_dir() {
+            self.vault_switcher.error = Some(i18n::t(crate::i18n::Msg::VaultNotFound).to_owned());
+            return;
+        }
+        let blocked_before_flush = self
+            .panes
+            .iter()
+            .flat_map(|pane| &pane.tabs)
+            .find_map(|tab| {
+                let unsaved = tab.editor.conflict
+                    || (!self.persist && (tab.editor.dirty || tab.editor.in_flight != 0));
+                unsaved.then(|| tab.editor.path.clone())
+            });
+        if let Some(unsaved_path) = blocked_before_flush {
+            let message = i18n::fill(crate::i18n::Msg::UnsavedChangesKept, &unsaved_path);
+            self.vault_switcher.error = Some(message.clone());
+            self.notice = Some(message);
+            return;
+        }
+        let lost = self.flush_tabs_blocking();
+        if let Some(lost_path) = lost.first() {
+            let message = i18n::fill(crate::i18n::Msg::VaultKeptForDraft, lost_path);
+            self.vault_switcher.error = Some(message.clone());
+            self.notice = Some(message);
+            return;
+        }
+        if self
+            .panes
+            .iter()
+            .flat_map(|pane| &pane.tabs)
+            .any(|tab| tab.editor.conflict)
+        {
+            return;
+        }
+        self.vault_switcher.open = false;
+        self.vault_switcher.error = None;
+        self.more_menu = None;
+        self.tab_menu = None;
+        self.palette.close();
+        self.find = find::Find::default();
+        self.link_complete = link_complete::Completion::default();
+        self.wikilinks = wikilinks::Links::default();
+        self.props = properties::PropsUi::default();
+        self.bookmarks = Default::default();
+        self.template_picker = Default::default();
+        self.trash_dialog = None;
+        self.search = search::Search::default();
+        self.close_study();
+        self.study.calendar_open = false;
+        self.study.planner = Default::default();
+        self.right.reset_for_vault();
+
+        self.record_recent_vault(&path);
+        self.panels_changed();
+        self.loading = true;
+        self.error = None;
+        self.notice = None;
+        if self.sync {
+            let loaded = vault::load_vault(&[path]);
+            self.apply_vault(loaded);
+            tx.focus(pane_viewport(self.active_pane), true);
+        } else {
+            self.loader.start_vault(vec![path]);
+        }
     }
 
     /// Runs the close or navigation a deferred save was waiting for, once the tab is clean.
@@ -1492,7 +1642,7 @@ impl State {
             .panes
             .get(pane)
             .and_then(|pane| pane.tabs.get(pane.active))
-            .is_some_and(|tab| tab.editor.mode == editor_view::Mode::Live);
+            .is_some_and(|tab| tab.editor.mode.is_editable());
         if live {
             tx.focus(pane_key(pane, "editor"), true);
         } else {
@@ -1926,7 +2076,7 @@ impl State {
         let Some(note) = tab.note.as_ref() else {
             return false;
         };
-        let live = tab.editor.mode == editor_view::Mode::Live && tab.editor.path == note.path;
+        let live = tab.editor.mode.is_editable() && tab.editor.path == note.path;
         // Unsaved edits move headings, so live preview reads the buffer it shows.
         let edited = (live && tab.editor.dirty).then(|| core_markdown::parse(&tab.editor.source()));
         let document = edited.as_ref().unwrap_or(&note.document);
@@ -2024,6 +2174,7 @@ impl State {
                 let settings_root = self.persist.then(|| self.root.clone());
                 self.settings.adopt(vault.settings, settings_root);
                 self.panes[0].tabs[0].editor.mode = self.default_view();
+                self.record_recent_vault(&self.root.clone());
                 self.sync_ui.attach(self.root.clone(), self.persist);
                 self.hotkeys
                     .set_bindings(self.settings.config.hotkeys.clone());
@@ -2179,12 +2330,12 @@ impl State {
         tab
     }
 
-    /// The view `[editor] view_mode` asks for. Margen's editable view shows the Markdown source
-    /// with live decorations, so both `source` and `live` open it.
+    /// The view `[editor] view_mode` asks for.
     fn default_view(&self) -> editor_view::Mode {
         match self.settings.config.editor.view_mode {
             core_config::ViewMode::Reading => editor_view::Mode::Reading,
-            core_config::ViewMode::Live | core_config::ViewMode::Source => editor_view::Mode::Live,
+            core_config::ViewMode::Live => editor_view::Mode::Live,
+            core_config::ViewMode::Source => editor_view::Mode::Source,
         }
     }
 
@@ -2361,7 +2512,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = help::view(&theme, state) {
         root = root.child(layer);
     }
-    motion::root(root)
+    if state.vault_switcher.open {
+        root = root.child(vault_switcher::view(&theme, state));
+    }
+    motion::root_with(root, state.settings.config.appearance.motion)
 }
 
 /// The registry the palette lists and hotkeys dispatch to: every feature module's commands plus
@@ -2387,11 +2541,19 @@ fn command_registry() -> Vec<Command> {
     commands.extend(rightpanel::commands());
     commands.extend(zen::commands());
     commands.extend(help::commands());
+    commands.extend(vault_switcher::commands());
     commands
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.template_picker.is_open() || state.trash_dialog.is_some() {
+        return false;
+    }
+    if state.vault_switcher.open {
+        if event.key == Key::Escape {
+            state.close_vault_switcher(tx);
+            return true;
+        }
         return false;
     }
     // The reference is a modal: Escape dismisses it and every other key belongs to it, so no
@@ -2543,6 +2705,7 @@ pub(crate) fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 }
 
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    state.last_clock = now;
     let mut changed = state.settings.drain();
     i18n::set(state.settings.config.general.language);
     if state.command_language != i18n::active() {
@@ -2568,7 +2731,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         Some(study::Held::Quit) if state.drafts_secured() => tx.quit(),
         Some(_) | None => {}
     }
-    changed |= state.poll_sync();
+    changed |= state.poll_sync_at(now, true, tx);
     changed |= state.poll_notes(tx);
     let messages = state.loader.take();
     for message in messages {
@@ -2632,6 +2795,34 @@ fn scene_kitchen_sink(state: &mut State) {
         return;
     }
     let _ = state.open_sync(KITCHEN_SINK_NOTE);
+}
+
+fn scene_kitchen_sink_light(state: &mut State) {
+    scene_kitchen_sink(state);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
+}
+
+fn scene_source_mode(state: &mut State) {
+    scene_kitchen_sink(state);
+    if let Some(tab) = state.active_tab_mut() {
+        tab.editor.mode = editor_view::Mode::Source;
+    }
+}
+
+fn scene_vault_switcher(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.recent_vaults = vec![
+        state.root.display().to_string(),
+        "/home/demo/Work Notes".to_owned(),
+        "/home/demo/Research".to_owned(),
+    ];
+    state.vault_switcher.open = true;
 }
 
 /// Obsidian's backlinks panel on the pitch note, with the unlinked section open.
@@ -2698,6 +2889,20 @@ fn scene_graph(state: &mut State) {
     graph::open(state);
 }
 
+fn scene_graph_local(state: &mut State) {
+    scene_graph(state);
+    state.graph.toggle_local();
+    state.graph.toggle_color_by_folder();
+}
+
+fn scene_graph_local_light(state: &mut State) {
+    scene_graph_local(state);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
+}
+
 fn scene_split(state: &mut State) {
     if !state.sync {
         return;
@@ -2722,6 +2927,33 @@ fn scene_sync(state: &mut State) {
     state.sync_ui.preview_demo();
     let mut tx = Tx::default();
     state.open_sync_panel(&mut tx);
+}
+
+fn scene_sync_conflict(state: &mut State) {
+    scene_sync(state);
+    let copy_path =
+        "Pitches/Local LLMs make note-taking private again (conflict 2026-12-02).md".to_owned();
+    state.sync_ui.copies = vec![copy_path.clone()];
+    state.sync_ui.conflict = sync::ConflictView {
+        open: true,
+        original_path: PITCH_NOTE.to_owned(),
+        copy_path,
+        loading: false,
+        resolving: false,
+        diff: core_sync::diff_lines(
+            "# Local LLMs\nShared paragraph.\nLocal draft line.\n",
+            "# Local LLMs\nShared paragraph.\nRemote edit line.\n",
+            3,
+        )
+        .hunks
+        .into_iter()
+        .flat_map(|hunk| hunk.lines)
+        .collect(),
+        original_bytes: None,
+        copy_bytes: None,
+        error: None,
+        notice: None,
+    };
 }
 
 fn scene_sync_signed_out(state: &mut State) {
@@ -2926,6 +3158,50 @@ fn scene_study_planner(state: &mut State) {
     state.drain_study(0.0);
 }
 
+fn scene_study_calendar(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let root = std::env::temp_dir().join(format!("margen-calendar-scene-{}", std::process::id()));
+    let note = "#flashcards\n\nWhat does FSRS stand for? :: Free Spaced Repetition Scheduler\n\
+                The TCP handshake has ==3== steps\n";
+    let exam = core_review::Exam {
+        id: "scene-cal".to_owned(),
+        name: "Networks midterm".to_owned(),
+        date: state
+            .study
+            .calendar_today
+            .checked_add(time::Duration::days(5))
+            .unwrap_or(state.study.calendar_today),
+        subject: core_review::Subject::parse("Networks.md"),
+        priority_notes: Vec::new(),
+    };
+    let written = std::fs::create_dir_all(root.join(".app/study"))
+        .and_then(|()| std::fs::write(root.join("Networks.md"), note))
+        .and_then(|()| {
+            std::fs::write(
+                root.join(core_review::EXAMS_PATH),
+                format!("{}\n", exam.to_jsonl()),
+            )
+        });
+    if written.is_err() {
+        return;
+    }
+    state.root = root;
+    state.open_planner();
+    state.drain_study(0.0);
+    state.study.calendar_open = true;
+}
+
+fn scene_study_calendar_light(state: &mut State) {
+    scene_study_calendar(state);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
+}
+
 fn main() {
     let size = if rune::is_headless() {
         None
@@ -2953,6 +3229,9 @@ fn main() {
             ("pdf-light", scene_pdf_light),
             ("pdf-embed", scene_pdf_embed),
             ("kitchen-sink", scene_kitchen_sink),
+            ("kitchen-sink-light", scene_kitchen_sink_light),
+            ("source-mode", scene_source_mode),
+            ("vault-switcher", scene_vault_switcher),
             ("split", scene_split),
             ("sidebar-narrow", |state| {
                 scene_split(state);
@@ -2973,6 +3252,7 @@ fn main() {
             ("properties-edit", properties::scene),
             ("settings", scene_settings),
             ("sync", scene_sync),
+            ("sync-conflict", scene_sync_conflict),
             ("sync-signed-out", scene_sync_signed_out),
             ("sync-sign-in", scene_sync_sign_in),
             ("settings-light", scene_settings_light),
@@ -3014,7 +3294,11 @@ fn main() {
             ("study", scene_study_answer),
             ("study-question", scene_study_question),
             ("study-planner", scene_study_planner),
+            ("study-calendar", scene_study_calendar),
+            ("study-calendar-light", scene_study_calendar_light),
             ("graph", scene_graph),
+            ("graph-local", scene_graph_local),
+            ("graph-local-light", scene_graph_local_light),
             ("right-panel", scene_right_panel),
             ("right-panel-es", scene_right_spanish),
             ("right-tags", scene_right_tags),
@@ -3049,11 +3333,13 @@ fn main() {
     .on_close(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
         state.flush_study_blocking();
+        state.flush_sync_blocking();
         state.flush_device();
     })
     .on_quit(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
         state.flush_study_blocking();
+        state.flush_sync_blocking();
         state.flush_device();
     })
     .run();

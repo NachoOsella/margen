@@ -18,6 +18,50 @@ ui_font = \"JetBrains Mono Nerd Font\"
 code_font = \"\"
 ";
 
+fn copy_tracked(from: &Path, to: &Path) -> bool {
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(from)
+        .args(["ls-files", "-z"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() || output.stdout.is_empty() {
+        return false;
+    }
+    if fs::create_dir_all(to).is_err() {
+        return false;
+    }
+    let mut copied = false;
+    for entry in output.stdout.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let rel_path = Path::new(rel);
+        if rel_path.starts_with(".trash")
+            || rel_path.starts_with(".app/local")
+            || rel_path.starts_with(".app/cache")
+        {
+            continue;
+        }
+        let src = from.join(rel_path);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = to.join(rel_path);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("the fixture copy folder");
+        }
+        fs::copy(&src, &dst).expect("a fixture file");
+        copied = true;
+    }
+    copied
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("the fixture copy folder");
     for entry in fs::read_dir(from).expect("the fixture folder") {
@@ -88,7 +132,9 @@ pub fn root() -> PathBuf {
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
                 let _ = fs::remove_dir_all(&path);
-                copy_tree(&source(), &path);
+                if !copy_tracked(&source(), &path) {
+                    copy_tree(&source(), &path);
+                }
                 let app_dir = path.join(".app");
                 fs::create_dir_all(&app_dir).expect("the fixture .app folder");
                 fs::write(app_dir.join("settings.toml"), BASELINE_SETTINGS)

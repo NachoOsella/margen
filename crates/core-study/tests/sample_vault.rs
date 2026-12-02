@@ -10,8 +10,11 @@ use std::collections::HashSet;
 
 fn sample_vault() -> Vec<(VaultPath, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault");
-    let mut files = Vec::new();
-    collect_markdown(&root, &mut files);
+    let mut files = tracked_markdown(&root).unwrap_or_else(|| {
+        let mut fallback = Vec::new();
+        collect_markdown(&root, &mut fallback);
+        fallback
+    });
     files.sort();
     let mut notes = Vec::new();
     for file in files {
@@ -26,6 +29,41 @@ fn sample_vault() -> Vec<(VaultPath, String)> {
         ));
     }
     notes
+}
+
+fn tracked_markdown(root: &Path) -> Option<Vec<PathBuf>> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z"])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in output.stdout.split(|&byte| byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let rel = std::str::from_utf8(entry).ok()?;
+        let rel_path = Path::new(rel);
+        if rel_path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.starts_with('.'))
+        }) {
+            continue;
+        }
+        if rel_path
+            .extension()
+            .is_some_and(|extension| extension == "md")
+        {
+            files.push(root.join(rel_path));
+        }
+    }
+    (!files.is_empty()).then_some(files)
 }
 
 fn collect_markdown(directory: &Path, files: &mut Vec<PathBuf>) {

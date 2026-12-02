@@ -169,6 +169,17 @@ pub(crate) struct MentionKey {
 }
 
 impl RightSidebar {
+    /// Clears per-vault expansions and cached queries while keeping panel geometry and openness.
+    pub(crate) fn reset_for_vault(&mut self) {
+        self.cancel_mentions();
+        self.opened_groups.clear();
+        self.opened_unlinked.clear();
+        self.folded_tags.clear();
+        self.selected_tag = None;
+        self.unlinked = None;
+        *self.cache.get_mut() = Cache::default();
+    }
+
     pub(crate) fn toggle_group(&mut self, source: &str) {
         if !self.opened_groups.remove(source) {
             self.opened_groups.insert(source.to_owned());
@@ -1658,8 +1669,7 @@ impl Cache {
     fn refresh(&mut self, state: &State, note: Option<&LoadedNote>, view: View) {
         let index = state.index();
         let editor = state.active_editor().filter(|editor| {
-            editor.mode == crate::editor_view::Mode::Live
-                && note.is_some_and(|n| n.path == editor.path)
+            editor.mode.is_editable() && note.is_some_and(|n| n.path == editor.path)
         });
         let stamp = Stamp {
             index: (state.index_revision, index.revision()),

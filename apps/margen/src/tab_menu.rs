@@ -140,7 +140,9 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
     use core_config::commands as ids;
     if note_path.is_some() {
         let (reading, glyph) = match tab.editor.mode {
-            crate::editor_view::Mode::Live => (t(Msg::ReadingView), &icons::BOOK_OPEN),
+            crate::editor_view::Mode::Live | crate::editor_view::Mode::Source => {
+                (t(Msg::ReadingView), &icons::BOOK_OPEN)
+            }
             crate::editor_view::Mode::Reading => (t(Msg::LivePreview), &icons::PENCIL),
         };
         menu = menu.child(item(

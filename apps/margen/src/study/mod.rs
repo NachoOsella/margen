@@ -294,10 +294,13 @@ pub enum Held {
     Quit,
 }
 
-#[derive(Default)]
 pub struct Study {
     pub overlay: Option<Overlay>,
     pub planner: Planner,
+    pub calendar_open: bool,
+    pub calendar_year: i32,
+    pub calendar_month: u8,
+    pub calendar_today: time::Date,
     /// The last write error, shown on the card.
     pub save_error: Option<String>,
     /// Ratings not yet in the log, oldest first. Cleared only by a successful write or by
@@ -318,12 +321,63 @@ pub struct Study {
     hold: Arc<Mutex<()>>,
 }
 
+impl Default for Study {
+    fn default() -> Self {
+        let fallback_today =
+            time::Date::from_calendar_date(2026, time::Month::January, 1).expect("valid date");
+        Self {
+            overlay: None,
+            planner: Planner::default(),
+            calendar_open: false,
+            calendar_year: fallback_today.year(),
+            calendar_month: fallback_today.month() as u8,
+            calendar_today: fallback_today,
+            save_error: None,
+            pending: Vec::new(),
+            close_when_saved: None,
+            inbox: Arc::default(),
+            jobs: None,
+            generation: 0,
+            inline: false,
+            in_flight: 0,
+            #[cfg(test)]
+            hold: Arc::default(),
+        }
+    }
+}
+
 impl Study {
     pub fn new(inline: bool) -> Self {
         Self {
             inline,
             ..Self::default()
         }
+    }
+
+    #[allow(dead_code, reason = "called by the Study Hub calendar toggle")]
+    pub fn toggle_calendar(&mut self) {
+        self.calendar_open = !self.calendar_open;
+    }
+
+    #[allow(dead_code, reason = "called by the Study Hub calendar navigation")]
+    pub fn shift_calendar_month(&mut self, delta: i32) {
+        let (year, month) =
+            core_review::shift_month(self.calendar_year, self.calendar_month, delta);
+        self.calendar_year = year;
+        self.calendar_month = month;
+    }
+
+    #[allow(dead_code, reason = "consumed by the Study Hub exam calendar view")]
+    pub fn calendar_month_model(&self) -> Option<core_review::CalendarMonth> {
+        let overview = self.planner.overview.as_ref()?.as_ref().ok()?;
+        let exams: Vec<Exam> = overview.exams.iter().map(|row| row.exam.clone()).collect();
+        Some(core_review::build_exam_calendar(
+            self.calendar_year,
+            self.calendar_month,
+            self.calendar_today,
+            &exams,
+            &overview.forecast,
+        ))
     }
 
     pub fn set_waker(&self, waker: Waker) {
@@ -427,6 +481,13 @@ impl State {
 
     /// Opens the planner and asks the worker for the exams and the progress.
     pub fn open_planner(&mut self) {
+        let already_planner = matches!(self.study.overlay, Some(Overlay::Planner));
+        let today = now().date();
+        self.study.calendar_today = today;
+        if !already_planner {
+            self.study.calendar_year = today.year();
+            self.study.calendar_month = today.month() as u8;
+        }
         self.study.generation += 1;
         self.study.planner.error = None;
         self.study.planner.overview = None;

@@ -21,7 +21,7 @@ use crate::theme;
 const DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// The sizes the shell keeps per device, outliving a launch but never syncing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Panels {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
@@ -30,6 +30,8 @@ pub struct Panels {
     pub split_ratio: f32,
     /// The window size in points, once a layout has reported it.
     pub window: Option<(f32, f32)>,
+    /// Recently opened vault paths when modified by the app. `None` keeps the file's entry intact.
+    pub recent_vaults: Option<Vec<String>>,
 }
 
 impl Default for Panels {
@@ -41,6 +43,7 @@ impl Default for Panels {
             right_sidebar_collapsed: true,
             split_ratio: 0.5,
             window: None,
+            recent_vaults: None,
         }
     }
 }
@@ -181,6 +184,14 @@ pub fn write(path: &Path, panels: Panels) -> Result<(), String> {
         text = edit::set(&text, &["window", "height"], f64::from(height))
             .map_err(|error| error.to_string())?;
     }
+    if let Some(recent) = panels
+        .recent_vaults
+        .as_ref()
+        .filter(|list| !list.is_empty())
+    {
+        text = edit::set(&text, &["recent_vaults"], recent.clone())
+            .map_err(|error| error.to_string())?;
+    }
 
     // A private temporary file in the same directory, flushed and renamed, so no reader or other
     // instance ever sees a partial file.
@@ -288,6 +299,7 @@ mod tests {
             right_sidebar_collapsed: false,
             split_ratio: 0.4,
             window: Some((1400.0, 900.0)),
+            recent_vaults: None,
         };
         write(&path, panels).expect("write");
 

@@ -1010,3 +1010,55 @@ fn the_progress_sections_read_in_spanish_and_english() {
     rt.state.settings.config.general.language = core_config::Language::En;
     rt.frame(0.0);
 }
+
+#[test]
+fn study_calendar_toggles_shifts_months_and_maps_exams() {
+    let vault = Temp::new("calendar");
+    std::fs::write(
+        vault.0.join("Bio.md"),
+        "#flashcards\n\nCell powerhouse? :: Mitochondria\n",
+    )
+    .unwrap();
+    let exam_date = core_review::parse_date("2026-06-15").unwrap();
+    let exam = core_review::Exam {
+        id: "e-cal".to_owned(),
+        name: "Bio Final".to_owned(),
+        date: exam_date,
+        subject: core_review::Subject::parse("Bio.md"),
+        priority_notes: Vec::new(),
+    };
+    let study_dir = vault.0.join(".app/study");
+    std::fs::create_dir_all(&study_dir).unwrap();
+    std::fs::write(
+        vault.0.join(core_review::EXAMS_PATH),
+        format!("{}\n", exam.to_jsonl()),
+    )
+    .unwrap();
+
+    let mut state = State::open(vec![vault.0.clone()], true);
+    state.open_planner();
+    state.drain_study(0.0);
+    let today = state.study.calendar_today;
+    assert!(!state.study.calendar_open);
+    state.study.toggle_calendar();
+    assert!(state.study.calendar_open);
+
+    state.study.calendar_year = 2026;
+    state.study.calendar_month = 5;
+    state.study.shift_calendar_month(1);
+    assert_eq!(
+        (state.study.calendar_year, state.study.calendar_month),
+        (2026, 6)
+    );
+
+    let model = state.study.calendar_month_model().expect("calendar model");
+    assert_eq!((model.year, model.month), (2026, 6));
+    let cell = model
+        .days
+        .iter()
+        .find(|day| day.date == exam_date)
+        .expect("exam date cell present");
+    assert_eq!(cell.exams.len(), 1);
+    assert_eq!(cell.exams[0].name, "Bio Final");
+    assert_eq!(cell.exams[0].days_until, (exam_date - today).whole_days());
+}

@@ -95,7 +95,7 @@ impl State {
         let searchable = tab.id == id
             && tab.note.is_some()
             && !tab.editor.path.is_empty()
-            && tab.editor.mode == Mode::Live;
+            && tab.editor.mode.is_editable();
         searchable.then_some((pane, id))
     }
 
@@ -132,7 +132,7 @@ impl State {
             return;
         }
         let id = tab.id;
-        if tab.editor.mode != Mode::Live {
+        if !tab.editor.mode.is_editable() {
             self.set_editor_mode(pane, Mode::Live);
         }
         let reopened = self.find.target == Some((pane, id));

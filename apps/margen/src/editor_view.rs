@@ -63,8 +63,17 @@ const FOLD_PILL: &str = "fold:";
 pub enum Mode {
     /// Editable live preview. The default, as in Obsidian.
     Live,
+    /// Plain editable Markdown source without live preview styling or fold chevrons.
+    Source,
     /// The rendered reading view.
     Reading,
+}
+
+impl Mode {
+    /// Whether this mode renders the editable Markdown buffer instead of Reading view.
+    pub fn is_editable(self) -> bool {
+        matches!(self, Self::Live | Self::Source)
+    }
 }
 
 /// Per-tab editor state. Created empty with the tab and loaded when a note arrives.
@@ -812,7 +821,7 @@ impl State {
             Some(tab) => tab.editor.mode,
             None => return,
         };
-        let next = if mode == Mode::Live {
+        let next = if mode.is_editable() {
             Mode::Reading
         } else {
             Mode::Live
@@ -820,6 +829,26 @@ impl State {
         self.set_editor_mode(pane, next);
         if next == Mode::Reading {
             tx.focus(pane_viewport(pane), true);
+        }
+    }
+
+    pub fn toggle_source_mode(&mut self, pane: usize, tx: &mut Tx) {
+        let mode = match self
+            .panes
+            .get(pane)
+            .and_then(|pane| pane.tabs.get(pane.active))
+        {
+            Some(tab) => tab.editor.mode,
+            None => return,
+        };
+        let next = if mode == Mode::Source {
+            Mode::Live
+        } else {
+            Mode::Source
+        };
+        self.set_editor_mode(pane, next);
+        if next.is_editable() {
+            tx.focus(pane_key(pane, "editor"), true);
         }
     }
 
@@ -1182,6 +1211,7 @@ pub(crate) fn apply_save_message(
         return match result {
             SaveResult::Saved { content } => {
                 state.index_after_save(&path, &content);
+                state.note_vault_written();
                 true
             }
             SaveResult::Conflict => {
@@ -1211,6 +1241,7 @@ pub(crate) fn apply_save_message(
             tab.editor.dirty_since = tab.editor.dirty.then_some(now);
             tab.editor.save_due = if tab.editor.dirty { Some(now) } else { None };
             state.index_after_save(&path, &content);
+            state.note_vault_written();
             state.finish_pending_action(tab_id, tx);
             true
         }
@@ -1378,10 +1409,11 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
     (spans, strikes, fills)
 }
 
-/// The live preview: the inline title, the Properties block and the editable body.
+/// The live preview or raw source editor: the inline title, the Properties block and the
+/// editable body.
 pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &Tab) -> El {
     let editor = &tab.editor;
-    let (spans, strikes, fills) = decorate(theme, state, note, tab);
+    let source_mode = editor.mode == Mode::Source;
     let links = reading::LinkSeq::default();
     let mut content = col()
         .key(pane_key(pane, "note-content"))
@@ -1392,12 +1424,60 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         content = content.max_w(theme.readable_width);
     }
     content = content.child(reading::title(theme, pane, note));
-    if let Some(block) = crate::properties::block(theme, state, pane, note, &links) {
+    if !source_mode && let Some(block) = crate::properties::block(theme, state, pane, note, &links)
+    {
         content = content.child(block);
     }
     let key = pane_key(pane, "editor");
     let tab_id = tab.id;
     let press_key = key.clone();
+    if source_mode {
+        let mut spans = Vec::new();
+        if let Some((found, current)) = crate::find::highlights(state, tab.id) {
+            for (index, range) in found.into_iter().enumerate() {
+                let fill = if Some(index) == current {
+                    theme.search_match.alpha(0.75)
+                } else {
+                    theme.search_match
+                };
+                spans.push(Span::new(range.start, range.end).bg(fill, 2.0));
+            }
+        }
+        let field = text_input(
+            &editor.text,
+            theme.code().lh((theme.code_size * 1.55).round()),
+        )
+        .key(key)
+        .role("textbox")
+        .label(format!("{} source editor", vault::note_title(&note.path)))
+        .w_full()
+        .color(theme.text_normal)
+        .caret(theme.accent, theme.accent.alpha(0.25))
+        .reveal_caret_on_focus(true)
+        .spans(spans)
+        .on_edit(move |state: &mut State| state.editor_text_mut(tab_id))
+        .on_input_key(move |state: &mut State, event: &KeyEvent, tx: &mut Tx| {
+            input_key(state, tab_id, event, tx)
+        })
+        .on_input_change(move |state: &mut State, tx: &mut Tx| {
+            state.editor_changed(tab_id, tx);
+            state.link_complete_changed(tab_id, true);
+        })
+        .on_input_selection(move |state: &mut State, _: &mut Tx| {
+            state.editor_caret_changed(tab_id);
+            state.link_complete_changed(tab_id, false);
+        })
+        .on_focus_change(move |state: &mut State, focused, _: &mut Tx| {
+            if !focused {
+                state.link_complete_blur(tab_id);
+            }
+        })
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            let _ = press(state, tab_id, &press_key, tx);
+        });
+        return content.child(field);
+    }
+    let (spans, strikes, fills) = decorate(theme, state, note, tab);
     let folded: Vec<usize> = editor.folds.folded_lines().collect();
     let pill_folded = folded.clone();
     let style_folded = folded;
@@ -1515,7 +1595,7 @@ fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> b
     };
     let now_ms = (tx.clock() * 1000.0) as u64;
     match state.tab_with_id_mut(tab_id) {
-        Some(tab) if tab.editor.mode == Mode::Live => {
+        Some(tab) if tab.editor.mode.is_editable() => {
             // A mapped key is consumed even when the command is a no-op, so Rune never moves
             // focus or submits the field instead.
             let _ = tab.editor.apply(command, now_ms);
@@ -1648,6 +1728,10 @@ pub fn commands() -> Vec<crate::commands::Command> {
                 state.toggle_editor_mode(pane, tx);
             },
         ),
+        Command::new("markdown:source-mode", "Toggle source mode", |state, tx| {
+            let pane = state.active_pane;
+            state.toggle_source_mode(pane, tx);
+        }),
         Command::new(FOLD_SECTION, "Fold section", |state, _tx| {
             state.edit_folds(EditorTab::fold_section_at_caret);
         })
@@ -1955,5 +2039,42 @@ mod tests {
         assert_eq!(fold_pill_line("fold:12"), Some(12));
         assert_eq!(fold_pill_line("url:12"), None);
         assert_eq!(fold_pill_line("fold:x"), None);
+    }
+
+    #[test]
+    fn source_mode_toggles_cleanly_and_remains_editable() {
+        let vault = Vault::new(&[("Nota.md", "# Heading\n\nBody text\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let mut tx = Tx::default();
+        assert_eq!(state.active_mode(), super::Mode::Live);
+
+        crate::commands::run(&mut state, "markdown:source-mode", &mut tx);
+        assert_eq!(state.active_mode(), super::Mode::Source);
+        assert!(state.active_mode().is_editable());
+
+        crate::commands::run(
+            &mut state,
+            core_config::commands::TOGGLE_READING_VIEW,
+            &mut tx,
+        );
+        assert_eq!(state.active_mode(), super::Mode::Reading);
+        assert!(!state.active_mode().is_editable());
+
+        crate::commands::run(&mut state, "markdown:source-mode", &mut tx);
+        assert_eq!(state.active_mode(), super::Mode::Source);
+
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1000.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        assert!(
+            rt.find("pane:0:editor").is_some(),
+            "source mode still renders the editor field"
+        );
     }
 }

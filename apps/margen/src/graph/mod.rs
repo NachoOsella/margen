@@ -1388,16 +1388,40 @@ pub fn label_style() -> TextStyle {
     TextStyle::new(11.0, 400.0).lh(14.0)
 }
 
-/// The graph's palette and hotkey entry.
+/// Focus the graph tab in the active pane on a 1-hop local graph around the open note.
+pub fn open_local(state: &mut State) -> usize {
+    let pane = state.active_pane;
+    let active_note = state
+        .panes
+        .get(pane)
+        .and_then(|p| p.tabs.get(p.active))
+        .and_then(|t| t.note.as_ref())
+        .map(|note| note.path.clone())
+        .or_else(|| state.active_path().map(str::to_owned));
+    if let Some(path) = active_note {
+        state.graph.set_current(Some(path));
+    }
+    state.graph.set_scope(GraphScope::Local { depth: 1 });
+    open_in(state, pane);
+    pane
+}
+
+/// The graph's palette and hotkey entries.
 pub fn commands() -> Vec<crate::commands::Command> {
-    vec![crate::commands::Command::new(
-        core_config::commands::OPEN_GRAPH,
-        "Open graph view",
-        |state, tx| {
-            let pane = open(state);
+    vec![
+        crate::commands::Command::new(
+            core_config::commands::OPEN_GRAPH,
+            "Open graph view",
+            |state, tx| {
+                let pane = open(state);
+                tx.focus(canvas_key(pane), true);
+            },
+        ),
+        crate::commands::Command::new("graph:local", "Open local graph", |state, tx| {
+            let pane = open_local(state);
             tx.focus(canvas_key(pane), true);
-        },
-    )]
+        }),
+    ]
 }
 
 fn ensure_current(state: &mut State) -> bool {
