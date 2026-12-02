@@ -10,7 +10,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::Path;
 
-use core_review::{DailyQueue, QueueConfig, REVIEWS_PATH, Rating, Record, ReviewLog, Scheduler};
+use core_markdown::PropertyValue;
+use core_review::{
+    DEFAULT_RETENTION, DailyQueue, EXAMS_PATH, Exam, ExamPlan, PlanConfig, Progress, QueueConfig,
+    REVIEWS_PATH, Rating, Record, ReviewLog, Scheduler, Subject,
+};
 use core_study::{Card, CardKind, extract};
 use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultError, VaultPath};
 use time::OffsetDateTime;
@@ -28,6 +32,8 @@ pub struct CardView {
     pub note: String,
     pub front: String,
     pub back: String,
+    /// Zero-based line where the card starts in its note, to open the note there.
+    pub line: usize,
 }
 
 impl CardView {
@@ -37,6 +43,7 @@ impl CardView {
             note: card.note.as_str().to_owned(),
             front: card.front.clone(),
             back: card.back.clone(),
+            line: card.lines.start,
         })
     }
 }
@@ -46,7 +53,41 @@ impl CardView {
 pub enum Scope {
     Note(String),
     Vault,
+    /// Notes in some folders, with some tags, or named.
+    Subject(Subject),
+    /// The subject of an exam. A review session follows the exam's plan: its daily new-card
+    /// target and, in the final week, its higher retention.
+    Exam(Exam),
 }
+
+impl Scope {
+    fn subject(&self) -> Option<&Subject> {
+        match self {
+            Scope::Subject(subject) => Some(subject),
+            Scope::Exam(exam) => Some(&exam.subject),
+            Scope::Note(_) | Scope::Vault => None,
+        }
+    }
+}
+
+/// What a session does with a rating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Today's due and new cards. Each rating is appended to the review log and moves the card's
+    /// schedule.
+    Review,
+    /// Every card in scope, in note order. Ratings are counted and never written.
+    Quick,
+    /// A timed test over a sample of the cards in scope, with results by note. Ratings are
+    /// counted and never written.
+    Mock,
+}
+
+/// Most cards a mock exam asks.
+pub const MOCK_CARDS: usize = 30;
+
+/// Seconds a mock exam allows per card.
+pub const MOCK_SECONDS_PER_CARD: f64 = 60.0;
 
 /// What a load found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,11 +102,13 @@ pub struct Loaded {
     pub skipped: Vec<String>,
 }
 
-/// Builds today's queue for `scope`. `now` fixes the day: a card is due when it falls before the
-/// next UTC midnight.
+/// Builds the session for `scope`. In [`Mode::Review`] that is today's queue, where `now` fixes the
+/// day: a card is due when it falls before the next UTC midnight. The other modes take every card
+/// in scope and never look at the schedule, though the counts still describe it.
 pub fn load(
     root: &Path,
     scope: &Scope,
+    mode: Mode,
     now: OffsetDateTime,
     config: &QueueConfig,
     write_ids: bool,
@@ -73,17 +116,20 @@ pub fn load(
     let fs = open(root)?;
     let notes = match scope {
         Scope::Note(path) => vec![path.clone()],
-        Scope::Vault => list_notes(&fs)?,
+        _ => list_notes(&fs)?,
     };
     let mut loaded = Loaded::default();
-    let mut cards: BTreeMap<String, CardView> = BTreeMap::new();
     let sidecar = read_sidecar(&fs)?;
     let mut fresh = Vec::new();
+    let mut ordered: Vec<CardView> = Vec::new();
     for note in notes {
         match note_cards(&fs, &note, &sidecar, &mut fresh) {
-            Ok(found) => {
-                for card in found {
-                    cards.entry(card.key.clone()).or_insert(card);
+            Ok((found, tags)) => {
+                if scope
+                    .subject()
+                    .is_none_or(|subject| subject.contains(&note, &tags))
+                {
+                    ordered.extend(found);
                 }
             }
             Err(error) => loaded.skipped.push(format!("{note}: {error}")),
@@ -99,22 +145,56 @@ pub fn load(
     }
 
     let log = read_log(&fs)?;
-    let states = log.rebuild(&Scheduler::new());
+    let mut states = log.rebuild(&Scheduler::new());
+    let mut cards: BTreeMap<String, CardView> = BTreeMap::new();
+    for card in &ordered {
+        cards
+            .entry(card.key.clone())
+            .or_insert_with(|| card.clone());
+    }
     let keys: Vec<String> = cards.keys().cloned().collect();
-    let queue = DailyQueue::build(&keys, &states, day_end(now), config);
+    let mut config = config.clone();
+    if let Scope::Exam(exam) = scope {
+        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, PlanConfig::default());
+        // The plan's pace is a floor: a far exam still allows the usual new cards, and a near
+        // one raises the limit to what the deadline needs.
+        config.new_limit = config.new_limit.max(plan.new_cards_per_day());
+        let retention = plan.retention_on(now.date());
+        if retention != DEFAULT_RETENTION {
+            states = log.rebuild(&Scheduler::new().with_desired_retention(retention));
+        }
+    }
+    let queue = DailyQueue::build(&keys, &states, day_end(now), &config);
     loaded.due = queue.due.len();
     loaded.new = queue.new.len();
     loaded.later = keys
         .iter()
         .filter(|key| states.contains_key(*key) && !queue.due.contains(key))
         .count();
-    loaded.cards = queue
-        .due
-        .iter()
-        .chain(&queue.new)
-        .filter_map(|key| cards.remove(key))
-        .collect();
+    loaded.cards = match mode {
+        Mode::Review => queue
+            .due
+            .iter()
+            .chain(&queue.new)
+            .filter_map(|key| cards.remove(key))
+            .collect(),
+        Mode::Quick => {
+            let mut seen = HashSet::new();
+            ordered.retain(|card| seen.insert(card.key.clone()));
+            ordered
+        }
+        Mode::Mock => mock_sample(cards.into_values().collect(), now),
+    };
     Ok(loaded)
+}
+
+/// Up to [`MOCK_CARDS`] cards in an order that changes from day to day but not within one, so a
+/// repeated mock exam the same day asks the same questions.
+fn mock_sample(mut cards: Vec<CardView>, now: OffsetDateTime) -> Vec<CardView> {
+    let day = now.date().to_julian_day().to_string();
+    cards.sort_by_cached_key(|card| fnv(&[&day, &card.key]));
+    cards.truncate(MOCK_CARDS);
+    cards
 }
 
 /// The start of the next UTC day. The caller owns the local timezone; until the app has one the
@@ -137,21 +217,48 @@ pub fn refresh_note(root: &Path, note: &str) -> Result<Vec<CardView>, String> {
     Ok(identify(&source, &path, &sidecar, &mut Vec::new()))
 }
 
-/// Reads one note and returns its cards. The note is never written.
+/// Reads one note and returns its cards and its tags. The note is never written.
 fn note_cards(
     fs: &LocalFs,
     note: &str,
     sidecar: &Sidecar,
     fresh: &mut Vec<Entry>,
-) -> Result<Vec<CardView>, String> {
+) -> Result<(Vec<CardView>, Vec<String>), String> {
     let path = VaultPath::new(note).map_err(|error| error.to_string())?;
     let bytes = block_on(fs.read(&path)).map_err(|error| error.to_string())?;
     let source = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_owned())?;
     // A note that never mentions the tag cannot hold cards, so most of a vault costs one read.
     if !source.contains("flashcards") {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    Ok(identify(&source, &path, sidecar, fresh))
+    let cards = identify(&source, &path, sidecar, fresh);
+    Ok((cards, note_tags(&source)))
+}
+
+/// The tags of a note, in the body and in a frontmatter `tags` or `tag` property, without `#`.
+fn note_tags(source: &str) -> Vec<String> {
+    let document = core_markdown::parse(source);
+    let mut tags: Vec<String> = core_markdown::tags(&document)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for (key, value) in &document.properties {
+        if !key.eq_ignore_ascii_case("tags") && !key.eq_ignore_ascii_case("tag") {
+            continue;
+        }
+        let values = match value {
+            PropertyValue::Text(text) => text.split(',').map(str::to_owned).collect(),
+            PropertyValue::List(items) => items.clone(),
+            _ => Vec::new(),
+        };
+        tags.extend(
+            values
+                .iter()
+                .map(|tag| tag.trim().trim_start_matches('#').to_owned())
+                .filter(|tag| !tag.is_empty()),
+        );
+    }
+    tags
 }
 
 /// A card block the sidecar recorded: what it looked like when its id was last confirmed.
@@ -658,6 +765,99 @@ fn update(
     Err("it kept changing while it was written".to_owned())
 }
 
+fn exams_path() -> VaultPath {
+    VaultPath::new(EXAMS_PATH).expect("the exam file path is valid")
+}
+
+/// The exams in `.app/study/exams.jsonl`. A missing file holds none.
+fn read_exams(fs: &LocalFs) -> Result<Vec<Exam>, String> {
+    match block_on(fs.read(&exams_path())) {
+        Ok(bytes) => Ok(Exam::parse_all(&String::from_utf8_lossy(&bytes))),
+        Err(VaultError::NotFound { .. }) => Ok(Vec::new()),
+        Err(error) => Err(format!("{EXAMS_PATH}: {error}")),
+    }
+}
+
+/// Appends one exam line, a new or edited exam or a removal. Earlier lines stay, so another
+/// device's exams merge like reviews do.
+pub fn append_exam_line(root: &Path, line: String) -> Result<(), String> {
+    let fs = open(root)?;
+    update(&fs, &exams_path(), |current| {
+        append_lines(current, std::slice::from_ref(&line))
+    })
+    .map_err(|error| format!("{EXAMS_PATH}: {error}"))
+}
+
+/// A random id for a new exam, from std's per-process hasher keys.
+pub fn exam_id(name: &str, now: OffsetDateTime) -> String {
+    let state = std::hash::RandomState::new();
+    format!(
+        "{:016x}",
+        state.hash_one((name, now.unix_timestamp_nanos()))
+    )
+}
+
+/// An exam and where its plan stands today.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExamRow {
+    pub exam: Exam,
+    pub plan: ExamPlan,
+    /// Reviews due today among the exam's cards: the estimated workload.
+    pub due_today: usize,
+}
+
+/// The exams and the vault's study progress.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overview {
+    pub exams: Vec<ExamRow>,
+    pub progress: Progress,
+    /// Cards in the vault.
+    pub cards: usize,
+    pub skipped: Vec<String>,
+}
+
+/// Reads every note and the logs to plan each exam and measure progress. Notes and the sidecar
+/// are only read: a card without a recorded id is counted under the id it would get.
+pub fn overview(root: &Path, now: OffsetDateTime) -> Result<Overview, String> {
+    let fs = open(root)?;
+    let sidecar = read_sidecar(&fs)?;
+    let mut notes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut overview = Overview::default();
+    for note in list_notes(&fs)? {
+        match note_cards(&fs, &note, &sidecar, &mut Vec::new()) {
+            Ok((cards, tags)) => {
+                let keys = cards.into_iter().map(|card| card.key).collect();
+                notes.push((note, tags, keys));
+            }
+            Err(error) => overview.skipped.push(format!("{note}: {error}")),
+        }
+    }
+    let log = read_log(&fs)?;
+    let states = log.rebuild(&Scheduler::new());
+    let all: Vec<String> = notes.iter().flat_map(|(_, _, keys)| keys.clone()).collect();
+    overview.cards = all.len();
+    overview.progress = Progress::build(&log, &states, &all, now.date());
+    for exam in read_exams(&fs)? {
+        let keys: Vec<String> = notes
+            .iter()
+            .filter(|(note, tags, _)| exam.subject.contains(note, tags))
+            .flat_map(|(_, _, keys)| keys.clone())
+            .collect();
+        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, PlanConfig::default());
+        let due_today = keys
+            .iter()
+            .filter_map(|key| states.get(key))
+            .filter(|state| state.due < day_end(now))
+            .count();
+        overview.exams.push(ExamRow {
+            plan,
+            exam,
+            due_today,
+        });
+    }
+    Ok(overview)
+}
+
 /// Builds the record for a rating. The id is random per process (std's hasher keys), so two
 /// devices do not reuse one.
 pub fn record(
@@ -728,7 +928,15 @@ mod tests {
     #[test]
     fn the_queue_holds_only_tagged_cards_and_writes_their_ids() {
         let vault = vault();
-        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(loaded.new, 2);
         assert_eq!(loaded.due, 0);
         assert_eq!(loaded.cards.len(), 2);
@@ -737,7 +945,15 @@ mod tests {
         assert_eq!(vault.read(SIDECAR_PATH).lines().count(), 2);
         assert_eq!(vault.read("Plain.md"), "No cards here :: but no tag\n");
 
-        let again = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let again = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(again.cards, loaded.cards, "ids are stable across loads");
     }
 
@@ -747,13 +963,13 @@ mod tests {
         vault.write("Own.md", "#flashcards\n\nA :: B ^c-1234\n");
         vault.write("Locks.md", NOTE);
         let config = QueueConfig::default();
-        let first = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let first = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         assert!(first.cards.iter().any(|card| card.key == "Own.md#^c-1234"));
         assert_eq!(vault.read(SIDECAR_PATH).lines().count(), 2, "only Locks.md");
 
         // An edited answer keeps the card and its id.
         vault.write("Locks.md", &NOTE.replace("A lock", "A mutual lock"));
-        let edited = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let edited = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         assert_eq!(edited.cards, {
             let mut expected = first.cards.clone();
             for card in &mut expected {
@@ -766,7 +982,7 @@ mod tests {
     }
 
     fn keys(vault: &Temp, config: &QueueConfig) -> Vec<(String, String)> {
-        let loaded = load(&vault.0, &Scope::Vault, NOW, config, true).unwrap();
+        let loaded = load(&vault.0, &Scope::Vault, Mode::Review, NOW, config, true).unwrap();
         loaded
             .cards
             .into_iter()
@@ -780,7 +996,7 @@ mod tests {
         let config = QueueConfig::default();
         vault.write("D.md", "#flashcards\n\nQ :: First\nQ :: Second\n");
         let by_answer = |vault: &Temp| {
-            let loaded = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+            let loaded = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
             loaded
                 .cards
                 .into_iter()
@@ -821,7 +1037,7 @@ mod tests {
         let config = QueueConfig::default();
         vault.write("A.md", "#flashcards\n\nQ :: A\n");
         let by_question = |vault: &Temp| {
-            let loaded = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+            let loaded = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
             loaded
                 .cards
                 .into_iter()
@@ -864,7 +1080,15 @@ mod tests {
     }
 
     fn by_answer(vault: &Temp) -> HashMap<String, String> {
-        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         loaded
             .cards
             .into_iter()
@@ -880,7 +1104,15 @@ mod tests {
         ] {
             let vault = Temp::new("identical");
             vault.write("I.md", "#flashcards\n\nQ :: A\nQ :: A\n");
-            load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+            load(
+                &vault.0,
+                &Scope::Vault,
+                Mode::Review,
+                NOW,
+                &QueueConfig::default(),
+                true,
+            )
+            .unwrap();
             let before = refresh_note(&vault.0, "I.md").unwrap();
             assert_ne!(
                 before[0].key, before[1].key,
@@ -940,7 +1172,15 @@ mod tests {
         let key = "L.md#^s-11111111";
         append_review(&vault.0, record(key, Rating::Good, NOW, 0).unwrap()).unwrap();
 
-        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(loaded.later, 1, "the migrated card keeps its schedule");
         let cards: HashMap<String, String> = refresh_note(&vault.0, "L.md")
             .unwrap()
@@ -973,7 +1213,15 @@ mod tests {
             SIDECAR_PATH,
             "garbage\nLocks.md\tline\tx\ts-1\tMutex\tA lock\n",
         );
-        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(loaded.cards.len(), 2);
         assert!(loaded.cards.iter().all(|card| !card.key.ends_with("#^s-1")));
     }
@@ -981,7 +1229,15 @@ mod tests {
     #[test]
     fn two_interleaved_writers_keep_every_review() {
         let vault = vault();
-        let first = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let first = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         let fs = open(&vault.0).unwrap();
         let log = log_path();
         let ours = record(&first.cards[0].key, Rating::Good, NOW, 0).unwrap();
@@ -1017,11 +1273,27 @@ mod tests {
         let vault = vault();
         vault.write("Other.md", "#flashcards\n\nA :: B\n");
         let note = Scope::Note("Other.md".to_owned());
-        let loaded = load(&vault.0, &note, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &note,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(loaded.cards.len(), 1);
 
         let missing = Scope::Note("Gone.md".to_owned());
-        let loaded = load(&vault.0, &missing, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &missing,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert!(loaded.cards.is_empty());
         assert_eq!(loaded.skipped.len(), 1);
     }
@@ -1030,7 +1302,7 @@ mod tests {
     fn ratings_round_trip_through_the_log_and_resume_the_session() {
         let vault = vault();
         let config = QueueConfig::default();
-        let first = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let first = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         let rated = first.cards[0].clone();
         append_review(
             &vault.0,
@@ -1044,7 +1316,7 @@ mod tests {
         assert!(log.contains("\"elapsed_ms\":1500"));
 
         // Reopening the session the same day shows only the card left.
-        let resumed = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let resumed = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         assert_eq!(resumed.cards.len(), 1);
         assert_ne!(resumed.cards[0].key, rated.key);
         assert_eq!(resumed.later, 1);
@@ -1059,7 +1331,7 @@ mod tests {
         let log_after = vault.read(REVIEWS_PATH);
         assert_eq!(log_after.lines().count(), 2);
         assert!(log_after.contains(log.trim_end()));
-        let done = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let done = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         assert!(done.cards.is_empty(), "nothing is due: all later");
         assert_eq!(done.later, 2);
     }
@@ -1068,11 +1340,11 @@ mod tests {
     fn cards_come_due_on_a_later_day() {
         let vault = vault();
         let config = QueueConfig::default();
-        let first = load(&vault.0, &Scope::Vault, NOW, &config, true).unwrap();
+        let first = load(&vault.0, &Scope::Vault, Mode::Review, NOW, &config, true).unwrap();
         let key = first.cards[0].key.clone();
         append_review(&vault.0, record(&key, Rating::Easy, NOW, 0).unwrap()).unwrap();
         let later = NOW + time::Duration::days(60);
-        let loaded = load(&vault.0, &Scope::Vault, later, &config, true).unwrap();
+        let loaded = load(&vault.0, &Scope::Vault, Mode::Review, later, &config, true).unwrap();
         assert_eq!(loaded.due, 1);
         assert_eq!(loaded.cards[0].key, key, "the overdue card leads the queue");
     }
@@ -1081,7 +1353,15 @@ mod tests {
     fn unknown_log_lines_survive_an_append() {
         let vault = vault();
         vault.write(REVIEWS_PATH, "not json at all\n");
-        let first = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let first = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         let key = first.cards[0].key.clone();
         append_review(&vault.0, record(&key, Rating::Hard, NOW, 0).unwrap()).unwrap();
         let log = vault.read(REVIEWS_PATH);
@@ -1092,7 +1372,15 @@ mod tests {
     #[test]
     fn a_changed_note_refreshes_to_its_current_cards() {
         let vault = vault();
-        let first = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let first = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         let edited = vault
             .read("Locks.md")
             .replace("A lock", "A mutual exclusion lock");
@@ -1114,10 +1402,154 @@ mod tests {
         assert!(refresh_note(&vault.0, "Locks.md").is_err());
     }
 
+    fn subject_vault() -> Temp {
+        let vault = Temp::new("subjects");
+        vault.write("Bio/Cells.md", "#flashcards\n\nCell :: Unit of life\n");
+        vault.write("Bio/Deep/Dna.md", "#flashcards\n\nDNA :: A molecule\n");
+        vault.write(
+            "Chem.md",
+            "---\ntags: [exam/midterm]\n---\n#flashcards\n\nH2O :: Water\n",
+        );
+        vault.write("Biology.md", "#flashcards\n\nNot :: In Bio/\n");
+        vault
+    }
+
+    fn fronts(loaded: &Loaded) -> Vec<String> {
+        let mut fronts: Vec<String> = loaded.cards.iter().map(|c| c.front.clone()).collect();
+        fronts.sort();
+        fronts
+    }
+
+    #[test]
+    fn a_subject_scope_takes_folders_and_tags() {
+        let vault = subject_vault();
+        let config = QueueConfig::default();
+        let load_subject = |text: &str| {
+            let scope = Scope::Subject(Subject::parse(text));
+            load(&vault.0, &scope, Mode::Review, NOW, &config, true).unwrap()
+        };
+        assert_eq!(fronts(&load_subject("Bio/")), ["Cell", "DNA"]);
+        assert_eq!(
+            fronts(&load_subject("#exam")),
+            ["H2O"],
+            "nested frontmatter tag"
+        );
+        assert_eq!(fronts(&load_subject("Bio/Deep, Chem.md")), ["DNA", "H2O"]);
+        assert!(load_subject("#nothing").cards.is_empty());
+    }
+
+    #[test]
+    fn a_quick_review_takes_every_card_in_note_order_even_when_none_is_due() {
+        let vault = vault();
+        let config = QueueConfig::default();
+        let scope = Scope::Note("Locks.md".to_owned());
+        let first = load(&vault.0, &scope, Mode::Review, NOW, &config, true).unwrap();
+        for card in &first.cards {
+            append_review(&vault.0, record(&card.key, Rating::Easy, NOW, 0).unwrap()).unwrap();
+        }
+        let log = vault.read(REVIEWS_PATH);
+        let review = load(&vault.0, &scope, Mode::Review, NOW, &config, true).unwrap();
+        assert!(review.cards.is_empty(), "nothing is due");
+        let quick = load(&vault.0, &scope, Mode::Quick, NOW, &config, true).unwrap();
+        let order: Vec<&str> = quick.cards.iter().map(|c| c.front.as_str()).collect();
+        assert_eq!(order, ["Mutex", "Semaphore"]);
+        assert_eq!(quick.cards[1].line, 3, "the card knows its line");
+        assert_eq!(
+            vault.read(REVIEWS_PATH),
+            log,
+            "loading never writes the log"
+        );
+    }
+
+    #[test]
+    fn a_mock_exam_samples_a_stable_set_per_day() {
+        let vault = Temp::new("mock");
+        let lines: String = (0..MOCK_CARDS + 5)
+            .map(|i| format!("Q{i} :: A{i}\n"))
+            .collect();
+        vault.write("Many.md", &format!("#flashcards\n\n{lines}"));
+        let config = QueueConfig::default();
+        let mock = |now| load(&vault.0, &Scope::Vault, Mode::Mock, now, &config, true).unwrap();
+        let first = mock(NOW);
+        assert_eq!(first.cards.len(), MOCK_CARDS);
+        assert_eq!(first.cards, mock(NOW + time::Duration::hours(1)).cards);
+        assert_ne!(first.cards, mock(NOW + time::Duration::days(1)).cards);
+    }
+
+    #[test]
+    fn an_exam_session_follows_its_plan_and_the_overview_reports_it() {
+        let vault = Temp::new("exam");
+        let lines: String = (0..90).map(|i| format!("Q{i} :: A{i}\n")).collect();
+        vault.write("Bio/Many.md", &format!("#flashcards\n\n{lines}"));
+        vault.write("Other.md", "#flashcards\n\nX :: Y\n");
+        let exam = Exam {
+            id: "e1".to_owned(),
+            name: "Midterm".to_owned(),
+            date: NOW.date() + time::Duration::days(3),
+            subject: Subject::parse("Bio/"),
+        };
+        append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
+        let config = QueueConfig::default();
+        let scope = Scope::Exam(exam.clone());
+        let loaded = load(&vault.0, &scope, Mode::Review, NOW, &config, true).unwrap();
+        assert_eq!(loaded.new, 30, "90 new cards in 3 days");
+        let far = Scope::Exam(Exam {
+            date: NOW.date() + time::Duration::days(300),
+            ..exam.clone()
+        });
+        let loaded = load(&vault.0, &far, Mode::Review, NOW, &config, true).unwrap();
+        assert_eq!(loaded.new, 20, "a far exam keeps the usual limit");
+
+        let overview = overview(&vault.0, NOW).unwrap();
+        assert_eq!(overview.cards, 91);
+        assert_eq!(overview.progress.new, 91);
+        let [row] = &overview.exams[..] else {
+            panic!("one exam");
+        };
+        assert_eq!(row.exam, exam);
+        assert_eq!(row.plan.new_cards, 90);
+        assert_eq!(row.plan.new_cards_per_day(), 30);
+        assert!(!row.plan.is_feasible(), "30 a day is over the limit of 20");
+
+        // A deadline it cannot meet at all: tomorrow.
+        let tight = Exam {
+            date: NOW.date() + time::Duration::days(1),
+            ..exam.clone()
+        };
+        append_exam_line(&vault.0, tight.to_jsonl()).unwrap();
+        let row = &overview_rows(&vault)[0];
+        assert!(!row.plan.is_feasible());
+        assert_eq!(row.plan.new_cards_per_day(), 90);
+
+        append_exam_line(&vault.0, Exam::removal("e1")).unwrap();
+        assert!(overview_rows(&vault).is_empty());
+        assert_eq!(
+            vault.read(EXAMS_PATH).lines().count(),
+            3,
+            "lines are only appended"
+        );
+        assert!(
+            !vault.read("Bio/Many.md").contains('^'),
+            "notes are never written"
+        );
+    }
+
+    fn overview_rows(vault: &Temp) -> Vec<ExamRow> {
+        overview(&vault.0, NOW).unwrap().exams
+    }
+
     #[test]
     fn an_empty_vault_loads_an_empty_queue() {
         let vault = Temp::new("empty");
-        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
         assert_eq!(loaded, Loaded::default());
     }
 }

@@ -97,6 +97,13 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::FORWARD => Msg::NavigateForward,
         ids::SPLIT_RIGHT => Msg::SplitRight,
         ids::OPEN_GRAPH => Msg::OpenGraphView,
+        "study:note" => Msg::StudyCommandNote,
+        "study:quick" => Msg::StudyCommandQuick,
+        "study:vault" => Msg::StudyCommandVault,
+        "study:planner" => Msg::StudyCommandPlanner,
+        "study:due" => Msg::StudyCommandDue,
+        "study:retry" => Msg::StudyCommandRetry,
+        "study:discard" => Msg::StudyCommandDiscard,
         _ => return english,
     };
     t(key)
@@ -407,6 +414,92 @@ catalog! {
     TagNotesMany => "{} notes", "{} notas";
     NoHeadings => "No headings found.", "No se encontraron encabezados.";
     UntitledHeading => "Untitled", "Sin título";
+
+    // Study
+    StudySession => "Study session", "Sesión de estudio";
+    StudyLoading => "Loading cards", "Cargando tarjetas";
+    StudyCouldNotStart => "Could not start the session", "No se pudo iniciar la sesión";
+    StudyWholeVault => "Whole vault", "Toda la bóveda";
+    StudyReview => "Review", "Repasar";
+    StudyQuickReview => "Quick review", "Repaso rápido";
+    StudyMockExam => "Mock exam", "Simulacro";
+    StudyNoCards => "No cards to review", "No hay tarjetas para repasar";
+    StudyNothingDue => "Nothing is due. {} reviewed cards are scheduled for later.",
+        "No hay nada pendiente. {} tarjetas repasadas están programadas para más adelante.";
+    StudyNoteHasNoCards => "This note has no flashcards. Tag it #flashcards and write Question :: Answer.",
+        "Esta nota no tiene tarjetas. Etiquétala con #flashcards y escribe Pregunta :: Respuesta.";
+    StudyVaultHasNoCards => "No note in this vault is tagged #flashcards.",
+        "Ninguna nota de esta bóveda tiene la etiqueta #flashcards.";
+    StudySubjectHasNoCards => "No flashcards match this subject.",
+        "Ninguna tarjeta coincide con esta materia.";
+    StudyNotesUnread => "{} notes could not be read.", "No se pudieron leer {} notas.";
+    StudyNoCard => "No card", "No hay tarjeta";
+    StudyOpenNote => "Open note", "Abrir nota";
+    StudySaving => "Saving", "Guardando";
+    StudyShowAnswer => "Show answer", "Mostrar respuesta";
+    StudyCardsLeft => "{} cards left the session because their note changed.",
+        "{} tarjetas salieron de la sesión porque su nota cambió.";
+    StudyReviewNotSaved => "Review not saved: {}", "Repaso no guardado: {}";
+    StudySomeNotSaved => "Some reviews were not saved: {}", "Algunos repasos no se guardaron: {}";
+    StudyRetry => "Retry", "Reintentar";
+    StudyRetrySave => "Retry save", "Reintentar guardado";
+    StudyDiscard => "Discard", "Descartar";
+    StudyCardKeys => "o open note   esc close", "o abrir nota   esc cerrar";
+    StudyAgain => "Again", "Otra vez";
+    StudyHard => "Hard", "Difícil";
+    StudyGood => "Good", "Bien";
+    StudyEasy => "Easy", "Fácil";
+    StudyReviewed => "Reviewed {} cards", "{} tarjetas repasadas";
+    StudyMockScore => "Score: {}", "Resultado: {}";
+    StudyTimeUp => "Time is up.", "Se acabó el tiempo.";
+    StudyScheduleUnchanged => "These answers do not change the review schedule.",
+        "Estas respuestas no cambian el calendario de repaso.";
+    StudyDone => "Done", "Listo";
+    StudySavingRatings => "Saving {} study ratings", "Guardando {} calificaciones de estudio";
+    StudyUnsavedClosing => "{} study ratings are not saved. The window closes when they are.",
+        "{} calificaciones de estudio no están guardadas. La ventana se cierra cuando lo estén.";
+    StudyUnsavedRatings => "{} study ratings are not saved", "{} calificaciones de estudio no están guardadas";
+    StudyUnsavedTitle => "Unsaved study ratings", "Calificaciones de estudio sin guardar";
+    StudyNoCardsInVault => "No flashcards in this vault", "No hay tarjetas en esta bóveda";
+    StudyDueCount => "{} due", "{} pendientes";
+    StudyNewCount => "{} new", "{} nuevas";
+    StudyLaterCount => "{} later", "{} más adelante";
+    StudyCouldNotCount => "Could not count cards: {}", "No se pudieron contar las tarjetas: {}";
+    StudyOpenNoteFirst => "Open a note to study its flashcards", "Abre una nota para estudiar sus tarjetas";
+    StudyFilterTitle => "Study a subject", "Estudiar una materia";
+    StudyScopeExample => "Folder/, #tag, Note.md", "Carpeta/, #etiqueta, Nota.md";
+    StudyFilterEmpty => "Name a folder, a #tag or a note to study.",
+        "Indica una carpeta, una #etiqueta o una nota para estudiar.";
+    StudyExams => "Exams", "Exámenes";
+    StudyNoExams => "No exams yet.", "Aún no hay exámenes.";
+    StudyExamName => "Exam name", "Nombre del examen";
+    StudyExamDate => "Exam date", "Fecha del examen";
+    StudyExamScope => "Exam scope", "Alcance del examen";
+    StudyAddExam => "Add exam", "Añadir examen";
+    StudyExamNeedsName => "An exam needs a name.", "Un examen necesita un nombre.";
+    StudyExamNeedsDate => "Write the date as YYYY-MM-DD.", "Escribe la fecha como AAAA-MM-DD.";
+    StudyExamNeedsScope => "Name the folders, #tags or notes the exam covers.",
+        "Indica las carpetas, #etiquetas o notas que cubre el examen.";
+    StudyExamPast => "The exam date has passed", "La fecha del examen ya pasó";
+    StudyExamToday => "Today", "Hoy";
+    StudyDaysLeft => "{} days left", "Faltan {} días";
+    StudyNewPerDay => "{} new a day", "{} nuevas por día";
+    StudyDueToday => "{} due today", "{} pendientes hoy";
+    StudyBehind => "Behind plan: {} new cards will not fit the daily limit before the exam.",
+        "Atrasado: {} tarjetas nuevas no caben en el límite diario antes del examen.";
+    StudyProgress => "Progress", "Progreso";
+    StudyStreak => "Day streak", "Racha de días";
+    StudyReviewsToday => "Reviews today", "Repasos hoy";
+    StudyRetention => "Retention, last 30 days", "Retención, últimos 30 días";
+    StudyCardStates => "New / learning / mature", "Nuevas / en aprendizaje / maduras";
+    StudyMostFailed => "Most failed", "Más falladas";
+    StudyCommandNote => "Study: Review flashcards in this note", "Estudio: Repasar las tarjetas de esta nota";
+    StudyCommandQuick => "Study: Quick review of this note", "Estudio: Repaso rápido de esta nota";
+    StudyCommandVault => "Study: Review flashcards in the vault", "Estudio: Repasar las tarjetas de la bóveda";
+    StudyCommandPlanner => "Study: Open exams and progress", "Estudio: Abrir exámenes y progreso";
+    StudyCommandDue => "Study: Show due card count", "Estudio: Mostrar tarjetas pendientes";
+    StudyCommandRetry => "Study: Retry unsaved ratings", "Estudio: Reintentar calificaciones sin guardar";
+    StudyCommandDiscard => "Study: Discard unsaved ratings", "Estudio: Descartar calificaciones sin guardar";
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use super::*;
 use std::sync::Arc;
 
+use core_review::Exam;
+
 struct Temp(PathBuf);
 
 impl Temp {
@@ -424,4 +426,179 @@ fn a_card_is_not_rateable_until_its_note_is_read_again() {
         matches!(rt.state.study.overlay, Some(Overlay::Summary(_)))
     });
     assert_eq!(log_lines(&vault), 1);
+}
+
+fn log_text(vault: &Temp) -> String {
+    read(vault, ".app/study/reviews.jsonl")
+}
+
+#[test]
+fn a_quick_review_counts_ratings_without_writing_the_log() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state
+        .start_session(Scope::Note("Locks.md".to_owned()), Mode::Quick);
+    rt.frame(0.0);
+    assert!(rt.find("study:mode").is_some());
+    for rating in ["1", "4"] {
+        press(&mut rt, " ");
+        press(&mut rt, rating);
+    }
+    assert!(rt.find("study:summary").is_some());
+    assert!(rt.find("study:unscheduled").is_some());
+    let Some(Overlay::Summary(summary)) = &rt.state.study.overlay else {
+        panic!("the summary is shown");
+    };
+    assert_eq!(summary.rated, [1, 0, 0, 1]);
+    assert!(log_text(&vault).is_empty(), "the schedule is untouched");
+    assert_eq!(rt.state.study.unsaved().0, 0);
+    assert!(!vault.0.join(".app/study/reviews.jsonl").exists());
+}
+
+#[test]
+fn a_mock_exam_reports_results_by_note_and_ends_when_time_is_up() {
+    let vault = two_cards();
+    std::fs::write(vault.0.join("Other.md"), "#flashcards\n\nLatch :: A gate\n").unwrap();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.start_session(Scope::Vault, Mode::Mock));
+    rt.frame(0.0);
+    rt.state.drain_study(1.0);
+    assert_eq!(
+        card(&rt).remaining,
+        Some(179),
+        "three cards, one minute each"
+    );
+    rt.frame(0.0);
+    assert!(rt.find("study:timer").is_some());
+    let first_note = card(&rt).current().unwrap().note.clone();
+    press(&mut rt, " ");
+    press(&mut rt, "1");
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+
+    // The clock passes the deadline with one card unanswered.
+    rt.update(|state, _| {
+        state.drain_study(500.0);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("study:time-up").is_some());
+    let Some(Overlay::Summary(summary)) = &rt.state.study.overlay else {
+        panic!("the time limit ends the exam");
+    };
+    assert!(summary.timed_out);
+    assert_eq!(summary.unanswered, 1);
+    let asked: usize = summary.results.iter().map(|(_, _, asked)| asked).sum();
+    let right: usize = summary.results.iter().map(|(_, right, _)| right).sum();
+    assert_eq!((right, asked), (1, 2));
+    assert!(
+        summary
+            .results
+            .iter()
+            .any(|(note, _, _)| *note == first_note)
+    );
+    assert!(
+        log_text(&vault).is_empty(),
+        "a mock exam never changes the schedule"
+    );
+}
+
+#[test]
+fn the_planner_adds_lists_and_removes_exams() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    assert!(rt.find("study:planner").is_some());
+    assert!(rt.find("study:stats").is_some());
+
+    // An invalid form keeps its text and says why.
+    rt.state.study.planner.name = TextEdit::new("Midterm");
+    rt.state.study.planner.date = TextEdit::new("next week");
+    rt.state.study.planner.subject = TextEdit::new("Locks.md");
+    rt.update(|state, _| state.add_exam());
+    rt.frame(0.0);
+    assert!(rt.find("study:planner-error").is_some());
+    assert_eq!(rt.state.study.planner.name.text, "Midterm");
+
+    rt.state.study.planner.date = TextEdit::new("2999-01-01");
+    rt.update(|state, _| state.add_exam());
+    rt.frame(0.0);
+    let exams = || {
+        let text = read(&vault, ".app/study/exams.jsonl");
+        Exam::parse_all(&text)
+    };
+    let [exam] = &exams()[..] else {
+        panic!("one exam is recorded");
+    };
+    assert_eq!(exam.name, "Midterm");
+    assert!(
+        rt.state.study.planner.name.text.is_empty(),
+        "the form clears"
+    );
+    assert!(rt.find(&format!("study:exam:{}", exam.id)).is_some());
+
+    // Reviewing the exam opens a session over its scope.
+    let id = exam.id.clone();
+    rt.update(|state, _| state.start_study(Scope::Exam(exam.clone())));
+    rt.frame(0.0);
+    assert_eq!(card(&rt).cards.len(), 2);
+
+    rt.state.open_planner();
+    rt.update(|state, _| state.remove_exam(&id));
+    rt.frame(0.0);
+    assert!(exams().is_empty());
+    assert!(rt.find(&format!("study:exam:{id}")).is_none());
+    assert_eq!(read(&vault, "Locks.md").matches('^').count(), 0);
+}
+
+#[test]
+fn the_subject_filter_starts_a_session_over_matching_notes() {
+    let vault = two_cards();
+    std::fs::create_dir_all(vault.0.join("Bio")).unwrap();
+    std::fs::write(
+        vault.0.join("Bio/Cells.md"),
+        "#flashcards\n\nCell :: Unit\n",
+    )
+    .unwrap();
+    let mut rt = session(&vault);
+    rt.state.open_planner();
+    rt.state.study_filter(Mode::Review);
+    assert!(
+        rt.state.study.planner.error.is_some(),
+        "an empty filter is refused"
+    );
+    rt.state.study.planner.filter = TextEdit::new("Bio/");
+    rt.update(|state, _| state.study_filter(Mode::Quick));
+    rt.frame(0.0);
+    let session = card(&rt);
+    assert_eq!(session.mode, Mode::Quick);
+    assert_eq!(session.cards.len(), 1);
+    assert_eq!(session.cards[0].note, "Bio/Cells.md");
+}
+
+#[test]
+fn opening_the_source_closes_the_session_and_lands_on_the_card() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state
+        .start_session(Scope::Note("Locks.md".to_owned()), Mode::Quick);
+    rt.frame(0.0);
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+    assert_eq!(card(&rt).current().unwrap().line, 3);
+    press(&mut rt, "o");
+    assert!(!rt.state.study.is_open());
+    assert_eq!(rt.state.active_path(), Some("Locks.md"));
+}
+
+#[test]
+fn the_planner_keeps_typing_keys_from_rating_shortcuts() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    press(&mut rt, "o");
+    assert!(matches!(rt.state.study.overlay, Some(Overlay::Planner)));
+    press(&mut rt, "esc");
+    assert!(!rt.state.study.is_open());
 }

@@ -1,4 +1,9 @@
-//! The study session: flashcards from a note or the whole vault, reviewed in an overlay.
+//! The study session: flashcards from a note, a subject, an exam or the whole vault, reviewed in
+//! an overlay, and the planner that lists exams and study progress.
+//!
+//! A session runs in one of three modes (see [`Mode`]). A review appends every rating to the log.
+//! A quick review and a mock exam only count ratings in memory, so they never change a schedule;
+//! a mock exam also has a time limit and reports results by note.
 //!
 //! Cards come from `core-study` and the schedule from `core-review`; [`store`] moves the bytes.
 //! Loading cards, re-reading a note and appending a rating to `.app/study/reviews.jsonl` run on
@@ -16,17 +21,19 @@
 mod store;
 mod view;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_review::{QueueConfig, Rating, Record};
-use rune::{Key, KeyEvent, Tx, Waker};
+use core_review::{Exam, QueueConfig, Rating, Record, Subject, parse_date};
+use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
 use time::OffsetDateTime;
 
-use crate::State;
 use crate::commands::Command;
-pub use store::{CardView, Loaded, Scope};
+use crate::i18n::{self, Msg};
+use crate::{LineTarget, State};
+pub use store::{CardView, ExamRow, Loaded, Mode, Overview, Scope};
 pub use view::{unsaved_bar, view};
 
 /// The ratings in key order: `1` through `4`.
@@ -36,8 +43,18 @@ enum Job {
     Load {
         root: PathBuf,
         scope: Scope,
+        mode: Mode,
         generation: u64,
         purpose: Purpose,
+    },
+    Overview {
+        root: PathBuf,
+        generation: u64,
+    },
+    /// Appends one line to the exam file.
+    SaveExam {
+        root: PathBuf,
+        line: String,
     },
     Refresh {
         root: PathBuf,
@@ -63,7 +80,15 @@ enum Message {
         generation: u64,
         purpose: Purpose,
         scope: Scope,
+        mode: Mode,
         result: Result<Loaded, String>,
+    },
+    Overview {
+        generation: u64,
+        result: Box<Result<Overview, String>>,
+    },
+    ExamSaved {
+        result: Result<(), String>,
     },
     Refreshed {
         generation: u64,
@@ -96,18 +121,28 @@ fn run(job: Job) -> Message {
         Job::Load {
             root,
             scope,
+            mode,
             generation,
             purpose,
         } => {
             let write_ids = purpose == Purpose::Session;
-            let result = store::load(&root, &scope, now(), &QueueConfig::default(), write_ids);
+            let config = QueueConfig::default();
+            let result = store::load(&root, &scope, mode, now(), &config, write_ids);
             Message::Loaded {
                 generation,
                 purpose,
                 scope,
+                mode,
                 result,
             }
         }
+        Job::Overview { root, generation } => Message::Overview {
+            generation,
+            result: Box::new(store::overview(&root, now())),
+        },
+        Job::SaveExam { root, line } => Message::ExamSaved {
+            result: store::append_exam_line(&root, line),
+        },
         Job::Refresh {
             root,
             note,
@@ -135,10 +170,13 @@ pub enum Overlay {
     Error(String),
     Card(Box<Session>),
     Summary(Summary),
+    /// Exams, progress and the subject filter.
+    Planner,
 }
 
 pub struct Session {
     pub scope: Scope,
+    pub mode: Mode,
     pub cards: Vec<CardView>,
     pub index: usize,
     pub revealed: bool,
@@ -151,6 +189,12 @@ pub struct Session {
     /// Cards removed because their note changed during the session.
     pub dropped: usize,
     pub skipped: usize,
+    /// When a mock exam ends, on the clock `drain_study` gets.
+    deadline: Option<f64>,
+    /// Whole seconds a mock exam has left, as last shown.
+    pub remaining: Option<u64>,
+    /// Mock exam answers by note: correct, then asked.
+    results: BTreeMap<String, (usize, usize)>,
 }
 
 /// A rating that is not in the log yet. It lives in `Study::pending`, not in the session, so
@@ -174,10 +218,23 @@ impl Session {
     }
 
     fn summary(&self) -> Summary {
+        let unanswered = if self.mode == Mode::Mock {
+            self.cards.len().saturating_sub(self.index)
+        } else {
+            0
+        };
         Summary {
             scope: self.scope.clone(),
+            mode: self.mode,
             rated: self.rated,
             dropped: self.dropped,
+            results: self
+                .results
+                .iter()
+                .map(|(note, (right, asked))| (note.clone(), *right, *asked))
+                .collect(),
+            unanswered,
+            timed_out: self.remaining == Some(0),
         }
     }
 }
@@ -185,8 +242,28 @@ impl Session {
 #[derive(Clone)]
 pub struct Summary {
     pub scope: Scope,
+    pub mode: Mode,
     pub rated: [usize; 4],
     pub dropped: usize,
+    /// Mock exam results by note: the note, correct answers and questions asked.
+    pub results: Vec<(String, usize, usize)>,
+    /// Mock exam questions left when the time ran out or the exam ended.
+    pub unanswered: usize,
+    pub timed_out: bool,
+}
+
+/// The planner's forms and what the worker last reported.
+#[derive(Default)]
+pub struct Planner {
+    pub overview: Option<Result<Overview, String>>,
+    pub name: TextEdit,
+    pub date: TextEdit,
+    pub subject: TextEdit,
+    /// Folders, `#tags` and notes to review or quick-review now.
+    pub filter: TextEdit,
+    pub error: Option<String>,
+    /// An exam line the worker is writing.
+    saving: bool,
 }
 
 impl Summary {
@@ -207,6 +284,7 @@ pub enum Held {
 #[derive(Default)]
 pub struct Study {
     pub overlay: Option<Overlay>,
+    pub planner: Planner,
     /// The last write error, shown on the card.
     pub save_error: Option<String>,
     /// Ratings not yet in the log, oldest first. Cleared only by a successful write or by
@@ -306,8 +384,13 @@ fn deliver(inbox: &Arc<Mutex<Inbox>>, message: Message) {
 }
 
 impl State {
-    /// Opens the overlay and queues the load. A second request replaces the first.
+    /// Opens a review session: today's cards, with each rating written to the log.
     pub fn start_study(&mut self, scope: Scope) {
+        self.start_session(scope, Mode::Review);
+    }
+
+    /// Opens the overlay and queues the load. A second request replaces the first.
+    pub fn start_session(&mut self, scope: Scope, mode: Mode) {
         self.study.generation += 1;
         self.study.save_error = None;
         self.retry_unsaved();
@@ -315,10 +398,91 @@ impl State {
         let job = Job::Load {
             root: self.root.clone(),
             scope,
+            mode,
             generation: self.study.generation,
             purpose: Purpose::Session,
         };
         self.study.submit(job);
+    }
+
+    /// Opens the planner and asks the worker for the exams and the progress.
+    pub fn open_planner(&mut self) {
+        self.study.generation += 1;
+        self.study.planner.error = None;
+        self.study.planner.overview = None;
+        self.study.overlay = Some(Overlay::Planner);
+        let job = Job::Overview {
+            root: self.root.clone(),
+            generation: self.study.generation,
+        };
+        self.study.submit(job);
+    }
+
+    /// Records the exam in the planner's form. The form stays filled when it is not valid.
+    pub fn add_exam(&mut self) {
+        let planner = &mut self.study.planner;
+        if planner.saving {
+            return;
+        }
+        let name = planner.name.text.trim().to_owned();
+        let subject = Subject::parse(&planner.subject.text);
+        let date = parse_date(&planner.date.text);
+        planner.error = if name.is_empty() {
+            Some(i18n::t(Msg::StudyExamNeedsName).to_owned())
+        } else if date.is_none() {
+            Some(i18n::t(Msg::StudyExamNeedsDate).to_owned())
+        } else if subject.is_empty() {
+            Some(i18n::t(Msg::StudyExamNeedsScope).to_owned())
+        } else {
+            None
+        };
+        let Some(date) = date.filter(|_| planner.error.is_none()) else {
+            return;
+        };
+        let exam = Exam {
+            id: store::exam_id(&name, now()),
+            name,
+            date,
+            subject,
+        };
+        self.save_exam_line(exam.to_jsonl());
+    }
+
+    /// Removes an exam by appending its removal. Its earlier lines stay in the file.
+    pub fn remove_exam(&mut self, id: &str) {
+        if !self.study.planner.saving {
+            self.save_exam_line(Exam::removal(id));
+        }
+    }
+
+    fn save_exam_line(&mut self, line: String) {
+        self.study.planner.saving = true;
+        let job = Job::SaveExam {
+            root: self.root.clone(),
+            line,
+        };
+        self.study.submit(job);
+    }
+
+    /// Starts a session over the planner's subject filter.
+    pub fn study_filter(&mut self, mode: Mode) {
+        let subject = Subject::parse(&self.study.planner.filter.text);
+        if subject.is_empty() {
+            self.study.planner.error = Some(i18n::t(Msg::StudyFilterEmpty).to_owned());
+            return;
+        }
+        self.start_session(Scope::Subject(subject), mode);
+    }
+
+    /// When the poll should run next for a mock exam's countdown.
+    pub fn study_wake(&self, clock: f64) -> Option<f64> {
+        match &self.study.overlay {
+            Some(Overlay::Card(session)) => {
+                let deadline = session.deadline?;
+                Some((clock.floor() + 1.0).min(deadline))
+            }
+            _ => None,
+        }
     }
 
     /// Reports the due and new counts for the vault as a notice.
@@ -326,6 +490,7 @@ impl State {
         let job = Job::Load {
             root: self.root.clone(),
             scope: Scope::Vault,
+            mode: Mode::Review,
             generation: self.study.generation,
             purpose: Purpose::Count,
         };
@@ -431,6 +596,11 @@ impl State {
         let Some(card) = session.current() else {
             return;
         };
+        // A quick review and a mock exam never reach the log, so they advance at once.
+        if session.mode != Mode::Review {
+            self.advance_card(rating, clock);
+            return;
+        }
         let elapsed_ms = ((clock - session.shown_at).max(0.0) * 1000.0) as u64;
         match store::record(&card.key, rating, now(), elapsed_ms) {
             Ok(record) => {
@@ -461,11 +631,23 @@ impl State {
         if saved.generation != self.study.generation {
             return;
         }
+        self.advance_card(saved.rating, clock);
+    }
+
+    /// Counts a rating of the current card and shows the next one.
+    fn advance_card(&mut self, rating: Rating, clock: f64) {
         let Some(Overlay::Card(session)) = &mut self.study.overlay else {
             return;
         };
-        if let Some(slot) = RATINGS.iter().position(|known| *known == saved.rating) {
+        if let Some(slot) = RATINGS.iter().position(|known| *known == rating) {
             session.rated[slot] += 1;
+        }
+        if session.mode == Mode::Mock
+            && let Some(card) = session.cards.get(session.index)
+        {
+            let (right, asked) = session.results.entry(card.note.clone()).or_default();
+            *right += usize::from(rating != Rating::Again);
+            *asked += 1;
         }
         session.index += 1;
         session.revealed = false;
@@ -495,8 +677,21 @@ impl State {
 
     /// Applies finished jobs. Returns whether anything visible changed.
     pub fn drain_study(&mut self, clock: f64) -> bool {
-        let messages = self.study.take();
-        let changed = !messages.is_empty();
+        let mut changed = false;
+        // A message can queue a job whose answer is already in the inbox when jobs run inline,
+        // so the inbox is drained until it stays empty.
+        loop {
+            let messages = self.study.take();
+            if messages.is_empty() {
+                break;
+            }
+            changed = true;
+            self.apply_study_messages(messages, clock);
+        }
+        changed | self.tick_mock(clock)
+    }
+
+    fn apply_study_messages(&mut self, messages: Vec<Message>, clock: f64) {
         for message in messages {
             match message {
                 Message::Saved { review, result } => {
@@ -528,12 +723,13 @@ impl State {
                     let _ = generation;
                     self.show_notice(match result {
                         Ok(loaded) => count_notice(&loaded),
-                        Err(error) => format!("Could not count cards: {error}"),
+                        Err(error) => i18n::fill(Msg::StudyCouldNotCount, &error),
                     });
                 }
                 Message::Loaded {
                     generation,
                     scope,
+                    mode,
                     result,
                     ..
                 } if generation == self.study.generation => {
@@ -545,8 +741,15 @@ impl State {
                             skipped: loaded.skipped.len(),
                         },
                         Ok(loaded) => {
+                            let deadline = (mode == Mode::Mock).then_some(
+                                clock + loaded.cards.len() as f64 * store::MOCK_SECONDS_PER_CARD,
+                            );
                             let session = Session {
                                 scope,
+                                mode,
+                                deadline,
+                                remaining: None,
+                                results: BTreeMap::new(),
                                 cards: loaded.cards,
                                 index: 0,
                                 revealed: false,
@@ -562,6 +765,26 @@ impl State {
                     self.after_card_change();
                 }
                 Message::Loaded { .. } => {}
+                Message::Overview { generation, result } => {
+                    if generation == self.study.generation {
+                        self.study.planner.overview = Some(*result);
+                    }
+                }
+                Message::ExamSaved { result } => {
+                    self.study.planner.saving = false;
+                    match result {
+                        Ok(()) => {
+                            let planner = &mut self.study.planner;
+                            planner.name = TextEdit::default();
+                            planner.date = TextEdit::default();
+                            planner.subject = TextEdit::default();
+                            if matches!(self.study.overlay, Some(Overlay::Planner)) {
+                                self.open_planner();
+                            }
+                        }
+                        Err(error) => self.study.planner.error = Some(error),
+                    }
+                }
                 Message::Refreshed {
                     generation,
                     note,
@@ -572,7 +795,27 @@ impl State {
                 Message::Refreshed { .. } => {}
             }
         }
-        changed
+    }
+
+    /// Updates a mock exam's countdown and ends the exam when its time is up. Returns whether
+    /// the countdown or the overlay changed.
+    fn tick_mock(&mut self, clock: f64) -> bool {
+        let Some(Overlay::Card(session)) = &mut self.study.overlay else {
+            return false;
+        };
+        let Some(deadline) = session.deadline else {
+            return false;
+        };
+        let remaining = (deadline - clock).max(0.0).ceil() as u64;
+        if session.remaining == Some(remaining) {
+            return false;
+        }
+        session.remaining = Some(remaining);
+        if remaining == 0 {
+            let summary = session.summary();
+            self.study.overlay = Some(Overlay::Summary(summary));
+        }
+        true
     }
 
     /// Updates the unreviewed cards of `note` to what the note holds now: edited text replaces
@@ -607,27 +850,36 @@ impl State {
         }
     }
 
-    /// Opens the current card's note in the active pane and keeps the session.
-    fn open_card_note(&mut self, tx: &mut Tx) {
+    /// Closes the session and opens the current card's note in the active pane, at the card. A
+    /// rating not yet in the log stays pending, as after Escape.
+    pub fn open_card_note(&mut self, tx: &mut Tx) {
         let Some(Overlay::Card(session)) = &self.study.overlay else {
             return;
         };
-        let Some(note) = session.current().map(|card| card.note.clone()) else {
+        let Some(card) = session.current() else {
             return;
         };
+        let (note, line) = (card.note.clone(), card.line);
         self.close_study();
-        self.open_path(&note, false, tx);
+        let target = LineTarget {
+            line: line + 1,
+            needle: String::new(),
+        };
+        self.open_search_match(&note, Some(target), tx);
     }
 }
 
 fn count_notice(loaded: &Loaded) -> String {
     if loaded.due + loaded.new + loaded.later == 0 {
-        return "No flashcards in this vault".to_owned();
+        return i18n::t(Msg::StudyNoCardsInVault).to_owned();
     }
-    format!(
-        "{} due, {} new, {} later",
-        loaded.due, loaded.new, loaded.later
-    )
+    [
+        (Msg::StudyDueCount, loaded.due),
+        (Msg::StudyNewCount, loaded.new),
+        (Msg::StudyLaterCount, loaded.later),
+    ]
+    .map(|(key, count)| i18n::fill(key, &count.to_string()))
+    .join(", ")
 }
 
 /// Keys while the overlay is open: Space or Enter shows the answer, `1` to `4` rate, `o` opens the
@@ -637,6 +889,16 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
+    // The planner holds text fields and buttons: Tab moves between them and a focused field
+    // takes its keys before this runs. Escape closes it, and other keys stay with the overlay.
+    if matches!(state.study.overlay, Some(Overlay::Planner)) {
+        match event.key {
+            Key::Escape => state.close_study(),
+            Key::Tab => return false,
+            _ => {}
+        }
+        return true;
+    }
     match &event.key {
         Key::Escape => state.close_study(),
         Key::Enter if plain => state.reveal_card(),
@@ -664,7 +926,15 @@ pub fn commands() -> Vec<Command> {
             "Study: Review flashcards in this note",
             |state, _| match state.active_path().map(str::to_owned) {
                 Some(path) => state.start_study(Scope::Note(path)),
-                None => state.show_notice("Open a note to study its flashcards".to_owned()),
+                None => state.show_notice(i18n::t(Msg::StudyOpenNoteFirst).to_owned()),
+            },
+        ),
+        Command::new(
+            "study:quick",
+            "Study: Quick review of this note",
+            |state, _| match state.active_path().map(str::to_owned) {
+                Some(path) => state.start_session(Scope::Note(path), Mode::Quick),
+                None => state.show_notice(i18n::t(Msg::StudyOpenNoteFirst).to_owned()),
             },
         ),
         Command::new(
@@ -673,6 +943,11 @@ pub fn commands() -> Vec<Command> {
             |state, _| {
                 state.start_study(Scope::Vault);
             },
+        ),
+        Command::new(
+            "study:planner",
+            "Study: Open exams and progress",
+            |state, _| state.open_planner(),
         ),
         Command::new("study:due", "Study: Show due card count", |state, _| {
             state.count_due_cards();

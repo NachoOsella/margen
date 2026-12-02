@@ -2392,6 +2392,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
+    if let Some(due) = state.study_wake(tx.clock()) {
+        tx.wake_at(due);
+    }
     match state.study_close_ready() {
         Some(study::Held::Close) if state.drafts_secured() => tx.close_window(),
         Some(study::Held::Quit) if state.drafts_secured() => tx.quit(),
@@ -2652,6 +2655,37 @@ fn scene_study(state: &mut State) {
     state.reveal_card();
 }
 
+fn scene_study_planner(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let root = std::env::temp_dir().join(format!("margen-planner-scene-{}", std::process::id()));
+    let note = "#flashcards\n\nWhat does FSRS stand for? :: Free Spaced Repetition Scheduler\n\
+                The TCP handshake has ==3== steps\n";
+    let exam = core_review::Exam {
+        id: "scene".to_owned(),
+        name: "Networks midterm".to_owned(),
+        date: time::Date::from_calendar_date(2999, time::Month::January, 1)
+            .unwrap_or(time::Date::MAX),
+        subject: core_review::Subject::parse("Networks.md"),
+    };
+    let written = std::fs::create_dir_all(root.join(".app/study"))
+        .and_then(|()| std::fs::write(root.join("Networks.md"), note))
+        .and_then(|()| {
+            std::fs::write(
+                root.join(core_review::EXAMS_PATH),
+                format!("{}\n", exam.to_jsonl()),
+            )
+        });
+    if written.is_err() {
+        return;
+    }
+    state.root = root;
+    state.open_planner();
+    state.drain_study(0.0);
+}
+
 fn main() {
     let size = if rune::is_headless() {
         None
@@ -2706,6 +2740,7 @@ fn main() {
             ("edit", scene_edit),
             ("edit-heading", scene_edit_heading),
             ("study", scene_study),
+            ("study-planner", scene_study_planner),
             ("graph", scene_graph),
             ("right-panel", scene_right_panel),
             ("right-panel-es", scene_right_spanish),
