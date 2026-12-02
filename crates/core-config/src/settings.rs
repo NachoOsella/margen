@@ -12,6 +12,16 @@ use crate::reader;
 use crate::theme::{DEFAULT_THEME, Theme};
 use crate::warn::{Loaded, Warnings};
 
+/// Most new cards a day a vault may ask for. A larger number is almost always a typo, and reading
+/// it as "every card" would hide that.
+const MAX_NEW_CARDS_PER_DAY: usize = 500;
+
+/// The narrowest retention FSRS supports: below it every review is due almost at once.
+const MIN_RETENTION: f64 = 0.70;
+
+/// The widest retention FSRS supports: above it the schedule never settles.
+const MAX_RETENTION: f64 = 0.99;
+
 /// Which view a note opens in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -289,6 +299,87 @@ impl Files {
     }
 }
 
+/// Study: the daily new-card limit and the FSRS retention targets.
+///
+/// Retention is the share of reviews the schedule aims to have you remember when a card comes
+/// due. A higher target means shorter intervals and more reviews.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Study {
+    /// New cards a review session introduces in one day, from 0 to 500.
+    pub new_cards_per_day: usize,
+    /// Desired retention for the schedule, from 0.70 to 0.99.
+    pub desired_retention: f64,
+    /// Retention for the final week before an exam, from 0.70 to 0.99. It is never applied below
+    /// [`Self::desired_retention`].
+    pub exam_retention: f64,
+}
+
+impl Default for Study {
+    fn default() -> Self {
+        Self {
+            new_cards_per_day: 20,
+            desired_retention: 0.90,
+            exam_retention: 0.95,
+        }
+    }
+}
+
+impl Study {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "study");
+        let study = Self {
+            new_cards_per_day: new_cards_per_day(warnings, &mut table, defaults.new_cards_per_day),
+            desired_retention: retention(
+                warnings,
+                &mut table,
+                "desired_retention",
+                defaults.desired_retention,
+            ),
+            exam_retention: retention(
+                warnings,
+                &mut table,
+                "exam_retention",
+                defaults.exam_retention,
+            ),
+        };
+        reader::unknown(warnings, "study", &table);
+        study
+    }
+}
+
+/// A new-card count of at most [`MAX_NEW_CARDS_PER_DAY`]. A negative number is not a `usize`, so
+/// serde reports it before the range check does.
+fn new_cards_per_day(warnings: &mut Warnings, table: &mut Table, default: usize) -> usize {
+    let value = reader::take(warnings, "study", table, "new_cards_per_day", default);
+    if value <= MAX_NEW_CARDS_PER_DAY {
+        value
+    } else {
+        warnings.invalid(
+            "study.new_cards_per_day",
+            format!("expected at most {MAX_NEW_CARDS_PER_DAY}, found {value}; using the default"),
+        );
+        default
+    }
+}
+
+/// A retention within the range FSRS supports.
+fn retention(warnings: &mut Warnings, table: &mut Table, key: &str, default: f64) -> f64 {
+    let value = reader::take(warnings, "study", table, key, default);
+    if value.is_finite() && (MIN_RETENTION..=MAX_RETENTION).contains(&value) {
+        value
+    } else {
+        warnings.invalid(
+            reader::path("study", key),
+            format!(
+                "expected a retention from {MIN_RETENTION} to {MAX_RETENTION}, found {value}; \
+                 using the default"
+            ),
+        );
+        default
+    }
+}
+
 /// Theme, palette mode and fonts.
 ///
 /// The note text size is [`Editor::font_size`]; the sizes here are for UI text and code.
@@ -429,6 +520,7 @@ pub struct Settings {
     pub editor: Editor,
     pub daily_notes: DailyNotes,
     pub files: Files,
+    pub study: Study,
     pub appearance: Appearance,
     /// Hotkeys as written, with `Mod` still symbolic.
     pub hotkeys: Keybindings,
@@ -441,6 +533,7 @@ impl Default for Settings {
             editor: Editor::default(),
             daily_notes: DailyNotes::default(),
             files: Files::default(),
+            study: Study::default(),
             appearance: Appearance::default(),
             // `Keybindings::default()` is empty; the settings ship with Obsidian's shortcuts.
             hotkeys: Keybindings::defaults(),
@@ -467,6 +560,7 @@ impl Settings {
         let editor = Editor::read(&mut warnings, &mut root);
         let daily_notes = DailyNotes::read(&mut warnings, &mut root);
         let files = Files::read(&mut warnings, &mut root);
+        let study = Study::read(&mut warnings, &mut root);
         let appearance = Appearance::read(&mut warnings, &mut root);
         let mut hotkeys = Keybindings::defaults();
         hotkeys.overlay(Keybindings::read(&mut warnings, &mut root));
@@ -481,6 +575,7 @@ impl Settings {
                 editor,
                 daily_notes,
                 files,
+                study,
                 appearance,
                 hotkeys,
             },

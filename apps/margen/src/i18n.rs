@@ -122,6 +122,11 @@ pub fn group_separator() -> char {
 macro_rules! catalog {
     ($($variant:ident => $en:literal $(, $es:literal)?;)*) => {
         /// One user-visible string.
+        ///
+        /// A key enters the catalog with the text for both languages, and the view that shows it
+        /// may land in a later change, so an entry waiting for its view is not dead code: the
+        /// catalog tests check that it has text and keeps its placeholder.
+        #[allow(dead_code)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Msg {
             $($variant),*
@@ -595,6 +600,60 @@ catalog! {
     CloseFind => "Close find", "Cerrar la búsqueda";
     NoMatches => "No matches", "Sin coincidencias";
     LinkSuggestions => "Link suggestions", "Sugerencias de enlaces";
+
+    // Study counts that read differently in the singular
+    StudyNothingDueOne => "Nothing is due. {} reviewed card is scheduled for later.",
+        "No hay nada pendiente. {} tarjeta repasada está programada para más adelante.";
+    StudyNotesUnreadOne => "{} note could not be read.", "No se pudo leer {} nota.";
+    StudyCardsLeftOne => "{} card left the session because its note changed.",
+        "{} tarjeta salió de la sesión porque su nota cambió.";
+    StudyReviewedOne => "Reviewed {} card", "{} tarjeta repasada";
+    StudyDaysLeftOne => "{} day left", "Queda {} día";
+    StudyBehindOne => "Behind plan: {} new card will not fit the daily limit before the exam.",
+        "Atrasado: {} tarjeta nueva no cabe en el límite diario antes del examen.";
+    StudyUnsavedRatingOne => "{} study rating is not saved", "{} calificación de estudio no está guardada";
+    StudySavingRatingOne => "Saving {} study rating", "Guardando {} calificación de estudio";
+    StudyUnsavedClosingOne => "{} study rating is not saved. The window closes when it is.",
+        "{} calificación de estudio no está guardada. La ventana se cierra cuando lo esté.";
+    StudyUnsavedTitleOne => "Unsaved study rating", "Calificación de estudio sin guardar";
+
+    // Study errors from the worker and the files it reads
+    StudyWorkerFailed => "Could not start the study worker", "No se pudo iniciar el trabajador de estudio";
+    StudyNoteNotText => "The note is not valid text.", "La nota no es texto válido.";
+    StudyLogNotText => "The review log is not valid text.", "El registro de repasos no es texto válido.";
+    StudyFileKeptChanging => "The file kept changing while it was written.",
+        "El archivo siguió cambiando mientras se escribía.";
+
+    // Study card labels and key hints
+    StudyKeySpace => "space", "espacio";
+    StudyTimeLeft => "{} left", "Queda {}";
+    StudyQuestion => "Question", "Pregunta";
+    StudyAnswer => "Answer", "Respuesta";
+    StudyCloze => "Cloze", "Huecos";
+    StudyClozeBlank => "Hidden text", "Texto oculto";
+    StudyEmbedMissing => "Missing embed {}", "Incrustación ausente {}";
+    StudyEmbedAudio => "Audio", "Audio";
+    StudyEmbedVideo => "Video", "Vídeo";
+    StudyEmbedNote => "Note", "Nota";
+    StudyEmbedFile => "File", "Archivo";
+
+    // Study settings
+    PageStudy => "Study", "Estudio";
+    StudySettingsTitle => "Study", "Estudio";
+    StudyDailyNewCards => "New cards per day", "Tarjetas nuevas al día";
+    StudyDailyNewCardsHelp => "New cards a review session introduces in one day.",
+        "Tarjetas nuevas que una sesión de repaso introduce en un día.";
+    StudyTargetRetention => "Desired retention", "Retención deseada";
+    StudyTargetRetentionHelp => "How much you aim to remember when a card comes due. A higher target means shorter intervals and more reviews.",
+        "Cuánto pretendes recordar cuando una tarjeta vuelve a aparecer. Un objetivo más alto acorta los intervalos y añade repasos.";
+    StudyExamRetention => "Final-week exam retention", "Retención del examen en la última semana";
+    StudyExamRetentionHelp => "Target for the last week before an exam. It is never lower than the desired retention.",
+        "Objetivo para la última semana antes de un examen. Nunca es menor que la retención deseada.";
+    StudyRetentionNoteTitle => "How Study schedules cards", "Cómo programa las tarjetas el modo Estudio";
+    StudyRetentionNote => "A session starts with the new cards still allowed today and then shows every card that is due. Desired retention is the share of reviews you want to remember when a card comes back. In the final week before an exam the target rises to the exam retention so the last reviews land closer to the exam day.",
+        "Una sesión empieza con las tarjetas nuevas que aún caben hoy y después muestra todas las que tocan. La retención deseada es la proporción de repasos que quieres recordar cuando una tarjeta vuelve. En la última semana antes de un examen el objetivo sube a la retención del examen para que los últimos repasos caigan más cerca del día del examen.";
+    StudyCardOne => "{} card", "{} tarjeta";
+    StudyCardMany => "{} cards", "{} tarjetas";
 }
 
 #[cfg(test)]

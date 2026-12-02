@@ -54,6 +54,11 @@
 //! new_note_folder = ""
 //! link_format = "wikilink"      # wikilink | markdown
 //!
+//! [study]
+//! new_cards_per_day = 20        # 0 to 500
+//! desired_retention = 0.90      # 0.70 to 0.99, the FSRS target for every day
+//! exam_retention = 0.95         # 0.70 to 0.99, the target for an exam's final week
+//!
 //! [appearance]
 //! theme = "obsidian-dark"
 //! mode = "dark"                 # dark | light | system
@@ -93,8 +98,9 @@
 //! The defaults mirror Obsidian: 16 px note text with a 1.5 line height, readable line length at
 //! 700 px, live preview, daily notes at the vault root with `YYYY-MM-DD`, new notes in the vault
 //! root, wikilinks, Obsidian's dark palette and hotkeys such as `Mod+O` for the quick switcher.
-//! `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are configurable
-//! from files as the PRD requires.
+//! Study starts at 20 new cards a day with a 90% retention target, raised to 95% in the final week
+//! before an exam. `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are
+//! configurable from files as the PRD requires.
 
 mod credentials;
 mod device;
@@ -114,7 +120,7 @@ pub use keys::commands;
 pub use keys::{Chord, ChordError, Conflict, Key, KeySequence, Keybindings, Modifiers, Platform};
 pub use settings::{
     Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, NewNoteLocation,
-    Settings, ThemeMode, ViewMode,
+    Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{
     ColorError, DEFAULT_THEME, Rgba, Theme, ThemePreset, load_theme, load_theme_with_base,

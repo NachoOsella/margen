@@ -91,6 +91,7 @@ pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
         Page::Editor => editor(theme, state),
         Page::Files => files(theme, state),
         Page::Appearance => appearance(theme, state, system_dark),
+        Page::Study => crate::settings::study::view(theme, state),
         Page::Hotkeys => hotkeys(theme, state),
     };
     col()

@@ -18,7 +18,9 @@
 //!
 //! The review log is private data. Nothing here logs card text, ratings or the log's contents.
 
+pub mod rich;
 mod store;
+pub mod strings;
 mod view;
 
 use std::collections::BTreeMap;
@@ -44,11 +46,13 @@ enum Job {
         root: PathBuf,
         scope: Scope,
         mode: Mode,
+        study: core_config::Study,
         generation: u64,
         purpose: Purpose,
     },
     Overview {
         root: PathBuf,
+        study: core_config::Study,
         generation: u64,
     },
     /// Appends one line to the exam file.
@@ -122,12 +126,14 @@ fn run(job: Job) -> Message {
             root,
             scope,
             mode,
+            study,
             generation,
             purpose,
         } => {
             let write_ids = purpose == Purpose::Session;
             let config = QueueConfig::default();
-            let result = store::load(&root, &scope, mode, now(), &config, write_ids);
+            let result =
+                store::load_with_config(&root, &scope, mode, now(), &config, write_ids, &study);
             Message::Loaded {
                 generation,
                 purpose,
@@ -136,9 +142,13 @@ fn run(job: Job) -> Message {
                 result,
             }
         }
-        Job::Overview { root, generation } => Message::Overview {
+        Job::Overview {
+            root,
+            study,
             generation,
-            result: Box::new(store::overview(&root, now())),
+        } => Message::Overview {
+            generation,
+            result: Box::new(store::overview_with_config(&root, now(), &study)),
         },
         Job::SaveExam { root, line } => Message::ExamSaved {
             result: store::append_exam_line(&root, line),
@@ -357,7 +367,7 @@ impl Study {
                 std::ops::ControlFlow::Continue(())
             });
             if served.is_err() {
-                self.save_error = Some("could not start the study worker".to_owned());
+                self.save_error = Some(i18n::t(Msg::StudyWorkerFailed).to_owned());
                 return;
             }
             self.jobs = Some(jobs);
@@ -399,6 +409,7 @@ impl State {
             root: self.root.clone(),
             scope,
             mode,
+            study: self.settings.config.study.clone(),
             generation: self.study.generation,
             purpose: Purpose::Session,
         };
@@ -413,6 +424,7 @@ impl State {
         self.study.overlay = Some(Overlay::Planner);
         let job = Job::Overview {
             root: self.root.clone(),
+            study: self.settings.config.study.clone(),
             generation: self.study.generation,
         };
         self.study.submit(job);
@@ -491,6 +503,7 @@ impl State {
             root: self.root.clone(),
             scope: Scope::Vault,
             mode: Mode::Review,
+            study: self.settings.config.study.clone(),
             generation: self.study.generation,
             purpose: Purpose::Count,
         };
@@ -874,11 +887,10 @@ fn count_notice(loaded: &Loaded) -> String {
         return i18n::t(Msg::StudyNoCardsInVault).to_owned();
     }
     [
-        (Msg::StudyDueCount, loaded.due),
-        (Msg::StudyNewCount, loaded.new),
-        (Msg::StudyLaterCount, loaded.later),
+        strings::due_count(loaded.due),
+        strings::new_count(loaded.new),
+        strings::later_count(loaded.later),
     ]
-    .map(|(key, count)| i18n::fill(key, &count.to_string()))
     .join(", ")
 }
 

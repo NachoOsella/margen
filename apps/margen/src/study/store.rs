@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::Path;
 
+use core_config::Study;
 use core_markdown::PropertyValue;
 use core_review::{
-    DEFAULT_RETENTION, DailyQueue, EXAMS_PATH, Exam, ExamPlan, PlanConfig, Progress, QueueConfig,
+    DailyQueue, EXAM_WINDOW_DAYS, EXAMS_PATH, Exam, ExamPlan, PlanConfig, Progress, QueueConfig,
     REVIEWS_PATH, Rating, Record, ReviewLog, Scheduler, Subject,
 };
 use core_study::{Card, CardKind, extract};
@@ -105,6 +106,10 @@ pub struct Loaded {
 /// Builds the session for `scope`. In [`Mode::Review`] that is today's queue, where `now` fixes the
 /// day: a card is due when it falls before the next UTC midnight. The other modes take every card
 /// in scope and never look at the schedule, though the counts still describe it.
+///
+/// The session schedules with the default FSRS retention and the caller's new-card limit.
+/// [`load_with_config`] is the same session driven by the vault's study settings.
+#[cfg(test)]
 pub fn load(
     root: &Path,
     scope: &Scope,
@@ -112,6 +117,35 @@ pub fn load(
     now: OffsetDateTime,
     config: &QueueConfig,
     write_ids: bool,
+) -> Result<Loaded, String> {
+    load_session(root, scope, mode, now, config, write_ids, &Study::default())
+}
+
+/// The same session with the vault's study settings: [`Study::new_cards_per_day`] replaces the
+/// queue's new-card limit, [`Study::desired_retention`] sets the schedule and an exam's base
+/// retention, and [`Study::exam_retention`] raises it in the final week before the exam. `config`
+/// still carries the caller's filter.
+pub fn load_with_config(
+    root: &Path,
+    scope: &Scope,
+    mode: Mode,
+    now: OffsetDateTime,
+    config: &QueueConfig,
+    write_ids: bool,
+    study: &Study,
+) -> Result<Loaded, String> {
+    let config = config.clone().with_new_limit(study.new_cards_per_day);
+    load_session(root, scope, mode, now, &config, write_ids, study)
+}
+
+fn load_session(
+    root: &Path,
+    scope: &Scope,
+    mode: Mode,
+    now: OffsetDateTime,
+    config: &QueueConfig,
+    write_ids: bool,
+    study: &Study,
 ) -> Result<Loaded, String> {
     let fs = open(root)?;
     let notes = match scope {
@@ -145,7 +179,8 @@ pub fn load(
     }
 
     let log = read_log(&fs)?;
-    let mut states = log.rebuild(&Scheduler::new());
+    let states =
+        log.rebuild(&Scheduler::new().with_desired_retention(session_retention(study, scope, now)));
     let mut cards: BTreeMap<String, CardView> = BTreeMap::new();
     for card in &ordered {
         cards
@@ -155,14 +190,10 @@ pub fn load(
     let keys: Vec<String> = cards.keys().cloned().collect();
     let mut config = config.clone();
     if let Scope::Exam(exam) = scope {
-        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, PlanConfig::default());
+        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, plan_config(study));
         // The plan's pace is a floor: a far exam still allows the usual new cards, and a near
         // one raises the limit to what the deadline needs.
         config.new_limit = config.new_limit.max(plan.new_cards_per_day());
-        let retention = plan.retention_on(now.date());
-        if retention != DEFAULT_RETENTION {
-            states = log.rebuild(&Scheduler::new().with_desired_retention(retention));
-        }
     }
     let queue = DailyQueue::build(&keys, &states, day_end(now), &config);
     loaded.due = queue.due.len();
@@ -186,6 +217,31 @@ pub fn load(
         Mode::Mock => mock_sample(cards.into_values().collect(), now),
     };
     Ok(loaded)
+}
+
+/// The retention a session schedules with: the desired retention everywhere, raised to the exam
+/// target from the final week before an exam on. The exam target never lowers the desired one.
+fn session_retention(study: &Study, scope: &Scope, now: OffsetDateTime) -> f64 {
+    match scope {
+        Scope::Exam(exam) if in_exam_window(now.date(), exam.date) => {
+            study.desired_retention.max(study.exam_retention)
+        }
+        _ => study.desired_retention,
+    }
+}
+
+/// Whether `today` falls in the last week before `exam`, the exam day included. Mirrors
+/// [`ExamPlan::retention_on`] with the configured targets instead of the built-in ones.
+fn in_exam_window(today: time::Date, exam: time::Date) -> bool {
+    (0..=EXAM_WINDOW_DAYS).contains(&(exam - today).whole_days())
+}
+
+/// The limits an exam plan is judged against: the vault's own new-card limit and base retention.
+fn plan_config(study: &Study) -> PlanConfig {
+    PlanConfig {
+        base_retention: study.desired_retention,
+        daily_new_limit: study.new_cards_per_day,
+    }
 }
 
 /// Up to [`MOCK_CARDS`] cards in an order that changes from day to day but not within one, so a
@@ -818,7 +874,20 @@ pub struct Overview {
 
 /// Reads every note and the logs to plan each exam and measure progress. Notes and the sidecar
 /// are only read: a card without a recorded id is counted under the id it would get.
+///
+/// The plans judge the exams against the default new-card limit; [`overview_with_config`] uses the
+/// vault's study settings instead.
+#[cfg(test)]
 pub fn overview(root: &Path, now: OffsetDateTime) -> Result<Overview, String> {
+    overview_with_config(root, now, &Study::default())
+}
+
+/// The same overview, with the vault's study settings driving the schedule and the plans.
+pub fn overview_with_config(
+    root: &Path,
+    now: OffsetDateTime,
+    study: &Study,
+) -> Result<Overview, String> {
     let fs = open(root)?;
     let sidecar = read_sidecar(&fs)?;
     let mut notes: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
@@ -833,7 +902,7 @@ pub fn overview(root: &Path, now: OffsetDateTime) -> Result<Overview, String> {
         }
     }
     let log = read_log(&fs)?;
-    let states = log.rebuild(&Scheduler::new());
+    let states = log.rebuild(&Scheduler::new().with_desired_retention(study.desired_retention));
     let all: Vec<String> = notes.iter().flat_map(|(_, _, keys)| keys.clone()).collect();
     overview.cards = all.len();
     overview.progress = Progress::build(&log, &states, &all, now.date());
@@ -843,7 +912,7 @@ pub fn overview(root: &Path, now: OffsetDateTime) -> Result<Overview, String> {
             .filter(|(note, tags, _)| exam.subject.contains(note, tags))
             .flat_map(|(_, _, keys)| keys.clone())
             .collect();
-        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, PlanConfig::default());
+        let plan = ExamPlan::new(&keys, &states, now.date(), exam.date, plan_config(study));
         let due_today = keys
             .iter()
             .filter_map(|key| states.get(key))
@@ -1532,6 +1601,206 @@ mod tests {
             !vault.read("Bio/Many.md").contains('^'),
             "notes are never written"
         );
+    }
+
+    #[test]
+    fn the_daily_new_card_limit_comes_from_the_settings() {
+        let vault = Temp::new("limit");
+        let lines: String = (0..30).map(|i| format!("Q{i} :: A{i}\n")).collect();
+        vault.write("Many.md", &format!("#flashcards\n\n{lines}"));
+        let config = QueueConfig::default();
+        let study = Study {
+            new_cards_per_day: 5,
+            ..Study::default()
+        };
+        let loaded = load_with_config(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &config,
+            true,
+            &study,
+        )
+        .unwrap();
+        assert_eq!(loaded.new, 5);
+        assert_eq!(loaded.cards.len(), 5);
+
+        let default = load_with_config(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &config,
+            true,
+            &Study::default(),
+        )
+        .unwrap();
+        assert_eq!(default.new, 20, "the default is 20 new cards");
+    }
+
+    #[test]
+    fn the_desired_retention_schedules_the_cards() {
+        let vault = vault();
+        let scope = Scope::Vault;
+        let first = load(
+            &vault.0,
+            &scope,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
+        for card in &first.cards {
+            append_review(&vault.0, record(&card.key, Rating::Good, NOW, 0).unwrap()).unwrap();
+        }
+
+        // A Good card's first interval is 1 day at 99% and 14 days at 70%.
+        let later = NOW + time::Duration::days(5);
+        let strict = Study {
+            desired_retention: 0.99,
+            ..Study::default()
+        };
+        let soon = load_with_config(
+            &vault.0,
+            &scope,
+            Mode::Review,
+            later,
+            &QueueConfig::default(),
+            true,
+            &strict,
+        )
+        .unwrap();
+        assert_eq!(soon.due, 2, "99% brings the cards back after a day");
+
+        let relaxed = Study {
+            desired_retention: 0.70,
+            ..Study::default()
+        };
+        let calm = load_with_config(
+            &vault.0,
+            &scope,
+            Mode::Review,
+            later,
+            &QueueConfig::default(),
+            true,
+            &relaxed,
+        )
+        .unwrap();
+        assert_eq!(calm.due, 0);
+        assert_eq!(calm.later, 2, "70% schedules the cards two weeks out");
+    }
+
+    #[test]
+    fn the_exam_retention_raises_the_final_week_target() {
+        let vault = Temp::new("exam-retention");
+        vault.write("Bio/Cells.md", "#flashcards\n\nCell :: Unit of life\n");
+        let exam = Exam {
+            id: "e1".to_owned(),
+            name: "Midterm".to_owned(),
+            date: NOW.date() + time::Duration::days(3),
+            subject: Subject::parse("Bio/"),
+        };
+        let study = Study {
+            desired_retention: 0.70,
+            exam_retention: 0.99,
+            ..Study::default()
+        };
+        let scope = Scope::Exam(exam.clone());
+        let config = QueueConfig::default();
+        let first =
+            load_with_config(&vault.0, &scope, Mode::Review, NOW, &config, true, &study).unwrap();
+        let card = first.cards[0].clone();
+        append_review(&vault.0, record(&card.key, Rating::Good, NOW, 0).unwrap()).unwrap();
+
+        // Two days later the exam is inside its final week: the exam target schedules the card
+        // back after one day, while the desired retention still has thirteen days to go.
+        let later = NOW + time::Duration::days(2);
+        let boosted =
+            load_with_config(&vault.0, &scope, Mode::Review, later, &config, true, &study).unwrap();
+        assert_eq!(boosted.due, 1, "the final week uses the exam retention");
+        let vault_scope = load_with_config(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            later,
+            &config,
+            true,
+            &study,
+        )
+        .unwrap();
+        assert_eq!(
+            vault_scope.due, 0,
+            "outside the exam the desired retention applies"
+        );
+        assert_eq!(vault_scope.later, 1);
+    }
+
+    #[test]
+    fn the_exam_window_target_never_lowers_the_desired_retention() {
+        let today = NOW.date();
+        let exam = Exam {
+            id: "e1".to_owned(),
+            name: "Midterm".to_owned(),
+            date: today + time::Duration::days(2),
+            subject: Subject::default(),
+        };
+        let near = Scope::Exam(exam.clone());
+        let far = Scope::Exam(Exam {
+            date: today + time::Duration::days(30),
+            ..exam.clone()
+        });
+        let past = Scope::Exam(Exam {
+            date: today - time::Duration::days(1),
+            ..exam
+        });
+
+        let study = Study::default();
+        assert_eq!(session_retention(&study, &near, NOW), 0.95);
+        assert_eq!(session_retention(&study, &far, NOW), 0.90);
+        assert_eq!(session_retention(&study, &past, NOW), 0.90);
+
+        let gentle = Study {
+            desired_retention: 0.97,
+            exam_retention: 0.80,
+            ..Study::default()
+        };
+        assert_eq!(session_retention(&gentle, &near, NOW), 0.97);
+    }
+
+    #[test]
+    fn the_overview_judges_the_plan_against_the_configured_limit() {
+        let vault = Temp::new("plan-config");
+        let lines: String = (0..90).map(|i| format!("Q{i} :: A{i}\n")).collect();
+        vault.write("Bio/Many.md", &format!("#flashcards\n\n{lines}"));
+        let exam = Exam {
+            id: "e1".to_owned(),
+            name: "Midterm".to_owned(),
+            date: NOW.date() + time::Duration::days(3),
+            subject: Subject::parse("Bio/"),
+        };
+        append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
+
+        let strict = Study {
+            new_cards_per_day: 20,
+            ..Study::default()
+        };
+        let overview = overview_with_config(&vault.0, NOW, &strict).unwrap();
+        let row = &overview.exams[0];
+        assert_eq!(row.plan.new_cards_per_day(), 30);
+        assert!(!row.plan.is_feasible(), "30 a day is over the limit of 20");
+
+        let generous = Study {
+            new_cards_per_day: 40,
+            desired_retention: 0.85,
+            ..Study::default()
+        };
+        let overview = overview_with_config(&vault.0, NOW, &generous).unwrap();
+        let row = &overview.exams[0];
+        assert!(row.plan.is_feasible(), "40 a day covers 30");
+        assert_eq!(row.plan.config.daily_new_limit, 40);
+        assert_eq!(row.plan.config.base_retention, 0.85);
     }
 
     fn overview_rows(vault: &Temp) -> Vec<ExamRow> {
