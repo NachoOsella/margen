@@ -1,0 +1,494 @@
+//! The browser cache: one async interface over IndexedDB in the browser and memory in tests.
+//!
+//! The cache keeps two kinds of data. The `"meta"` store holds small records: the signed-in
+//! session, the sync state, and the base contents of the last synced version of each path (for
+//! three-way merges). The `"files"` store holds the vault itself, one entry per path. `clear_all`
+//! wipes both, so signing out removes credentials and cached notes together.
+//!
+//! The trait follows the same pattern as `core_github::HttpClient`: futures are not declared
+//! `Send`, because the wasm runtime is single-threaded and a `!Send` backend (a future IndexedDB
+//! wrapper over `wasm_bindgen_futures`) must be usable.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Mutex;
+
+use core_github::{Repo, Token};
+use core_sync::SyncState;
+use serde::{Deserialize, Serialize};
+
+/// Something the cache could not do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CacheError {
+    /// The storage is not available, such as IndexedDB refused in a private window.
+    Unavailable(String),
+    /// A read or write below the cache failed.
+    Io(String),
+    /// Stored bytes are not the format the caller expects.
+    Codec(String),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(detail) => write!(f, "the browser cache is unavailable: {detail}"),
+            Self::Io(detail) => write!(f, "the browser cache failed: {detail}"),
+            Self::Codec(detail) => write!(f, "the cached data is unreadable: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+/// Key-value storage shared by the web store and the study engine.
+///
+/// The `meta` methods address small records such as the session and the sync state; the `file`
+/// methods address the vault contents. Both stores are wiped together by
+/// [`clear_all`](Self::clear_all).
+#[allow(async_fn_in_trait)]
+pub trait CacheBackend {
+    /// Reads a meta record, or `None` when the key is absent.
+    async fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>, CacheError>;
+    /// Writes a meta record.
+    async fn put_meta(&self, key: &str, value: &[u8]) -> Result<(), CacheError>;
+    /// Removes a meta record.
+    async fn delete_meta(&self, key: &str) -> Result<(), CacheError>;
+    /// Reads a vault file, or `None` when the path is absent.
+    async fn get_file(&self, path: &str) -> Result<Option<Vec<u8>>, CacheError>;
+    /// Writes a vault file.
+    async fn put_file(&self, path: &str, bytes: &[u8]) -> Result<(), CacheError>;
+    /// Removes a vault file.
+    async fn delete_file(&self, path: &str) -> Result<(), CacheError>;
+    /// Lists every cached vault path, sorted.
+    async fn list_files(&self) -> Result<Vec<String>, CacheError>;
+    /// Removes every meta record and every cached file. Sign-out relies on this.
+    async fn clear_all(&self) -> Result<(), CacheError>;
+}
+
+/// The meta key that holds the signed-in session.
+pub const SESSION_META_KEY: &str = "session";
+/// The meta key that holds the sync state and pending local changes.
+pub const SYNC_META_KEY: &str = "sync";
+/// Prefix of the meta keys that hold the last synced bytes of a path, for three-way merges.
+pub const BASE_META_PREFIX: &str = "base:";
+
+/// The meta key of the last synced bytes of `path`.
+pub fn base_meta_key(path: &str) -> String {
+    format!("{BASE_META_PREFIX}{path}")
+}
+
+/// A cache that lives only in memory, for native tests and headless previews.
+///
+/// The inner maps sit in a `Mutex` so the cache works on a multithreaded native test runtime
+/// and on the single-threaded wasm runtime alike. No method awaits while holding the lock.
+#[derive(Debug, Default)]
+pub struct MemoryCache {
+    inner: Mutex<MemoryCacheInner>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MemoryCacheInner {
+    meta: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Clone for MemoryCache {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Mutex::new(
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            ),
+        }
+    }
+}
+
+impl MemoryCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[allow(async_fn_in_trait)]
+impl CacheBackend for MemoryCache {
+    async fn get_meta(&self, key: &str) -> Result<Option<Vec<u8>>, CacheError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .meta
+            .get(key)
+            .cloned())
+    }
+
+    async fn put_meta(&self, key: &str, value: &[u8]) -> Result<(), CacheError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .meta
+            .insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete_meta(&self, key: &str) -> Result<(), CacheError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .meta
+            .remove(key);
+        Ok(())
+    }
+
+    async fn get_file(&self, path: &str) -> Result<Option<Vec<u8>>, CacheError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .files
+            .get(path)
+            .cloned())
+    }
+
+    async fn put_file(&self, path: &str, bytes: &[u8]) -> Result<(), CacheError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .files
+            .insert(path.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn delete_file(&self, path: &str) -> Result<(), CacheError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .files
+            .remove(path);
+        Ok(())
+    }
+
+    async fn list_files(&self) -> Result<Vec<String>, CacheError> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .files
+            .keys()
+            .cloned()
+            .collect())
+    }
+
+    async fn clear_all(&self) -> Result<(), CacheError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.meta.clear();
+        inner.files.clear();
+        Ok(())
+    }
+}
+
+/// The signed-in session persisted in the cache.
+///
+/// `Debug` redacts the token: a session must be printable in logs and error paths without
+/// exposing the credential. Serialization keeps the token, because it is what the browser
+/// stores locally and the transport needs on the next warm start.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSession {
+    /// `owner/name` of the vault repository.
+    pub repo_slug: String,
+    /// Branch to sync, for example `main`.
+    pub branch: String,
+    /// The fine-grained token, scoped to the vault repository.
+    pub token: String,
+    /// The GitHub login of the authenticated user, when the API reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+}
+
+impl WebSession {
+    /// A session for `repo` and `branch` under `token`.
+    pub fn new(repo: &Repo, branch: String, token: &Token, login: Option<String>) -> Self {
+        Self {
+            repo_slug: repo.slug(),
+            branch,
+            token: token.expose().to_owned(),
+            login,
+        }
+    }
+
+    /// The repository the session syncs.
+    pub fn repo(&self) -> Repo {
+        Repo::parse(&self.repo_slug)
+            .unwrap_or_else(|_| Repo::new("invalid", "invalid").expect("fallback parts are valid"))
+    }
+
+    /// The credential the transport uses.
+    pub fn token(&self) -> Token {
+        Token::new(self.token.clone())
+    }
+
+    /// Whether the stored coordinates name a usable session.
+    pub fn is_usable(&self) -> bool {
+        !self.token.is_empty() && !self.branch.is_empty() && Repo::parse(&self.repo_slug).is_ok()
+    }
+}
+
+impl fmt::Debug for WebSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSession")
+            .field("repo_slug", &self.repo_slug)
+            .field("branch", &self.branch)
+            .field("token", &"<redacted>")
+            .field("login", &self.login)
+            .finish()
+    }
+}
+
+/// Everything the sync engine persists between sessions, under [`SYNC_META_KEY`].
+///
+/// The `sync_state` records the last synced git blob per path; `dirty_paths` and
+/// `deleted_paths` are the local edits the next push sends; `conflict_copies` names the copies
+/// a conflicted sync wrote so the UI can offer to resolve them; `etag`, `last_commit` and
+/// `last_tree` make the next poll and push cheap; `bases` indexes the meta records of
+/// [`BASE_META_PREFIX`] that hold the last synced bytes of each path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSyncMeta {
+    /// The last synced git blob of every path, for one repository and branch.
+    pub sync_state: SyncState,
+    /// Paths with local edits that the next sync pushes.
+    pub dirty_paths: BTreeSet<String>,
+    /// Paths deleted locally that the next sync removes remotely.
+    pub deleted_paths: BTreeSet<String>,
+    /// When the last sync finished, in seconds since the Unix epoch.
+    pub last_synced_unix: Option<i64>,
+    /// Conflict copies written by a previous sync, oldest first.
+    pub conflict_copies: Vec<String>,
+    /// The ETag of the last ref poll, sent back as `If-None-Match`.
+    pub etag: Option<String>,
+    /// The commit the last sync ended on, the parent of the next push.
+    pub last_commit: Option<String>,
+    /// The root tree of `last_commit`.
+    pub last_tree: Option<String>,
+    /// Index of the stored base blobs: path to the git blob SHA of the stored bytes.
+    pub bases: BTreeMap<String, String>,
+}
+
+impl Default for WebSyncMeta {
+    fn default() -> Self {
+        Self {
+            sync_state: SyncState::new(),
+            dirty_paths: BTreeSet::new(),
+            deleted_paths: BTreeSet::new(),
+            last_synced_unix: None,
+            conflict_copies: Vec::new(),
+            etag: None,
+            last_commit: None,
+            last_tree: None,
+            bases: BTreeMap::new(),
+        }
+    }
+}
+
+impl WebSyncMeta {
+    /// Serializes, keeping a future format readable by older builds: every field has a default.
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(&MetaFile::from(self)).expect("the meta record always serializes")
+    }
+
+    /// Deserializes; a missing or unreadable sync state starts over instead of losing the
+    /// cache.
+    pub fn from_json(bytes: &[u8]) -> Self {
+        serde_json::from_slice::<MetaFile>(bytes)
+            .map(Self::from)
+            .unwrap_or_default()
+    }
+}
+
+impl Serialize for WebSyncMeta {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        MetaFile::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WebSyncMeta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from(MetaFile::deserialize(deserializer)?))
+    }
+}
+
+/// The JSON shape of [`WebSyncMeta`]. The sync state travels as its own JSON document, because
+/// `core_sync::SyncState` owns its format and version.
+#[derive(Serialize, Deserialize)]
+struct MetaFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_state: Option<String>,
+    #[serde(default)]
+    dirty_paths: BTreeSet<String>,
+    #[serde(default)]
+    deleted_paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_synced_unix: Option<i64>,
+    #[serde(default)]
+    conflict_copies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_tree: Option<String>,
+    #[serde(default)]
+    bases: BTreeMap<String, String>,
+}
+
+impl From<&WebSyncMeta> for MetaFile {
+    fn from(meta: &WebSyncMeta) -> Self {
+        Self {
+            sync_state: meta.sync_state.to_json().ok(),
+            dirty_paths: meta.dirty_paths.clone(),
+            deleted_paths: meta.deleted_paths.clone(),
+            last_synced_unix: meta.last_synced_unix,
+            conflict_copies: meta.conflict_copies.clone(),
+            etag: meta.etag.clone(),
+            last_commit: meta.last_commit.clone(),
+            last_tree: meta.last_tree.clone(),
+            bases: meta.bases.clone(),
+        }
+    }
+}
+
+impl From<MetaFile> for WebSyncMeta {
+    fn from(file: MetaFile) -> Self {
+        let sync_state = file
+            .sync_state
+            .as_deref()
+            .and_then(|json| SyncState::from_json(json).ok())
+            .unwrap_or_default();
+        Self {
+            sync_state,
+            dirty_paths: file.dirty_paths,
+            deleted_paths: file.deleted_paths,
+            last_synced_unix: file.last_synced_unix,
+            conflict_copies: file.conflict_copies,
+            etag: file.etag,
+            last_commit: file.last_commit,
+            last_tree: file.last_tree,
+            bases: file.bases,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_debug_redacts_the_token_and_serde_round_trips() {
+        let repo = Repo::parse("owner/vault").unwrap();
+        let session = WebSession::new(
+            &repo,
+            "main".to_owned(),
+            &Token::new("github_pat_secret_value"),
+            Some("nacho".to_owned()),
+        );
+
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("github_pat_secret_value"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("owner/vault"));
+
+        let json = serde_json::to_vec(&session).unwrap();
+        let restored: WebSession = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored, session);
+        assert_eq!(restored.token, "github_pat_secret_value");
+        assert!(restored.is_usable());
+        assert_eq!(restored.repo().slug(), "owner/vault");
+        assert_eq!(restored.token().expose(), "github_pat_secret_value");
+    }
+
+    #[test]
+    fn meta_round_trips_and_tolerates_an_unreadable_state() {
+        use core_sync::SyncTarget;
+        use core_vault::VaultPath;
+
+        let mut meta = WebSyncMeta::default();
+        meta.sync_state
+            .set_target(SyncTarget::new("owner/vault", "main"));
+        meta.sync_state
+            .set_blob(&VaultPath::new("Notes/One.md").unwrap(), "sha-one");
+        meta.dirty_paths.insert("Notes/One.md".to_owned());
+        meta.deleted_paths.insert("Notes/Gone.md".to_owned());
+        meta.last_synced_unix = Some(1_700_000_000);
+        meta.conflict_copies
+            .push("Notes/One (conflict 2026-01-05).md".to_owned());
+        meta.etag = Some("\"et-1\"".to_owned());
+        meta.last_commit = Some("c1".to_owned());
+        meta.last_tree = Some("t1".to_owned());
+        meta.bases
+            .insert("Notes/One.md".to_owned(), "sha-one".to_owned());
+
+        let json = meta.to_json();
+        let restored = WebSyncMeta::from_json(&json);
+        assert_eq!(restored, meta);
+
+        let empty = WebSyncMeta::from_json(b"not json");
+        assert_eq!(empty, WebSyncMeta::default());
+    }
+
+    #[test]
+    fn memory_cache_holds_and_clears_everything() {
+        pollster::block_on(async {
+            let cache = MemoryCache::new();
+            assert_eq!(cache.list_files().await.unwrap(), Vec::<String>::new());
+
+            cache.put_meta("session", b"token-bytes").await.unwrap();
+            cache.put_file("Notes/One.md", b"# One\n").await.unwrap();
+            cache.put_file("Notes/Two.md", b"# Two\n").await.unwrap();
+
+            assert_eq!(
+                cache.get_meta("session").await.unwrap().unwrap(),
+                b"token-bytes"
+            );
+            assert_eq!(
+                cache.get_file("Notes/One.md").await.unwrap().unwrap(),
+                b"# One\n"
+            );
+            assert_eq!(
+                cache.list_files().await.unwrap(),
+                ["Notes/One.md", "Notes/Two.md"]
+            );
+
+            cache.delete_meta("session").await.unwrap();
+            cache.delete_file("Notes/One.md").await.unwrap();
+            assert!(cache.get_meta("session").await.unwrap().is_none());
+            assert_eq!(cache.list_files().await.unwrap(), ["Notes/Two.md"]);
+
+            cache.clear_all().await.unwrap();
+            assert!(cache.list_files().await.unwrap().is_empty());
+            assert!(cache.get_file("Notes/Two.md").await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn unusable_sessions_are_rejected() {
+        let empty_token = WebSession {
+            repo_slug: "owner/vault".to_owned(),
+            branch: "main".to_owned(),
+            token: String::new(),
+            login: None,
+        };
+        assert!(!empty_token.is_usable());
+
+        let bad_slug = WebSession {
+            repo_slug: "not-a-slug".to_owned(),
+            branch: "main".to_owned(),
+            token: "t".to_owned(),
+            login: None,
+        };
+        assert!(!bad_slug.is_usable());
+    }
+}

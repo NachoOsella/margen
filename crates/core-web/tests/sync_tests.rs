@@ -1,0 +1,794 @@
+//! End-to-end tests of the web store against a scripted GitHub, over an in-memory cache.
+//!
+//! The mock serves responses in the exact order they are scripted and asserts each request's
+//! method and URL, so a test that expects a `304` short-circuit fails when the store sends one
+//! request more. Everything runs through `pollster::block_on`; no network, no real repository,
+//! no real credential.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+use core_github::{HttpClient, HttpRequest, HttpResponse, Method, Repo, Token, TransportError};
+use core_review::{EXAMS_PATH, REVIEWS_PATH, Rating};
+use core_sync::blob_sha;
+use core_vault::VaultPath;
+use core_web::{CacheBackend, MemoryCache, WebSession, WebStoreError, WebSyncMeta, WebVaultStore};
+use time::OffsetDateTime;
+
+const BASE: &str = "https://api.github.com";
+const REPO: &str = "owner/vault";
+const BRANCH: &str = "main";
+
+fn path(raw: &str) -> VaultPath {
+    VaultPath::new(raw).unwrap()
+}
+
+fn step(
+    method: Method,
+    url: &str,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> Step {
+    Step {
+        method,
+        url: url.to_owned(),
+        status,
+        headers,
+        body,
+    }
+}
+
+fn get(url: &str, body: Vec<u8>) -> Step {
+    step(Method::Get, url, 200, Vec::new(), body)
+}
+
+/// A scripted GitHub: consumes `script` in order, asserting each request's method and URL.
+struct Mock {
+    script: RefCell<VecDeque<Step>>,
+    log: RefCell<Vec<HttpRequest>>,
+}
+
+impl Mock {
+    fn new(script: Vec<Step>) -> Self {
+        Self {
+            script: RefCell::new(script.into()),
+            log: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.log.borrow().clone()
+    }
+
+    fn requests_of(&self, method: Method, url: &str) -> usize {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|request| request.method == method && request.url == url)
+            .count()
+    }
+}
+
+#[allow(async_fn_in_trait)]
+impl HttpClient for Mock {
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.log.borrow_mut().push(request.clone());
+        let step = self
+            .script
+            .borrow_mut()
+            .pop_front()
+            .expect("no scripted response left for this request");
+        assert_eq!(step.method, request.method, "method of {}", request.url);
+        assert_eq!(step.url, request.url, "unexpected request");
+        Ok(HttpResponse {
+            status: step.status,
+            headers: step.headers,
+            body: step.body,
+        })
+    }
+}
+
+fn repo() -> Repo {
+    Repo::parse(REPO).unwrap()
+}
+
+// --- scripted responses ---------------------------------------------------
+
+fn repo_info() -> Step {
+    get(
+        &format!("{BASE}/repos/{REPO}"),
+        br#"{
+            "name": "vault",
+            "full_name": "owner/vault",
+            "private": true,
+            "default_branch": "main",
+            "permissions": { "admin": true, "push": true, "pull": true }
+        }"#
+        .to_vec(),
+    )
+}
+
+fn repo_info_public() -> Step {
+    get(
+        &format!("{BASE}/repos/{REPO}"),
+        br#"{"name":"vault","full_name":"owner/vault","private":false,"default_branch":"main",
+            "permissions": {"admin":true,"push":true,"pull":true}}"#
+            .to_vec(),
+    )
+}
+
+fn repo_info_no_push() -> Step {
+    get(
+        &format!("{BASE}/repos/{REPO}"),
+        br#"{"name":"vault","full_name":"owner/vault","private":true,"default_branch":"main",
+            "permissions": {"admin":false,"push":false,"pull":true}}"#
+            .to_vec(),
+    )
+}
+
+fn repo_unauthorized() -> Step {
+    step(
+        Method::Get,
+        &format!("{BASE}/repos/{REPO}"),
+        401,
+        Vec::new(),
+        br#"{"message":"Bad credentials"}"#.to_vec(),
+    )
+}
+
+fn user() -> Step {
+    get(
+        &format!("{BASE}/user"),
+        br#"{"login":"nacho","id":1,"name":"Nacho"}"#.to_vec(),
+    )
+}
+
+fn ref_response(commit: &str, etag: Option<&str>) -> Step {
+    step(
+        Method::Get,
+        &format!("{BASE}/repos/{REPO}/git/ref/heads/{BRANCH}"),
+        200,
+        etag.map(|tag| vec![("ETag".to_owned(), tag.to_owned())])
+            .unwrap_or_default(),
+        format!(r#"{{"ref":"refs/heads/main","object":{{"sha":"{commit}","type":"commit"}}}}"#)
+            .into_bytes(),
+    )
+}
+
+fn ref_not_modified(etag: &str) -> Step {
+    step(
+        Method::Get,
+        &format!("{BASE}/repos/{REPO}/git/ref/heads/{BRANCH}"),
+        304,
+        vec![("ETag".to_owned(), etag.to_owned())],
+        Vec::new(),
+    )
+}
+
+fn ref_empty_repository() -> Step {
+    step(
+        Method::Get,
+        &format!("{BASE}/repos/{REPO}/git/ref/heads/{BRANCH}"),
+        409,
+        Vec::new(),
+        br#"{"message":"Git Repository is empty."}"#.to_vec(),
+    )
+}
+
+fn commit_info(commit: &str, tree: &str) -> Step {
+    get(
+        &format!("{BASE}/repos/{REPO}/git/commits/{commit}"),
+        format!(r#"{{"sha":"{commit}","tree":{{"sha":"{tree}","type":"tree"}},"parents":[]}}"#)
+            .into_bytes(),
+    )
+}
+
+fn tree_recursive(tree: &str, entries: &[(&str, &str)]) -> Step {
+    let tree_json: Vec<String> = entries
+        .iter()
+        .map(|(entry_path, sha)| {
+            format!(r#"{{"path":"{entry_path}","mode":"100644","type":"blob","sha":"{sha}"}}"#)
+        })
+        .collect();
+    get(
+        &format!("{BASE}/repos/{REPO}/git/trees/{tree}?recursive=1"),
+        format!(
+            r#"{{"sha":"{tree}","truncated":false,"tree":[{}]}}"#,
+            tree_json.join(",")
+        )
+        .into_bytes(),
+    )
+}
+
+fn blob(sha: &str, content: &[u8]) -> Step {
+    get(
+        &format!("{BASE}/repos/{REPO}/git/blobs/{sha}"),
+        format!(
+            r#"{{"sha":"{sha}","content":"{}"}}"#,
+            base64_encode(content)
+        )
+        .into_bytes(),
+    )
+}
+
+fn blob_created(sha: &str) -> Step {
+    step(
+        Method::Post,
+        &format!("{BASE}/repos/{REPO}/git/blobs"),
+        201,
+        Vec::new(),
+        format!(r#"{{"sha":"{sha}"}}"#).into_bytes(),
+    )
+}
+
+fn tree_created(sha: &str) -> Step {
+    step(
+        Method::Post,
+        &format!("{BASE}/repos/{REPO}/git/trees"),
+        201,
+        Vec::new(),
+        format!(r#"{{"sha":"{sha}"}}"#).into_bytes(),
+    )
+}
+
+fn commit_created(sha: &str) -> Step {
+    step(
+        Method::Post,
+        &format!("{BASE}/repos/{REPO}/git/commits"),
+        201,
+        Vec::new(),
+        format!(r#"{{"sha":"{sha}"}}"#).into_bytes(),
+    )
+}
+
+fn ref_updated(commit: &str) -> Step {
+    step(
+        Method::Patch,
+        &format!("{BASE}/repos/{REPO}/git/refs/heads/{BRANCH}"),
+        200,
+        Vec::new(),
+        format!(r#"{{"ref":"refs/heads/main","object":{{"sha":"{commit}","type":"commit"}}}}"#)
+            .into_bytes(),
+    )
+}
+
+fn ref_not_fast_forward() -> Step {
+    step(
+        Method::Patch,
+        &format!("{BASE}/repos/{REPO}/git/refs/heads/{BRANCH}"),
+        422,
+        Vec::new(),
+        br#"{"message":"Update is not a fast forward"}"#.to_vec(),
+    )
+}
+
+fn contents_seeded(commit: &str, tree: &str) -> Step {
+    step(
+        Method::Put,
+        &format!("{BASE}/repos/{REPO}/contents/.app/local/.keep"),
+        201,
+        Vec::new(),
+        format!(r#"{{"commit":{{"sha":"{commit}","tree":{{"sha":"{tree}"}}}}}}"#).into_bytes(),
+    )
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        let value = (u32::from(first) << 16) | (u32::from(second) << 8) | u32::from(third);
+        out.push(char::from(ALPHABET[((value >> 18) & 63) as usize]));
+        out.push(char::from(ALPHABET[((value >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(ALPHABET[((value >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(ALPHABET[(value & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+// --- helpers ---------------------------------------------------------------
+
+fn token() -> Token {
+    Token::new("github_pat_synthetic_test_only")
+}
+
+/// Connects and pulls the initial tree: one welcome note on `main`.
+async fn initial_pull(store: &mut WebVaultStore<MemoryCache>, mock: &Mock) -> core_web::SyncReport {
+    store
+        .connect(token(), repo(), BRANCH.to_owned(), mock, NOW, false)
+        .await
+        .expect("the initial pull succeeds")
+}
+
+const NOW: i64 = 1_767_603_600; // 2026-01-05T09:00:00Z
+
+/// One scripted response, expected to match the next request exactly.
+struct Step {
+    method: Method,
+    url: String,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn initial_script() -> Vec<Step> {
+    vec![
+        repo_info(),
+        user(),
+        ref_response("c1", Some("\"et-1\"")),
+        commit_info("c1", "t1"),
+        tree_recursive("t1", &[("Welcome.md", "b1")]),
+        blob("b1", b"# Welcome\n"),
+    ]
+}
+
+fn connected_store() -> (WebVaultStore<MemoryCache>, Mock) {
+    let mock = Mock::new(initial_script());
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    let report = pollster::block_on(initial_pull(&mut store, &mock));
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(report.head_sha.as_deref(), Some("c1"));
+    assert_eq!(
+        store.read_note("Welcome.md").as_deref(),
+        Some("# Welcome\n")
+    );
+    (store, mock)
+}
+
+fn seeded_cache() -> MemoryCache {
+    let cache = MemoryCache::new();
+    let welcome = b"# Welcome\n".to_vec();
+    let notes = b"#flashcards\n\nQ :: A\n".to_vec();
+    let mut meta = WebSyncMeta::default();
+    meta.sync_state
+        .set_target(core_sync::SyncTarget::new(REPO, BRANCH));
+    meta.sync_state
+        .set_blob(&path("Welcome.md"), blob_sha(&welcome));
+    meta.bases
+        .insert("Welcome.md".to_owned(), blob_sha(&welcome));
+    meta.last_commit = Some("c1".to_owned());
+    meta.last_tree = Some("t1".to_owned());
+
+    pollster::block_on(async {
+        cache.put_file("Welcome.md", &welcome).await.unwrap();
+        cache.put_file("Notes/One.md", &notes).await.unwrap();
+        cache
+            .put_meta(
+                "session",
+                &serde_json::to_vec(&WebSession {
+                    repo_slug: REPO.to_owned(),
+                    branch: BRANCH.to_owned(),
+                    token: "github_pat_synthetic_test_only".to_owned(),
+                    login: Some("nacho".to_owned()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        cache.put_meta("sync", &meta.to_json()).await.unwrap();
+        cache.put_meta("base:Welcome.md", &welcome).await.unwrap();
+    });
+    cache
+}
+
+// --- tests -----------------------------------------------------------------
+
+#[test]
+fn warm_start_rebuilds_files_index_and_cards_from_the_cache_alone() {
+    let cache = seeded_cache();
+    let mut store = WebVaultStore::new(cache);
+    let has_session = pollster::block_on(store.load_from_cache()).expect("the cache loads");
+
+    assert!(has_session);
+    let session = store.session.as_ref().expect("the session is cached");
+    assert_eq!(session.repo_slug, REPO);
+    assert_eq!(session.branch, BRANCH);
+    assert_eq!(session.login.as_deref(), Some("nacho"));
+
+    assert_eq!(
+        store.read_note("Welcome.md").as_deref(),
+        Some("# Welcome\n")
+    );
+    assert!(store.index.contains(&path("Welcome.md")));
+    assert!(store.index.contains(&path("Notes/One.md")));
+    assert_eq!(store.vault_cards.len(), 1);
+    let card = &store.vault_cards.all()[0];
+    assert!(card.key().is_some(), "the card got its id while warming up");
+    assert!(
+        store.dirty_paths().contains("Notes/One.md"),
+        "the id annotation is queued for the next push"
+    );
+    // The base blob came back too, ready for the next three-way merge.
+    assert_eq!(
+        store.bases.get("Welcome.md").map(Vec::as_slice),
+        Some(b"# Welcome\n".as_slice())
+    );
+    assert_eq!(store.last_synced_unix(), None, "no sync has run yet");
+}
+
+#[test]
+fn etag_304_short_circuits_without_any_extra_request() {
+    let (mut store, mock) = connected_store();
+    let before = mock.requests().len();
+
+    let script = vec![ref_not_modified("\"et-1\"")];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).expect("the poll succeeds");
+
+    assert!(report.up_to_date);
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(report.uploaded, 0);
+    assert_eq!(
+        mock.requests().len(),
+        before + 1,
+        "no request after the 304"
+    );
+
+    let poll = mock.requests().last().expect("the 304 poll").clone();
+    assert_eq!(
+        poll.url,
+        format!("{BASE}/repos/{REPO}/git/ref/heads/{BRANCH}")
+    );
+    let sent_etag = poll
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(sent_etag, Some("\"et-1\""));
+    assert_eq!(store.last_synced_unix(), Some(NOW + 60));
+}
+
+#[test]
+fn local_edit_pushes_in_one_batch_and_tracks_the_new_base() {
+    let (mut store, mock) = connected_store();
+    let edited = "# Welcome\n\nEdited offline.\n";
+
+    pollster::block_on(store.save_note(&path("Welcome.md"), edited)).expect("the save works");
+    assert!(store.dirty_paths().contains("Welcome.md"));
+
+    let edited_blob = blob_sha(edited.as_bytes());
+    let script = vec![
+        ref_response("c1", Some("\"et-2\"")),
+        // commit_batch: base tree, blob, tree, commit, guarded ref update
+        commit_info("c1", "t1"),
+        blob_created(&edited_blob),
+        tree_created("t2"),
+        commit_created("c2"),
+        ref_updated("c2"),
+    ];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 120)).expect("the push succeeds");
+
+    assert_eq!(report.uploaded, 1);
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(report.head_sha.as_deref(), Some("c2"));
+    assert!(!report.up_to_date);
+    assert!(!report.offline_queued);
+    assert!(store.dirty_paths().is_empty());
+
+    assert_eq!(
+        store.meta.sync_state.blob(&path("Welcome.md")),
+        Some(edited_blob.as_str()),
+        "the state records the pushed blob"
+    );
+    assert_eq!(
+        store.bases.get("Welcome.md").map(Vec::as_slice),
+        Some(edited.as_bytes()),
+        "the pushed bytes become the next merge base"
+    );
+    assert_eq!(store.meta.last_commit.as_deref(), Some("c2"));
+    assert_eq!(store.last_synced_unix(), Some(NOW + 120));
+    // No tree walk happened: the unchanged branch needed no remote reads.
+    assert_eq!(
+        mock.requests_of(
+            Method::Get,
+            &format!("{BASE}/repos/{REPO}/git/trees/t1?recursive=1")
+        ),
+        1,
+        "only the initial pull walked the tree"
+    );
+}
+
+#[test]
+fn conflicting_edits_preserve_both_versions_as_a_conflict_copy() {
+    let base = b"hello\n";
+    let mut initial = initial_script();
+    *initial.last_mut().unwrap() = blob("b1", base);
+
+    let mock = Mock::new(initial);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    pollster::block_on(initial_pull(&mut store, &mock));
+
+    let local = "hello LOCAL\n";
+    pollster::block_on(store.save_note(&path("Welcome.md"), local)).expect("the local edit saves");
+
+    let remote = b"hello REMOTE\n";
+    let remote_blob = blob_sha(remote);
+    let local_blob = blob_sha(local.as_bytes());
+    let script = vec![
+        ref_response("c2", None),
+        commit_info("c2", "t2"),
+        tree_recursive("t2", &[("Welcome.md", &remote_blob)]),
+        blob(&remote_blob, remote),
+        // push: the copy and the local note, in path order
+        commit_info("c2", "t2"),
+        blob_created(&remote_blob),
+        blob_created(&local_blob),
+        tree_created("t3"),
+        commit_created("c3"),
+        ref_updated("c3"),
+    ];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW)).expect("the sync reconciles");
+
+    let copy = "Welcome (conflict 2026-01-05).md";
+    assert_eq!(report.conflicts, [copy]);
+    assert_eq!(report.uploaded, 2, "both versions are pushed");
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(
+        store.files.get("Welcome.md").map(Vec::as_slice),
+        Some(local.as_bytes())
+    );
+    assert_eq!(
+        store.files.get(copy).map(Vec::as_slice),
+        Some(remote.as_slice())
+    );
+    assert_eq!(
+        store.meta.sync_state.blob(&path("Welcome.md")),
+        Some(local_blob.as_str())
+    );
+    assert_eq!(
+        store.meta.sync_state.blob(&path(copy)),
+        Some(remote_blob.as_str())
+    );
+    assert!(!store.dirty_paths().contains("Welcome.md"));
+
+    // Resolving with the copy replaces the local note and removes the copy.
+    pollster::block_on(store.resolve_conflict_keep(copy, true)).expect("the copy resolves");
+    assert_eq!(
+        store.files.get("Welcome.md").map(Vec::as_slice),
+        Some(remote.as_slice())
+    );
+    assert!(!store.files.contains_key(copy));
+    assert!(
+        store.deleted_paths().contains(copy),
+        "the pushed copy is deleted remotely"
+    );
+    assert!(store.dirty_paths().contains("Welcome.md"));
+    assert!(store.conflict_copies().is_empty());
+}
+
+#[test]
+fn concurrent_reviews_merge_line_by_line_and_retry_after_the_branch_moved() {
+    let (mut store, mock) = connected_store();
+    let review_time = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+    pollster::block_on(store.record_review("Welcome.md#^c-1", Rating::Good, review_time))
+        .expect("the review records");
+    assert!(store.dirty_paths().contains(REVIEWS_PATH));
+
+    let remote_review =
+        br#"{"card_id":"Welcome.md#^c-1","ts":"2026-01-04T18:30:00Z","rating":3,"device":"phone","id":"phone-r1"}"#;
+    let remote_blob = blob_sha(remote_review);
+    let script = vec![
+        // First attempt: the branch is where we left it, but the push loses the race.
+        ref_response("c1", None),
+        commit_info("c1", "t1"),
+        blob_created("bA"),
+        tree_created("tX"),
+        commit_created("cX"),
+        ref_not_fast_forward(),
+        // Retry: the phone advanced the branch and appended its review.
+        ref_response("c3", None),
+        commit_info("c3", "t3"),
+        tree_recursive("t3", &[("Welcome.md", "b1"), (REVIEWS_PATH, &remote_blob)]),
+        blob(&remote_blob, remote_review),
+        // Second attempt builds on the fetched head.
+        commit_info("c3", "t3"),
+        blob_created("bM"),
+        tree_created("t4"),
+        commit_created("c4"),
+        ref_updated("c4"),
+    ];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).expect("the retry wins");
+
+    assert_eq!(report.head_sha.as_deref(), Some("c4"));
+    assert_eq!(report.uploaded, 1, "the merged log is pushed once");
+    assert!(report.conflicts.is_empty());
+    assert!(!report.offline_queued);
+    assert_eq!(
+        mock.requests_of(
+            Method::Patch,
+            &format!("{BASE}/repos/{REPO}/git/refs/heads/{BRANCH}")
+        ),
+        2,
+        "the ref update is retried once"
+    );
+
+    let log = store.read_note(REVIEWS_PATH).expect("the log is text");
+    assert!(
+        log.contains("\"device\":\"web\""),
+        "the laptop review survives: {log}"
+    );
+    assert!(
+        log.contains("\"device\":\"phone\""),
+        "the phone review survives: {log}"
+    );
+    assert_eq!(store.review_records.len(), 2, "both reviews are recorded");
+    assert!(store.dirty_paths().is_empty());
+}
+
+#[test]
+fn sign_out_wipes_the_session_and_every_cached_file() {
+    let cache = seeded_cache();
+    let mut store = WebVaultStore::new(cache);
+    assert!(pollster::block_on(store.load_from_cache()).expect("the cache loads"));
+    assert!(store.files.contains_key("Welcome.md"));
+
+    pollster::block_on(store.sign_out()).expect("the sign-out wipes the cache");
+    assert!(store.session.is_none());
+    assert!(store.files.is_empty());
+    assert!(store.vault_cards.is_empty());
+    assert!(store.review_records.is_empty());
+
+    // A fresh store over the wiped cache starts from nothing.
+    let mut reopened = WebVaultStore::new(store.cache.clone());
+    let has_session = pollster::block_on(reopened.load_from_cache()).expect("the cache loads");
+    assert!(!has_session, "no credential survives the sign-out");
+    assert!(reopened.files.is_empty(), "no note survives the sign-out");
+    assert!(reopened.meta.bases.is_empty());
+    assert_eq!(reopened.last_synced_unix(), None);
+}
+
+#[test]
+fn connect_refuses_bad_credentials_and_public_repositories_without_saving_a_session() {
+    let mock = Mock::new(vec![repo_unauthorized()]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    let error =
+        pollster::block_on(store.connect(token(), repo(), BRANCH.to_owned(), &mock, NOW, false))
+            .expect_err("the token is rejected");
+    assert!(
+        matches!(
+            error,
+            WebStoreError::Github(core_github::GithubError::Unauthorized { .. })
+        ),
+        "{error}"
+    );
+    assert!(store.session.is_none());
+    assert!(
+        pollster::block_on(store.cache.get_meta("session"))
+            .unwrap()
+            .is_none()
+    );
+
+    let mock = Mock::new(vec![repo_info_public()]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    let error =
+        pollster::block_on(store.connect(token(), repo(), BRANCH.to_owned(), &mock, NOW, false))
+            .expect_err("a public repository needs a confirmation");
+    assert!(matches!(error, WebStoreError::PublicRepository), "{error}");
+    assert!(
+        pollster::block_on(store.cache.get_meta("session"))
+            .unwrap()
+            .is_none()
+    );
+
+    let mock = Mock::new(vec![repo_info_no_push()]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    let error =
+        pollster::block_on(store.connect(token(), repo(), BRANCH.to_owned(), &mock, NOW, false))
+            .expect_err("a read-only credential cannot sync");
+    assert!(
+        matches!(error, WebStoreError::MissingWritePermission),
+        "{error}"
+    );
+    assert!(
+        pollster::block_on(store.cache.get_meta("session"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_empty_repository_is_seeded_and_accepts_the_first_push() {
+    let mock = Mock::new(vec![
+        repo_info(),
+        user(),
+        ref_empty_repository(),
+        contents_seeded("c1", "t1"),
+        ref_response("c1", Some("\"et-1\"")),
+        commit_info("c1", "t1"),
+        tree_recursive("t1", &[]),
+    ]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    let report =
+        pollster::block_on(store.connect(token(), repo(), BRANCH.to_owned(), &mock, NOW, false))
+            .expect("the empty repository is seeded");
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(report.head_sha.as_deref(), Some("c1"));
+    assert!(report.up_to_date);
+    assert_eq!(store.meta.last_commit.as_deref(), Some("c1"));
+
+    let note = "# First note\n";
+    pollster::block_on(store.save_note(&path("Notes/One.md"), note)).expect("the note saves");
+    let note_blob = blob_sha(note.as_bytes());
+    let script = vec![
+        ref_response("c1", None),
+        commit_info("c1", "t1"),
+        blob_created(&note_blob),
+        tree_created("t2"),
+        commit_created("c2"),
+        ref_updated("c2"),
+    ];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).expect("the first push works");
+    assert_eq!(report.uploaded, 1);
+    assert_eq!(report.head_sha.as_deref(), Some("c2"));
+}
+
+#[test]
+fn the_clock_reads_the_platform_wall_clock() {
+    let secs = core_web::now_unix_secs();
+    assert!(
+        (1_600_000_000..=4_100_000_000).contains(&secs),
+        "unexpected wall clock: {secs}"
+    );
+    let utc = core_web::now_utc();
+    assert_eq!(utc.unix_timestamp(), secs);
+    assert_eq!(core_web::today_utc(), utc.date());
+}
+
+#[test]
+fn deleting_a_note_pushes_a_remote_deletion() {
+    let (mut store, mock) = connected_store();
+    pollster::block_on(store.delete_note(&path("Welcome.md"))).expect("the deletion records");
+    assert!(store.deleted_paths().contains("Welcome.md"));
+    assert!(!store.files.contains_key("Welcome.md"));
+
+    let script = vec![
+        ref_response("c1", None),
+        commit_info("c1", "t1"),
+        tree_created("t2"),
+        commit_created("c2"),
+        ref_updated("c2"),
+    ];
+    *mock.script.borrow_mut() = script.into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).expect("the deletion pushes");
+    assert_eq!(report.uploaded, 0, "a deletion uploads no blob");
+    assert!(store.deleted_paths().is_empty());
+    assert!(store.meta.sync_state.blob(&path("Welcome.md")).is_none());
+}
+
+#[test]
+fn session_and_meta_records_round_trip_through_the_cache() {
+    let session = WebSession {
+        repo_slug: REPO.to_owned(),
+        branch: BRANCH.to_owned(),
+        token: "github_pat_synthetic_test_only".to_owned(),
+        login: None,
+    };
+    let json = serde_json::to_vec(&session).unwrap();
+    let restored: WebSession = serde_json::from_slice(&json).unwrap();
+    assert_eq!(restored, session);
+    assert!(!format!("{restored:?}").contains("synthetic"));
+
+    let mut meta = WebSyncMeta::default();
+    meta.dirty_paths.insert("Notes/One.md".to_owned());
+    meta.deleted_paths.insert("Notes/Gone.md".to_owned());
+    meta.conflict_copies
+        .push("Notes/One (conflict 2026-01-05).md".to_owned());
+    let restored = WebSyncMeta::from_json(&meta.to_json());
+    assert_eq!(restored, meta);
+    assert_eq!(EXAMS_PATH, ".app/study/exams.jsonl");
+}
