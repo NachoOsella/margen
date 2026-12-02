@@ -60,6 +60,10 @@ pub mod commands {
     pub const SYNC: &str = "sync:open";
     /// Open the graph view.
     pub const OPEN_GRAPH: &str = "graph:open";
+    /// Find text in the open note.
+    pub const FIND: &str = "editor:find";
+    /// Find and replace text in the open note.
+    pub const REPLACE: &str = "editor:replace";
 }
 
 /// Which platform's primary modifier `Mod` means.
@@ -768,4 +772,6 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::SETTINGS, &["Mod+,"]),
     (commands::OPEN_GRAPH, &["Mod+G"]),
     (commands::TOGGLE_RIGHT_SIDEBAR, &["Mod+Shift+B"]),
+    (commands::FIND, &["Mod+F"]),
+    (commands::REPLACE, &["Mod+H"]),
 ];

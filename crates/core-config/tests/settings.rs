@@ -65,6 +65,8 @@ fn ships_obsidians_default_hotkeys() {
         (commands::BACK, "Mod+Alt+Left"),
         (commands::FORWARD, "Mod+Alt+Right"),
         (commands::SETTINGS, "Mod+,"),
+        (commands::FIND, "Mod+F"),
+        (commands::REPLACE, "Mod+H"),
     ];
     for (command, sequence) in expected {
         assert_eq!(

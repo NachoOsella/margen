@@ -316,7 +316,7 @@ fn iterates_commands_sorted_by_id() {
     let mut sorted = ids.clone();
     sorted.sort_unstable();
     assert_eq!(ids, sorted);
-    assert_eq!(bindings.len(), 14);
+    assert_eq!(bindings.len(), 17);
     assert!(!bindings.is_empty());
 }
 
