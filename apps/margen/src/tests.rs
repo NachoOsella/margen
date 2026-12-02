@@ -659,12 +659,8 @@ fn kitchen_sink_renders_every_reading_construct() {
             .iter()
             .any(|text| text.contains("One line per observation"))
     );
-    assert!(texts(&kitchen).iter().any(|text| text.contains("E = mc^2")));
-    assert!(
-        texts(&kitchen)
-            .iter()
-            .any(|text| text.contains("\\int_0^1"))
-    );
+    assert!(texts(&kitchen).iter().any(|text| text.contains("E = mc²")));
+    assert!(texts(&kitchen).iter().any(|text| text.contains("∫₀¹")));
     assert!(
         kitchen
             .elements()

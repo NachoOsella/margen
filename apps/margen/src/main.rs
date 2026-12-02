@@ -3166,14 +3166,11 @@ fn scene_study_calendar(state: &mut State) {
     let root = std::env::temp_dir().join(format!("margen-calendar-scene-{}", std::process::id()));
     let note = "#flashcards\n\nWhat does FSRS stand for? :: Free Spaced Repetition Scheduler\n\
                 The TCP handshake has ==3== steps\n";
+    let today = time::OffsetDateTime::now_utc().date();
     let exam = core_review::Exam {
         id: "scene-cal".to_owned(),
         name: "Networks midterm".to_owned(),
-        date: state
-            .study
-            .calendar_today
-            .checked_add(time::Duration::days(5))
-            .unwrap_or(state.study.calendar_today),
+        date: today.checked_add(time::Duration::days(5)).unwrap_or(today),
         subject: core_review::Subject::parse("Networks.md"),
         priority_notes: Vec::new(),
     };
