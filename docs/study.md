@@ -34,11 +34,13 @@ Notes are never written by a study session. Starting one reads notes only, so an
 
 Each session matches the cards of a note to the recorded ones in this order, and a recorded id goes to at most one card:
 
-1. Question and answer both unchanged: the card keeps its id, wherever it moved.
+1. Question and answer both unchanged: the card keeps its id, wherever it moved. Identical cards first take the record at their own position, so editing one copy never hands its id to the other.
 2. Otherwise, a card of the same kind at the same position whose question or answer is unchanged keeps its id, but only when it is the one unmatched card in the note that shares either text with the record. If two cards share a side with it, the match is ambiguous: none of them takes the id, they get new ids and the old history stays unassigned. Both passes run over the whole note before any id is assigned. Rewording a question while the answer and place stay keeps the history, and so does rewording an answer.
 3. Anything else is a new card with a new id. Changing both texts, or both in a card that moved, starts that card over, and the old history stays in the log.
 
 Duplicate texts do not inherit by order: with `Q :: First` and `Q :: Second`, editing the first question leaves the second card on its own id. Reversed cards and cloze lines only match when their text is unchanged. A damaged or deleted `cards.tsv` costs the lookup: cards get new ids and start over.
+
+An older build wrote `cards.tsv` lines of three fields: note path, a hash of the card kind, question and occurrence, and the id. Those lines stay in the file and are read for migration only. A card takes such an id when its question is unique in the note, unchanged, and no current-format line records the id; it is then recorded again in the current format. Cards whose question repeats in the note do not migrate, because the old hash told them apart by order. Migration never writes a note.
 
 ## Reviews and exams
 

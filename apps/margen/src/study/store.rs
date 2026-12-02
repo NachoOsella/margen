@@ -164,8 +164,15 @@ pub struct Known {
     id: String,
 }
 
-/// The recorded blocks of each note. A later line for an id replaces the earlier one.
-type Sidecar = HashMap<String, Vec<Known>>;
+/// What `.app/study/cards.tsv` holds.
+#[derive(Default)]
+struct Sidecar {
+    /// The recorded blocks of each note. A later line for an id replaces the earlier one.
+    blocks: HashMap<String, Vec<Known>>,
+    /// Ids an older build recorded as `note, block hash, id`, by note and then by hash. They are
+    /// only read: a card that takes one is recorded again in the current format.
+    legacy: HashMap<String, HashMap<String, String>>,
+}
 
 /// One sidecar line to write: the note and what it recorded.
 type Entry = (String, Known);
@@ -186,9 +193,11 @@ struct Block {
 /// to record. Cards that share a line share its id.
 ///
 /// The rule that decides which id a block takes (see docs/study.md): first an exact match on
-/// question and answer, in document order; then, among the blocks left, the block at the same
-/// position of the same kind whose question or answer is unchanged; everything else is a new card.
-/// A recorded id goes to at most one block, so an id never moves to a different card.
+/// question and answer, at the same position before anywhere else; then an id an older build
+/// recorded for a question no other card shares; then, among the blocks left, the block at the
+/// same position of the same kind whose question or answer is unchanged; everything else is a new
+/// card. A recorded id goes to at most one block, a block takes at most one id, and any ambiguity
+/// leaves the history unassigned, so an id never moves to a different card.
 fn identify(
     source: &str,
     note: &VaultPath,
@@ -205,54 +214,103 @@ fn identify(
         blocks.push(block_of(card, &lines));
     }
 
-    let known = sidecar.get(note.as_str()).map_or(&[][..], Vec::as_slice);
+    let known = sidecar
+        .blocks
+        .get(note.as_str())
+        .map_or(&[][..], Vec::as_slice);
+    let legacy = sidecar.legacy.get(note.as_str());
     let mut taken: HashSet<String> = known.iter().map(|known| known.id.clone()).collect();
+    taken.extend(
+        legacy
+            .into_iter()
+            .flat_map(|legacy| legacy.values().cloned()),
+    );
     let mut owner: Vec<Option<usize>> = vec![None; known.len()];
     let mut ids: Vec<Option<String>> = vec![None; blocks.len()];
-    for (at, block) in blocks.iter().enumerate() {
-        let hit = known.iter().enumerate().find(|(slot, known)| {
-            owner[*slot].is_none()
-                && known.kind == kind_name(block.kind)
-                && known.question == block.question
-                && known.answer == block.answer
-        });
-        if let Some((slot, known)) = hit {
-            owner[slot] = Some(at);
-            ids[at] = Some(known.id.clone());
+
+    // Unchanged cards. Identical cards first take the record at their own place, so when one of
+    // them is edited later the unchanged one does not take the edited one's id.
+    for same_place in [true, false] {
+        for (at, block) in blocks.iter().enumerate() {
+            if ids[at].is_some() {
+                continue;
+            }
+            let hit = known.iter().enumerate().find(|(slot, known)| {
+                owner[*slot].is_none()
+                    && (!same_place || known.position == at)
+                    && kind_of(&known.kind) == Some(block.kind)
+                    && known.question == block.question
+                    && known.answer == block.answer
+            });
+            if let Some((slot, known)) = hit {
+                owner[slot] = Some(at);
+                ids[at] = Some(known.id.clone());
+            }
         }
     }
+
+    // Ids from the older sidecar format, which keyed a block by its question and how many blocks
+    // with the same question came before it. Only a question that was and still is unique in the
+    // note migrates: duplicates never inherit by order. An id the current format already records
+    // belongs to that record.
+    if let Some(legacy) = legacy {
+        for at in 0..blocks.len() {
+            let block = &blocks[at];
+            if ids[at].is_some()
+                || blocks
+                    .iter()
+                    .filter(|other| other.question == block.question)
+                    .count()
+                    != 1
+            {
+                continue;
+            }
+            let hash =
+                |occurrence| legacy_hash(note.as_str(), block.kind, &block.question, occurrence);
+            let (Some(id), None) = (legacy.get(&hash(0)), legacy.get(&hash(1))) else {
+                continue;
+            };
+            let recorded = known.iter().any(|known| known.id == *id);
+            if !recorded && !ids.iter().flatten().any(|other| other == id) {
+                ids[at] = Some(id.clone());
+            }
+        }
+    }
+
     // Partial matches look at the whole note before anything is assigned. A card may take the id
     // of a recorded block that kept its place and one of its two texts, but only when that is the
-    // one unmatched card that shares either text with the record. Any other overlap is ambiguous:
-    // the history stays unassigned and the cards get new ids.
+    // one unmatched card that shares either text with the record, and no other record claims the
+    // card. Any other overlap is ambiguous: the history stays unassigned and the cards get new ids.
     let unmatched: Vec<usize> = (0..blocks.len()).filter(|at| ids[*at].is_none()).collect();
-    let mut partial: Vec<(usize, usize)> = Vec::new();
+    let mut claims: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
     for (slot, known) in known.iter().enumerate() {
-        if owner[slot].is_some() {
+        if owner[slot].is_some() || ids.iter().flatten().any(|id| *id == known.id) {
             continue;
         }
-        let same = |side: fn(&Known, &Block) -> bool| -> Vec<usize> {
-            unmatched
-                .iter()
-                .copied()
-                .filter(|at| blocks[*at].kind == kind_of(&known.kind) && side(known, &blocks[*at]))
-                .collect()
+        let Some(kind) = kind_of(&known.kind) else {
+            continue;
         };
-        let by_question = same(|known, block| known.question == block.question);
-        let by_answer = same(|known, block| known.answer == block.answer);
-        let mut sharing: Vec<usize> = by_question.iter().chain(&by_answer).copied().collect();
-        sharing.sort_unstable();
-        sharing.dedup();
+        let sharing: Vec<usize> = unmatched
+            .iter()
+            .copied()
+            .filter(|at| {
+                let block = &blocks[*at];
+                block.kind == kind
+                    && (known.question == block.question || known.answer == block.answer)
+            })
+            .collect();
         if let [at] = sharing[..]
             && blocks[at].loose
             && known.position == at
         {
-            partial.push((slot, at));
+            claims[at].push(slot);
         }
     }
-    for (slot, at) in partial {
-        owner[slot] = Some(at);
-        ids[at] = Some(known[slot].id.clone());
+    for (at, slots) in claims.iter().enumerate() {
+        if let [slot] = slots[..] {
+            owner[slot] = Some(at);
+            ids[at] = Some(known[slot].id.clone());
+        }
     }
     for (at, block) in blocks.iter().enumerate() {
         let id = match ids[at].clone() {
@@ -290,8 +348,8 @@ fn identify(
     views
 }
 
-/// The kind a recorded name stands for. An unknown name matches no kind.
-fn kind_of(name: &str) -> CardKind {
+/// The kind a recorded name stands for. An unknown name, from a newer build, matches no kind.
+fn kind_of(name: &str) -> Option<CardKind> {
     [
         CardKind::Line,
         CardKind::Reversed,
@@ -301,7 +359,6 @@ fn kind_of(name: &str) -> CardKind {
     ]
     .into_iter()
     .find(|kind| kind_name(*kind) == name)
-    .unwrap_or(CardKind::Cloze)
 }
 
 fn kind_name(kind: CardKind) -> &'static str {
@@ -353,15 +410,28 @@ fn block_of(card: &Card, lines: &[&str]) -> Block {
 /// FNV-1a over the note, the block's texts and its position, in hex. Stable across platforms and
 /// releases. It only seeds a new id; the id is then recorded, so editing the card does not change it.
 fn block_hash(note: &str, block: &Block, position: usize) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let position = position.to_string();
-    let parts = [
+    fnv(&[
         note,
         kind_name(block.kind),
         &block.question,
         &block.answer,
-        &position,
-    ];
+        &position.to_string(),
+    ])
+}
+
+/// The block hash of the older sidecar format: the note, the kind as `Debug` spells it, the
+/// question and how many blocks with the same question came before it.
+fn legacy_hash(note: &str, kind: CardKind, question: &str, occurrence: usize) -> String {
+    fnv(&[
+        note,
+        &format!("{kind:?}"),
+        question,
+        &occurrence.to_string(),
+    ])
+}
+
+fn fnv(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for byte in part.bytes().chain(std::iter::once(0x1f)) {
             hash ^= u64::from(byte);
@@ -394,16 +464,28 @@ fn sidecar_path() -> VaultPath {
 
 /// The recorded blocks. A missing file is empty and a malformed line is ignored: a damaged
 /// sidecar costs the lookup, and the cards get new ids. Fields are tab separated, with the texts
-/// escaped: note, kind, position, id, question, answer.
+/// escaped: note, kind, position, id, question, answer. A line of three fields comes from the
+/// older format, note, block hash and id, and is kept for migration.
 fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
     let bytes = match block_on(fs.read(&sidecar_path())) {
         Ok(bytes) => bytes,
-        Err(VaultError::NotFound { .. }) => return Ok(Sidecar::new()),
+        Err(VaultError::NotFound { .. }) => return Ok(Sidecar::default()),
         Err(error) => return Err(format!("{SIDECAR_PATH}: {error}")),
     };
-    let mut sidecar = Sidecar::new();
+    let mut sidecar = Sidecar::default();
     for line in String::from_utf8_lossy(&bytes).lines() {
         let fields: Vec<&str> = line.split('\t').collect();
+        if let [note, hash, id] = fields[..] {
+            if !id.is_empty() {
+                sidecar
+                    .legacy
+                    .entry(note.to_owned())
+                    .or_default()
+                    .entry(hash.to_owned())
+                    .or_insert_with(|| id.to_owned());
+            }
+            continue;
+        }
         let [note, kind, position, id, question, answer] = fields[..] else {
             continue;
         };
@@ -417,7 +499,7 @@ fn read_sidecar(fs: &LocalFs) -> Result<Sidecar, String> {
             position,
             id: id.to_owned(),
         };
-        let blocks = sidecar.entry(note.to_owned()).or_default();
+        let blocks = sidecar.blocks.entry(note.to_owned()).or_default();
         blocks.retain(|known| known.id != entry.id);
         blocks.push(entry);
     }
@@ -779,6 +861,121 @@ mod tests {
             id(&after, "Define a mutex")
         );
         assert_eq!(id(&before, "B"), id(&after, "B"));
+    }
+
+    fn by_answer(vault: &Temp) -> HashMap<String, String> {
+        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        loaded
+            .cards
+            .into_iter()
+            .map(|card| (card.back, card.key))
+            .collect()
+    }
+
+    #[test]
+    fn identical_cards_that_diverge_keep_their_own_ids() {
+        for (edited, changed) in [
+            ("#flashcards\n\nQ :: B\nQ :: A\n", 0),
+            ("#flashcards\n\nQ :: A\nQ :: B\n", 1),
+        ] {
+            let vault = Temp::new("identical");
+            vault.write("I.md", "#flashcards\n\nQ :: A\nQ :: A\n");
+            load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+            let before = refresh_note(&vault.0, "I.md").unwrap();
+            assert_ne!(
+                before[0].key, before[1].key,
+                "identical cards get one id each"
+            );
+
+            // Editing one copy: the untouched copy keeps the id of its own place and the edited
+            // one keeps its id through the partial match.
+            vault.write("I.md", edited);
+            let after = by_answer(&vault);
+            assert_eq!(after["B"], before[changed].key);
+            assert_eq!(after["A"], before[1 - changed].key);
+        }
+    }
+
+    #[test]
+    fn a_card_two_records_claim_takes_neither_id() {
+        let vault = Temp::new("claims");
+        // Two cards held the first place over time, so the sidecar records both there.
+        vault.write("C.md", "#flashcards\n\nQ :: A\n");
+        let first = by_answer(&vault)["A"].clone();
+        vault.write("C.md", "#flashcards\n\nR :: B\n");
+        let second = by_answer(&vault)["B"].clone();
+        assert_ne!(first, second);
+
+        // The card now shares the question of one and the answer of the other: either could be
+        // its history, so it takes neither.
+        vault.write("C.md", "#flashcards\n\nQ :: B\n");
+        let after = by_answer(&vault)["B"].clone();
+        assert_ne!(after, first);
+        assert_ne!(after, second);
+    }
+
+    #[test]
+    fn reordered_cards_keep_their_ids() {
+        let vault = Temp::new("reorder");
+        vault.write("O.md", "#flashcards\n\nA :: 1\nB :: 2\nC :: 3\n");
+        let old = by_answer(&vault);
+        vault.write("O.md", "#flashcards\n\nC :: 3\nA :: 1\nB :: 2\n");
+        assert_eq!(by_answer(&vault), old);
+    }
+
+    #[test]
+    fn ids_from_the_older_sidecar_format_migrate_without_touching_notes() {
+        let vault = Temp::new("legacy");
+        let note = "#flashcards\n\nMutex :: A lock\nDup :: One\nDup :: Two\n";
+        vault.write("L.md", note);
+        let hash =
+            |kind, question: &str, occurrence| legacy_hash("L.md", kind, question, occurrence);
+        let old = [
+            format!("L.md\t{}\ts-11111111", hash(CardKind::Line, "Mutex", 0)),
+            format!("L.md\t{}\ts-22222222", hash(CardKind::Line, "Dup", 0)),
+            format!("L.md\t{}\ts-33333333", hash(CardKind::Line, "Dup", 1)),
+        ];
+        vault.write(SIDECAR_PATH, &format!("{}\n", old.join("\n")));
+        // History the older build wrote under that id.
+        let key = "L.md#^s-11111111";
+        append_review(&vault.0, record(key, Rating::Good, NOW, 0).unwrap()).unwrap();
+
+        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        assert_eq!(loaded.later, 1, "the migrated card keeps its schedule");
+        let cards: HashMap<String, String> = refresh_note(&vault.0, "L.md")
+            .unwrap()
+            .into_iter()
+            .map(|card| (card.back, card.key))
+            .collect();
+        assert_eq!(cards["A lock"], key);
+        // Duplicate questions never inherit by order.
+        assert!(!cards["One"].ends_with("s-22222222") && !cards["One"].ends_with("s-33333333"));
+        assert!(!cards["Two"].ends_with("s-22222222") && !cards["Two"].ends_with("s-33333333"));
+        assert_eq!(vault.read("L.md"), note, "notes are never written");
+        let sidecar = vault.read(SIDECAR_PATH);
+        assert!(sidecar.starts_with(&old.join("\n")), "old lines stay");
+        assert!(sidecar.contains("L.md\tline\t0\ts-11111111\tMutex\tA lock"));
+
+        // Once recorded in the current format, an edited answer keeps the id as usual.
+        vault.write("L.md", &note.replace("A lock", "A mutual lock"));
+        let edited = refresh_note(&vault.0, "L.md").unwrap();
+        assert!(
+            edited
+                .iter()
+                .any(|card| card.key == key && card.back == "A mutual lock")
+        );
+    }
+
+    #[test]
+    fn a_damaged_sidecar_line_is_skipped() {
+        let vault = vault();
+        vault.write(
+            SIDECAR_PATH,
+            "garbage\nLocks.md\tline\tx\ts-1\tMutex\tA lock\n",
+        );
+        let loaded = load(&vault.0, &Scope::Vault, NOW, &QueueConfig::default(), true).unwrap();
+        assert_eq!(loaded.cards.len(), 2);
+        assert!(loaded.cards.iter().all(|card| !card.key.ends_with("#^s-1")));
     }
 
     #[test]
