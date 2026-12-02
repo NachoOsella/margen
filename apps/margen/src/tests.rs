@@ -319,10 +319,11 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         .find(|element| element.key.as_deref() == Some(&pane_key(0, "note-title")[..]))
         .expect("inline title");
     assert_eq!(title.text_style.as_ref().expect("title style").size, 26.0);
+    let active_fill = rt.state.theme(true).item_active;
     assert!(
         elements.iter().any(|element| element.key.as_deref()
             == Some("tree:index/active-projects.md")
-            && element.fill == theme::Theme::obsidian_dark().item_active),
+            && element.fill == active_fill),
         "the active file is highlighted"
     );
     let tab_element = elements
@@ -2699,7 +2700,7 @@ fn the_search_pane_lists_matches_grouped_by_file() {
             .expect("the header draws its title");
         assert_eq!(
             title_text.text_color,
-            Some(theme::Theme::obsidian_dark().text_normal),
+            Some(rt.state.theme(true).text_normal),
             "the title keeps the normal text colour"
         );
         assert!(texts(&rt).contains(&title), "the header shows {title}");
@@ -2738,7 +2739,7 @@ fn the_search_pane_lists_matches_grouped_by_file() {
     );
     assert_eq!(
         summary.text_color,
-        Some(theme::Theme::obsidian_dark().text_faint),
+        Some(rt.state.theme(true).text_faint),
         "the count is faint"
     );
 
@@ -3314,7 +3315,7 @@ fn the_sidebar_divider_takes_the_resize_cursor_and_lights_its_rule() {
         .into_iter()
         .find(|element| element.key.as_deref() == Some("sidebar-divider:line"))
         .expect("the divider rule");
-    assert_eq!(rule.fill, theme::Theme::obsidian_dark().accent);
+    assert_eq!(rule.fill, rt.state.theme(true).accent);
 }
 
 #[test]

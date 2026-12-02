@@ -888,7 +888,10 @@ pub fn scene(state: &mut State, scene: SettingsScene) {
     };
     match scene {
         SettingsScene::Files | SettingsScene::Appearance => {}
-        SettingsScene::Light => state.settings.config.appearance.mode = ThemeMode::Light,
+        SettingsScene::Light => {
+            state.settings.config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+            state.settings.config.appearance.mode = ThemeMode::Light;
+        }
         SettingsScene::Gruvbox
         | SettingsScene::Studio
         | SettingsScene::Picker

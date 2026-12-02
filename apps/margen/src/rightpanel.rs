@@ -1770,7 +1770,7 @@ mod tests {
         assert_eq!(panel.rect[2], theme::RIGHT_SIDEBAR_WIDTH);
         assert_eq!(panel.rect[0] + panel.rect[2], 1500.0);
         assert_eq!(panel.rect[3], 844.0);
-        assert_eq!(panel.fill, Theme::obsidian_dark().bg_secondary);
+        assert_eq!(panel.fill, rt.state.theme(true).bg_secondary);
         for view in View::ALL {
             let tab = element(&rt, &view.key());
             assert_eq!(tab.role, "tab");
@@ -1841,7 +1841,7 @@ mod tests {
         );
         let snippet = element(&rt, "right-backlink:index/by-area.md:7:0");
         assert_eq!(snippet.label.as_deref(), Some("by-area, line 7"));
-        let theme = Theme::obsidian_dark();
+        let theme = rt.state.theme(true);
         assert_eq!(snippet.fill, theme.snippet_bg, "the snippet sits on a card");
         assert_eq!(snippet.radius, 6.0);
         assert!(
@@ -2048,7 +2048,7 @@ mod tests {
         );
         assert_eq!(
             row_text_color(&rt, "right-tag:area/ux"),
-            Some(Theme::obsidian_dark().text_normal)
+            Some(rt.state.theme(true).text_normal)
         );
 
         rt.update(|_, tx| tx.focus("right-tag:area", true));
@@ -2266,7 +2266,7 @@ mod tests {
         let unresolved = element(&rt, "right-outgoing:1");
         assert!(resolved.focusable, "a resolved link opens its note");
         assert!(!unresolved.focusable, "an unresolved link is inert for now");
-        let theme = Theme::obsidian_dark();
+        let theme = rt.state.theme(true);
         assert_eq!(
             row_text_color(&rt, "right-outgoing:0"),
             Some(theme.text_normal)

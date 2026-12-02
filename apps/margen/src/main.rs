@@ -2618,7 +2618,10 @@ fn scene_settings_light(state: &mut State) {
         return;
     }
     let _ = state.open_sync(PITCH_NOTE);
-    state.preview_setting(|config| config.appearance.mode = core_config::ThemeMode::Light);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
     state.settings.open = true;
 }
 
