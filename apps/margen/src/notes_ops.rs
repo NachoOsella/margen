@@ -24,7 +24,7 @@ use core_index::Index;
 use core_vault::{LocalFs, Storage, TreeOptions, VaultPath, VaultTree};
 use core_workspace::watch::{WatchOptions, Watcher};
 use core_workspace::{Change, Timestamp, Workspace, WorkspaceError};
-use rune::{Color, El, TextEdit, Tx, Waker, col, el, row, text, text_input};
+use rune::{El, TextEdit, Tx, Waker, col, el, row, text, text_input};
 
 use crate::State;
 use crate::commands::Command;
@@ -1496,13 +1496,16 @@ fn delete_body(theme: &Theme, target: &str, is_dir: bool) -> El {
                     false,
                     |state, tx| state.cancel_dialog(tx),
                 ))
-                .child(dialog_button(
-                    theme,
-                    "notes-dialog:confirm",
-                    i18n::t(Msg::MoveToTrash),
-                    true,
-                    |state, tx| state.confirm_delete(tx),
-                )),
+                // Trashing a note is destructive: soft danger at rest, clear emphasis on hover.
+                .child(
+                    crate::widgets::button(
+                        theme,
+                        "notes-dialog:confirm",
+                        i18n::t(Msg::MoveToTrash),
+                        crate::widgets::Tier::Danger,
+                    )
+                    .on_press_tx(|state: &mut State, tx: &mut Tx| state.confirm_delete(tx)),
+                ),
         )
 }
 
@@ -1513,31 +1516,13 @@ fn dialog_button(
     primary: bool,
     run: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(theme::CONTROL_HEIGHT)
-        .px(12.0)
-        .radius(theme::CONTROL_RADIUS)
-        .items_center()
-        .fill(if primary {
-            theme.accent
-        } else {
-            theme.item_hover
-        })
-        .hover_fill(if primary {
-            theme.accent.mix(Color::WHITE, 0.1)
-        } else {
-            theme.item_active
-        })
+    let tier = if primary {
+        crate::widgets::Tier::Primary
+    } else {
+        crate::widgets::Tier::Secondary
+    };
+    crate::widgets::button(theme, key, label, tier)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| run(state, tx))
-        .child(text(label).font(theme.ui(500.0)).color(if primary {
-            Color::WHITE
-        } else {
-            theme.text_normal
-        }))
 }
 
 fn menu_view(theme: &Theme, menu: &Menu) -> El {

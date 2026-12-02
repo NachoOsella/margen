@@ -127,14 +127,28 @@ fn view_tab(
         .focus_selected(active)
         .controls("sidebar-panel")
         .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(if active {
-            theme.item_active
+            theme.raised
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .border(
+            1.0,
+            if active {
+                theme.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if active {
+            theme.raised
+        } else {
+            theme.item_hover
+        })
+        .press_fill(theme.item_active)
+        .press_scale(0.94)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             s.sidebar_panel = panel;
             // A pointer press on Search goes straight into the field, as Obsidian's does; the
@@ -294,7 +308,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
                 .py(1.0)
                 .child(
                     text(badge)
-                        .font(rune::TextStyle::new(8.0, 500.0))
+                        .font(theme.ui_at(8.0, 500.0))
                         .color(theme.text_faint),
                 ),
         );

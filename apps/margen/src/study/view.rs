@@ -458,14 +458,15 @@ fn reveal_button(theme: &Theme) -> El {
         .label(label)
         .focusable(true)
         .autofocus()
+        .press_on_return()
         .w_full()
         .h(42.0)
         .radius(RADIUS)
         .center()
-        .fill(theme.accent_soft)
-        .border(1.0, theme.accent.alpha(0.32))
-        .hover_fill(theme.accent.alpha(if theme.dark { 0.24 } else { 0.16 }))
-        .press_fill(theme.accent.alpha(if theme.dark { 0.32 } else { 0.24 }))
+        .fill(theme.accent)
+        .hover_fill(theme.accent_hover)
+        .press_fill(theme.accent_press)
+        .press_scale(0.99)
         .on_press(|state: &mut State| state.reveal_card())
         .child(
             row()
@@ -473,11 +474,25 @@ fn reveal_button(theme: &Theme) -> El {
                 .gap(8.0)
                 .child(
                     text(label)
-                        .font(theme.ui(600.0))
-                        .color(theme.accent)
+                        .font(theme.ui(500.0))
+                        .color(theme.on_accent)
+                        .press_color(theme.on_accent)
                         .nowrap(),
                 )
-                .child(keycap(theme, i18n::t(Msg::StudyKeySpace))),
+                .child(
+                    el().h(20.0)
+                        .min_w(20.0)
+                        .px(5.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(theme.on_accent.alpha(0.16))
+                        .child(
+                            text(i18n::t(Msg::StudyKeySpace))
+                                .font(theme::ui_small(500.0))
+                                .color(theme.on_accent)
+                                .nowrap(),
+                        ),
+                ),
         )
 }
 
@@ -1241,28 +1256,9 @@ fn primary(
     height: f32,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(height)
-        .px(14.0)
-        .radius(6.0)
-        .center()
-        .fill(theme.accent_soft)
-        .border(
-            1.0,
-            theme.accent.alpha(if theme.dark { 0.34 } else { 0.28 }),
-        )
-        .hover_fill(theme.accent.alpha(if theme.dark { 0.24 } else { 0.18 }))
-        .press_fill(theme.accent.alpha(if theme.dark { 0.34 } else { 0.26 }))
+    let key = key.into();
+    crate::widgets::button_at(theme, &key, label, crate::widgets::Tier::Primary, height)
         .on_press(press)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(600.0))
-                .color(theme.accent)
-                .nowrap(),
-        )
 }
 
 fn secondary(
@@ -1272,25 +1268,9 @@ fn secondary(
     height: f32,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(height)
-        .px(12.0)
-        .radius(6.0)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .border(1.0, theme.modal_border)
-        .hover_fill(theme.item_hover)
-        .hover_border(theme.text_faint)
+    let key = key.into();
+    crate::widgets::button_at(theme, &key, label, crate::widgets::Tier::Secondary, height)
         .on_press(press)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(500.0))
-                .color(theme.text_normal)
-                .nowrap(),
-        )
 }
 
 fn ghost(
@@ -1299,23 +1279,8 @@ fn ghost(
     label: &str,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(theme.warning.alpha(if theme.dark { 0.14 } else { 0.10 }))
-        .on_press(press)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(400.0))
-                .color(theme.text_faint)
-                .nowrap(),
-        )
+    let key = key.into();
+    crate::widgets::ghost_button(theme, key, label).on_press(press)
 }
 
 fn field(

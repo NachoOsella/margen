@@ -2,12 +2,13 @@
 //! a setting's name and description with one of them.
 
 use rune::{
-    Align, Color, Drag, El, Phase, Side, TextEdit, Tx, col, el, icon, row, text, text_input,
+    Align, Color, Drag, El, Phase, Shadow, Side, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 
 use crate::State;
 use crate::icons;
 use crate::theme::{self, Theme};
+use crate::widgets::{self, Tier};
 
 fn field_height(theme: &Theme) -> f32 {
     theme::CONTROL_HEIGHT.max(theme.ui(400.0).line_height + 10.0)
@@ -38,19 +39,26 @@ pub fn toggle(
         .focus_border(theme.accent)
         .fill(if on { theme.accent } else { theme.border })
         .hover_fill(if on {
-            theme.accent.mix(Color::WHITE, 0.08)
+            theme.accent_hover
         } else {
             theme.border.mix(theme.text_faint, 0.25)
         })
+        .press_fill(if on {
+            theme.accent_press
+        } else {
+            theme.border.mix(theme.text_faint, 0.40)
+        })
+        .press_scale(0.96)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
         .on_press(move |state: &mut State| flip(state))
         .child(
             el().size(theme::TOGGLE_KNOB, theme::TOGGLE_KNOB)
                 .absolute(left, inset)
                 .radius(theme::TOGGLE_KNOB / 2.0)
-                .fill(if on && theme.accent.luminance() > 0.179 {
-                    Color::BLACK
+                .fill(if on {
+                    theme.on_accent
                 } else {
-                    Color::WHITE
+                    theme.text_muted
                 })
                 .a11y_hidden(),
         )
@@ -160,13 +168,15 @@ pub fn dropdown_menu(
                 .px(10.0)
                 .gap(6.0)
                 .items_center()
-                .radius(4.0)
+                .radius(theme::CONTROL_RADIUS)
                 .fill(if *selected {
                     theme.item_active
                 } else {
                     Color::TRANSPARENT
                 })
                 .hover_fill(theme.item_hover)
+                .press_fill(theme.item_active)
+                .press_scale(0.99)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.settings.open_menu = None;
                     pick(state, tx, index);
@@ -420,7 +430,7 @@ pub fn text_field(
 pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, control: El) -> El {
     let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).items_start().child(
         text(name)
-            .font(theme.ui(550.0))
+            .font(theme.ui(500.0))
             .color(theme.text_normal)
             .w_full()
             .wrap(),
@@ -456,39 +466,34 @@ pub fn card(theme: &Theme) -> El {
 
 pub fn heading(theme: &Theme, label: &str) -> El {
     text(label.to_owned())
-        .font(theme.ui_at(13.0, 650.0).lh(18.0))
+        .font(theme.ui_at(13.0, 600.0).lh(18.0))
         .color(theme.text_normal)
         .wrap()
 }
 
+/// A settings button: solid accent when `accent`, a restrained raised surface otherwise. Both
+/// use the shared tier system, so a primary action keeps its accent under the pointer.
 pub fn button(theme: &Theme, key: &str, label: &str, accent: bool) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .min_h(30.0)
-        .px(10.0)
-        .py(4.0)
-        .items_center()
-        .radius(6.0)
-        .fill(if accent {
-            theme.bg_primary.mix(theme.accent, 0.1)
+    widgets::button(
+        theme,
+        key,
+        label,
+        if accent {
+            Tier::Primary
         } else {
-            theme.bg_elevated
-        })
-        .border(1.0, if accent { theme.accent } else { theme.border })
-        .hover_fill(theme.item_hover)
-        .focus_border(theme.accent)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(550.0))
-                .color(theme.text_normal)
-                .wrap(),
-        )
+            Tier::Secondary
+        },
+    )
 }
 
+/// A destructive settings action, such as confirming a theme deletion.
+pub fn danger_button(theme: &Theme, key: &str, label: &str) -> El {
+    widgets::button(theme, key, label, Tier::Danger)
+}
+
+/// A recessed segmented control: one inset track, one elevated pill for the active segment.
+/// Hovering the active pill never greys it out; the inactive segments get a quiet pill of
+/// their own.
 pub fn segments<const N: usize>(
     theme: &Theme,
     label: &str,
@@ -503,61 +508,78 @@ pub fn segments<const N: usize>(
         .padding(3.0)
         .gap(2.0)
         .radius(8.0)
-        .fill(theme.input_bg)
-        .border(1.0, theme.border);
+        .fill(theme.track);
     for (index, (key, name)) in items.into_iter().enumerate() {
         let active = selected == Some(index);
-        control = control.child(
-            row()
-                .key(key)
-                .role("radio")
-                .label(name)
-                .checked(active)
-                .focusable(true)
-                .press_on_return()
-                .min_h(26.0)
-                .px(9.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if active {
-                    theme.bg_primary.mix(theme.accent, 0.10)
+        let mut pill = row()
+            .key(key)
+            .role("radio")
+            .label(name)
+            .checked(active)
+            .focusable(true)
+            .press_on_return()
+            .min_h(24.0)
+            .px(10.0)
+            .items_center()
+            .radius(5.0)
+            .fill(if active {
+                theme.raised
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    theme.border
                 } else {
                     Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if active {
-                        theme.accent
+                },
+            )
+            .hover_fill(if active {
+                theme.raised
+            } else {
+                theme.item_hover
+            })
+            .press_scale(0.97)
+            .focus_border(theme.accent)
+            .on_press(move |state: &mut State| pick(state, index))
+            .on_key(
+                move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+                    if event.mods != rune::Mods::default() {
+                        return false;
+                    }
+                    let delta = match event.key {
+                        rune::Key::Left => -1,
+                        rune::Key::Right => 1,
+                        _ => return false,
+                    };
+                    let next = (index as isize + delta).rem_euclid(N as isize) as usize;
+                    pick(state, next);
+                    tx.focus(items[next].0, true);
+                    true
+                },
+            )
+            .child(
+                text(name)
+                    .font(theme.ui(if active { 500.0 } else { 400.0 }))
+                    .color(if active {
+                        theme.text_normal
                     } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(theme.item_hover)
-                .focus_border(theme.accent)
-                .on_press(move |state: &mut State| pick(state, index))
-                .on_key(
-                    move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
-                        if event.mods != rune::Mods::default() {
-                            return false;
-                        }
-                        let delta = match event.key {
-                            rune::Key::Left => -1,
-                            rune::Key::Right => 1,
-                            _ => return false,
-                        };
-                        let next = (index as isize + delta).rem_euclid(N as isize) as usize;
-                        pick(state, next);
-                        tx.focus(items[next].0, true);
-                        true
-                    },
-                )
-                .child(
-                    text(name)
-                        .font(theme.ui(if active { 600.0 } else { 450.0 }))
-                        .color(theme.text_normal)
-                        .nowrap(),
-                ),
-        );
+                        theme.text_muted
+                    })
+                    .nowrap(),
+            );
+        if active {
+            pill = pill.box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: theme.shadow.alpha(if theme.dark { 0.35 } else { 0.25 }),
+                inset: false,
+            });
+        }
+        control = control.child(pill);
     }
     control
 }

@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use core_index::{Index, QueryError, SearchHit, SearchOptions, Snippet};
 use rune::{
-    Align, Color, El, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, TextStyle, Tx, col, el,
-    icon, rich, row, text, text_input,
+    Align, Color, El, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col, el, icon, rich,
+    row, text, text_input,
 };
 
 use crate::icons;
@@ -418,28 +418,30 @@ fn match_case(theme: &Theme, state: &State) -> El {
         .focusable(true)
         .focus_selected(active)
         .size(theme::SEARCH_OPTION_SIZE, theme::SEARCH_OPTION_SIZE)
-        .radius(3.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(if active {
-            theme.item_active
+            theme.accent_soft
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .hover_fill(if active {
+            theme.accent.alpha(if theme.dark { 0.22 } else { 0.15 })
+        } else {
+            theme.item_hover
+        })
+        .press_scale(0.94)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
         .on_press(|state: &mut State| {
             state.search.match_case = !state.search.match_case;
             state.search.invalidate();
             state.search.rerun();
         })
-        .child(
-            text("Aa")
-                .font(TextStyle::new(11.5, 500.0))
-                .color(if active {
-                    theme.text_normal
-                } else {
-                    theme.text_faint
-                }),
-        )
+        .child(text("Aa").font(theme.ui_at(11.5, 500.0)).color(if active {
+            theme.accent
+        } else {
+            theme.text_faint
+        }))
 }
 
 /// The result count line. Absent until a query runs, since an untouched pane shows only its box.
@@ -559,7 +561,7 @@ fn file_row(theme: &Theme, state: &State, hit: &SearchHit) -> El {
     if expandable {
         header = header.child(
             text(hit.snippets.len().to_string())
-                .font(TextStyle::new(11.0, 400.0))
+                .font(theme.ui_at(11.0, 400.0))
                 .color(theme.text_faint)
                 .pr(4.0),
         );

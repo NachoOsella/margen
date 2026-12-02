@@ -308,10 +308,12 @@ fn tool_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon, size
         .label(label)
         .focusable(true)
         .size(size, size)
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.94)
         .child(icon(glyph, theme::ICON_SIZE).color(theme.text_muted))
 }
 
@@ -355,14 +357,28 @@ fn tab(theme: &Theme, state: &State, view: View) -> El {
         .focus_selected(active)
         .controls("right-panel-body")
         .size(theme::BUTTON_SIZE, theme::BUTTON_SIZE)
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(if active {
-            theme.item_active
+            theme.raised
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .border(
+            1.0,
+            if active {
+                theme.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(if active {
+            theme.raised
+        } else {
+            theme.item_hover
+        })
+        .press_fill(theme.item_active)
+        .press_scale(0.94)
         .child(icon(view.glyph(), theme::ICON_SIZE).color(if active {
             theme.text_normal
         } else {

@@ -384,13 +384,13 @@ fn primary(
         .h(theme::SYNC_BUTTON_HEIGHT)
         .px(14.0)
         .items_center()
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .fill(if enabled { theme.accent } else { theme.border })
         .child(
             text(label.to_owned())
                 .font(theme.ui(500.0))
                 .color(if enabled {
-                    Color::WHITE
+                    theme.on_accent
                 } else {
                     theme.text_muted
                 }),
@@ -400,7 +400,9 @@ fn primary(
             .focusable(true)
             .press_on_return()
             .autofocus()
-            .hover_fill(theme.accent.mix(Color::WHITE, 0.1))
+            .hover_fill(theme.accent_hover)
+            .press_fill(theme.accent_press)
+            .press_scale(0.97)
             .on_press_tx(press);
     } else {
         button = button.disabled(true);
@@ -420,12 +422,12 @@ fn secondary(
         .h(theme::SYNC_BUTTON_HEIGHT)
         .px(12.0)
         .items_center()
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .border(1.0, theme.border)
-        .fill(Color::TRANSPARENT)
+        .fill(theme.control_bg)
         .child(
             text(label.to_owned())
-                .font(theme.ui(400.0))
+                .font(theme.ui(500.0))
                 .color(if enabled {
                     theme.text_normal
                 } else {
@@ -436,7 +438,10 @@ fn secondary(
         button = button
             .focusable(true)
             .press_on_return()
-            .hover_fill(theme.item_hover)
+            .hover_fill(theme.control_hover)
+            .hover_border(theme.text_faint)
+            .press_fill(theme.control_press)
+            .press_scale(0.97)
             .on_press_tx(press);
     } else {
         button = button.disabled(true);
@@ -451,10 +456,13 @@ fn close_button(theme: &Theme) -> El {
         .focusable(true)
         .press_on_return()
         .pin(None, Some(12.0), Some(12.0), None)
-        .size(24.0, 24.0)
+        .size(26.0, 26.0)
         .center()
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
+        .fill(rune::Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.92)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_sync_panel(tx))
         .child(icon(&icons::CLOSE, 16.0).color(theme.text_muted))
 }

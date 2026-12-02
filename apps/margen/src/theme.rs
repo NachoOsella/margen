@@ -36,6 +36,7 @@ pub struct Theme {
     pub note_line: f32,
     pub ui_family: Family,
     pub note_family: Family,
+    pub code_family: Family,
     pub code_size: f32,
     /// Widest a line of note text may get, and whether that limit applies.
     pub readable_width: f32,
@@ -61,6 +62,21 @@ pub struct Theme {
     pub accent_soft: Color,
     /// Drop shadows under floating surfaces.
     pub shadow: Color,
+    /// Text and icons drawn on a solid accent fill, at AA contrast against it.
+    pub on_accent: Color,
+    /// The solid accent fill under the pointer and while pressed, shifted away from `on_accent`
+    /// so the contrast only grows.
+    pub accent_hover: Color,
+    pub accent_press: Color,
+    /// Secondary buttons: a restrained raised surface and its hover and press steps.
+    pub control_bg: Color,
+    pub control_hover: Color,
+    pub control_press: Color,
+    /// The recessed track of a segmented control and the raised pill of its active segment.
+    pub track: Color,
+    pub raised: Color,
+    /// Destructive actions.
+    pub danger: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -86,7 +102,21 @@ impl Theme {
         let border = convert(palette.border);
         let text_normal = convert(palette.text_normal);
         let accent = convert(palette.accent);
-        let ui_family = font_family(&config.appearance.ui_font, Family::Sans);
+        let ui_family = font_family(&config.appearance.ui_font, FontRole::Text);
+        let text_error = if dark { hex("#ff8390") } else { hex("#ad2438") };
+        let bg_elevated = bg_primary.mix(border, if dark { 0.23 } else { 0.03 });
+        let on_accent = on_fill(accent);
+        // Lighter under dark text and darker under white text, so hover never lowers contrast.
+        let away = if on_accent == Color::WHITE {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+        let control_bg = if dark {
+            bg_elevated.mix(text_normal, 0.012)
+        } else {
+            bg_primary
+        };
         Self {
             bg_primary,
             bg_secondary,
@@ -106,7 +136,12 @@ impl Theme {
             note_size: config.editor.font_size,
             note_line: config.editor.font_size * config.editor.line_height,
             ui_family,
-            note_family: font_family(&config.appearance.text_font, ui_family),
+            note_family: if config.appearance.text_font.trim().is_empty() {
+                ui_family
+            } else {
+                font_family(&config.appearance.text_font, FontRole::Text)
+            },
+            code_family: font_family(&config.appearance.code_font, FontRole::Code),
             code_size: config.appearance.code_font_size,
             readable_width: config.editor.line_width,
             readable_line_length: config.editor.readable_line_length,
@@ -114,15 +149,32 @@ impl Theme {
             search_match: hex("#f0c674").alpha(0.30),
             snippet_bg: text_normal.alpha(0.035),
             input_bg: bg_secondary.mix(border, if dark { 0.22 } else { 0.10 }),
-            text_error: if dark { hex("#ff8390") } else { hex("#ad2438") },
+            text_error,
             graph_node: bg_primary.mix(text_normal, if dark { 0.42 } else { 0.70 }),
             graph_edge: border.mix(text_normal, if dark { 0.01 } else { 0.12 }),
-            bg_elevated: bg_primary.mix(border, if dark { 0.23 } else { 0.03 }),
+            bg_elevated,
             tint: text_normal.alpha(if dark { 0.07 } else { 0.05 }),
             accent_soft: accent.alpha(if dark { 0.16 } else { 0.10 }),
             shadow: Color::BLACK
                 .mix(bg_secondary, 0.16)
                 .alpha(if dark { 0.50 } else { 0.20 }),
+            on_accent,
+            accent_hover: accent.mix(away, if dark { 0.10 } else { 0.12 }),
+            accent_press: accent.mix(away, if dark { 0.20 } else { 0.24 }),
+            control_bg,
+            control_hover: control_bg.mix(text_normal, if dark { 0.022 } else { 0.035 }),
+            control_press: control_bg.mix(text_normal, if dark { 0.045 } else { 0.07 }),
+            track: if dark {
+                bg_primary.mix(Color::BLACK, 0.30)
+            } else {
+                bg_secondary.mix(text_normal, 0.06)
+            },
+            raised: if dark {
+                bg_elevated.mix(text_normal, 0.055)
+            } else {
+                bg_primary
+            },
+            danger: text_error,
         }
     }
 
@@ -196,7 +248,7 @@ impl Theme {
     }
 
     pub fn mono_at(&self, size: f32) -> TextStyle {
-        mono(size)
+        mono(size).family(self.code_family)
     }
 
     /// The scroll-away scrim under a modal.
@@ -215,25 +267,143 @@ pub(crate) fn convert(value: Rgba) -> Color {
     }
 }
 
+/// What a font list is for: it picks the stack a configured name falls back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FontRole {
+    /// Interface and note text.
+    Text,
+    Code,
+}
+
+/// Interface text after the configured family. Rune bundles Inter at 400, 500 and 600, so the
+/// list starts there and every platform gets the same crisp face; the rest cover glyphs Inter
+/// lacks with each desktop's own sans.
+const TEXT_STACK: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Cantarell",
+    "Noto Sans",
+    "Liberation Sans",
+    "SF Pro Text",
+    "Helvetica Neue",
+    "Segoe UI",
+];
+
+/// Code after the configured family, ending in the platform's monospace.
+const CODE_STACK: &[&str] = &[
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Adwaita Mono",
+    "Fira Code",
+    "FiraCode Nerd Font",
+    "IBM Plex Mono",
+    "SF Mono",
+    "Cascadia Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "ui-monospace",
+];
+
+const GENERIC_FAMILIES: &[&str] = &[
+    "serif",
+    "sans-serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "emoji",
+    "math",
+];
+
+/// The CSS family list Rune resolves for a configured font preference: the user's families,
+/// each followed by its Nerd Font build (installed under another name, such as
+/// `JetBrainsMono Nerd Font` for `JetBrains Mono`), then the role's stack. A family that is not
+/// installed falls through to the next one instead of to the system's generic sans.
+pub(crate) fn font_stack(name: &str, role: FontRole) -> String {
+    let mut families: Vec<String> = Vec::new();
+    let mut push = |family: &str| {
+        let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !family.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(family)) {
+            families.push(family.to_owned());
+        }
+    };
+    let name = name.trim();
+    if name.len() <= FONT_LIST_MAX_BYTES {
+        for family in name.split(',') {
+            let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
+            push(family);
+            // A Nerd Font build ships under its own family name, so a configured code font
+            // written without the suffix still finds the copy that is installed.
+            let generic = GENERIC_FAMILIES
+                .iter()
+                .any(|generic| generic.eq_ignore_ascii_case(family));
+            if role == FontRole::Code
+                && !family.is_empty()
+                && !generic
+                && !family.contains("Nerd Font")
+            {
+                push(&format!("{} Nerd Font", family.replace(' ', "")));
+                push(&format!("{family} Nerd Font"));
+            }
+        }
+    }
+    let stack = match role {
+        FontRole::Text => TEXT_STACK,
+        FontRole::Code => CODE_STACK,
+    };
+    for family in stack {
+        push(family);
+    }
+    families
+        .iter()
+        .map(|family| {
+            if GENERIC_FAMILIES
+                .iter()
+                .any(|generic| generic.eq_ignore_ascii_case(family))
+            {
+                family.clone()
+            } else {
+                format!("\"{family}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Rune's named family takes a static string. Bound both the number and size of interned lists.
 pub(crate) const FONT_LIST_MAX_BYTES: usize = 256;
-fn font_family(name: &str, fallback: Family) -> Family {
+fn font_family(name: &str, role: FontRole) -> Family {
     const MAX_FAMILIES: usize = 512;
-    static NAMES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
-    let name = name.trim();
-    if name.is_empty() || name.len() > FONT_LIST_MAX_BYTES {
-        return fallback;
-    }
+    type Interned = HashMap<(FontRole, String), &'static str>;
+    static NAMES: OnceLock<Mutex<Interned>> = OnceLock::new();
+    let key = (role, name.trim().to_owned());
     let mut names = NAMES.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(name) = names.get(name) {
-        return Family::Named(name);
+    if let Some(list) = names.get(&key) {
+        return Family::Named(list);
     }
     if names.len() >= MAX_FAMILIES {
-        return fallback;
+        return match role {
+            FontRole::Text => Family::Sans,
+            FontRole::Code => Family::Mono,
+        };
     }
-    let interned = Box::leak(name.to_owned().into_boxed_str());
-    names.insert(name.to_owned(), interned);
+    let interned = Box::leak(font_stack(&key.1, role).into_boxed_str());
+    names.insert(key, interned);
     Family::Named(interned)
+}
+
+/// Black or white, whichever reads better on `fill` by the WCAG contrast ratio.
+pub(crate) fn on_fill(fill: Color) -> Color {
+    let lum = fill.luminance();
+    if (lum + 0.05) / 0.05 >= 1.05 / (lum + 0.05) {
+        Color::BLACK.mix(fill, 0.08)
+    } else {
+        Color::WHITE
+    }
 }
 
 /// Layout dimensions shared by the shell views. Keeping them here keeps the ribbon, explorer,
@@ -418,4 +588,55 @@ pub fn property_heading() -> TextStyle {
 /// Section headers inside a pane, such as "Linked mentions".
 pub fn section_header() -> TextStyle {
     TextStyle::new(12.0, 600.0).lh(18.0).tracking(0.4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast between two opaque token colors.
+    fn contrast(foreground: Color, background: Color) -> f32 {
+        let (a, b) = (foreground.luminance(), background.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn a_primary_button_reads_on_the_accent_of_every_built_in_palette() {
+        for preset in core_config::Theme::presets() {
+            let palette = core_config::Theme::builtin(preset.id).expect("a built-in palette");
+            let mut config = Settings::default();
+            config.appearance.theme = preset.id.to_owned();
+            let theme = Theme::from_palette(&config, &palette);
+            let rest = contrast(theme.on_accent, theme.accent);
+            assert!(
+                rest >= 4.5,
+                "{} puts its CTA text at {rest:.2}:1",
+                preset.id
+            );
+            // The hover and press steps move away from the label, so contrast only grows.
+            assert!(contrast(theme.on_accent, theme.accent_hover) >= rest);
+            assert!(contrast(theme.on_accent, theme.accent_press) >= rest);
+        }
+    }
+
+    #[test]
+    fn text_tiers_stay_readable_on_their_own_surfaces() {
+        for preset in core_config::Theme::presets() {
+            let palette = core_config::Theme::builtin(preset.id).expect("a built-in palette");
+            let mut config = Settings::default();
+            config.appearance.theme = preset.id.to_owned();
+            let theme = Theme::from_palette(&config, &palette);
+            for (name, ink, fill) in [
+                ("body text", theme.text_normal, theme.bg_primary),
+                ("row labels", theme.text_normal, theme.bg_elevated),
+                ("row labels on a card", theme.text_normal, theme.control_bg),
+                ("settings page labels", theme.text_normal, theme.bg_primary),
+            ] {
+                let ratio = contrast(ink, fill);
+                assert!(ratio >= 4.5, "{}: {name} at {ratio:.2}:1", preset.id);
+            }
+            // A description under a row label is a supporting color, so it only needs 3:1.
+            assert!(contrast(theme.text_muted, theme.bg_elevated) >= 4.5);
+        }
+    }
 }

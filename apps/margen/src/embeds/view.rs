@@ -185,7 +185,7 @@ fn card(
                 )
                 .child(
                     text(kind.to_owned())
-                        .font(rune::TextStyle::new(11.5, 400.0))
+                        .font(theme.ui_at(11.5, 400.0))
                         .color(theme.text_faint),
                 ),
         );

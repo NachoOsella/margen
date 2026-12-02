@@ -948,7 +948,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             spans.push(
                 Span::new(base, end)
                     .mono()
-                    .size(14.0)
+                    .size(theme.code_size)
                     .color(theme.text_normal),
             );
         } else if line
@@ -977,7 +977,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                 }
                 Syntax::InlineCode => Span::new(start, stop)
                     .mono()
-                    .size(14.0)
+                    .size(theme.code_size)
                     .color(theme.text_normal)
                     .bg(theme.code_bg, 2.0),
                 Syntax::Highlight => Span::new(start, stop).bg(theme.accent.alpha(0.18), 2.0),

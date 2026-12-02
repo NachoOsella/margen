@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use core_config::{Chord, DeviceSettings, Key as BindingKey, Keybindings, Modifiers};
 use core_index::{Index, QuickMatch};
 use core_vault::{VaultPath, VaultTree};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, row};
+use rune::{AppSpec, Cursor, Cx, El, Key, KeyEvent, Mods, Tx, Waker, col, row};
 
 use crate::commands::Command;
 use crate::hotkeys::{Hotkeys, Press};
@@ -2199,6 +2199,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
     cx.focus_ring(2.0, 2.0, theme.accent);
+    // Every pressable surface points: an element's own cursor (splitter resize, graph grab,
+    // picker crosshair, text fields) still wins over this default.
+    cx.press_cursor(Cursor::Pointer);
     let mut shell = row()
         .key("shell")
         .w_full()
@@ -2387,7 +2390,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 ///
 /// Rune reports the platform's primary shortcut modifier in `mods.cmd` (with `mods.ctrl` too off
 /// macOS) and Command in `mods.logo`; `core-config` resolves `Mod` itself for the host platform.
-fn binding_chord(event: &KeyEvent) -> Option<Chord> {
+pub(crate) fn binding_chord(event: &KeyEvent) -> Option<Chord> {
     let key = match &event.key {
         Key::Command(character) => BindingKey::character(*character),
         Key::Text(text) if text == " " => BindingKey::Space,
@@ -2643,6 +2646,15 @@ fn scene_settings_editor(state: &mut State) {
     state.settings.open = true;
 }
 
+fn scene_settings_study(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.page = settings::Page::Study;
+    state.settings.open = true;
+}
+
 fn scene_settings_hotkeys(state: &mut State) {
     if !state.sync {
         return;
@@ -2689,6 +2701,16 @@ fn scene_study(state: &mut State) {
     state.root = root;
     state.start_study(study::Scope::Note("Networks.md".to_owned()));
     state.drain_study(0.0);
+}
+
+/// The session overlay before the answer is shown, so the reveal CTA is in frame.
+fn scene_study_question(state: &mut State) {
+    scene_study(state);
+}
+
+/// The session overlay with the answer revealed and the four ratings in frame.
+fn scene_study_answer(state: &mut State) {
+    scene_study(state);
     state.reveal_card();
 }
 
@@ -2772,6 +2794,7 @@ fn main() {
             ("settings-es", scene_settings_spanish),
             ("settings-editor", scene_settings_editor),
             ("settings-hotkeys", scene_settings_hotkeys),
+            ("settings-study", scene_settings_study),
             ("settings-files", |state| {
                 settings::scene(state, settings::SettingsScene::Files)
             }),
@@ -2801,7 +2824,8 @@ fn main() {
             ("search", scene_search),
             ("edit", scene_edit),
             ("edit-heading", scene_edit_heading),
-            ("study", scene_study),
+            ("study", scene_study_answer),
+            ("study-question", scene_study_question),
             ("study-planner", scene_study_planner),
             ("graph", scene_graph),
             ("right-panel", scene_right_panel),

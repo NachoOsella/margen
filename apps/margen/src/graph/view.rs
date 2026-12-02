@@ -5,7 +5,7 @@ use rune::{
     row, text, text_input,
 };
 
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::{State, pane_key, pane_viewport};
 
 use super::{
@@ -321,7 +321,8 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .px(8.0)
         .fill(theme.bg_primary)
         .border(1.0, theme.border)
-        .radius(4.0)
+        .focus_border(theme.accent)
+        .radius(theme::CONTROL_RADIUS)
         .on_edit(|state: &mut State| {
             state.graph.reset_hover();
             &mut state.graph.filter
@@ -335,9 +336,17 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .checked(on)
         .focusable(true)
         .w_full()
-        .h(24.0)
+        .h(26.0)
+        .px(4.0)
+        .mx(-4.0)
         .items_center()
         .justify_between()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(rune::Color::TRANSPARENT)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.99)
+        .focus_border(theme.accent)
         .on_press(|state: &mut State| {
             state.graph.reset_hover();
             state.graph.show_orphans = !state.graph.show_orphans;
@@ -349,17 +358,24 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         )
         .child(
             row()
-                .w(30.0)
-                .h(16.0)
-                .radius(8.0)
+                .w(theme::TOGGLE_WIDTH)
+                .h(theme::TOGGLE_HEIGHT)
+                .radius(theme::TOGGLE_HEIGHT / 2.0)
                 .fill(if on { theme.accent } else { theme.border })
                 .items_center()
                 .child(
-                    el().w(12.0)
-                        .h(12.0)
-                        .radius(6.0)
-                        .fill(theme.bg_primary)
-                        .ml(if on { 16.0 } else { 2.0 }),
+                    el().size(theme::TOGGLE_KNOB, theme::TOGGLE_KNOB)
+                        .radius(theme::TOGGLE_KNOB / 2.0)
+                        .fill(if on {
+                            theme.on_accent
+                        } else {
+                            theme.text_muted
+                        })
+                        .ml(if on {
+                            theme::TOGGLE_WIDTH - theme::TOGGLE_KNOB - 2.0
+                        } else {
+                            2.0
+                        }),
                 ),
         );
 

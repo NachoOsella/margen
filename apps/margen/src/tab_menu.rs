@@ -4,7 +4,7 @@
 use rune::{Color, El, Tx, col, el, text};
 
 use crate::i18n::{Msg, t};
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::{Pane, State, pane_key};
 
 /// Closes the menus of the pane and returns focus to the chevron that opened the tab menu.
@@ -55,7 +55,7 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
                 .w_full()
                 .px(10.0)
                 .py(6.0)
-                .radius(4.0)
+                .radius(theme::CONTROL_RADIUS)
                 .fill(if active {
                     theme.item_active
                 } else {
@@ -106,7 +106,7 @@ pub fn more_menu(theme: &Theme, pane: usize) -> El {
                 .w_full()
                 .px(10.0)
                 .py(6.0)
-                .radius(4.0)
+                .radius(theme::CONTROL_RADIUS)
                 .hover_fill(theme.item_hover)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.split_right(pane, tx);

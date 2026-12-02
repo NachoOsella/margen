@@ -9,6 +9,7 @@ use crate::icons;
 use crate::settings::controls::{self, Slider};
 use crate::settings::{Menu, Page, commands, fonts, palette};
 use crate::theme::{self, Theme};
+use crate::widgets;
 
 const FONT_SIZE: [&str; 2] = ["editor", "font_size"];
 const LINE_HEIGHT: [&str; 2] = ["editor", "line_height"];
@@ -45,7 +46,7 @@ pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
         .child(
             text(page.title())
                 .key("settings:title")
-                .font(theme.ui_at(24.0, 650.0).lh(30.0))
+                .font(theme.ui_at(24.0, 600.0).lh(30.0))
                 .color(theme.text_normal)
                 .w_full()
                 .pr(32.0),
@@ -443,6 +444,8 @@ fn appearance(theme: &Theme, state: &State, system_dark: bool) -> El {
                 "theme-mode",
                 t(Msg::ColorScheme),
                 t(Msg::ColorSchemeHelp),
+                // The mode only colors the Obsidian palettes; another palette carries its own,
+                // so it shows no selection until Dark, Light or System switches back.
                 controls::segments(
                     theme,
                     t(Msg::ColorScheme),
@@ -467,28 +470,96 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
     let platform = Platform::current();
     let conflicts = state.settings.config.hotkeys.conflicts(platform);
     let filter = state.settings.hotkey_filter.text.trim().to_lowercase();
+    let capture = state.settings.hotkey_capture.clone();
+    let defaults = core_config::Keybindings::defaults();
 
-    let mut view = col().w_full().gap(13.0).child(
-        row()
-            .w_full()
-            .gap(9.0)
-            .items_center()
-            .child(icon(&icons::SEARCH, 16.0).color(theme.text_muted))
-            .child(
-                controls::text_field(
-                    theme,
-                    "settings:hotkeys-search",
-                    t(Msg::SearchHotkeys),
-                    &state.settings.hotkey_filter,
-                    t(Msg::SearchHotkeys),
-                    true,
-                    |state| &mut state.settings.hotkey_filter,
-                    |_state| {},
+    let mut view = col()
+        .key("settings:hotkeys-page")
+        .focusable(true)
+        .w_full()
+        .gap(13.0)
+        // While a shortcut is being recorded this page takes the chord and nothing else sees it:
+        // Escape cancels, a key with modifiers becomes the new shortcut, and modifier-only
+        // presses keep waiting.
+        .on_key(|state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+            if state.settings.hotkey_capture.is_none() {
+                return false;
+            }
+            if event.key == rune::Key::Escape && event.mods == rune::Mods::default() {
+                state.cancel_hotkey_capture(tx);
+                return true;
+            }
+            if let Some(chord) = crate::binding_chord(event) {
+                state.record_hotkey(chord);
+            }
+            true
+        })
+        .child(
+            row()
+                .w_full()
+                .gap(9.0)
+                .items_center()
+                .child(icon(&icons::SEARCH, 15.0).color(theme.text_muted))
+                .child(
+                    controls::text_field(
+                        theme,
+                        "settings:hotkeys-search",
+                        t(Msg::SearchHotkeys),
+                        &state.settings.hotkey_filter,
+                        t(Msg::SearchHotkeys),
+                        true,
+                        |state| &mut state.settings.hotkey_filter,
+                        |_state| {},
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
                 )
-                .grow(1.0)
-                .min_w(0.0),
-            ),
-    );
+                .child(
+                    widgets::button(
+                        theme,
+                        "settings:hotkeys-restore-all",
+                        t(Msg::RestoreAllHotkeys),
+                        widgets::Tier::Ghost,
+                    )
+                    .on_press(|state: &mut State| state.restore_all_hotkeys()),
+                ),
+        );
+
+    if let Some(capture) = &capture {
+        view = view.child(
+            row()
+                .key("settings:hotkey-recording")
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .items_center()
+                .radius(7.0)
+                .fill(theme.accent_soft)
+                .border(
+                    1.0,
+                    theme.accent.alpha(if theme.dark { 0.45 } else { 0.32 }),
+                )
+                .child(icon(&icons::KEYBOARD, 15.0).color(theme.accent))
+                .child(
+                    text(i18n::fill(
+                        Msg::HotkeyCapturing,
+                        &command_label(state, &capture.command),
+                    ))
+                    .font(theme.ui(500.0))
+                    .color(theme.text_normal)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+                )
+                .child(
+                    text(t(Msg::HotkeyRecording))
+                        .font(theme.ui_small(400.0))
+                        .color(theme.text_muted)
+                        .nowrap(),
+                ),
+        );
+    }
 
     if !conflicts.is_empty() {
         let mut box_ = col()
@@ -498,9 +569,9 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
             .px(12.0)
             .py(8.0)
             .gap(4.0)
-            .radius(6.0)
-            .fill(theme.code_bg)
-            .border(1.0, theme.warning.alpha(0.45))
+            .radius(7.0)
+            .fill(theme.warning.alpha(0.09))
+            .border(1.0, theme.warning.alpha(0.40))
             .child(
                 text(i18n::fill(
                     if conflicts.len() == 1 {
@@ -510,7 +581,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
                     },
                     &conflicts.len().to_string(),
                 ))
-                .font(theme.ui(550.0))
+                .font(theme.ui(500.0))
                 .color(theme.warning)
                 .w_full(),
             );
@@ -553,22 +624,6 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         if !matches {
             continue;
         }
-        let mut chips = row().gap(6.0).items_center();
-        for (index, binding) in shown.iter().enumerate() {
-            chips = chips.child(kbd_chip(
-                theme,
-                format!("settings:hotkey:{id}:key:{index}"),
-                binding.clone(),
-            ));
-        }
-        if shown.is_empty() {
-            chips = chips.child(
-                text(t(Msg::NotBound))
-                    .font(theme.ui_small(400.0))
-                    .color(theme.text_muted)
-                    .nowrap(),
-            );
-        }
         let group = match id.split_once(':').map(|(prefix, _)| prefix) {
             Some("switcher" | "command-palette" | "global-search" | "graph") => 0,
             Some("file-explorer" | "daily-notes" | "markdown" | "editor") => 1,
@@ -581,6 +636,53 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
             name.split_once(": ")
                 .map_or(name.as_str(), |(_, label)| label)
         };
+        let recording = capture
+            .as_ref()
+            .is_some_and(|capture| capture.command == id);
+        // Every row offers Change; clearing and restoring appear once the command no longer
+        // matches its default, so a vault with stock shortcuts shows caps and one action.
+        let mut chips = hotkey_chips(theme, state, &id, &shown, recording);
+        chips = chips.child(
+            widgets::button_at(
+                theme,
+                &format!("settings:hotkey-rebind:{id}"),
+                t(Msg::RebindHotkey),
+                widgets::Tier::Secondary,
+                26.0,
+            )
+            .on_press_tx({
+                let id = id.clone();
+                move |state: &mut State, tx: &mut Tx| state.begin_hotkey_capture(&id, None, tx)
+            }),
+        );
+        if bindings != defaults.bindings_for(&id) {
+            if !bindings.is_empty() {
+                chips = chips.child(
+                    widgets::row_action(
+                        theme,
+                        &format!("settings:hotkey-clear:{id}"),
+                        t(Msg::ClearHotkey),
+                        &icons::CLOSE,
+                    )
+                    .on_press_tx({
+                        let id = id.clone();
+                        move |state: &mut State, _: &mut Tx| state.clear_hotkey(&id)
+                    }),
+                );
+            }
+            chips = chips.child(
+                widgets::row_action(
+                    theme,
+                    &format!("settings:hotkey-reset:{id}"),
+                    t(Msg::RestoreHotkey),
+                    &icons::SYNC,
+                )
+                .on_press_tx({
+                    let id = id.clone();
+                    move |state: &mut State, _: &mut Tx| state.restore_hotkey(&id)
+                }),
+            );
+        }
         let mut card = std::mem::replace(&mut cards[group], el());
         if counts[group] > 0 {
             card = card.child(separator(theme));
@@ -605,6 +707,72 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
     view
 }
 
+/// The name a command shows under, for the recording banner.
+fn command_label(state: &State, id: &str) -> String {
+    hotkey_commands(state)
+        .into_iter()
+        .find(|(command, _)| command == id)
+        .map(|(_, name)| {
+            name.split_once(": ")
+                .map_or(name.clone(), |(_, label)| label.to_owned())
+        })
+        .unwrap_or_else(|| id.to_owned())
+}
+
+/// The shortcuts of one command as clickable caps, then the add action. Pressing a cap records a
+/// replacement for exactly that shortcut.
+fn hotkey_chips(theme: &Theme, state: &State, id: &str, shown: &[String], recording: bool) -> El {
+    let capture = state.settings.hotkey_capture.as_ref();
+    let mut chips = row().gap(5.0).items_center();
+    for (index, binding) in shown.iter().enumerate() {
+        let command = id.to_owned();
+        let active = recording && capture.is_some_and(|capture| capture.index == Some(index));
+        chips = chips.child(
+            row()
+                .key(format!("settings:hotkey:{id}:key:{index}"))
+                .role("button")
+                .label(format!("{} {binding}", t(Msg::RebindHotkey)))
+                .focusable(true)
+                .press_on_return()
+                .h(22.0)
+                .px(7.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if active {
+                    theme.accent_soft
+                } else {
+                    theme.tint
+                })
+                .border(
+                    1.0,
+                    if active {
+                        theme.accent.alpha(0.55)
+                    } else {
+                        theme.border
+                    },
+                )
+                .hover_fill(theme.item_hover)
+                .hover_border(theme.text_faint)
+                .press_scale(0.97)
+                .focus_border(theme.accent)
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.begin_hotkey_capture(&command, Some(index), tx)
+                })
+                .child(
+                    text(binding.clone())
+                        .font(theme.mono_at(11.0))
+                        .color(if active {
+                            theme.accent
+                        } else {
+                            theme.text_normal
+                        })
+                        .nowrap(),
+                ),
+        );
+    }
+    chips
+}
+
 /// Every command the hotkeys page lists: the app's known commands first, then ids that only the
 /// settings file mentions, sorted by name as Obsidian does.
 fn hotkey_commands(state: &State) -> Vec<(String, String)> {
@@ -624,23 +792,6 @@ fn hotkey_commands(state: &State) -> Vec<(String, String)> {
     }
     entries.sort_by_key(|(_, name)| name.to_lowercase());
     entries
-}
-
-fn kbd_chip(theme: &Theme, key: String, binding: String) -> El {
-    row()
-        .key(key)
-        .h(22.0)
-        .px(6.0)
-        .items_center()
-        .radius(4.0)
-        .fill(theme.input_bg)
-        .border_sides([1.0, 1.0, 2.0, 1.0], theme.modal_border)
-        .child(
-            text(binding)
-                .font(theme.mono_at(11.0))
-                .color(theme.text_muted)
-                .nowrap(),
-        )
 }
 
 /// Opens a dropdown and puts focus on its selected option, so arrow keys and Return work

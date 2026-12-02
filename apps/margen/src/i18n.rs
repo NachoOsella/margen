@@ -318,6 +318,8 @@ catalog! {
     SettingsFilesSummary => "Choose where new files go and how links are written.", "Elige dónde se crean los archivos y cómo se escriben los enlaces.";
     SettingsAppearanceSummary => "Choose a palette and fonts for Margen.", "Elige una paleta y las fuentes de Margen.";
     SettingsHotkeysSummary => "Find the keyboard shortcuts for this vault.", "Busca los atajos de teclado de esta bóveda.";
+    SettingsStudySummary => "How reviews are scheduled and how many cards a day brings.",
+        "Cómo se programan los repasos y cuántas tarjetas llegan al día.";
     SettingsDefaults => "Defaults", "Preferencias";
     SettingsVault => "Vault", "Bóveda";
     SettingsNoteText => "Note text", "Texto de las notas";
@@ -463,6 +465,14 @@ catalog! {
     ConflictingHotkey => "{} conflicting hotkey", "{} atajo en conflicto";
     ConflictingHotkeys => "{} conflicting hotkeys", "{} atajos en conflicto";
     NotBound => "Not bound", "Sin asignar";
+    RebindHotkey => "Change", "Cambiar";
+    ClearHotkey => "Remove shortcut", "Quitar atajo";
+    RestoreHotkey => "Restore default", "Restaurar predeterminado";
+    RestoreAllHotkeys => "Restore all defaults", "Restaurar todos";
+    HotkeyRecording => "Press a shortcut, Escape to cancel.",
+        "Pulsa un atajo; Escape para cancelar.";
+    HotkeyCapturing => "Recording a shortcut for {}", "Grabando un atajo para {}";
+    HotkeyCleared => "Shortcut removed.", "Atajo quitado.";
     HotkeySettings => "Settings: Open settings", "Ajustes: Abrir ajustes";
     HotkeySwitcher => "Quick switcher: Open quick switcher", "Cambio rápido: Abrir el cambio rápido";
     HotkeyPalette => "Command palette: Open command palette",

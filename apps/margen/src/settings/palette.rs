@@ -1,15 +1,15 @@
 //! Theme selection and in-memory palette drafts.
 
 use core_config::{Rgba, Theme as Palette};
-use rune::{Color, El, TextEdit, Tx, col, el, icon, row, spacer, text};
+use rune::{El, TextEdit, Tx, col, el, icon, row, spacer, text};
 
 use crate::State;
 use crate::i18n::{Msg, fill, t};
 use crate::icons;
-use crate::theme::{Theme, convert};
+use crate::theme::{self, Theme, convert};
 
 use super::SaveRequest;
-use super::controls::{button, card, heading, text_field};
+use super::controls::{self, button, card, heading, text_field};
 use super::picker::Picker;
 use super::themes::{CustomTheme, Draft, valid_id};
 
@@ -46,30 +46,28 @@ impl Studio {
 
 pub(super) fn tabs(theme: &Theme, state: &State) -> El {
     let active = state.settings.studio.section;
-    let mut tabs = row()
-        .role("group")
-        .label(t(Msg::PageAppearance))
-        .gap(4.0)
-        .padding(3.0)
-        .radius(8.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border);
-    for (section, label, key) in [
-        (Section::Themes, Msg::Themes, "settings:themes"),
-        (Section::Typography, Msg::Typography, "settings:typography"),
-    ] {
-        let selected =
-            section == active || (section == Section::Themes && active == Section::Studio);
-        tabs = tabs.child(
-            button(theme, key, t(label), selected)
-                .checked(selected)
-                .on_press(move |state: &mut State| {
-                    state.settings.studio.show_themes();
-                    state.settings.studio.section = section;
-                }),
-        );
-    }
-    tabs
+    let sections = [Section::Themes, Section::Typography];
+    let selected = sections.iter().position(|section| {
+        *section == active || (*section == Section::Themes && active == Section::Studio)
+    });
+    controls::segments(
+        theme,
+        t(Msg::PageAppearance),
+        [
+            ("settings:themes", t(Msg::Themes)),
+            ("settings:typography", t(Msg::Typography)),
+        ],
+        selected,
+        |state, index| {
+            let section = if index == 1 {
+                Section::Typography
+            } else {
+                Section::Themes
+            };
+            state.settings.studio.show_themes();
+            state.settings.studio.section = section;
+        },
+    )
 }
 
 fn preset_name(id: &str, default: &'static str) -> &'static str {
@@ -185,7 +183,7 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
     let link = convert(palette.link);
     let preview = row()
         .w_full()
-        .h(74.0)
+        .h(68.0)
         .clip_rounded(6.0)
         .radius(6.0)
         .fill(bg)
@@ -217,7 +215,7 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
     let mut swatches = row().w_full().gap(3.0).a11y_hidden();
     for color in [bg, secondary, ink, accent, link] {
         swatches = swatches.child(
-            el().h(7.0)
+            el().h(6.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .radius(2.0)
@@ -237,29 +235,45 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
         .grow(1.0)
         .min_w(0.0)
         .padding(8.0)
-        .gap(8.0)
-        .radius(9.0)
+        .gap(7.0)
+        .radius(theme::SETTINGS_RADIUS)
         .fill(if selected {
-            theme.bg_primary.mix(theme.accent, 0.065)
+            theme
+                .bg_primary
+                .mix(theme.accent, if theme.dark { 0.06 } else { 0.05 })
         } else {
             theme.bg_elevated
         })
-        .hover_fill(theme.item_hover)
+        .hover_fill(if selected {
+            theme
+                .bg_primary
+                .mix(theme.accent, if theme.dark { 0.09 } else { 0.07 })
+        } else {
+            theme
+                .bg_elevated
+                .mix(theme.text_normal, if theme.dark { 0.03 } else { 0.04 })
+        })
         .border(
             if selected { 2.0 } else { 1.0 },
             if selected { theme.accent } else { theme.border },
         )
+        .hover_border(if selected {
+            theme.accent
+        } else {
+            theme.text_faint
+        })
+        .press_scale(0.99)
         .focus_border(theme.accent)
         .on_press(move |state: &mut State| state.select_theme(&id))
         .child(preview)
         .child(swatches)
         .child(
             row()
+                .grow(1.0)
                 .w_full()
-                .h(34.0)
-                .gap(4.0)
-                .px(2.0)
-                .items_start()
+                .pt(1.0)
+                .gap(5.0)
+                .items_center()
                 .child(
                     text(name.to_owned())
                         .font(theme.ui_at(12.0, 600.0).lh(16.0))
@@ -273,17 +287,38 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
                         .radius(8.0)
                         .center()
                         .fill(theme.accent)
-                        .child(icon(&icons::CHECK, 11.0).color(
-                            if theme.accent.luminance() > 0.179 {
-                                Color::BLACK
-                            } else {
-                                Color::WHITE
-                            },
-                        ))
+                        .child(icon(&icons::CHECK, 11.0).color(theme.on_accent))
                         .a11y_hidden()
                 } else {
-                    el()
+                    el().size(16.0, 16.0)
                 }),
+        )
+}
+
+/// The way back from the studio to the gallery: a chevron makes the ghost read as navigation.
+fn back_button(theme: &Theme) -> El {
+    row()
+        .key("settings:theme:back")
+        .role("button")
+        .label(t(Msg::Themes))
+        .focusable(true)
+        .press_on_return()
+        .h(28.0)
+        .px(9.0)
+        .gap(5.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(rune::Color::TRANSPARENT)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.97)
+        .focus_border(theme.accent)
+        .child(icon(&icons::ARROW_LEFT, 14.0).color(theme.text_muted))
+        .child(
+            text(t(Msg::Themes))
+                .font(theme.ui(500.0))
+                .color(theme.text_normal)
+                .nowrap(),
         )
 }
 
@@ -408,18 +443,13 @@ pub(super) fn editor(theme: &Theme, state: &State, system_dark: bool) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    button(theme, "settings:theme:back", t(Msg::Themes), false).on_press_tx(
-                        |state: &mut State, tx: &mut Tx| {
-                            state.settings.studio.show_themes();
-                            tx.focus(
-                                format!(
-                                    "settings:preset:{}",
-                                    state.settings.config.appearance.theme
-                                ),
-                                true,
-                            );
-                        },
-                    ),
+                    back_button(theme).on_press_tx(|state: &mut State, tx: &mut Tx| {
+                        state.settings.studio.show_themes();
+                        tx.focus(
+                            format!("settings:preset:{}", state.settings.config.appearance.theme),
+                            true,
+                        );
+                    }),
                 )
                 .child(spacer())
                 .child(
@@ -561,16 +591,15 @@ fn delete_controls(theme: &Theme, state: &State, custom: &CustomTheme, can_write
                     .on_press(|state: &mut State| state.settings.studio.confirming_delete = false),
             )
             .child(
-                button(
+                controls::danger_button(
                     theme,
                     "settings:theme:confirm-delete",
                     t(Msg::ConfirmDeleteTheme),
-                    false,
                 )
                 .on_press(|state: &mut State| delete(state)),
             )
     } else {
-        button(theme, "settings:theme:delete", t(Msg::DeleteTheme), false)
+        controls::danger_button(theme, "settings:theme:delete", t(Msg::DeleteTheme))
             .disabled(custom.pending || (custom.source.is_some() && !can_write))
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
                 state.settings.studio.confirming_delete = true;
@@ -661,13 +690,13 @@ pub(super) fn token_meta(token: &str) -> (Msg, Msg, bool) {
     }
 }
 
+/// A solid color dot. Round, so a swatch that matches the surface behind it reads as a color
+/// rather than as an empty checkbox.
 pub(super) fn swatch(theme: &Theme, color: Rgba, size: f32) -> El {
     el().size(size, size)
-        .radius(5.0)
-        .fill(theme.bg_primary)
-        .border(1.0, theme.modal_border.mix(theme.text_muted, 0.08))
-        .padding(1.0)
-        .child(el().w_full().h_full().radius(4.0).fill(convert(color)))
+        .radius(size / 2.0)
+        .fill(convert(color))
+        .border(1.0, theme.text_muted.alpha(0.42))
         .a11y_hidden()
 }
 

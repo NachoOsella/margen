@@ -10,9 +10,7 @@
 use std::ops::Range;
 
 use core_editor::{Command as EditCommand, Editor, SearchOptions};
-use rune::{
-    Color, El, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
-};
+use rune::{Color, El, Key, KeyEvent, Mods, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::commands::Command;
 use crate::editor_view::Mode;
@@ -420,7 +418,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.toggle_match_case(tx))
         .child(
             text("Aa")
-                .font(TextStyle::new(11.5, 500.0))
+                .font(theme.ui_at(11.5, 500.0))
                 .color(if match_case {
                     theme.text_normal
                 } else {
@@ -542,30 +540,17 @@ fn small_button(theme: &Theme, key: String, label: &str) -> El {
         .label(label)
         .focusable(true)
         .size(theme::SEARCH_OPTION_SIZE, theme::SEARCH_OPTION_SIZE)
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
         .center()
+        .fill(Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
+        .press_scale(0.94)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
 }
 
 fn text_button(theme: &Theme, key: String, label: &str) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .px(10.0)
-        .h(theme::SEARCH_OPTION_SIZE)
-        .center()
-        .radius(4.0)
-        .fill(theme.tint)
-        .hover_fill(theme.item_hover)
-        .press_fill(theme.item_active)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(500.0))
-                .color(theme.text_normal)
-                .nowrap(),
-        )
+    crate::widgets::button(theme, &key, label, crate::widgets::Tier::Secondary)
 }
 
 /// `Mod+F` and `Mod+H`.

@@ -82,6 +82,8 @@ impl Target {
                 ("Inter", "Inter"),
                 ("IBM Plex Sans", "IBM Plex Sans"),
                 ("Source Sans 3", "Source Sans 3"),
+                ("Noto Sans", "Noto Sans"),
+                ("JetBrains Mono", "JetBrains Mono"),
                 ("Literata / Georgia", "Literata, Georgia, Noto Serif, serif"),
                 ("Newsreader", "Newsreader, Georgia, Noto Serif, serif"),
             ],
@@ -95,6 +97,8 @@ impl Target {
         }
     }
 
+    /// What the trigger reads: the preset's name, or the family list itself, so the trigger and
+    /// the field beside it never disagree about the configured value.
     fn display(self, value: &str) -> &str {
         if value.is_empty() {
             self.default_label()
@@ -102,7 +106,7 @@ impl Target {
             self.presets()
                 .iter()
                 .find(|(_, font)| *font == value)
-                .map_or(t(Msg::CustomFont), |(label, _)| *label)
+                .map_or(value, |(label, _)| *label)
         }
     }
 }

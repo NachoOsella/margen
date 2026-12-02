@@ -21,7 +21,7 @@ use core_markdown::{
 use rune::{Align, Color, El, Span, SpanBox, TextStyle, col, el, icon, rich, row, text};
 
 use crate::i18n::{self, Msg};
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::{State, embeds, icons, table};
 
 /// Widest a picture draws when the note has no readable width, as in the reading view.
@@ -123,7 +123,7 @@ fn block(cx: &Ctx, block: &Block, key: &str, depth: u32) -> El {
         BlockKind::ThematicBreak => rule(cx.theme, key),
         BlockKind::Html(html) => text(html.trim_end().to_owned())
             .key(key.to_owned())
-            .font(theme::mono(13.0))
+            .font(cx.theme.mono_at(13.0))
             .color(cx.theme.text_faint)
             .w_full()
             .wrap(),
@@ -133,12 +133,12 @@ fn block(cx: &Ctx, block: &Block, key: &str, depth: u32) -> El {
 
 fn heading_view(cx: &Ctx, heading: &Heading, key: &str) -> El {
     let (font, margin) = match heading.level {
-        1 => (theme::h1(), 2.0),
-        2 => (theme::h2(), 14.0),
-        3 => (theme::h3(), 12.0),
-        4 => (theme::h4(), 10.0),
-        5 => (theme::h5(), 8.0),
-        _ => (theme::h6(), 6.0),
+        1 => (cx.theme.heading(1), 2.0),
+        2 => (cx.theme.heading(2), 14.0),
+        3 => (cx.theme.heading(3), 12.0),
+        4 => (cx.theme.heading(4), 10.0),
+        5 => (cx.theme.heading(5), 8.0),
+        _ => (cx.theme.heading(6), 6.0),
     };
     let ink = Ink {
         font,
@@ -271,7 +271,7 @@ fn callout_view(cx: &Ctx, callout: &Callout, key: &str, depth: u32) -> El {
     let theme = cx.theme;
     let (tint, glyph) = callout_style(theme, &callout.kind);
     let ink = Ink {
-        font: theme::h4(),
+        font: theme.heading(4),
         color: theme.text_normal,
         small: 13.0,
     };
@@ -341,7 +341,7 @@ fn code_block(theme: &Theme, source: &str, key: &str) -> El {
         .py(12.0)
         .child(
             text(source.trim_end_matches('\n').to_owned())
-                .font(theme::mono(14.0))
+                .font(theme.mono_at(14.0))
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
@@ -360,7 +360,7 @@ fn math_block(theme: &Theme, source: &str, key: &str) -> El {
         .justify_center()
         .child(
             text(source.trim().to_owned())
-                .font(theme::mono(14.0))
+                .font(theme.mono_at(14.0))
                 .color(theme.text_muted)
                 .wrap(),
         )
@@ -376,7 +376,7 @@ fn table_block(cx: &Ctx, table: &Table, key: &str) -> El {
             .align(alignment(table.alignments.get(index).copied()))
     };
     let header_ink = Ink {
-        font: theme::table(600.0),
+        font: theme.table_text(600.0),
         color: theme.text_normal,
         small: CELL_SMALL,
     };
@@ -387,7 +387,7 @@ fn table_block(cx: &Ctx, table: &Table, key: &str) -> El {
         .map(|(index, inlines)| cell(inlines, header_ink, index))
         .collect();
     let body_ink = Ink {
-        font: theme::table(400.0),
+        font: theme.table_text(400.0),
         color: theme.text_muted,
         small: CELL_SMALL,
     };
@@ -577,7 +577,7 @@ fn missing(theme: &Theme, key: &str, label: String) -> El {
         .child(icon(&icons::FILES, 16.0).color(theme.warning))
         .child(
             text(label)
-                .font(theme::mono(13.0))
+                .font(theme.mono_at(13.0))
                 .color(theme.text_muted)
                 .truncate(),
         )
@@ -616,7 +616,7 @@ fn file_card(theme: &Theme, key: &str, path: &str, kind: embeds::Kind) -> El {
                 )
                 .child(
                     text(label.to_owned())
-                        .font(rune::TextStyle::new(11.5, 400.0))
+                        .font(theme.ui_at(11.5, 400.0))
                         .color(theme.text_faint),
                 ),
         )

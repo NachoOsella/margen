@@ -185,10 +185,12 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
                 .label(t(Msg::AllTabs))
                 .focusable(true)
                 .size(24.0, 24.0)
-                .radius(4.0)
+                .radius(theme::CONTROL_RADIUS)
                 .center()
                 .fill(Color::TRANSPARENT)
                 .hover_fill(theme.item_hover)
+                .press_fill(theme.item_active)
+                .press_scale(0.94)
                 .mr(2.0)
                 .on_press_tx(move |state: &mut State, _: &mut Tx| {
                     state.toggle_tab_menu(pane_index);

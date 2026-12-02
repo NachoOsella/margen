@@ -10,6 +10,7 @@ use rune::{Align, El, Side, Tx, col, el, row, text};
 
 use crate::theme::{self, Theme};
 use crate::vault::block_on;
+use crate::widgets::Tier;
 use crate::{OpenKind, State};
 
 /// How many non-empty lines of the target the preview shows.
@@ -387,7 +388,7 @@ fn preview_view(theme: &Theme, preview: &Preview) -> El {
 }
 
 fn create_view(theme: &Theme, target: &str) -> El {
-    let confirm = dialog_button(theme, "wikilink-create-confirm", "Create")
+    let confirm = crate::widgets::button(theme, "wikilink-create-confirm", "Create", Tier::Primary)
         .default_button()
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.create_linked_note(tx));
     let cancel = dialog_button(theme, "wikilink-create-cancel", "Cancel")
@@ -434,20 +435,7 @@ fn create_view(theme: &Theme, target: &str) -> El {
 }
 
 fn dialog_button(theme: &Theme, key: &str, label: &str) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .px(14.0)
-        .py(6.0)
-        .radius(4.0)
-        .fill(theme.item_active)
-        .hover_fill(theme.item_hover)
-        .child(
-            text(label.to_owned())
-                .font(theme.ui(500.0))
-                .color(theme.text_normal),
-        )
+    crate::widgets::button(theme, key, label, crate::widgets::Tier::Secondary)
 }
 
 #[cfg(test)]

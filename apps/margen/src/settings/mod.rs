@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_config::{SettingValue, Settings, Theme as Palette, ThemeMode, commands as command_ids};
+use core_config::{
+    KeySequence, SettingValue, Settings, Theme as Palette, ThemeMode, commands as command_ids,
+};
 use core_vault::{LocalFs, Storage, VaultPath};
 use rune::{El, Key, KeyEvent, Mods, TextEdit, Tx, col, el, icon, row, spacer, text};
 
@@ -68,7 +70,7 @@ impl Page {
             Self::Editor => Msg::SettingsEditorSummary,
             Self::Files => Msg::SettingsFilesSummary,
             Self::Appearance => Msg::SettingsAppearanceSummary,
-            Self::Study => Msg::StudyDailyNewCardsHelp,
+            Self::Study => Msg::SettingsStudySummary,
             Self::Hotkeys => Msg::SettingsHotkeysSummary,
         })
     }
@@ -129,6 +131,14 @@ impl Menu {
             Menu::Font(target) => target.label(),
         }
     }
+}
+
+/// One shortcut being rebound on the hotkeys page: the command, and the index of its shortcut
+/// the recorded chord replaces (`None` appends a second shortcut).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyCapture {
+    pub command: String,
+    pub index: Option<usize>,
 }
 
 /// A command the app knows by name.
@@ -230,6 +240,9 @@ pub struct SettingsUi {
     studio: palette::Studio,
     themes: themes::Themes,
     pub(crate) open_menu: Option<Menu>,
+    /// The command whose next chord the hotkeys page is recording, and which of its shortcuts
+    /// the chord replaces.
+    pub(crate) hotkey_capture: Option<HotkeyCapture>,
     pub error: Option<String>,
     pub warnings: Vec<String>,
     /// False when the file exists but could not be parsed at load; the writer then stays off
@@ -268,6 +281,7 @@ impl SettingsUi {
             themes: themes::Themes::new(),
             config,
             open_menu: None,
+            hotkey_capture: None,
             error: None,
             warnings: Vec::new(),
             writable: true,
@@ -367,33 +381,20 @@ impl SettingsUi {
         }
     }
 
+    /// Points Rune's sans and mono slots at the configured fonts and their fallback stacks, so
+    /// text without a theme family (status bar, palette, rich-text mono spans) matches the rest.
     pub fn sync_font_slots(&mut self, tx: &mut Tx) {
-        let valid =
-            |name: &str| !name.trim().is_empty() && name.len() <= theme::FONT_LIST_MAX_BYTES;
         let appearance = &self.config.appearance;
-        let sans = if valid(&appearance.ui_font) {
-            appearance.ui_font.as_str()
-        } else {
-            "system-ui"
-        };
-        let mono = if valid(&appearance.code_font) {
-            appearance.code_font.as_str()
-        } else {
-            "ui-monospace"
-        };
+        let sans = theme::font_stack(&appearance.ui_font, theme::FontRole::Text);
+        let mono = theme::font_stack(&appearance.code_font, theme::FontRole::Code);
         if self
             .applied_font_slots
             .as_ref()
             .map(|(sans, mono)| (sans.as_str(), mono.as_str()))
-            != Some((sans, mono))
+            != Some((sans.as_str(), mono.as_str()))
         {
-            // Both code blocks and rich-text mono spans use the same slot and system fallback.
-            self.applied_font_slots = Some((sans.to_owned(), mono.to_owned()));
-            if mono == "ui-monospace" {
-                tx.set_font_families(sans, mono);
-            } else {
-                tx.set_font_families(sans, format!("{mono}, ui-monospace"));
-            }
+            tx.set_font_families(sans.clone(), mono.clone());
+            self.applied_font_slots = Some((sans, mono));
         }
     }
 
@@ -594,6 +595,116 @@ impl State {
         self.settings.preview(change);
     }
 
+    /// Starts recording a chord for `command`, replacing the shortcut at `index` (`None` appends
+    /// one). Escape or a second press on Change cancels.
+    pub fn begin_hotkey_capture(&mut self, command: &str, index: Option<usize>, tx: &mut Tx) {
+        if self
+            .settings
+            .hotkey_capture
+            .as_ref()
+            .is_some_and(|capture| capture.command == command && capture.index == index)
+        {
+            self.cancel_hotkey_capture(tx);
+            return;
+        }
+        self.settings.open_menu = None;
+        self.settings.hotkey_capture = Some(HotkeyCapture {
+            command: command.to_owned(),
+            index,
+        });
+        tx.focus("settings:hotkeys-page", true);
+    }
+
+    pub fn cancel_hotkey_capture(&mut self, tx: &mut Tx) {
+        if self.settings.hotkey_capture.take().is_some() {
+            tx.focus(
+                format!("settings:hotkey-rebind:{}", self.last_captured_command()),
+                true,
+            );
+        }
+    }
+
+    fn last_captured_command(&self) -> String {
+        self.settings
+            .hotkey_capture
+            .as_ref()
+            .map(|capture| capture.command.clone())
+            .unwrap_or_default()
+    }
+
+    /// Records `chord` as the shortcut the capture is for. Returns false when no capture is
+    /// active, so the shell can keep the key out of the rest of the app.
+    pub fn record_hotkey(&mut self, chord: core_config::Chord) -> bool {
+        let Some(capture) = self.settings.hotkey_capture.clone() else {
+            return false;
+        };
+        let mut bindings = self.settings.config.hotkeys.clone();
+        let mut sequences = bindings.bindings_for(&capture.command).to_vec();
+        let recorded = KeySequence::new(vec![chord]);
+        let Some(recorded) = recorded else {
+            return true;
+        };
+        match capture.index {
+            Some(index) if index < sequences.len() => sequences[index] = recorded,
+            _ => sequences.push(recorded),
+        }
+        bindings.bind(capture.command.clone(), sequences);
+        self.assign_hotkeys(bindings, &capture.command);
+        self.settings.hotkey_capture = None;
+        true
+    }
+
+    /// Removes every shortcut of `command`, or restores its defaults with `default` set.
+    pub fn clear_hotkey(&mut self, command: &str) {
+        let mut bindings = self.settings.config.hotkeys.clone();
+        bindings.bind(command.to_owned(), Vec::new());
+        self.assign_hotkeys(bindings, command);
+    }
+
+    pub fn restore_hotkey(&mut self, command: &str) {
+        let defaults = core_config::Keybindings::defaults();
+        let sequences = defaults.bindings_for(command).to_vec();
+        let mut bindings = self.settings.config.hotkeys.clone();
+        bindings.bind(command.to_owned(), sequences);
+        self.assign_hotkeys(bindings, command);
+    }
+
+    pub fn restore_all_hotkeys(&mut self) {
+        let defaults = core_config::Keybindings::defaults();
+        for (command, sequences) in defaults.iter() {
+            self.settings
+                .config
+                .hotkeys
+                .bind(command.to_owned(), sequences.to_vec());
+        }
+        self.settings.hotkey_capture = None;
+        self.hotkeys
+            .set_bindings(self.settings.config.hotkeys.clone());
+        for (command, sequences) in self.settings.config.hotkeys.clone().iter() {
+            let written: Vec<String> = sequences.iter().map(ToString::to_string).collect();
+            self.settings
+                .persist(&["hotkeys", command], SettingValue::Strings(written));
+        }
+    }
+
+    /// Puts a new binding map in the frame, writes the one command that changed, and repoints the
+    /// shell's dispatcher so the shortcut works before the file round trip lands.
+    fn assign_hotkeys(&mut self, bindings: core_config::Keybindings, command: &str) {
+        self.settings.config.hotkeys = bindings;
+        let written: Vec<String> = self
+            .settings
+            .config
+            .hotkeys
+            .bindings_for(command)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        self.settings
+            .persist(&["hotkeys", command], SettingValue::Strings(written));
+        self.hotkeys
+            .set_bindings(self.settings.config.hotkeys.clone());
+    }
+
     pub fn open_settings(&mut self, tx: &mut Tx) {
         self.more_menu = None;
         if self.settings.open {
@@ -731,14 +842,14 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
                 )
                 .child(
                     text(t(Msg::SettingsTitle))
-                        .font(theme.ui_at(15.0, 650.0))
+                        .font(theme.ui_at(15.0, 600.0))
                         .color(theme.text_normal)
                         .truncate(),
                 ),
         )
         .child(
             text(t(Msg::Options))
-                .font(theme.ui_small(650.0).tracking(0.7))
+                .font(theme.ui_small(600.0).tracking(0.7))
                 .color(theme.text_muted)
                 .px(theme::SETTINGS_NAV_PAD)
                 .pb(7.0),
@@ -774,13 +885,23 @@ fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
         .px(7.0)
         .gap(6.0)
         .items_center()
-        .radius(6.0)
+        .radius(7.0)
         .fill(if selected {
-            theme.bg_secondary.mix(theme.accent, 0.105)
+            theme
+                .bg_secondary
+                .mix(theme.accent, if theme.dark { 0.10 } else { 0.06 })
         } else {
             rune::Color::TRANSPARENT
         })
-        .hover_fill(theme.item_hover)
+        .hover_fill(if selected {
+            theme
+                .bg_secondary
+                .mix(theme.accent, if theme.dark { 0.13 } else { 0.09 })
+        } else {
+            theme.item_hover
+        })
+        .press_fill(theme.item_active)
+        .press_scale(0.99)
         .focus_border(theme.accent)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.select_page(page, tx))
         .child(
@@ -804,7 +925,7 @@ fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
         )
         .child(
             text(page.title())
-                .font(theme.ui(if selected { 650.0 } else { 500.0 }))
+                .font(theme.ui(if selected { 600.0 } else { 500.0 }))
                 .color(if selected {
                     theme.text_normal
                 } else {
@@ -855,13 +976,18 @@ fn close_button(theme: &Theme) -> El {
         .role("button")
         .label(t(Msg::CloseSettings))
         .focusable(true)
+        .press_on_return()
         .pin(None, Some(12.0), Some(12.0), None)
-        .size(24.0, 24.0)
+        .size(26.0, 26.0)
         .center()
-        .radius(4.0)
+        .radius(theme::CONTROL_RADIUS)
+        .fill(rune::Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.92)
+        .focus_border(theme.accent)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_settings(tx))
-        .child(icon(&icons::CLOSE, 16.0).color(theme.text_muted))
+        .child(icon(&icons::CLOSE, 15.0).color(theme.text_muted))
 }
 
 pub enum SettingsScene {
@@ -1001,6 +1127,20 @@ mod tests {
             .find(|element| element.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("{key} is laid out"))
             .fill
+    }
+
+    /// The families of a theme font list, in resolution order.
+    fn stack_members(family: rune::Family) -> Vec<String> {
+        let rune::Family::Named(list) = family else {
+            return vec![format!("{family:?}")];
+        };
+        list.split(',')
+            .map(|name| name.trim().trim_matches('"').replace('\\', ""))
+            .collect()
+    }
+
+    fn stack_head(family: rune::Family) -> String {
+        stack_members(family).first().cloned().unwrap_or_default()
     }
 
     fn temp_vault(tag: &str) -> PathBuf {
@@ -1366,30 +1506,31 @@ mod tests {
             press(&mut rt, Key::Down);
             press(&mut rt, Key::Enter);
         }
-        assert_eq!(
-            rt.state.theme(true).ui(400.0).family,
-            rune::Family::Named("Inter")
+        assert_eq!(stack_head(rt.state.theme(true).ui(400.0).family), "Inter");
+        assert_eq!(stack_head(rt.state.theme(true).heading(1).family), "Inter");
+        assert!(
+            stack_members(rt.state.theme(true).ui(400.0).family).contains(&"Noto Sans".to_owned())
         );
-        assert_eq!(
-            rt.state.theme(true).heading(1).family,
-            rune::Family::Named("Inter")
+        assert!(
+            stack_members(rt.state.theme(true).code().family)
+                .starts_with(&["JetBrains Mono".to_owned()]),
+            "a code font resolves to its own stack, not the generic mono slot"
         );
-        assert_eq!(rt.state.theme(true).code().family, rune::Family::Mono);
         assert!(
             rt.state
                 .settings
                 .applied_font_slots
                 .as_ref()
-                .is_some_and(|(_, mono)| mono == "JetBrains Mono")
+                .is_some_and(|(sans, mono)| sans.starts_with("\"Inter\"")
+                    && mono.starts_with("\"JetBrains Mono\""))
         );
         click(&mut rt, "settings:font:text_font");
         command(&mut rt, 'a');
         press(&mut rt, Key::Text("Georgia, serif".to_owned()));
         press(&mut rt, Key::Enter);
-        assert_eq!(
-            rt.state.theme(true).note(400.0).family,
-            rune::Family::Named("Georgia, serif")
-        );
+        let note = stack_members(rt.state.theme(true).note(400.0).family);
+        assert_eq!(note.first().map(String::as_str), Some("Georgia"));
+        assert_eq!(note.get(1).map(String::as_str), Some("serif"));
         rt.update(|_, tx| tx.focus("settings:slider:code-font-size", true));
         rt.frame(0.0);
         press(&mut rt, Key::Right);
@@ -1443,6 +1584,130 @@ mod tests {
             rt.find("settings:row:app:open-settings").is_none(),
             "the filter hides the other commands"
         );
+    }
+
+    #[test]
+    fn a_shortcut_can_be_rebound_cleared_and_restored_from_the_hotkeys_page() {
+        let root = temp_vault("rebind");
+        let mut rt = runtime(
+            State::open_with(vec![root.clone()], true, true),
+            (1500.0, 844.0),
+        );
+        rt.update(|state, tx| {
+            state.settings.page = Page::Hotkeys;
+            state.open_settings(tx);
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("settings:hotkey-rebind:switcher:open").is_some(),
+            "every command offers to change its shortcut"
+        );
+        assert!(
+            rt.find("settings:hotkey-clear:switcher:open").is_none(),
+            "a stock shortcut keeps its row quiet"
+        );
+
+        // Clicking a cap records the next chord for that shortcut.
+        click(&mut rt, "settings:hotkey:switcher:open:key:0");
+        assert!(rt.find("settings:hotkey-recording").is_some());
+        press(&mut rt, Key::Text("j".to_owned()));
+        let bindings = rt
+            .state
+            .settings
+            .config
+            .hotkeys
+            .bindings_for("switcher:open")
+            .to_vec();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].to_string(), "J");
+        assert!(
+            rt.find("settings:hotkey-recording").is_none(),
+            "the recording banner clears once a chord lands"
+        );
+        assert!(
+            rt.find("settings:hotkey-clear:switcher:open").is_some()
+                && rt.find("settings:hotkey-reset:switcher:open").is_some(),
+            "a changed command offers to clear and restore it"
+        );
+        assert_eq!(
+            rt.state.hotkeys.bindings().bindings_for("switcher:open")[0].to_string(),
+            "J",
+            "the dispatcher follows the new binding before the file round trip"
+        );
+        wait_for(&mut rt, |_| {
+            settings_on_disk(&root).is_some_and(|s| {
+                s.hotkeys
+                    .bindings_for("switcher:open")
+                    .iter()
+                    .any(|sequence| sequence.to_string() == "J")
+            })
+        });
+
+        // Escape cancels a recording without touching the binding.
+        click(&mut rt, "settings:hotkey:switcher:open:key:0");
+        press(&mut rt, Key::Escape);
+        assert!(rt.find("settings:hotkey-recording").is_none());
+        assert_eq!(
+            rt.state
+                .settings
+                .config
+                .hotkeys
+                .bindings_for("switcher:open")[0]
+                .to_string(),
+            "J"
+        );
+
+        // Clearing unbinds, and restoring puts the default back.
+        click(&mut rt, "settings:hotkey-clear:switcher:open");
+        assert!(
+            rt.state
+                .settings
+                .config
+                .hotkeys
+                .bindings_for("switcher:open")
+                .is_empty()
+        );
+        assert!(rt.find("settings:hotkey-rebind:switcher:open").is_some());
+        click(&mut rt, "settings:hotkey-reset:switcher:open");
+        assert_eq!(
+            rt.state
+                .settings
+                .config
+                .hotkeys
+                .bindings_for("switcher:open")[0]
+                .to_string(),
+            "Mod+O"
+        );
+        assert!(
+            rt.find("settings:hotkey-clear:switcher:open").is_none(),
+            "restoring the default makes the row quiet again"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn font_lists_resolve_the_configured_family_before_the_stack() {
+        let mut config = Settings::default();
+        config.appearance.code_font = "JetBrains Mono".to_owned();
+        let code = theme::font_stack(&config.appearance.code_font, theme::FontRole::Code);
+        assert!(code.starts_with("\"JetBrains Mono\""));
+        assert!(
+            code.contains("\"JetBrainsMono Nerd Font\""),
+            "the Nerd Font build is tried when the plain name is not installed"
+        );
+        assert!(
+            code.contains("ui-monospace"),
+            "the stack ends in the platform mono"
+        );
+
+        // A generic or quoted family is kept as written, without guessing a Nerd Font.
+        let serif = theme::font_stack("Georgia, serif", theme::FontRole::Text);
+        assert_eq!(serif.split(',').next().map(str::trim), Some("\"Georgia\""));
+        assert!(serif.contains("serif"));
+
+        // An empty preference is the bundled Inter stack, never Rune's wide generic sans.
+        let default = theme::font_stack("", theme::FontRole::Text);
+        assert!(default.starts_with("\"Inter\""));
     }
 
     #[test]

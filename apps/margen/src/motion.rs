@@ -7,12 +7,15 @@
 
 use rune::{Anim, Curve, Easing, El, Spring, Transition};
 
-/// Hover highlight out. It lights at once.
-pub const HOVER_FADE: f32 = 0.08;
+/// Hover highlight out. It lights at once so the pointer always gets immediate feedback.
+pub const HOVER_FADE: f32 = 0.10;
 /// Menu, popover and palette enter.
 pub const POPOVER_ENTER: f32 = 0.12;
 /// Menu, popover and palette exit.
 pub const POPOVER_EXIT: f32 = 0.08;
+/// Button press down and release: a fast, tactile shrink and spring back.
+pub const PRESS_DOWN: Anim = Anim::new(Curve::tween(0.05, Easing::EASE_OUT));
+pub const PRESS_UP: Anim = Anim::new(Curve::tween(0.14, Easing::EASE_OUT));
 
 fn tween(seconds: f32, easing: Easing) -> Anim {
     Anim::new(Curve::tween(seconds, easing))

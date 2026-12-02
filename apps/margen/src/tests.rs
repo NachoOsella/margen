@@ -3303,6 +3303,41 @@ fn the_sidebar_divider_resizes_with_the_keyboard() {
 }
 
 #[test]
+fn every_pressable_surface_shows_the_pointer_while_fields_and_dividers_keep_theirs() {
+    let mut rt = shell(None, (1500.0, 844.0));
+    rt.update(|state, tx| {
+        state.settings.page = settings::Page::General;
+        state.open_settings(tx);
+    });
+    rt.frame(0.0);
+    // A settings tab, a row control and the modal's close button all point.
+    for key in [
+        "settings:nav:editor",
+        "settings:view-mode:live",
+        "settings:dropdown:language",
+        "settings:close",
+    ] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Pointer, "{key} points");
+    }
+    // A text field keeps the caret cursor, and the divider keeps its resize cursor.
+    let (x, y) = rt.find("settings:hotkeys-search").unwrap_or((0.0, 0.0));
+    if x > 0.0 {
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), rune::Cursor::Text);
+    }
+    rt.update(|state, tx| state.close_settings(tx));
+    rt.frame(0.0);
+    let (x, y) = rt.find("sidebar-divider").expect("the divider is visible");
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+}
+
+#[test]
 fn the_sidebar_divider_takes_the_resize_cursor_and_lights_its_rule() {
     let mut rt = shell(None, (1500.0, 844.0));
     let (x, y) = rt.find("sidebar-divider").expect("the divider is visible");
