@@ -195,6 +195,15 @@ impl Summary {
     }
 }
 
+/// What the user asked for while ratings were unsaved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Close the window: its close button, Alt+F4 or Cmd+W.
+    Close,
+    /// Quit the app: macOS Cmd+Q, the Dock, logout or shutdown.
+    Quit,
+}
+
 #[derive(Default)]
 pub struct Study {
     pub overlay: Option<Overlay>,
@@ -204,7 +213,7 @@ pub struct Study {
     /// `discard_unsaved`.
     pending: Vec<Pending>,
     /// A close or quit is waiting for `pending` to empty.
-    close_when_saved: bool,
+    close_when_saved: Option<Held>,
     inbox: Arc<Mutex<Inbox>>,
     jobs: Option<mpsc::Sender<Job>>,
     /// Bumped when a session starts or closes, so a late result for an old one is ignored.
@@ -323,26 +332,49 @@ impl State {
         self.study.submit(job);
     }
 
-    /// Whether the window may close now. A rating that is not in the log blocks it: the failed
-    /// ones are written again on the worker, the bar says what is waiting, and the window closes
-    /// by itself once the log holds them all. "Discard" in the bar gives them up.
-    pub fn may_close(&mut self) -> bool {
+    /// Whether the window may close (`Held::Close`) or the app may quit (`Held::Quit`) now. A
+    /// rating that is not in the log blocks it: the failed ones are written again on the worker,
+    /// the bar says what is waiting, and the close or quit completes by itself once the log holds
+    /// them all. "Discard" in the bar gives them up.
+    pub fn may_close(&mut self, held: Held) -> bool {
         self.drain_study(0.0);
         if self.study.pending.is_empty() {
             return true;
         }
-        self.study.close_when_saved = true;
+        // A quit outranks a close: both end the session, and only a quit ends the app.
+        if self.study.close_when_saved != Some(Held::Quit) {
+            self.study.close_when_saved = Some(held);
+        }
         self.retry_unsaved();
         false
     }
 
-    /// Whether a close the user asked for was held back and every rating is now in the log.
-    pub fn study_close_ready(&mut self) -> bool {
-        let ready = self.study.close_when_saved && self.study.pending.is_empty();
-        if ready {
-            self.study.close_when_saved = false;
+    /// The close or quit that was held back, once every rating is in the log.
+    pub fn study_close_ready(&mut self) -> Option<Held> {
+        if self.study.pending.is_empty() {
+            self.study.close_when_saved.take()
+        } else {
+            None
         }
-        ready
+    }
+
+    /// Writes every unsaved rating on this thread. Only for the window's last moments, when the
+    /// app is ending anyway and the worker may never report back: `on_quit` runs after a quit
+    /// nothing could hold back (a programmatic quit, a Windows logoff, or a platform without a
+    /// quit request), and `on_close` after a close that skipped the request. Writing a record the
+    /// worker already wrote is harmless, because an append skips a line the log holds.
+    pub fn flush_study_blocking(&mut self) {
+        self.drain_study(0.0);
+        let root = self.root.clone();
+        self.study.pending.retain_mut(|pending| {
+            match store::append_review(&root, pending.record.clone()) {
+                Ok(()) => false,
+                Err(error) => {
+                    pending.failed = Some(error);
+                    true
+                }
+            }
+        });
     }
 
     /// Asks the worker to write every failed rating again.
@@ -368,7 +400,7 @@ impl State {
     pub fn discard_unsaved(&mut self) {
         self.study.pending.clear();
         self.study.save_error = None;
-        self.study.close_when_saved = false;
+        self.study.close_when_saved = None;
     }
 
     pub fn close_study(&mut self) {

@@ -346,7 +346,7 @@ pub fn unsaved_bar(theme: &Theme, state: &State) -> Option<El> {
     }
     let label = if writing {
         format!("Saving {count} study ratings")
-    } else if state.study.close_when_saved {
+    } else if state.study.close_when_saved.is_some() {
         format!("{count} study ratings are not saved. The window closes when they are.")
     } else {
         format!("{count} study ratings are not saved")

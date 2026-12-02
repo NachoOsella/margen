@@ -274,13 +274,20 @@ fn quitting_waits_for_a_rating_in_flight() {
     let stalled = hold.lock().unwrap();
     rt.state.reveal_card();
     rt.state.rate_card(Rating::Good, 0.0);
-    assert!(!rt.state.may_close(), "the rating is not in the log yet");
-    assert!(!rt.state.study_close_ready());
+    assert!(
+        !rt.state.may_close(Held::Close),
+        "the rating is not in the log yet"
+    );
+    assert_eq!(rt.state.study_close_ready(), None);
     drop(stalled);
     wait_until(&mut rt, |rt| rt.state.study.pending.is_empty());
     assert_eq!(log_lines(&vault), 1);
-    assert!(rt.state.study_close_ready(), "the held close completes");
-    assert!(rt.state.may_close());
+    assert_eq!(
+        rt.state.study_close_ready(),
+        Some(Held::Close),
+        "the held close completes"
+    );
+    assert!(rt.state.may_close(Held::Close));
 }
 
 #[test]
@@ -302,10 +309,10 @@ fn escape_keeps_a_failed_rating_and_quit_reports_it_until_it_is_saved_or_discard
     assert!(rt.find("study:unsaved").is_some(), "the bar is visible");
 
     // Quit is held back while the write keeps failing, and the bar stays.
-    assert!(!rt.state.may_close());
+    assert!(!rt.state.may_close(Held::Close));
     rt.frame(0.0);
     assert!(rt.find("study:unsaved").is_some());
-    assert!(!rt.state.study_close_ready());
+    assert_eq!(rt.state.study_close_ready(), None);
 
     // Reopening does not clear it, and the fixed log receives it.
     rt.state.start_study(Scope::Vault);
@@ -328,7 +335,52 @@ fn escape_keeps_a_failed_rating_and_quit_reports_it_until_it_is_saved_or_discard
     press(&mut rt, "3");
     assert_eq!(rt.state.study.unsaved().0, 1);
     rt.state.discard_unsaved();
-    assert!(rt.state.may_close());
+    assert!(rt.state.may_close(Held::Close));
+}
+
+#[test]
+fn a_macos_quit_waits_for_unsaved_ratings_and_then_quits_rather_than_closing() {
+    let vault = two_cards();
+    let mut rt = threaded(&vault);
+    let hold = Arc::clone(&rt.state.study.hold);
+    let stalled = hold.lock().unwrap();
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert!(
+        !rt.state.may_close(Held::Quit),
+        "the quit request is deferred"
+    );
+    // A window close that arrives meanwhile does not downgrade the held quit.
+    assert!(!rt.state.may_close(Held::Close));
+    drop(stalled);
+    wait_until(&mut rt, |rt| rt.state.study.pending.is_empty());
+    assert_eq!(log_lines(&vault), 1);
+    assert_eq!(rt.state.study_close_ready(), Some(Held::Quit));
+    assert_eq!(rt.state.study_close_ready(), None, "it completes once");
+}
+
+#[test]
+fn the_last_flush_writes_a_rating_the_worker_has_not_reported() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.state.start_study(Scope::Vault);
+    rt.frame(0.0);
+    std::fs::create_dir_all(vault.0.join(".app/study/reviews.jsonl")).unwrap();
+    press(&mut rt, " ");
+    press(&mut rt, "3");
+    assert_eq!(rt.state.study.unsaved(), (1, false));
+
+    // Still failing: the rating stays in memory with the error.
+    rt.state.flush_study_blocking();
+    assert_eq!(rt.state.study.unsaved(), (1, false));
+
+    std::fs::remove_dir_all(vault.0.join(".app/study/reviews.jsonl")).unwrap();
+    rt.state.flush_study_blocking();
+    assert_eq!(rt.state.study.unsaved().0, 0);
+    assert_eq!(log_lines(&vault), 1);
+    // A second flush, or a late worker write of the same record, adds nothing.
+    rt.state.flush_study_blocking();
+    assert_eq!(log_lines(&vault), 1);
 }
 
 #[test]

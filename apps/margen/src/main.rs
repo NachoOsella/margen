@@ -2392,8 +2392,10 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
     changed |= state.drain_study(tx.clock());
-    if state.study_close_ready() && state.drafts_secured() {
-        tx.close_window();
+    match state.study_close_ready() {
+        Some(study::Held::Close) if state.drafts_secured() => tx.close_window(),
+        Some(study::Held::Quit) if state.drafts_secured() => tx.quit(),
+        Some(_) | None => {}
     }
     changed |= state.poll_sync();
     changed |= state.poll_notes(tx);
@@ -2717,15 +2719,20 @@ fn main() {
     })
     .on_close_request(|state: &mut State, _: &mut Tx| {
         // A draft that is neither saved nor kept as a recovery copy keeps the window open.
-        if state.may_close() && state.drafts_secured() {
+        let study_ok = state.may_close(study::Held::Close);
+        let drafts_ok = state.drafts_secured();
+        if study_ok && drafts_ok {
             rune::CloseResponse::Close
         } else {
             rune::CloseResponse::Defer
         }
     })
-    // macOS Dock Quit, Cmd-Q, logout and shutdown ask here first; the same guard as closing.
+    // macOS Quit (Cmd+Q, the Dock, logout) skips `on_close_request`, so unsaved study ratings
+    // and unkept drafts hold it back here; other platforms compile this as a no-op.
     .on_quit_request(|state: &mut State, _: &mut Tx| {
-        if state.may_close() && state.drafts_secured() {
+        let study_ok = state.may_close(study::Held::Quit);
+        let drafts_ok = state.drafts_secured();
+        if study_ok && drafts_ok {
             rune::QuitResponse::Quit
         } else {
             rune::QuitResponse::Defer
@@ -2733,10 +2740,12 @@ fn main() {
     })
     .on_close(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
+        state.flush_study_blocking();
         state.flush_device();
     })
     .on_quit(|state: &mut State, _: &mut Tx| {
         state.flush_tabs_blocking();
+        state.flush_study_blocking();
         state.flush_device();
     })
     .run();
