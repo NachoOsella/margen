@@ -1,4 +1,14 @@
 [appearance]
 theme = "gruvbox-material-dark-hard"
-ui_font = "JetBrains Mono Nerd Font"
-code_font = ""
+ui_font = "JetBrainsMono Nerd Font"
+code_font = "JetBrainsMono Nerd Font"
+text_font = "JetBrainsMono Nerd Font"
+ui_font_size = 14.0
+code_font_size = 14.0
+
+[general]
+language = "en"
+
+[editor]
+view_mode = "live"
+readable_line_length = true
