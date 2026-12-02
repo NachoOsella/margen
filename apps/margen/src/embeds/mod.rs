@@ -396,6 +396,7 @@ mod tests {
             &entries,
             core_vault::TreeOptions {
                 include_attachments: true,
+                ..core_vault::TreeOptions::default()
             },
         );
         let mut embeds = Embeds::with_sync(true);

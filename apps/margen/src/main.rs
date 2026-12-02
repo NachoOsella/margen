@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bookmarks;
 mod commands;
 mod device;
 mod editor_view;
@@ -36,7 +37,9 @@ mod study;
 mod sync;
 mod tab_menu;
 mod table;
+mod templates;
 mod theme;
+mod trash_ui;
 mod vault;
 mod widgets;
 mod wikilinks;
@@ -273,8 +276,9 @@ pub struct State {
     pub loading: bool,
     pub sidebar_open: bool,
     pub status_bar_open: bool,
-    /// Which view the sidebar header shows: the file explorer or the search pane.
+    /// Which view the sidebar header shows.
     pub sidebar_panel: sidebar::Panel,
+    pub explorer_sort: core_vault::SortOrder,
     pub search: search::Search,
     /// The left sidebar width the user dragged, in points.
     pub sidebar_width: f32,
@@ -296,6 +300,10 @@ pub struct State {
     pub sync_ui: sync::SyncUi,
     /// Creating, renaming, trashing and watching notes, with their dialogs.
     pub notes: notes_ops::Notes,
+    pub bookmarks: core_workspace::Bookmarks,
+    pub template_picker: templates::Picker,
+    pub trash_dialog: Option<trash_ui::Dialog>,
+    command_language: i18n::Lang,
     /// Page rasters and page counts for PDF viewer tabs and inline previews.
     pub pdf: pdf::Viewer,
     pub commands: Vec<Command>,
@@ -370,6 +378,7 @@ impl State {
             sidebar_open: true,
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
+            explorer_sort: Default::default(),
             search: search::Search::default(),
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
@@ -383,6 +392,10 @@ impl State {
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             notes: notes_ops::Notes::default(),
+            bookmarks: Default::default(),
+            template_picker: Default::default(),
+            trash_dialog: None,
+            command_language: i18n::active(),
             pdf: pdf::Viewer::with_sync(sync),
             commands: command_registry(),
             palette: Palette::new(),
@@ -443,6 +456,7 @@ impl State {
             sidebar_open: true,
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
+            explorer_sort: Default::default(),
             search: search::Search::default(),
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
@@ -456,6 +470,10 @@ impl State {
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             notes: notes_ops::Notes::default(),
+            bookmarks: Default::default(),
+            template_picker: Default::default(),
+            trash_dialog: None,
+            command_language: i18n::active(),
             pdf: pdf::Viewer::with_sync(true),
             commands: command_registry(),
             palette: Palette::new(),
@@ -1963,8 +1981,7 @@ impl State {
                 self.indexed_saves.clear();
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.pdf.adopt(&self.root);
-                self.tree = vault.tree;
-                self.tree_index = vault.tree_index;
+                self.replace_explorer_tree(vault.tree, vault.tree_index);
                 self.install_index(vault.index);
                 self.graph.seed(self.index_revision, vault.graph, true);
                 self.expanded.clear();
@@ -2040,8 +2057,7 @@ impl State {
             }
         };
         self.embeds.adopt(&self.root, &refreshed.tree);
-        self.tree = refreshed.tree;
-        self.tree_index = refreshed.tree_index;
+        self.replace_explorer_tree(refreshed.tree, refreshed.tree_index);
         self.install_index(refreshed.index);
         self.graph.seed(self.index_revision, refreshed.graph, false);
         let mut kept = Vec::new();
@@ -2320,6 +2336,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = notes_ops::view(&theme, state) {
         root = root.child(layer);
     }
+    if let Some(layer) = templates::view(&theme, state) {
+        root = root.child(layer);
+    }
+    if let Some(layer) = trash_ui::view(&theme, state) {
+        root = root.child(layer);
+    }
     motion::root(root)
 }
 
@@ -2331,6 +2353,9 @@ fn command_registry() -> Vec<Command> {
     let mut commands = notes_ops::commands();
     commands.extend(palette::commands());
     commands.extend(sidebar::commands());
+    commands.extend(bookmarks::commands());
+    commands.extend(templates::commands());
+    commands.extend(trash_ui::commands());
     commands.extend(editor_view::commands());
     commands.extend(find::commands());
     commands.extend(search::commands());
@@ -2345,6 +2370,9 @@ fn command_registry() -> Vec<Command> {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.template_picker.is_open() || state.trash_dialog.is_some() {
+        return false;
+    }
     if wikilinks::on_key(state, event, tx) {
         return true;
     }
@@ -2485,6 +2513,15 @@ pub(crate) fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
+    i18n::set(state.settings.config.general.language);
+    if state.command_language != i18n::active() {
+        state.command_language = i18n::active();
+        state.commands = command_registry();
+        if state.palette.is_open() {
+            state.refresh_palette();
+        }
+        changed = true;
+    }
     if let Some(key) = state.settings.take_pending_focus() {
         tx.focus_when_shown(key, true);
         changed = true;

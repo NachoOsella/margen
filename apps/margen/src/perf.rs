@@ -36,6 +36,7 @@ fn perf_startup_phases() {
         &entries,
         TreeOptions {
             include_attachments: true,
+            ..TreeOptions::default()
         },
     );
     let tree_build = ms(start);

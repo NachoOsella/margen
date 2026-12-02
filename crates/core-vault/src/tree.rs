@@ -4,18 +4,29 @@ use std::time::SystemTime;
 
 use crate::{Entry, VaultPath};
 
-/// Controls which files appear in a [`VaultTree`].
+/// The order within each group of sibling folders or files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    NameAsc,
+    NameDesc,
+    ModifiedDesc,
+    ModifiedAsc,
+}
+
+/// Controls which files appear in a [`VaultTree`] and how they are ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeOptions {
     /// Include files that are not Markdown notes, such as images and PDFs. Folders always
     /// appear, even when they hold no note.
     pub include_attachments: bool,
+    pub sort: SortOrder,
 }
 
 /// The file explorer's tree, built from a [`Storage::list`](crate::Storage::list) result.
 ///
-/// Every folder lists its folders first, then its files, each in case-insensitive natural
-/// order (as Obsidian does): `Note 2` sorts before `Note 10`, and `apple` before `Banana`.
+/// Every folder lists its folders first, then its files. By default, names use case-insensitive
+/// natural order: `Note 2` sorts before `Note 10`, and `apple` before `Banana`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VaultTree {
     children: Vec<Node>,
@@ -33,9 +44,16 @@ impl VaultTree {
         for entry in entries {
             root.insert(entry, options);
         }
-        Self {
+        let mut tree = Self {
             children: root.into_nodes(""),
-        }
+        };
+        tree.resort(options.sort);
+        tree
+    }
+
+    /// Reorders all siblings, leaving unknown modification dates last in either date order.
+    pub fn resort(&mut self, order: SortOrder) {
+        sort_nodes(&mut self.children, order);
     }
 
     /// The top-level folders and files, sorted for display.
@@ -95,14 +113,8 @@ impl Directory {
     }
 
     fn into_nodes(self, parent: &str) -> Vec<Node> {
-        let mut directories: Vec<(String, Directory)> = self.directories.into_iter().collect();
-        directories.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-
-        let mut files = self.files;
-        files.sort_by(|a, b| natural_cmp(a.path.file_name(), b.path.file_name()));
-
-        let mut nodes = Vec::with_capacity(directories.len() + files.len());
-        for (name, directory) in directories {
+        let mut nodes = Vec::with_capacity(self.directories.len() + self.files.len());
+        for (name, directory) in self.directories {
             let (size, modified) = directory
                 .entry
                 .as_ref()
@@ -117,7 +129,7 @@ impl Directory {
                 children,
             });
         }
-        nodes.extend(files.into_iter().map(|entry| Node {
+        nodes.extend(self.files.into_iter().map(|entry| Node {
             path: entry.path,
             is_dir: false,
             size: entry.size,
@@ -125,6 +137,28 @@ impl Directory {
             children: Vec::new(),
         }));
         nodes
+    }
+}
+
+fn sort_nodes(nodes: &mut [Node], order: SortOrder) {
+    nodes.sort_by(|a, b| {
+        let name = || natural_cmp(a.path.file_name(), b.path.file_name());
+        b.is_dir.cmp(&a.is_dir).then_with(|| match order {
+            SortOrder::NameAsc => name(),
+            SortOrder::NameDesc => name().reverse(),
+            SortOrder::ModifiedDesc | SortOrder::ModifiedAsc => a
+                .modified
+                .is_none()
+                .cmp(&b.modified.is_none())
+                .then_with(|| match order {
+                    SortOrder::ModifiedDesc => b.modified.cmp(&a.modified),
+                    _ => a.modified.cmp(&b.modified),
+                })
+                .then_with(name),
+        })
+    });
+    for node in nodes {
+        sort_nodes(&mut node.children, order);
     }
 }
 
@@ -275,6 +309,7 @@ mod tests {
             &entries,
             TreeOptions {
                 include_attachments: true,
+                ..TreeOptions::default()
             },
         );
         assert_eq!(
@@ -295,6 +330,68 @@ mod tests {
         let notes = &tree.children()[0];
         assert_eq!(names(&notes.children), ["UX"]);
         assert_eq!(names(&notes.children[0].children), ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn builds_and_resorts_nested_siblings_in_each_order() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let mut entries = [
+            directory("Zeta"),
+            directory("Alpha"),
+            file("root.md"),
+            file("Alpha/Note 2.md"),
+            file("Alpha/Note 10.md"),
+            file("Alpha/Older.md"),
+            file("Alpha/Absent.md"),
+        ];
+        let recent = Some(UNIX_EPOCH + Duration::from_secs(1));
+        entries[0].modified = recent;
+        entries[1].modified = Some(UNIX_EPOCH);
+        entries[3].modified = recent;
+        entries[4].modified = recent;
+        entries[5].modified = Some(UNIX_EPOCH);
+
+        let mut resorted = VaultTree::build(&entries);
+        for (sort, folders, files) in [
+            (
+                SortOrder::NameAsc,
+                ["Alpha", "Zeta"],
+                ["Absent.md", "Note 2.md", "Note 10.md", "Older.md"],
+            ),
+            (
+                SortOrder::NameDesc,
+                ["Zeta", "Alpha"],
+                ["Older.md", "Note 10.md", "Note 2.md", "Absent.md"],
+            ),
+            (
+                SortOrder::ModifiedDesc,
+                ["Zeta", "Alpha"],
+                ["Note 2.md", "Note 10.md", "Older.md", "Absent.md"],
+            ),
+            (
+                SortOrder::ModifiedAsc,
+                ["Alpha", "Zeta"],
+                ["Older.md", "Note 2.md", "Note 10.md", "Absent.md"],
+            ),
+        ] {
+            let built = VaultTree::build_with(
+                &entries,
+                TreeOptions {
+                    sort,
+                    ..TreeOptions::default()
+                },
+            );
+            resorted.resort(sort);
+            assert_eq!(built, resorted);
+            assert_eq!(names(built.children()), [folders[0], folders[1], "root.md"]);
+            let alpha = built
+                .children()
+                .iter()
+                .find(|node| node.path.as_str() == "Alpha")
+                .unwrap();
+            assert_eq!(names(&alpha.children), files);
+        }
     }
 
     #[test]

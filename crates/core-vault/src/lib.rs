@@ -24,7 +24,7 @@ mod trash;
 pub use error::{Result, VaultError};
 pub use path::VaultPath;
 pub use storage::{Entry, ReplaceOutcome, Storage};
-pub use tree::{Node, TreeOptions, VaultTree};
+pub use tree::{Node, SortOrder, TreeOptions, VaultTree};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::LocalFs;

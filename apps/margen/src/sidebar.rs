@@ -1,6 +1,6 @@
 //! The left sidebar: view tabs, explorer actions, the vault tree and the vault footer.
 
-use core_vault::Node;
+use core_vault::{Node, SortOrder, VaultTree};
 use rune::{Color, Current, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
 
 use crate::State;
@@ -9,7 +9,7 @@ use crate::i18n::{Msg, t};
 use crate::icons;
 use crate::search;
 use crate::theme::{self, Theme};
-use crate::vault::{attachment_badge, display_name};
+use crate::vault::{TreeIndex, attachment_badge, build_tree_index, display_name};
 use crate::widgets::{icon_button, placeholder_button};
 
 /// The sidebar's commands, listed by the command palette.
@@ -27,6 +27,69 @@ pub enum Panel {
     #[default]
     Files,
     Search,
+    Bookmarks,
+}
+
+impl State {
+    pub fn set_explorer_sort(&mut self, order: SortOrder) {
+        self.explorer_sort = order;
+        self.tree.resort(order);
+        self.tree_index = build_tree_index(&self.tree);
+        self.notice = Some(sort_notice(order).to_owned());
+    }
+
+    pub(crate) fn replace_explorer_tree(&mut self, mut tree: VaultTree, mut index: TreeIndex) {
+        if self.explorer_sort != SortOrder::default() {
+            tree.resort(self.explorer_sort);
+            index = build_tree_index(&tree);
+        }
+        self.tree = tree;
+        self.tree_index = index;
+    }
+
+    pub fn vault_name(&self) -> &str {
+        self.root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Margen")
+    }
+
+    fn toggle_explorer_folders(&mut self) {
+        let expand = !self.explorer_folders_open();
+        self.expanded.clear();
+        if expand {
+            self.expanded.extend(
+                self.tree
+                    .children()
+                    .iter()
+                    .filter(|node| node.is_dir)
+                    .map(|node| node.path.as_str().to_owned()),
+            );
+        }
+    }
+
+    fn explorer_folders_open(&self) -> bool {
+        self.tree
+            .children()
+            .iter()
+            .any(|node| node.is_dir && self.expanded.contains(node.path.as_str()))
+    }
+}
+
+fn sort_notice(order: SortOrder) -> &'static str {
+    use crate::notes_ops::localized;
+    match order {
+        SortOrder::NameAsc => localized("Name: A to Z", "Nombre: de A a Z"),
+        SortOrder::NameDesc => localized("Name: Z to A", "Nombre: de Z a A"),
+        SortOrder::ModifiedDesc => localized(
+            "Modified: newest first",
+            "Modificación: más recientes primero",
+        ),
+        SortOrder::ModifiedAsc => localized(
+            "Modified: oldest first",
+            "Modificación: más antiguas primero",
+        ),
+    }
 }
 
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -39,10 +102,14 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .labelled_by(match state.sidebar_panel {
             Panel::Files => "sidebar-files",
             Panel::Search => "sidebar-search",
+            Panel::Bookmarks => "sidebar-bookmarks",
         });
     panel = match state.sidebar_panel {
-        Panel::Files => panel.child(toolbar(theme)).child(explorer(theme, state)),
+        Panel::Files => panel
+            .child(toolbar(theme, state))
+            .child(explorer(theme, state)),
         Panel::Search => panel.child(search::view(theme, state)),
+        Panel::Bookmarks => panel.child(crate::bookmarks::view(theme, state)),
     };
 
     col()
@@ -52,7 +119,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .fill(theme.bg_secondary)
         .child(header(theme, state))
         .child(panel)
-        .child(footer(theme))
+        .child(footer(theme, state))
 }
 
 fn header(theme: &Theme, state: &State) -> El {
@@ -85,15 +152,14 @@ fn header(theme: &Theme, state: &State) -> El {
                     t(Msg::Search),
                     &icons::SEARCH,
                 ))
-                .child(
-                    placeholder_button(
-                        theme,
-                        "sidebar-bookmarks",
-                        t(Msg::Bookmarks),
-                        &icons::BOOKMARK,
-                    )
-                    .role("tab"),
-                ),
+                .child(view_tab(
+                    theme,
+                    state,
+                    Panel::Bookmarks,
+                    "sidebar-bookmarks",
+                    t(Msg::Bookmarks),
+                    &icons::BOOKMARK,
+                )),
         )
         .child(spacer())
         .child(
@@ -164,7 +230,7 @@ fn view_tab(
         }))
 }
 
-fn toolbar(theme: &Theme) -> El {
+fn toolbar(theme: &Theme, state: &State) -> El {
     row()
         .h(theme::SIDEBAR_TOOLBAR_HEIGHT)
         .w_full()
@@ -193,17 +259,34 @@ fn toolbar(theme: &Theme) -> El {
             .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.new_folder(tx)),
         )
         .child(
-            placeholder_button(theme, "explorer-sort", t(Msg::SortFiles), &icons::SORT)
-                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            icon_button(theme, "explorer-sort", t(Msg::SortFiles), &icons::SORT)
+                .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+                .on_press(|state: &mut State| {
+                    let next = match state.explorer_sort {
+                        SortOrder::NameAsc => SortOrder::NameDesc,
+                        SortOrder::NameDesc => SortOrder::ModifiedDesc,
+                        SortOrder::ModifiedDesc => SortOrder::ModifiedAsc,
+                        SortOrder::ModifiedAsc => SortOrder::NameAsc,
+                    };
+                    state.set_explorer_sort(next);
+                }),
         )
         .child(
-            placeholder_button(
+            icon_button(
                 theme,
                 "explorer-collapse",
-                t(Msg::CollapseAll),
+                if state.explorer_folders_open() {
+                    t(Msg::CollapseAll)
+                } else {
+                    crate::notes_ops::localized(
+                        "Expand top-level folders",
+                        "Expandir carpetas de primer nivel",
+                    )
+                },
                 &icons::COLLAPSE,
             )
-            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE),
+            .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+            .on_press(|state: &mut State| state.toggle_explorer_folders()),
         )
 }
 
@@ -225,7 +308,7 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .child(tree)
 }
 
-fn footer(theme: &Theme) -> El {
+fn footer(theme: &Theme, state: &State) -> El {
     row()
         .h(theme::SIDEBAR_FOOTER_HEIGHT)
         .w_full()
@@ -244,9 +327,11 @@ fn footer(theme: &Theme) -> El {
                 .child(icon(&icons::CHEVRON_DOWN, 12.0).color(theme.text_faint)),
         )
         .child(
-            text("my vault")
+            text(state.vault_name())
                 .font(theme.ui(400.0).tracking(0.4))
-                .color(theme.text_muted),
+                .color(theme.text_muted)
+                .min_w(0.0)
+                .truncate(),
         )
         .child(spacer())
         .child(
@@ -375,4 +460,47 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         );
     }
     row.child(content.ml(indent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notes_ops::test_support::{TestVault, click};
+
+    #[test]
+    fn workspace_feature_explorer_sort_updates_navigation_and_collapse() {
+        let vault = TestVault::new(&[
+            ("Notes/Note 2.md", ""),
+            ("Notes/Note 10.md", ""),
+            ("Notes/Nested/One.md", ""),
+            ("Notes/Nested/Two.md", ""),
+        ]);
+        let mut rt = vault.open("Notes/Note 2.md");
+        let first = |state: &State| {
+            state
+                .tree_index
+                .node("Notes/Nested")
+                .unwrap()
+                .first_child
+                .clone()
+        };
+        assert_eq!(first(&rt.state).as_deref(), Some("Notes/Nested/One.md"));
+        click(&mut rt, "explorer-sort");
+        assert_eq!(rt.state.explorer_sort, SortOrder::NameDesc);
+        assert_eq!(first(&rt.state).as_deref(), Some("Notes/Nested/Two.md"));
+        let files = &rt.state.tree.children()[0].children;
+        assert_eq!(files[1].path.as_str(), "Notes/Note 10.md");
+        assert_eq!(files[2].path.as_str(), "Notes/Note 2.md");
+        assert_eq!(rt.state.active_path(), Some("Notes/Note 2.md"));
+
+        click(&mut rt, "explorer-collapse");
+        assert!(rt.find("tree:Notes/Note 2.md").is_none());
+        click(&mut rt, "explorer-collapse");
+        assert!(rt.find("tree:Notes/Note 2.md").is_some());
+        assert!(rt.find("tree:Notes/Nested/One.md").is_none());
+        assert_eq!(
+            rt.state.vault_name(),
+            vault.path().file_name().unwrap().to_str().unwrap()
+        );
+    }
 }

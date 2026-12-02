@@ -60,6 +60,7 @@ pub fn refresh_vault(root: &Path, open: &[String]) -> Result<LoadedRefresh, Stri
         &entries,
         TreeOptions {
             include_attachments: true,
+            ..TreeOptions::default()
         },
     );
     let tree_index = build_tree_index(&tree);
@@ -233,6 +234,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
         &entries,
         TreeOptions {
             include_attachments: true,
+            ..TreeOptions::default()
         },
     );
     let tree_index = build_tree_index(&tree);

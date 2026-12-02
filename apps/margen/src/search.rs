@@ -66,6 +66,17 @@ pub struct Results {
 }
 
 impl Search {
+    pub(crate) fn input(&self) -> &str {
+        &self.edit.text
+    }
+
+    pub(crate) fn set_query(&mut self, query: &str) {
+        self.edit.replace_text(query);
+        self.watching.clone_from(&self.edit.text);
+        self.invalidate();
+        self.rerun();
+    }
+
     /// The matches on screen, in score order.
     pub fn hits(&self) -> &[SearchHit] {
         &self.results

@@ -23,7 +23,9 @@ use core_config::{NewNoteLocation, commands as ids};
 use core_index::Index;
 use core_vault::{LocalFs, Storage, TreeOptions, VaultPath, VaultTree};
 use core_workspace::watch::{WatchOptions, Watcher};
-use core_workspace::{Change, Timestamp, Workspace, WorkspaceError};
+use core_workspace::{
+    Bookmark, Bookmarks, Change, Timestamp, TrashItem, Workspace, WorkspaceError,
+};
 use rune::{El, TextEdit, Tx, Waker, col, el, row, text, text_input};
 
 use crate::State;
@@ -35,13 +37,17 @@ use crate::vault::{self, TreeIndex};
 /// What the operations worker sends back to the window.
 pub enum NotesMessage {
     /// The workspace finished loading. `error` is why it could not.
-    Ready { error: Option<String> },
+    Ready {
+        error: Option<String>,
+    },
     /// A failure outside a user command, such as the watcher refusing to start.
     Notice(String),
     /// A user command finished.
     Done(Box<OpResult>),
     /// The watcher reported edits, already folded into the workspace.
     External(Box<ExternalChanges>),
+    Bookmarks(Result<Bookmarks, String>),
+    Library(LibraryResult),
 }
 
 /// The index and explorer tree after a change, built on the worker thread.
@@ -102,11 +108,48 @@ enum Flush {
 }
 
 enum Job {
-    /// The worker starts watching the vault, before any command needs the workspace.
+    /// Load bookmarks and start watching the vault.
     Start,
+    Stop,
     Op(Op),
+    Library(LibraryJob),
     /// A debounced batch from the file watcher.
     Watch(Vec<Change>),
+}
+
+pub enum BookmarkChange {
+    Add(Bookmark),
+    Remove(Bookmark),
+    Toggle(Bookmark),
+}
+
+pub enum LibraryJob {
+    Bookmark(BookmarkChange),
+    ListTemplates {
+        session: u64,
+        daily_template: String,
+    },
+    RenderTemplate {
+        session: u64,
+        template: VaultPath,
+        title: String,
+        now: Timestamp,
+    },
+    ListTrash,
+    RestoreTrash {
+        item: TrashItem,
+    },
+}
+
+pub enum LibraryResult {
+    Bookmarks(Result<Bookmarks, String>),
+    Templates(u64, Result<Vec<VaultPath>, String>),
+    Rendered(u64, Result<String, String>),
+    Trash(Result<Vec<TrashItem>, String>),
+    Restored {
+        item: TrashItem,
+        result: Result<(VaultPath, Option<Box<VaultRefresh>>), String>,
+    },
 }
 
 /// The prompt the notes module shows over the shell.
@@ -147,7 +190,19 @@ pub struct Notes {
     inflight: usize,
 }
 
+impl Drop for Notes {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Notes {
+    fn stop(&mut self) {
+        if let Some(jobs) = self.jobs.take() {
+            let _ = jobs.send(Job::Stop);
+        }
+    }
+
     /// Hands the worker a way to ask for the next frame, so a finished command is painted
     /// without waiting for another input event.
     pub fn set_waker(&mut self, waker: Waker) {
@@ -171,9 +226,10 @@ impl Notes {
         if self.jobs.is_some() && self.root == root && self.watching == watching {
             return Ok(());
         }
-        // Dropping the old sender ends the old worker once it finishes the job in hand.
-        self.jobs = None;
+        // The watcher holds its own sender, so explicitly terminate the old worker.
+        self.stop();
         self.results = None;
+        self.inflight = 0;
         let (job_sender, job_receiver) = mpsc::channel();
         let (message_sender, message_receiver) = mpsc::channel();
         let mut ops = Ops {
@@ -186,11 +242,8 @@ impl Notes {
             watcher: None,
             own: HashMap::new(),
         };
-        rune::task::serve("margen-notes", job_receiver, move |job| {
-            ops.handle(job);
-            ControlFlow::Continue(())
-        })
-        .map_err(|error| format!("{}: {error}", i18n::t(Msg::NotesWorkerFailed)))?;
+        rune::task::serve("margen-notes", job_receiver, move |job| ops.handle(job))
+            .map_err(|error| format!("{}: {error}", i18n::t(Msg::NotesWorkerFailed)))?;
         // The watcher covers the vault from launch, not only from the first command. Its
         // recursive snapshot is why this is the worker's job and not the window's.
         let _ = job_sender.send(Job::Start);
@@ -202,10 +255,14 @@ impl Notes {
     }
 
     fn send(&mut self, op: Op) -> bool {
+        self.send_job(Job::Op(op))
+    }
+
+    fn send_job(&mut self, job: Job) -> bool {
         let sent = self
             .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send(Job::Op(op)).is_ok());
+            .is_some_and(|jobs| jobs.send(job).is_ok());
         if sent {
             self.inflight += 1;
         }
@@ -280,12 +337,120 @@ struct Ops {
 }
 
 impl Ops {
-    fn handle(&mut self, job: Job) {
+    fn handle(&mut self, job: Job) -> ControlFlow<()> {
         match job {
-            Job::Start => self.watch_vault(),
+            Job::Start => {
+                self.watch_vault();
+                let result = self
+                    .ensure()
+                    .and_then(|workspace| vault::block_on(workspace.load_bookmarks()));
+                self.send(NotesMessage::Bookmarks(
+                    result.map_err(|error| error.to_string()),
+                ));
+            }
+            Job::Stop => return ControlFlow::Break(()),
             Job::Op(op) => self.run(op),
+            Job::Library(job) => self.library(job),
             Job::Watch(changes) => self.watch(changes),
         }
+        ControlFlow::Continue(())
+    }
+
+    fn library(&mut self, job: LibraryJob) {
+        let message = match job {
+            LibraryJob::Bookmark(change) => LibraryResult::Bookmarks(
+                self.change_bookmarks(change)
+                    .map_err(|error| error.to_string()),
+            ),
+            LibraryJob::ListTemplates {
+                session,
+                daily_template,
+            } => LibraryResult::Templates(
+                session,
+                self.list_templates(&daily_template)
+                    .map_err(|error| error.to_string()),
+            ),
+            LibraryJob::RenderTemplate {
+                session,
+                template,
+                title,
+                now,
+            } => {
+                let result = self.ensure().and_then(|workspace| {
+                    vault::block_on(workspace.render_template_file(&template, &title, now))
+                });
+                LibraryResult::Rendered(session, result.map_err(|error| error.to_string()))
+            }
+            LibraryJob::ListTrash => {
+                let result = self
+                    .ensure()
+                    .and_then(|workspace| vault::block_on(workspace.list_trash()));
+                LibraryResult::Trash(result.map_err(|error| error.to_string()))
+            }
+            LibraryJob::RestoreTrash { item } => {
+                let result = self
+                    .ensure()
+                    .and_then(|workspace| {
+                        vault::block_on(workspace.restore_trashed(&item, item.original()))
+                    })
+                    .map_err(|error| error.to_string());
+                let result = result.map(|path| {
+                    self.record_own(&path);
+                    (path, self.refresh().map(Box::new))
+                });
+                LibraryResult::Restored { item, result }
+            }
+        };
+        self.send(NotesMessage::Library(message));
+    }
+
+    fn list_templates(&mut self, daily_template: &str) -> Result<Vec<VaultPath>, WorkspaceError> {
+        let workspace = self.ensure()?;
+        let standard = VaultPath::new("Templates").expect("valid templates path");
+        let daily = VaultPath::new(daily_template).ok();
+        let parent = daily
+            .as_ref()
+            .and_then(VaultPath::parent)
+            .and_then(|path| VaultPath::new(path).ok());
+        let folder = [Some(standard), parent]
+            .into_iter()
+            .flatten()
+            .find(|path| workspace.is_dir(path) == Some(true));
+        vault::block_on(workspace.list_templates(folder.as_ref()))
+    }
+
+    fn change_bookmarks(&mut self, change: BookmarkChange) -> Result<Bookmarks, WorkspaceError> {
+        let workspace = self.ensure()?;
+        let mut bookmarks = vault::block_on(workspace.load_bookmarks())?;
+        let changed = match change {
+            BookmarkChange::Add(item) => bookmarks.add(item),
+            BookmarkChange::Remove(item) => bookmarks.remove(&item),
+            BookmarkChange::Toggle(item) => bookmarks.remove(&item) || bookmarks.add(item),
+        };
+        if changed {
+            vault::block_on(workspace.save_bookmarks(&bookmarks))?;
+        }
+        Ok(bookmarks)
+    }
+
+    fn retarget_bookmarks(&self, renames: impl IntoIterator<Item = (VaultPath, VaultPath)>) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        let result = (|| {
+            let mut bookmarks = vault::block_on(workspace.load_bookmarks())?;
+            let mut changed = false;
+            for (from, to) in renames {
+                changed |= bookmarks.retarget_rename(&from, &to) != 0;
+            }
+            if changed {
+                vault::block_on(workspace.save_bookmarks(&bookmarks))?;
+            }
+            Ok::<_, WorkspaceError>(bookmarks)
+        })();
+        self.send(NotesMessage::Bookmarks(
+            result.map_err(|error| error.to_string()),
+        ));
     }
 
     /// Loads the workspace and starts the watcher, once.
@@ -450,6 +615,7 @@ impl Ops {
                     self.record_own(old);
                     self.record_own(new);
                 }
+                self.retarget_bookmarks([(source, destination)]);
                 self.finish_with(kind(), None, Some(summary));
             }
             Err(error) => self.finish(kind(), Some(error.to_string())),
@@ -525,6 +691,16 @@ impl Ops {
             )));
             return;
         }
+        let renames: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Change::Renamed { from, to } => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
+        if !renames.is_empty() {
+            self.retarget_bookmarks(renames);
+        }
         if let Some(refresh) = self.refresh() {
             self.send(NotesMessage::External(Box::new(ExternalChanges {
                 changes,
@@ -597,6 +773,7 @@ impl Ops {
             &entries,
             TreeOptions {
                 include_attachments: true,
+                ..TreeOptions::default()
             },
         );
         let tree_index = vault::build_tree_index(&tree);
@@ -643,6 +820,11 @@ impl State {
         if self.root.as_os_str().is_empty() {
             return;
         }
+        if self.notes.root != self.root {
+            self.bookmarks = Bookmarks::default();
+            self.template_picker = Default::default();
+            self.trash_dialog = None;
+        }
         if let Err(error) = self.notes.start(self.root.clone(), !self.sync) {
             self.notice = Some(error);
         }
@@ -664,6 +846,10 @@ impl State {
         true
     }
 
+    pub(crate) fn request_library(&mut self, job: LibraryJob) -> bool {
+        self.notes.send_job(Job::Library(job))
+    }
+
     fn apply_notes_message(&mut self, message: NotesMessage, tx: &mut Tx) {
         match message {
             NotesMessage::Ready { error } => {
@@ -680,13 +866,35 @@ impl State {
                 self.adopt_refresh(external.refresh);
                 self.apply_external(&external.changes);
             }
+            NotesMessage::Bookmarks(result) => crate::bookmarks::apply(self, result),
+            NotesMessage::Library(result) => {
+                self.notes.inflight = self.notes.inflight.saturating_sub(1);
+                match result {
+                    LibraryResult::Bookmarks(result) => crate::bookmarks::apply(self, result),
+                    LibraryResult::Templates(session, result) => {
+                        crate::templates::listed(self, session, result)
+                    }
+                    LibraryResult::Rendered(session, result) => {
+                        crate::templates::rendered(self, session, result, tx)
+                    }
+                    LibraryResult::Trash(result) => crate::trash_ui::listed(self, result),
+                    LibraryResult::Restored { item, result } => {
+                        let result = result.map(|(path, refresh)| {
+                            if let Some(refresh) = refresh {
+                                self.adopt_refresh(*refresh);
+                            }
+                            path
+                        });
+                        crate::trash_ui::restored(self, &item, result);
+                    }
+                }
+            }
         }
     }
 
     fn adopt_refresh(&mut self, refresh: VaultRefresh) {
         self.install_index(refresh.index);
-        self.tree = refresh.tree;
-        self.tree_index = refresh.tree_index;
+        self.replace_explorer_tree(refresh.tree, refresh.tree_index);
         self.revision += 1;
         if self.palette.is_open() {
             self.refresh_palette();
@@ -1348,7 +1556,14 @@ fn change_touches(change: &Change, path: &str) -> bool {
 }
 
 /// Today on the user's wall clock, as the workspace's daily notes expect it.
-fn now_timestamp() -> Timestamp {
+pub(crate) fn localized(en: &'static str, es: &'static str) -> &'static str {
+    match i18n::active() {
+        i18n::Lang::En => en,
+        i18n::Lang::Es => es,
+    }
+}
+
+pub(crate) fn now_timestamp() -> Timestamp {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
@@ -1362,7 +1577,11 @@ pub fn view(theme: &Theme, state: &State) -> Option<El> {
     if let Some(dialog) = state.notes.dialog.as_ref() {
         return Some(dialog_view(theme, state, dialog));
     }
-    state.notes.menu.as_ref().map(|menu| menu_view(theme, menu))
+    state
+        .notes
+        .menu
+        .as_ref()
+        .map(|menu| menu_view(theme, state, menu))
 }
 
 fn dialog_view(theme: &Theme, state: &State, dialog: &Dialog) -> El {
@@ -1413,6 +1632,52 @@ fn dialog_view(theme: &Theme, state: &State, dialog: &Dialog) -> El {
         .center()
         .fill(theme.scrim())
         .child(dialog)
+}
+
+pub(crate) fn library_dialog(
+    theme: &Theme,
+    key: &str,
+    title: &str,
+    close: fn(&mut State, &mut Tx),
+    body: El,
+) -> El {
+    col()
+        .key(format!("{key}:overlay"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(theme.scrim())
+        .child(
+            col()
+                .key(key)
+                .role("dialog")
+                .label(title)
+                .modal_tx(true, close)
+                .w(theme::DIALOG_WIDTH)
+                .padding(theme::DIALOG_PAD)
+                .gap(10.0)
+                .radius(theme::DIALOG_RADIUS)
+                .fill(theme.bg_primary)
+                .border(1.0, theme.modal_border)
+                .box_shadow(theme.modal_shadow())
+                .child(
+                    row()
+                        .items_center()
+                        .child(text(title).font(theme.ui(600.0)).color(theme.text_normal))
+                        .child(rune::spacer())
+                        .child(
+                            crate::widgets::icon_button(
+                                theme,
+                                &format!("{key}:close"),
+                                localized("Close", "Cerrar"),
+                                &crate::icons::CLOSE,
+                            )
+                            .on_press_tx(close),
+                        ),
+                )
+                .child(body),
+        )
 }
 
 fn rename_body(theme: &Theme, state: &State, _target: &str) -> El {
@@ -1525,7 +1790,7 @@ fn dialog_button(
         .on_press_tx(move |state: &mut State, tx: &mut Tx| run(state, tx))
 }
 
-fn menu_view(theme: &Theme, menu: &Menu) -> El {
+fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
     let folder = if menu.is_dir {
         Some(menu.path.clone())
     } else {
@@ -1537,14 +1802,43 @@ fn menu_view(theme: &Theme, menu: &Menu) -> El {
     let delete_target = menu.path.clone();
     let rename_is_dir = menu.is_dir;
     let delete_is_dir = menu.is_dir;
+    let bookmark = crate::bookmarks::path_bookmark(&menu.path, menu.is_dir).map(|item| {
+        let pinned = crate::bookmarks::contains(state, &item);
+        let label = if pinned {
+            localized("Remove bookmark", "Quitar marcador")
+        } else {
+            localized("Bookmark", "Añadir marcador")
+        };
+        menu_row(theme, "notes-menu:bookmark", label, move |state, tx| {
+            state.notes.menu = None;
+            if let Some(path) = item.path() {
+                tx.focus_when_shown(format!("tree:{path}"), true);
+            }
+            let change = if pinned {
+                BookmarkChange::Remove(item.clone())
+            } else {
+                BookmarkChange::Add(item.clone())
+            };
+            crate::bookmarks::change(state, change);
+        })
+    });
 
-    col()
+    let menu_rows = if bookmark.is_some() { 6.0 } else { 5.0 };
+    let padding = 4.0;
+    let divider_margin = 4.0;
+    let menu_height = menu_rows * theme::MENU_ROW_HEIGHT + 2.0 * (padding + divider_margin) + 1.0;
+    let y = if state.window_height > 0.0 {
+        menu.y.min((state.window_height - menu_height).max(0.0))
+    } else {
+        menu.y
+    };
+    let mut menu_view = col()
         .key("notes-menu")
         .role("menu")
         .label(i18n::t(Msg::FileActions))
-        .absolute(menu.x, menu.y)
+        .absolute(menu.x, y)
         .w(theme::MENU_WIDTH)
-        .padding(4.0)
+        .padding(padding)
         .radius(8.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
@@ -1589,7 +1883,7 @@ fn menu_view(theme: &Theme, menu: &Menu) -> El {
                 state.open_daily_note(tx);
             },
         ))
-        .child(el().h(1.0).w_full().my(4.0).fill(theme.border))
+        .child(el().h(1.0).w_full().my(divider_margin).fill(theme.border))
         .child(menu_row(
             theme,
             "notes-menu:rename",
@@ -1621,7 +1915,11 @@ fn menu_view(theme: &Theme, menu: &Menu) -> El {
                 });
                 tx.focus_when_shown("notes-dialog:cancel", true);
             },
-        ))
+        ));
+    if let Some(bookmark) = bookmark {
+        menu_view = menu_view.child(bookmark);
+    }
+    menu_view
 }
 
 fn menu_row(
@@ -1643,4 +1941,86 @@ fn menu_row(
         .hover_fill(theme.item_hover)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| run(state, tx))
         .child(text(label).font(theme.ui(400.0)).color(theme.text_normal))
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use crate::{State, commands, on_key, poll, view};
+
+    pub struct TestVault(PathBuf);
+
+    impl TestVault {
+        pub fn new(files: &[(&str, &str)]) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "margen-library-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            for (name, source) in files {
+                let file = path.join(name);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, source).unwrap();
+            }
+            Self(path)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+
+        pub fn open(&self, path: &str) -> Runtime<State> {
+            let mut state = State::open(vec![self.0.clone()], true);
+            state.open_sync(path).unwrap();
+            let mut rt = Runtime::new(state, view, (900.0, 700.0), Env::new(true, 1.0));
+            rt.on_key = Some(on_key);
+            rt.poll = Some(poll);
+            rt.frame(0.0);
+            rt
+        }
+    }
+
+    impl Drop for TestVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    pub fn press(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+
+    pub fn command(rt: &mut Runtime<State>, id: &str) {
+        rt.update(|state, tx| {
+            commands::run(state, id, tx);
+        });
+        rt.frame(0.0);
+    }
+
+    pub fn settle(rt: &mut Runtime<State>) {
+        rt.update(|state, tx| state.notes_settle(tx));
+        rt.frame(0.0);
+    }
+
+    pub fn await_bookmarks(rt: &mut Runtime<State>, count: usize) {
+        rt.update(|state, tx| state.await_notes(tx, |state| state.bookmarks.len() == count));
+        rt.frame(0.0);
+    }
 }
