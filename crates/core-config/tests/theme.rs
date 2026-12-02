@@ -13,7 +13,7 @@ fn dark_theme_matches_the_shells_tokens() {
     assert_eq!(theme.border.to_hex(), "#363636");
     assert_eq!(theme.text_normal.to_hex(), "#dadada");
     assert_eq!(theme.text_muted.to_hex(), "#b3b3b3");
-    assert_eq!(theme.text_faint.to_hex(), "#666666");
+    assert_eq!(theme.text_faint.to_hex(), "#858585");
     assert_eq!(theme.accent.to_hex(), "#a88bfa");
     assert_eq!(theme.link.to_hex(), "#a88bfa");
     assert_eq!(theme.item_active.to_hex(), "#363636");
@@ -30,7 +30,7 @@ fn light_theme_uses_obsidians_light_neutrals() {
     assert_eq!(theme.border.to_hex(), "#e4e4e4");
     assert_eq!(theme.text_normal.to_hex(), "#222222");
     assert_eq!(theme.text_muted.to_hex(), "#5c5c5c");
-    assert_eq!(theme.text_faint.to_hex(), "#ababab");
+    assert_eq!(theme.text_faint.to_hex(), "#767676");
     assert_eq!(theme.accent.to_hex(), "#7852ee");
     assert_eq!(theme.link.to_hex(), "#7852ee");
     assert_ne!(theme, Theme::obsidian_dark());

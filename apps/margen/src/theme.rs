@@ -7,7 +7,7 @@
 //! travel with the notes, so changing a setting applies to the next frame without a restart.
 
 use core_config::Settings;
-use rune::{Color, Family, TextStyle};
+use rune::{Color, Family, Shadow, TextStyle};
 
 /// Everything the shell paints, named as Obsidian names it.
 pub struct Theme {
@@ -53,6 +53,14 @@ pub struct Theme {
     /// Graph view: dots for notes and the hairlines between them.
     pub graph_node: Color,
     pub graph_edge: Color,
+    /// Menus, popovers and modals: one step above the surface they float over.
+    pub bg_elevated: Color,
+    /// A soft fill that reads on either palette: pills, keycaps and table headers.
+    pub tint: Color,
+    /// The accent at low strength, behind a selected or highlighted control.
+    pub accent_soft: Color,
+    /// Drop shadows under floating surfaces.
+    pub shadow: Color,
 }
 
 fn hex(value: &str) -> Color {
@@ -92,11 +100,47 @@ impl Theme {
             readable_line_length: config.editor.readable_line_length,
             modal_border: if dark { hex("#3f3f3f") } else { hex("#d0d0d0") },
             search_match: hex("#f0c674").alpha(0.30),
-            snippet_bg: hex("#ffffff").alpha(0.03),
+            snippet_bg: if dark {
+                hex("#ffffff").alpha(0.035)
+            } else {
+                hex("#000000").alpha(0.03)
+            },
             input_bg: if dark { hex("#2a2a2a") } else { hex("#f4f4f5") },
             text_error: hex("#e93147"),
             graph_node: hex("#8a8a8a"),
             graph_edge: if dark { hex("#3a3a3a") } else { hex("#d0d0d0") },
+            bg_elevated: if dark { hex("#252525") } else { hex("#ffffff") },
+            tint: if dark {
+                hex("#ffffff").alpha(0.06)
+            } else {
+                hex("#000000").alpha(0.045)
+            },
+            accent_soft: convert(palette.accent).alpha(if dark { 0.16 } else { 0.10 }),
+            shadow: Color::BLACK.alpha(if dark { 0.5 } else { 0.14 }),
+        }
+    }
+
+    /// The drop shadow under a menu or a hover card.
+    pub fn menu_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 6.0,
+            blur: 20.0,
+            spread: 0.0,
+            color: self.shadow,
+            inset: false,
+        }
+    }
+
+    /// The deeper drop shadow under a modal dialog.
+    pub fn modal_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 16.0,
+            blur: 48.0,
+            spread: 0.0,
+            color: self.shadow.alpha(if self.dark { 0.55 } else { 0.2 }),
+            inset: false,
         }
     }
 

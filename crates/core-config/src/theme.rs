@@ -160,7 +160,8 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Obsidian's default dark theme, the values Margen's shell was built against.
+    /// Obsidian's default dark theme, the values Margen's shell was built against. Faint text is
+    /// `#858585` rather than Obsidian's `#666666`, so it keeps 4.5:1 contrast on the note surface.
     pub fn obsidian_dark() -> Self {
         Self {
             bg_primary: Rgba::rgb(0x1e, 0x1e, 0x1e),
@@ -169,7 +170,7 @@ impl Theme {
             border: Rgba::rgb(0x36, 0x36, 0x36),
             text_normal: Rgba::rgb(0xda, 0xda, 0xda),
             text_muted: Rgba::rgb(0xb3, 0xb3, 0xb3),
-            text_faint: Rgba::rgb(0x66, 0x66, 0x66),
+            text_faint: Rgba::rgb(0x85, 0x85, 0x85),
             accent: Rgba::rgb(0xa8, 0x8b, 0xfa),
             link: Rgba::rgb(0xa8, 0x8b, 0xfa),
             item_active: Rgba::rgb(0x36, 0x36, 0x36),
@@ -181,7 +182,8 @@ impl Theme {
     /// Obsidian's default light theme.
     ///
     /// The neutrals are Obsidian's documented base colors: white, `#f6f6f6`, `#f5f5f5` for code,
-    /// `#e4e4e4`, `#222222`, `#5c5c5c` and `#ababab`. The accent is Obsidian's purple `#7852ee`,
+    /// `#e4e4e4`, `#222222` and `#5c5c5c`. Faint text is `#767676` rather than Obsidian's
+    /// `#ababab`, so counts, placeholders and captions keep 4.5:1 contrast on white. The accent is Obsidian's purple `#7852ee`,
     /// which keeps AA contrast on white where the lighter dark-theme accent does not.
     pub fn obsidian_light() -> Self {
         Self {
@@ -191,7 +193,7 @@ impl Theme {
             border: Rgba::rgb(0xe4, 0xe4, 0xe4),
             text_normal: Rgba::rgb(0x22, 0x22, 0x22),
             text_muted: Rgba::rgb(0x5c, 0x5c, 0x5c),
-            text_faint: Rgba::rgb(0xab, 0xab, 0xab),
+            text_faint: Rgba::rgb(0x76, 0x76, 0x76),
             accent: Rgba::rgb(0x78, 0x52, 0xee),
             link: Rgba::rgb(0x78, 0x52, 0xee),
             item_active: Rgba::rgb(0xe4, 0xe4, 0xe4),
