@@ -12,6 +12,7 @@ mod fonts;
 mod pages;
 mod palette;
 mod picker;
+pub mod study;
 pub(crate) mod themes;
 
 use std::ops::ControlFlow;

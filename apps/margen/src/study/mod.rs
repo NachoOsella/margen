@@ -20,6 +20,8 @@
 
 mod store;
 mod view;
+pub mod rich;
+pub mod strings;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
