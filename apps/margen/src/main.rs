@@ -17,6 +17,7 @@ mod hotkeys;
 mod i18n;
 mod icons;
 mod link_complete;
+mod mermaid;
 mod motion;
 mod notes_ops;
 mod palette;
@@ -263,6 +264,10 @@ pub struct State {
     pub tree: VaultTree,
     pub expanded: HashSet<String>,
     pub toggled_callouts: HashSet<String>,
+    /// Mermaid blocks the reader switched to their source, keyed by note path and block start.
+    pub mermaid_source: HashSet<String>,
+    /// The width each Mermaid card was laid out in, so a wide drawing fits the pane.
+    pub mermaid_widths: HashMap<String, f32>,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub loading: bool,
@@ -357,6 +362,8 @@ impl State {
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
+            mermaid_source: HashSet::new(),
+            mermaid_widths: HashMap::new(),
             error: None,
             notice: None,
             loading: true,
@@ -428,6 +435,8 @@ impl State {
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
+            mermaid_source: HashSet::new(),
+            mermaid_widths: HashMap::new(),
             error: Some(error),
             notice: None,
             loading: false,

@@ -373,12 +373,20 @@ pub(crate) fn block_view(
             block.span.start,
             links,
         ),
-        BlockKind::CodeBlock(code) => code_block(
-            theme,
-            pane,
-            code.text.trim_end_matches('\n'),
-            block.span.start,
-        ),
+        BlockKind::CodeBlock(code) => {
+            if let Some(diagram) =
+                crate::mermaid::view(theme, state, pane, path, code, block.span.start)
+            {
+                diagram
+            } else {
+                code_block(
+                    theme,
+                    pane,
+                    code.text.trim_end_matches('\n'),
+                    block.span.start,
+                )
+            }
+        }
         BlockKind::Table(table) => table_block(
             theme,
             state,
