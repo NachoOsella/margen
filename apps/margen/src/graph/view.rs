@@ -1,8 +1,8 @@
 //! The graph pane: a canvas of dots and edges, node labels, and the filter overlay.
 
 use rune::{
-    Align, Cursor, El, LineCap, MagnifyEvent, PointerEvent, Shape, Tx, WheelEvent, canvas, col, el,
-    row, text, text_input,
+    Align, El, LineCap, MagnifyEvent, PointerEvent, Shape, Tx, WheelEvent, canvas, col, el, row,
+    text, text_input,
 };
 
 use crate::theme::{self, Theme};
@@ -79,7 +79,7 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .focusable(true)
         .focus_ring(2.0, -2.0, theme.accent)
-        .cursor(Cursor::Grab)
+        .cursor(state.graph.canvas_cursor(tab))
         .on_layout_tx(move |state: &mut State, [_, _, width, height], _tx| {
             let is_active = state.active_pane == pane;
             state
@@ -89,7 +89,12 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
         .on_pointer_move_local(move |state: &mut State, event: PointerEvent, _tx| {
             if super::canvas_tab(state, pane) == Some(tab) {
                 let size = state.graph.view_size_for(pane);
-                let hit = state.graph.hit_in([event.x, event.y], size);
+                // A press holds the note it grabbed, so the highlight stays on it while it
+                // follows the pointer.
+                let hit = match state.graph.pressed_node(tab) {
+                    Some(index) => Some(index),
+                    None => state.graph.hit_in([event.x, event.y], size),
+                };
                 state.graph.set_hover(tab, hit);
             }
         })

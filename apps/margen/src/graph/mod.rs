@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use core_index::Index;
-use rune::{Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
+use rune::{Color, Cursor, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
 
 use crate::theme::Theme;
 use crate::{State, pane_key};
@@ -42,6 +42,14 @@ const MAX_ZOOM: f32 = 6.0;
 /// removed. The canvas reports its real size on the first frame, so this only sets the first
 /// frame for a default-size window and for a headless snapshot.
 const DEFAULT_VIEW: [f32; 2] = [1195.0, 764.0];
+/// Pointer travel in points before a press becomes a drag. Below it a press on a note is a click
+/// that opens it, and a press on empty canvas leaves the camera alone.
+const DRAG_SLOP: f32 = 4.0;
+/// Longest frame delta a settle or a drag spring advances by, so a window that was asleep does
+/// not jump the animation forward.
+const MAX_FRAME: f64 = 0.1;
+/// Distance a note has to move for a relaxation step to count as visible change.
+const MOVE_EPSILON: f32 = 1.0e-3;
 
 /// A note and the notes it links with, folded for lookup.
 #[derive(Clone, Debug)]
@@ -232,6 +240,22 @@ impl GraphEngine {
     }
 }
 
+/// A press on a graph canvas: dragging the camera, or grabbing the note under the pointer.
+struct Press {
+    tab: u64,
+    /// Pane size the press began in, so screen points map to world points all gesture long.
+    size: [f32; 2],
+    /// Camera centre when the press began, to put the view back when it is cancelled.
+    center: [f32; 2],
+    /// The note under the press and the world offset from the pointer to its dot, so grabbing
+    /// a note does not snap its centre onto the cursor.
+    grab: Option<(usize, [f32; 2])>,
+    /// Pointer travel so far, in points.
+    travel: f32,
+    /// Whether the press passed the click slop and is moving a note or the camera.
+    moved: bool,
+}
+
 /// Everything the graph tab keeps: the topology, the settled positions, the camera and filters.
 pub struct GraphState {
     /// Topology built off the UI thread with the vault index.
@@ -259,8 +283,11 @@ pub struct GraphState {
     pub layout_done: bool,
     /// Snapshots received for the running layout, out of `layout::TICKS`, for the progress label.
     pub layout_ticks: usize,
-    drag_start: Option<(u64, [f32; 2], Option<usize>)>,
-    drag_travel: f32,
+    press: Option<Press>,
+    /// The neighbourhood still relaxing around a note the pointer dragged.
+    springs: Option<layout::Followers>,
+    /// App clock of the last poll, for a real frame delta.
+    clock: Option<f64>,
     engine: GraphEngine,
 }
 
@@ -285,8 +312,9 @@ impl Default for GraphState {
             generation: 0,
             layout_done: false,
             layout_ticks: 0,
-            drag_start: None,
-            drag_travel: 0.0,
+            press: None,
+            springs: None,
+            clock: None,
             engine: GraphEngine::default(),
         }
     }
@@ -323,7 +351,7 @@ impl GraphState {
         self.layout_done = false;
         self.layout_ticks = 0;
         self.reset_hover();
-        self.drag_start = None;
+        self.drop_press();
         self.fit_pending = true;
         self.generation += 1;
         self.engine.invalidate(self.generation);
@@ -356,6 +384,8 @@ impl GraphState {
     }
 
     fn start_layout(&mut self, sync: bool) {
+        // A fresh spiral has nothing in common with the notes a press was holding.
+        self.drop_press();
         let Some(data) = &self.data else {
             return;
         };
@@ -391,9 +421,15 @@ impl GraphState {
         }
     }
 
-    /// Drain layout snapshots and advance the settle animation. Returns whether anything the
-    /// view shows changed.
-    pub fn poll(&mut self, dt: f64, tx: &mut Tx) -> bool {
+    /// Drain layout snapshots, advance the settle animation and step the relaxation around a
+    /// dragged note. `now` is the app clock in seconds; the frame delta comes from it so the
+    /// animation runs at real speed whatever the host's frame pacing. Returns whether anything
+    /// the view shows changed.
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let dt = self
+            .clock
+            .map_or(0.0, |last| (now - last).clamp(0.0, MAX_FRAME) as f32);
+        self.clock = Some(now);
         let mut changed = false;
         for message in self.engine.take() {
             let (generation, positions, done) = match message {
@@ -436,7 +472,7 @@ impl GraphState {
                 self.positions = std::mem::take(&mut self.to);
                 self.settle = 1.0;
             } else {
-                self.settle = (self.settle + dt as f32 / SETTLE_SECONDS).clamp(0.0, 1.0);
+                self.settle = (self.settle + dt / SETTLE_SECONDS).clamp(0.0, 1.0);
                 let t = ease(self.settle);
                 let mut next = Vec::with_capacity(self.to.len());
                 for (index, target) in self.to.iter().enumerate() {
@@ -453,10 +489,37 @@ impl GraphState {
             }
             changed = true;
         }
-        if self.settle >= 1.0 && self.fit_pending && !self.positions.is_empty() {
+        if self.settle >= 1.0
+            && self.fit_pending
+            && self.press.is_none()
+            && !self.positions.is_empty()
+        {
             changed |= self.fit();
         }
+        changed |= self.relax(dt, tx);
         changed
+    }
+
+    /// Step the local relaxation around a dragged note: its neighbours follow while the pointer
+    /// holds it and for a moment after release. Nothing else in the vault moves, and the frame
+    /// loop is woken only while the neighbourhood still has somewhere to go.
+    fn relax(&mut self, dt: f32, tx: &mut Tx) -> bool {
+        let Some(springs) = self.springs.as_mut() else {
+            return false;
+        };
+        if dt <= 0.0 {
+            return false;
+        }
+        let moved = springs.step(&mut self.positions, dt);
+        let finished = springs.finished();
+        let resting = springs.held() && moved <= MOVE_EPSILON;
+        if finished {
+            self.springs = None;
+        }
+        if !finished && !resting {
+            tx.wake_after(Duration::ZERO);
+        }
+        moved > MOVE_EPSILON || finished
     }
 
     pub fn view_size_for(&self, pane: usize) -> [f32; 2] {
@@ -624,6 +687,135 @@ impl GraphState {
         circle_intersects_view(at, radius, view_size).then_some((node, at, radius))
     }
 
+    /// Pointer shape over a tab's canvas: a closed hand while a press moves the camera or a
+    /// note, a pointing hand over a note the press would grab, and an open hand over empty
+    /// canvas, where a drag pans.
+    pub fn canvas_cursor(&self, tab: u64) -> Cursor {
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|press| press.tab == tab && press.moved)
+        {
+            Cursor::Grabbing
+        } else if self.hovered_tab == Some(tab) && self.hovered.is_some() {
+            Cursor::Pointer
+        } else {
+            Cursor::Grab
+        }
+    }
+
+    /// The note a live press holds on a tab, so the highlight stays on it while it follows the
+    /// pointer instead of jumping to whatever dot passes underneath.
+    pub fn pressed_node(&self, tab: u64) -> Option<usize> {
+        let press = self.press.as_ref().filter(|press| press.tab == tab)?;
+        press.grab.map(|(index, _)| index)
+    }
+
+    /// Begin a press at `screen` on tab `tab`: grabs the note under it, or the camera when the
+    /// press lands on empty canvas.
+    fn begin_press(&mut self, tab: u64, screen: [f32; 2], size: [f32; 2]) {
+        let grab = self.hit_in(screen, size).and_then(|index| {
+            let pointer = self.world_in(screen, size);
+            let at = *self.positions.get(index)?;
+            Some((index, [pointer[0] - at[0], pointer[1] - at[1]]))
+        });
+        self.press = Some(Press {
+            tab,
+            size,
+            center: self.camera.center,
+            grab,
+            travel: 0.0,
+            moved: false,
+        });
+        self.springs = None;
+    }
+
+    /// Follow a live press: past the click slop the note under the pointer tracks it 1:1, or the
+    /// camera pans. Returns whether something moved.
+    fn move_press(&mut self, tab: u64, screen: [f32; 2], travel: [f32; 2]) -> bool {
+        let Some(press) = self.press.as_ref() else {
+            return false;
+        };
+        if press.tab != tab {
+            return false;
+        }
+        let (grab, size, center, moved_before) =
+            (press.grab, press.size, press.center, press.moved);
+        let travel_total = press.travel.max(travel[0].hypot(travel[1]));
+        let moved = moved_before || travel_total >= DRAG_SLOP;
+        if let Some(press) = self.press.as_mut() {
+            press.travel = travel_total;
+            press.moved = moved;
+        }
+        if !moved {
+            return false;
+        }
+        self.fit_pending = false;
+        let Some((index, offset)) = grab else {
+            let scale = self.camera.scale;
+            self.camera.center = [center[0] - travel[0] / scale, center[1] - travel[1] / scale];
+            return true;
+        };
+        let pointer = self.world_in(screen, size);
+        let pinned = [pointer[0] - offset[0], pointer[1] - offset[1]];
+        if !moved_before {
+            // Created on the first move, so a click never nudges the neighbourhood.
+            self.springs = self
+                .data
+                .as_deref()
+                .and_then(|data| layout::Followers::new(data, &self.positions, index));
+        }
+        match self.springs.as_mut() {
+            Some(springs) => springs.pin(&mut self.positions, pinned),
+            // A note without links still moves; only its neighbourhood is missing.
+            None => {
+                if let Some(at) = self.positions.get_mut(index) {
+                    *at = pinned;
+                }
+            }
+        }
+        true
+    }
+
+    /// End a live press. Returns the note to open when the press was a click on a note: past
+    /// the slop it is a drag and opens nothing, and a cancelled press puts everything back.
+    fn end_press(
+        &mut self,
+        tab: u64,
+        screen: [f32; 2],
+        travel: [f32; 2],
+        cancelled: bool,
+    ) -> Option<usize> {
+        if self.press.as_ref()?.tab != tab {
+            return None;
+        }
+        let press = self.press.take()?;
+        if cancelled {
+            if let Some(springs) = self.springs.take() {
+                springs.restore(&mut self.positions);
+            }
+            self.camera.center = press.center;
+            return None;
+        }
+        if press.moved || press.travel.max(travel[0].hypot(travel[1])) >= DRAG_SLOP {
+            // The neighbourhood keeps relaxing for a moment where the pointer left it.
+            if let Some(springs) = self.springs.as_mut() {
+                springs.release();
+            }
+            return None;
+        }
+        self.springs = None;
+        let pressed = press.grab.map(|(index, _)| index);
+        self.hit_in(screen, press.size)
+            .filter(|hit| Some(*hit) == pressed)
+    }
+
+    /// Forget a press and its relaxation, as a replaced layout must.
+    fn drop_press(&mut self) {
+        self.press = None;
+        self.springs = None;
+    }
+
     fn set_hover(&mut self, tab: u64, hit: Option<usize>) {
         self.hovered = hit;
         self.hovered_tab = hit.map(|_| tab);
@@ -677,50 +869,36 @@ fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Pointer gesture on the canvas: dragging pans, a press without travel opens the note under it
+/// Pointer gesture on the canvas: dragging a note moves it under the pointer, dragging empty
+/// canvas pans the camera, and a press that stays inside the click slop opens the note under it
 /// (a modifier opens it in a new tab).
 pub(super) fn drag(state: &mut State, pane: usize, tab: u64, drag: &rune::Drag, tx: &mut Tx) {
-    if canvas_tab(state, pane) != Some(tab) {
-        return;
-    }
+    let live = canvas_tab(state, pane) == Some(tab);
     let size = state.graph.view_size_for(pane);
-    let graph = &mut state.graph;
+    let point = [drag.x, drag.y];
     match drag.phase {
         rune::Phase::Down => {
-            graph.drag_start = Some((
-                tab,
-                graph.camera.center,
-                graph.hit_in([drag.x, drag.y], size),
-            ));
-            graph.drag_travel = 0.0;
+            if live {
+                state.graph.begin_press(tab, point, size);
+            }
         }
         rune::Phase::Move => {
-            graph.drag_travel = drag.dx.hypot(drag.dy).max(graph.drag_travel);
-            if let Some((owner, start, _)) = graph.drag_start
-                && owner == tab
-            {
-                graph.camera.center = [
-                    start[0] - drag.dx / graph.camera.scale,
-                    start[1] - drag.dy / graph.camera.scale,
-                ];
-                graph.fit_pending = false;
+            if live && state.graph.move_press(tab, point, [drag.dx, drag.dy]) {
+                // Keep frames coming so the neighbourhood eases after the note instead of
+                // waiting for the next pointer event.
+                tx.wake_after(Duration::ZERO);
             }
         }
         rune::Phase::Up => {
-            let Some((owner, start, pressed)) = graph.drag_start.take() else {
-                return;
-            };
-            if owner != tab {
-                return;
-            }
-            if drag.cancelled() {
-                graph.camera.center = start;
-            } else if graph.drag_travel.max(drag.dx.hypot(drag.dy)) < 4.0 {
-                let hit = graph.hit_in([drag.x, drag.y], size);
-                graph.set_hover(tab, hit);
-                if let Some(index) = hit.filter(|_| hit == pressed) {
-                    open_node(state, pane, index, tx);
-                }
+            // A press can outlive its canvas when the tab closes mid-gesture: it is always
+            // dropped, and only a release on the same live canvas opens the note.
+            let open =
+                state
+                    .graph
+                    .end_press(tab, point, [drag.dx, drag.dy], drag.cancelled() || !live);
+            if let Some(index) = open {
+                state.graph.set_hover(tab, Some(index));
+                open_node(state, pane, index, tx);
             }
         }
     }
@@ -967,19 +1145,20 @@ fn ensure_current(state: &mut State) -> bool {
 }
 
 /// Refreshes visible graphs after an index change and animates layout snapshots.
-pub fn poll(state: &mut State, dt: f64, tx: &mut Tx) -> bool {
+pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let panes = state.panes.len();
     state.graph.pane_sizes.retain(|&pane, _| pane < panes);
     if !state.panes.iter().any(|pane| pane.active_tab().graph) {
         return false;
     }
-    ensure_current(state) | state.graph.poll(dt, tx)
+    ensure_current(state) | state.graph.poll(now, tx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use core_vault::VaultPath;
+    use rune::{Env, Runtime};
 
     fn index(notes: &[(&str, &str)]) -> Index {
         let mut index = Index::new();
@@ -994,6 +1173,80 @@ mod tests {
             .iter()
             .position(|node| node.path == path)
             .unwrap_or_else(|| panic!("{path} is a node"))
+    }
+
+    /// A headless window over the fixture vault, indexed and laid out synchronously.
+    fn graph_shell() -> Runtime<State> {
+        let state = State::open(vec![crate::fixture::root()], true);
+        let mut rt = Runtime::new(state, crate::view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn open_graph(rt: &mut Runtime<State>) {
+        rt.update(|state, tx| {
+            let pane = open(state);
+            tx.focus(canvas_key(pane), true);
+        });
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        assert!(
+            rt.state.graph.layout_done,
+            "the fixture graph settles inline"
+        );
+    }
+
+    fn canvas_rect(rt: &Runtime<State>) -> [f32; 4] {
+        rt.presented(&canvas_key(0))
+            .expect("the graph canvas is laid out")
+            .0
+    }
+
+    fn node_window_point(rt: &Runtime<State>, index: usize) -> (f32, f32) {
+        let canvas = canvas_rect(rt);
+        let at = rt.state.graph.screen(rt.state.graph.positions[index]);
+        (canvas[0] + at[0], canvas[1] + at[1])
+    }
+
+    fn node_named(rt: &Runtime<State>, needle: &str) -> usize {
+        rt.state
+            .graph
+            .data
+            .as_ref()
+            .expect("graph data")
+            .nodes
+            .iter()
+            .position(|node| node.path.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is a node"))
+    }
+
+    fn link_length(rt: &Runtime<State>, a: usize, b: usize) -> f32 {
+        let positions = &rt.state.graph.positions;
+        (positions[a][0] - positions[b][0]).hypot(positions[a][1] - positions[b][1])
+    }
+
+    /// A canvas point away from every dot, where a drag pans the camera instead of grabbing a
+    /// note. Corners of the fitted graph are always empty.
+    fn empty_canvas_point(rt: &Runtime<State>) -> (f32, f32) {
+        let canvas = canvas_rect(rt);
+        let size = [canvas[2], canvas[3]];
+        for local in [
+            [12.0, 12.0],
+            [12.0, size[1] - 12.0],
+            [size[0] - 12.0, size[1] - 12.0],
+        ] {
+            if rt.state.graph.hit_in(local, size).is_none() {
+                return (canvas[0] + local[0], canvas[1] + local[1]);
+            }
+        }
+        panic!("no empty canvas point");
+    }
+
+    fn active_path(rt: &Runtime<State>) -> String {
+        rt.state.active_note().expect("active note").path.clone()
     }
 
     #[test]
@@ -1161,6 +1414,209 @@ mod tests {
         assert!((before[1] - after[1]).abs() < 1.0e-3);
         graph.zoom(100.0, at);
         assert_eq!(graph.camera.scale, MAX_ZOOM);
+    }
+
+    #[test]
+    fn dragging_a_note_moves_it_in_world_space_and_does_not_open_it() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let index = node_named(&rt, "Welcome");
+        let before = rt.state.graph.positions[index];
+        let scale = rt.state.graph.camera.scale;
+        let (x, y) = node_window_point(&rt, index);
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 80.0, y + 30.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x + 80.0, y + 30.0);
+        rt.frame(0.0);
+
+        let after = rt.state.graph.positions[index];
+        assert!(
+            (after[0] - before[0] - 80.0 / scale).abs() < 1.0,
+            "the note follows the pointer across: {before:?} -> {after:?}"
+        );
+        assert!(
+            (after[1] - before[1] - 30.0 / scale).abs() < 1.0,
+            "the note follows the pointer down: {before:?} -> {after:?}"
+        );
+        assert!(
+            rt.state.panes[0].active_tab().graph,
+            "a drag never opens the note"
+        );
+    }
+
+    #[test]
+    fn a_dragged_note_pulls_its_neighbour_while_the_vault_stays_put() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let index = node_named(&rt, "Welcome");
+        let data = rt.state.graph.data.clone().expect("graph data");
+        let neighbor = data.nodes[index].neighbors[0] as usize;
+        let untouched = rt.state.graph.positions.clone();
+        // Outside the local set the drag relaxes: neither the note nor one of its links.
+        let unrelated = (0..data.len())
+            .rfind(|other| {
+                *other != index && !data.nodes[index].neighbors.contains(&(*other as u32))
+            })
+            .expect("an unrelated note");
+        let before_gap = link_length(&rt, index, neighbor);
+        let (x, y) = node_window_point(&rt, index);
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 140.0, y + 60.0);
+        rt.frame(0.0);
+        let stretched = link_length(&rt, index, neighbor);
+        assert!(
+            stretched > before_gap + 1.0,
+            "the drag stretches the link: {before_gap} -> {stretched}"
+        );
+        assert_eq!(
+            rt.state.graph.positions[neighbor], untouched[neighbor],
+            "the neighbour waits for the frame that relaxes it"
+        );
+
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let eased = link_length(&rt, index, neighbor);
+        assert!(
+            eased < stretched - 1.0,
+            "the neighbour eases after the dragged note: {stretched} -> {eased}"
+        );
+        assert_eq!(
+            rt.state.graph.positions[unrelated], untouched[unrelated],
+            "the rest of the vault keeps its arrangement"
+        );
+
+        let dropped = rt.state.graph.positions[index];
+        rt.pointer_up(x + 140.0, y + 60.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = rt.state.graph.positions[index];
+        assert!(
+            (after[0] - dropped[0]).hypot(after[1] - dropped[1]) < 0.5,
+            "a dropped note stays where it was let go: {dropped:?} -> {after:?}"
+        );
+        assert!(rt.state.panes[0].active_tab().graph);
+    }
+
+    #[test]
+    fn clicking_a_note_inside_the_slop_opens_it() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let index = node_named(&rt, "Pitches/Self-hosting");
+        let path = rt.state.graph.data.as_ref().expect("data").nodes[index]
+            .path
+            .clone();
+        let (x, y) = node_window_point(&rt, index);
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 2.0, y);
+        rt.frame(0.0);
+        rt.pointer_up(x + 2.0, y);
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+
+        assert!(
+            !rt.state.panes[0].active_tab().graph,
+            "a click closes the graph tab"
+        );
+        assert_eq!(active_path(&rt), path);
+    }
+
+    #[test]
+    fn a_cancelled_drag_puts_the_note_back_and_opens_nothing() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let index = node_named(&rt, "Welcome");
+        let data = rt.state.graph.data.clone().expect("graph data");
+        let neighbor = data.nodes[index].neighbors[0] as usize;
+        let before = rt.state.graph.positions[index];
+        let before_neighbor = rt.state.graph.positions[neighbor];
+        let (x, y) = node_window_point(&rt, index);
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 90.0, y + 30.0);
+        rt.frame(1.0 / 60.0);
+        rt.cancel_pointer();
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            rt.state.graph.positions[index], before,
+            "a cancelled drag puts the note back"
+        );
+        assert_eq!(
+            rt.state.graph.positions[neighbor], before_neighbor,
+            "and its neighbour with it"
+        );
+        assert!(rt.state.panes[0].active_tab().graph);
+    }
+
+    #[test]
+    fn dragging_empty_canvas_pans_the_camera_and_leaves_notes_alone() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let (x, y) = empty_canvas_point(&rt);
+        let center = rt.state.graph.camera.center;
+        let scale = rt.state.graph.camera.scale;
+        let positions = rt.state.graph.positions.clone();
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 60.0, y + 24.0);
+        rt.frame(0.0);
+        rt.pointer_up(x + 60.0, y + 24.0);
+        rt.frame(0.0);
+
+        let after = rt.state.graph.camera.center;
+        assert!(
+            (after[0] - (center[0] - 60.0 / scale)).abs() < 0.5,
+            "the camera pans right: {center:?} -> {after:?}"
+        );
+        assert!(
+            (after[1] - (center[1] - 24.0 / scale)).abs() < 0.5,
+            "the camera pans down: {center:?} -> {after:?}"
+        );
+        assert_eq!(rt.state.graph.positions, positions, "panning moves no note");
+        assert!(rt.state.panes[0].active_tab().graph);
+    }
+
+    #[test]
+    fn the_canvas_cursor_follows_hover_and_drag() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        let index = node_named(&rt, "Welcome");
+        let (x, y) = node_window_point(&rt, index);
+
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), Cursor::Pointer, "a note is a click target");
+
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 40.0, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Grabbing, "a drag holds the note");
+        rt.pointer_up(x + 40.0, y);
+        rt.frame(0.0);
+
+        let (empty_x, empty_y) = empty_canvas_point(&rt);
+        rt.pointer_move(empty_x, empty_y);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), Cursor::Grab, "empty canvas offers a pan");
+
+        rt.pointer_down(empty_x, empty_y);
+        rt.frame(0.0);
+        rt.pointer_move(empty_x + 30.0, empty_y);
+        rt.frame(0.0);
+        assert_eq!(rt.cursor(), Cursor::Grabbing, "panning holds the canvas");
     }
 
     #[test]

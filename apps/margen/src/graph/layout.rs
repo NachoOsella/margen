@@ -5,6 +5,10 @@
 //! coordinates and deterministic for a given node count and edge list, which keeps headless
 //! snapshots repeatable. Notes without links are placed on a ring around the settled graph (the
 //! way Obsidian shows orphans) instead of drifting away from it.
+//!
+//! [`Followers`] is the other half of the animation: while the pointer drags one note, only that
+//! note's direct neighbours relax, so the vault keeps its arrangement and a drag stays cheap on
+//! a large graph.
 
 /// World area the layout spreads into. The ideal edge length is `sqrt(AREA / nodes)`.
 const AREA: f32 = 1_000_000.0;
@@ -18,6 +22,23 @@ const THETA: f32 = 0.85;
 const GRAVITY: f32 = 0.12;
 /// Steps between progress reports, so a settle animates instead of jumping.
 pub const TICKS: usize = 8;
+/// Neighbours that follow a dragged note. A hub with hundreds of links would otherwise pull
+/// its whole neighbourhood on every frame; the rest of the vault keeps its arrangement.
+const FOLLOW_LIMIT: usize = 48;
+/// How fast the neighbourhood closes on its rest lengths: the share of an error it covers per
+/// second. A first-order relaxation, so it eases in without overshooting.
+const FOLLOW_STIFFNESS: f32 = 10.0;
+/// Rest length of a dragged note's links, as a fraction of the settled edge length. Slightly
+/// shorter than the settled distance, so neighbours lean toward a note pulled away.
+const FOLLOW_REST: f32 = 0.9;
+/// Notes closer than this fraction of the settled edge length push apart while dragging, so a
+/// dragged note never buries its neighbours under another dot.
+const FOLLOW_CLEARANCE: f32 = 0.55;
+/// Share of the settled edge length a note may travel per step, so a neighbour far from its
+/// rest length never jumps.
+const FOLLOW_TRAVEL: f32 = 0.3;
+/// Seconds the neighbourhood keeps relaxing after the note is dropped.
+const RELEASE_SECONDS: f32 = 0.35;
 
 /// Ideal edge length for a graph of `nodes` notes.
 pub fn spacing(nodes: usize) -> f32 {
@@ -360,6 +381,163 @@ impl Tree {
     }
 }
 
+/// The local relaxation around a note dragged with the pointer.
+///
+/// The dragged note stays pinned under the pointer and only its direct neighbours move: they
+/// are pulled toward their rest length from it and pushed out of overlap, so the neighbourhood
+/// follows the gesture a little instead of snapping around it. Everything else in the vault
+/// keeps its arrangement, and a step costs O(local notes) rather than O(vault edges).
+pub struct Followers {
+    /// The dragged note, pinned to the pointer.
+    grabbed: usize,
+    /// Notes that follow it, nearest link first, capped by [`FOLLOW_LIMIT`].
+    members: Vec<usize>,
+    /// Edges among the local notes.
+    links: Vec<[u32; 2]>,
+    /// Where the local notes were when the drag began: the dragged note, then its neighbours.
+    origin: Vec<[f32; 2]>,
+    /// World point the dragged note is pinned to.
+    pinned: [f32; 2],
+    /// 1.0 while the pointer holds the note, decaying to 0.0 after release.
+    energy: f32,
+    /// Whether the pointer still holds the note.
+    held: bool,
+}
+
+impl Followers {
+    /// The neighbourhood of `grabbed`, or `None` when it has no neighbours, so dragging a note
+    /// without links costs nothing but its own movement.
+    pub fn new(data: &super::GraphData, positions: &[[f32; 2]], grabbed: usize) -> Option<Self> {
+        let node = data.nodes.get(grabbed)?;
+        let pinned = *positions.get(grabbed)?;
+        let members: Vec<usize> = node
+            .neighbors
+            .iter()
+            .map(|neighbor| *neighbor as usize)
+            .filter(|member| *member != grabbed && positions.get(*member).is_some())
+            .take(FOLLOW_LIMIT)
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+        let mut local = vec![false; data.len()];
+        local[grabbed] = true;
+        for &member in &members {
+            local[member] = true;
+        }
+        let links = data
+            .edges
+            .iter()
+            .copied()
+            .filter(|[from, to]| local[*from as usize] && local[*to as usize])
+            .collect();
+        let origin = std::iter::once(grabbed)
+            .chain(members.iter().copied())
+            .map(|index| positions[index])
+            .collect();
+        Some(Self {
+            grabbed,
+            members,
+            links,
+            origin,
+            pinned,
+            energy: 1.0,
+            held: true,
+        })
+    }
+
+    /// Whether the pointer still holds the note.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Pin the dragged note at `pinned`, so it tracks the pointer without a spring lag.
+    pub fn pin(&mut self, positions: &mut [[f32; 2]], pinned: [f32; 2]) {
+        self.pinned = pinned;
+        if let Some(at) = positions.get_mut(self.grabbed) {
+            *at = pinned;
+        }
+    }
+
+    /// The pointer let go: keep relaxing for a moment, then leave the notes where they are.
+    pub fn release(&mut self) {
+        self.held = false;
+    }
+
+    /// Whether the neighbourhood has stopped relaxing and can be dropped.
+    pub fn finished(&self) -> bool {
+        self.energy <= 0.0
+    }
+
+    /// One relaxation step: the dragged note stays on its pinned point and its neighbours ease
+    /// toward their rest length while the energy decays after release. Returns how far a note
+    /// moved, so the caller can stop waking frames once the neighbourhood has settled.
+    pub fn step(&mut self, positions: &mut [[f32; 2]], dt: f32) -> f32 {
+        if positions.len() <= self.grabbed {
+            return 0.0;
+        }
+        positions[self.grabbed] = self.pinned;
+        if !self.held {
+            self.energy = (self.energy - dt / RELEASE_SECONDS).max(0.0);
+        }
+        if self.energy <= 0.0 {
+            return 0.0;
+        }
+        let spacing = spacing(positions.len());
+        let rest = spacing * FOLLOW_REST;
+        let clearance = spacing * FOLLOW_CLEARANCE;
+        let limit = spacing * FOLLOW_TRAVEL;
+        let gain = (FOLLOW_STIFFNESS * self.energy * dt).min(0.5);
+        let mut moved: f32 = 0.0;
+        for &member in &self.members {
+            let mut pull = [0.0_f32; 2];
+            for [from, to] in &self.links {
+                let other = match (*from as usize, *to as usize) {
+                    (from, _) if from == member => *to as usize,
+                    (_, to) if to == member => *from as usize,
+                    _ => continue,
+                };
+                let here = positions[member];
+                let there = positions[other];
+                let dx = there[0] - here[0];
+                let dy = there[1] - here[1];
+                let distance = (dx * dx + dy * dy).sqrt();
+                if distance < 1.0e-3 {
+                    continue;
+                }
+                let (ux, uy) = (dx / distance, dy / distance);
+                if distance > rest {
+                    let force = (distance - rest).min(spacing);
+                    pull[0] += ux * force;
+                    pull[1] += uy * force;
+                } else if distance < clearance {
+                    let force = clearance - distance;
+                    pull[0] -= ux * force;
+                    pull[1] -= uy * force;
+                }
+            }
+            let length = (pull[0] * pull[0] + pull[1] * pull[1]).sqrt();
+            if length > 1.0e-6 {
+                let travel = (length * gain).min(limit);
+                positions[member][0] += pull[0] / length * travel;
+                positions[member][1] += pull[1] / length * travel;
+                moved = moved.max(travel);
+            }
+        }
+        moved
+    }
+
+    /// Put the local notes back where they were when the drag began.
+    pub fn restore(&self, positions: &mut [[f32; 2]]) {
+        let local = std::iter::once(self.grabbed).chain(self.members.iter().copied());
+        for (index, origin) in local.zip(&self.origin) {
+            if let Some(point) = positions.get_mut(index) {
+                *point = *origin;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +636,134 @@ mod tests {
         assert!(
             positions.iter().all(|point| point[0].abs() < 1.0e6),
             "positions stay bounded"
+        );
+    }
+
+    fn two_notes() -> super::super::GraphData {
+        use super::super::GraphNode;
+        let node = |path: &str, neighbors: Vec<u32>| GraphNode {
+            path: path.to_owned(),
+            title: path.to_owned(),
+            neighbors,
+            search: String::new(),
+        };
+        super::super::GraphData {
+            nodes: vec![
+                node("Hub.md", vec![1]),
+                node("Peer.md", vec![0]),
+                node("Far.md", vec![]),
+            ],
+            edges: vec![[0, 1]],
+        }
+    }
+
+    #[test]
+    fn a_dragged_note_pulls_its_neighbour_and_leaves_the_rest_alone() {
+        let data = two_notes();
+        let k = spacing(data.len());
+        let rest = k * FOLLOW_REST;
+        let mut positions = vec![[0.0, 0.0], [rest, 0.0], [k * 4.0, k * 4.0]];
+        let far = positions[2];
+        let mut followers = Followers::new(&data, &positions, 0).expect("the hub has a neighbour");
+        let pinned = [-k * 1.5, 0.0];
+        followers.pin(&mut positions, pinned);
+        assert_eq!(positions[0], pinned, "the note tracks the pointer");
+        let before = positions[1];
+        for _ in 0..40 {
+            followers.step(&mut positions, 1.0 / 60.0);
+        }
+        assert!(
+            positions[1][0] < before[0] - 1.0,
+            "the neighbour follows the dragged note: {before:?} -> {:?}",
+            positions[1]
+        );
+        assert_eq!(positions[2], far, "unrelated notes never move");
+        for _ in 0..200 {
+            followers.step(&mut positions, 1.0 / 60.0);
+        }
+        let distance = (positions[1][0] - positions[0][0]).abs();
+        assert!(
+            (distance - rest).abs() < rest * 0.05,
+            "the neighbourhood settles at its rest length: {distance} vs {rest}"
+        );
+        assert_eq!(positions[2], far, "unrelated notes still never move");
+    }
+
+    #[test]
+    fn a_dropped_note_stays_put_while_its_neighbours_settle() {
+        let data = two_notes();
+        let k = spacing(data.len());
+        let mut positions = vec![[0.0, 0.0], [k, 0.0], [k * 4.0, k * 4.0]];
+        let mut followers = Followers::new(&data, &positions, 0).expect("neighbourhood");
+        let dropped = [k * 2.0, k * 0.5];
+        followers.pin(&mut positions, dropped);
+        followers.release();
+        assert!(!followers.held());
+        let mut steps = 0;
+        while !followers.finished() {
+            followers.step(&mut positions, 1.0 / 60.0);
+            assert_eq!(positions[0], dropped, "a dropped note never snaps back");
+            steps += 1;
+            assert!(steps < 120, "the release settles in bounded time");
+        }
+        assert!(finite(&positions));
+    }
+
+    #[test]
+    fn cancel_puts_the_neighbourhood_back_where_it_started() {
+        let data = two_notes();
+        let k = spacing(data.len());
+        let start = vec![[0.0, 0.0], [k, 0.0], [k * 4.0, 0.0]];
+        let mut positions = start.clone();
+        let followers = Followers::new(&data, &positions, 0).expect("neighbourhood");
+        positions[0] = [k * 3.0, k];
+        positions[1] = [k * 2.0, k];
+        followers.restore(&mut positions);
+        assert_eq!(positions, start);
+    }
+
+    #[test]
+    fn a_note_without_links_has_no_neighbourhood() {
+        let data = two_notes();
+        let positions = vec![[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]];
+        assert!(Followers::new(&data, &positions, 2).is_none());
+        assert!(Followers::new(&data, &positions, 9).is_none());
+    }
+
+    #[test]
+    fn a_hub_keeps_only_a_capped_neighbourhood() {
+        use super::super::GraphNode;
+        let count = FOLLOW_LIMIT + 20;
+        let mut nodes = vec![GraphNode {
+            path: "Hub.md".to_owned(),
+            title: "Hub".to_owned(),
+            neighbors: (1..=count as u32).collect(),
+            search: String::new(),
+        }];
+        nodes.extend((1..=count).map(|index| GraphNode {
+            path: format!("Leaf{index}.md"),
+            title: String::new(),
+            neighbors: vec![0],
+            search: String::new(),
+        }));
+        let data = super::super::GraphData {
+            nodes,
+            edges: (1..=count as u32).map(|index| [0, index]).collect(),
+        };
+        let mut positions = spiral(count + 1);
+        let k = spacing(count + 1);
+        let mut followers = Followers::new(&data, &positions, 0).expect("the hub has neighbours");
+        let before = positions.clone();
+        followers.pin(&mut positions, [k * 6.0, 0.0]);
+        followers.step(&mut positions, 1.0 / 60.0);
+        let moved = before
+            .iter()
+            .zip(&positions)
+            .filter(|(from, to)| from != to)
+            .count();
+        assert!(
+            (1..=FOLLOW_LIMIT).contains(&moved),
+            "only the capped neighbourhood moves: {moved}"
         );
     }
 }
