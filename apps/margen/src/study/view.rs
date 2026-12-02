@@ -5,7 +5,9 @@
 //! a body that scrolls, and a fixed action bar. Only the body scrolls, so a long answer never
 //! pushes the rating buttons out of reach.
 
-use core_review::{PlanStatus, Rating, format_date};
+use std::collections::BTreeMap;
+
+use core_review::{ActivityDay, ForecastDay, PlanStatus, Rating, SubjectRetention, format_date};
 use rune::{
     Align, Color, El, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
 };
@@ -34,6 +36,18 @@ const HEADER_HEIGHT: f32 = 48.0;
 
 /// Most of the failed cards the planner lists.
 const FAILED_SHOWN: usize = 5;
+/// The 12-week activity grid: one square per day, seven rows a week.
+const HEATMAP_WEEKS: usize = 12;
+const HEATMAP_CELL: f32 = 16.0;
+const HEATMAP_GAP: f32 = 4.0;
+/// The workload forecast's plot and the room the bars grow in.
+const FORECAST_HEIGHT: f32 = 56.0;
+const FORECAST_BAR_GAP: f32 = 2.0;
+/// The numeric columns of the retention table.
+const REVIEWS_WIDTH: f32 = 58.0;
+const RETENTION_WIDTH: f32 = 68.0;
+/// Most subjects the retention table lists before it points at the rest.
+const RETENTION_SHOWN: usize = 8;
 
 pub fn view(theme: &Theme, state: &State) -> El {
     let content = match &state.study.overlay {
@@ -882,6 +896,25 @@ fn exams_card(theme: &Theme, planner: &Planner) -> El {
                 ),
         )
         .child(
+            row().w_full().gap(8.0).items_center().child(
+                field(
+                    theme,
+                    "study:exam-scope",
+                    i18n::t(Msg::StudyExamScope),
+                    i18n::t(Msg::StudyScopeExample),
+                    &planner.subject,
+                    |state| &mut state.study.planner.subject,
+                )
+                .on_submit(|state: &mut State, _: &mut Tx| state.add_exam()),
+            ),
+        )
+        .child(
+            text(strings::priority_notes_field())
+                .font(theme::ui_small(500.0))
+                .color(theme.text_faint)
+                .w_full(),
+        )
+        .child(
             row()
                 .w_full()
                 .gap(8.0)
@@ -889,11 +922,11 @@ fn exams_card(theme: &Theme, planner: &Planner) -> El {
                 .child(
                     field(
                         theme,
-                        "study:exam-scope",
-                        i18n::t(Msg::StudyExamScope),
-                        i18n::t(Msg::StudyScopeExample),
-                        &planner.subject,
-                        |state| &mut state.study.planner.subject,
+                        "study:exam-priority",
+                        strings::priority_notes_field(),
+                        strings::priority_notes_placeholder(),
+                        &planner.priority,
+                        |state| &mut state.study.planner.priority,
                     )
                     .on_submit(|state: &mut State, _: &mut Tx| state.add_exam()),
                 )
@@ -929,6 +962,33 @@ fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
     if plan.status() != PlanStatus::Past {
         countdown = countdown.child(chip(when_fill, when_tone, when_tone.alpha(0.32), &when));
     }
+    let mut chips = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(chip(
+            theme.tint,
+            theme.text_muted,
+            theme.border,
+            &strings::new_per_day(plan.new_cards_per_day()),
+        ))
+        .child(chip(
+            theme.tint,
+            theme.text_muted,
+            theme.border,
+            &strings::due_today(row_data.due_today),
+        ));
+    if !exam.priority_notes.is_empty() {
+        chips = chips.child(
+            chip(
+                theme.tint,
+                theme.text_muted,
+                theme.border,
+                &strings::priority_notes_badge(exam.priority_notes.len()),
+            )
+            .key(format!("study:exam-priority:{}", exam.id)),
+        );
+    }
     let mut info = col()
         .grow(1.0)
         .min_w(0.0)
@@ -955,24 +1015,7 @@ fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
                 )),
         )
         .child(countdown)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(chip(
-                    theme.tint,
-                    theme.text_muted,
-                    theme.border,
-                    &strings::new_per_day(plan.new_cards_per_day()),
-                ))
-                .child(chip(
-                    theme.tint,
-                    theme.text_muted,
-                    theme.border,
-                    &strings::due_today(row_data.due_today),
-                )),
-        );
+        .child(chips);
     if !plan.is_feasible() {
         let warning = match plan.status() {
             PlanStatus::Past => i18n::t(Msg::StudyExamPast).to_owned(),
@@ -1065,7 +1108,23 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                         strings::card_states(progress.new, progress.learning, progress.mature),
                     )),
             );
+            card = card
+                .child(divider(theme))
+                .child(activity_section(theme, &overview.activity))
+                .child(divider(theme))
+                .child(retention_section(theme, &overview.retention))
+                .child(divider(theme))
+                .child(forecast_section(theme, &overview.forecast));
             if !progress.failed.is_empty() {
+                // The rows name the note, so a note with several failed cards is one row with
+                // the failures added up.
+                let mut by_note: BTreeMap<&str, usize> = BTreeMap::new();
+                for (card_id, count) in &progress.failed {
+                    let note = card_id.split("#^").next().unwrap_or(card_id);
+                    *by_note.entry(note).or_default() += count;
+                }
+                let mut notes: Vec<(&str, usize)> = by_note.into_iter().collect();
+                notes.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
                 let mut list = col()
                     .w_full()
                     .gap(6.0)
@@ -1075,8 +1134,7 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                             .color(theme.text_faint),
                     )
                     .mt(2.0);
-                for (card_id, count) in progress.failed.iter().take(FAILED_SHOWN) {
-                    let note = card_id.split("#^").next().unwrap_or(card_id);
+                for (note, count) in notes.iter().take(FAILED_SHOWN) {
                     list = list.child(
                         row()
                             .key(format!("study:failed:{note}"))
@@ -1084,7 +1142,7 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                             .gap(8.0)
                             .items_center()
                             .child(
-                                text(note.to_owned())
+                                text((*note).to_owned())
                                     .font(theme.ui(400.0))
                                     .color(theme.text_muted)
                                     .grow(1.0)
@@ -1131,6 +1189,358 @@ fn stat_tile(theme: &Theme, key: &str, label: &str, value: String) -> El {
                 .color(theme.text_normal)
                 .nowrap(),
         )
+}
+
+/// The twelve-week activity grid: one rounded cell per day, shaded by how many reviews it holds.
+fn activity_section(theme: &Theme, days: &[ActivityDay]) -> El {
+    let total: usize = days.iter().map(|day| day.reviews).sum();
+    col()
+        .key("study:activity")
+        .w_full()
+        .gap(8.0)
+        .child(sub_title(
+            theme,
+            strings::heatmap_title(),
+            Some(
+                text(strings::heatmap_summary(total))
+                    .font(theme::ui_small(500.0))
+                    .color(theme.text_muted)
+                    .nowrap(),
+            ),
+        ))
+        .child(activity_grid(theme, days))
+        .child(heatmap_legend(theme))
+}
+
+fn activity_grid(theme: &Theme, days: &[ActivityDay]) -> El {
+    let total: usize = days.iter().map(|day| day.reviews).sum();
+    let mut grid = col()
+        .key("study:heatmap")
+        .role("img")
+        .label(strings::heatmap_summary(total))
+        .w_full()
+        .gap(HEATMAP_GAP);
+    // A column is one week and a row is the same day of each week, so the grid reads as a
+    // calendar even though it carries no weekday labels.
+    for line_index in 0..7 {
+        let mut line = row().w_full().gap(HEATMAP_GAP);
+        for week in 0..HEATMAP_WEEKS {
+            let Some(day) = days.get(week * 7 + line_index) else {
+                continue;
+            };
+            line = line.child(heatmap_cell(theme, *day));
+        }
+        grid = grid.child(line);
+    }
+    grid
+}
+
+fn heatmap_cell(theme: &Theme, day: ActivityDay) -> El {
+    let date = format_date(day.date);
+    let tone = heatmap_tone(theme, day.reviews);
+    el().key(format!("study:heatmap-day:{date}"))
+        .label(strings::heatmap_day(&date, day.reviews))
+        .grow(1.0)
+        .h(HEATMAP_CELL)
+        .radius(3.0)
+        .fill(tone)
+}
+
+/// The four heatmap tiers: no review sits in the recessed track, and the three shaded tiers step
+/// the accent up so a busy week reads before any number does.
+fn heatmap_tone(theme: &Theme, reviews: usize) -> Color {
+    match reviews {
+        0 => heatmap_track(theme),
+        1..=3 => theme.accent.alpha(if theme.dark { 0.45 } else { 0.30 }),
+        4..=9 => theme.accent.alpha(if theme.dark { 0.70 } else { 0.55 }),
+        _ => theme.accent.alpha(if theme.dark { 0.95 } else { 0.82 }),
+    }
+}
+
+/// The empty cell: a recessed step below the card in any palette. Derived from the card's own
+/// fill and the text color, because a theme's track token can sit too close to its surface to
+/// read as a grid.
+fn heatmap_track(theme: &Theme) -> Color {
+    theme
+        .bg_secondary
+        .mix(theme.text_normal, if theme.dark { 0.07 } else { 0.12 })
+}
+
+fn heatmap_legend(theme: &Theme) -> El {
+    let mut legend = row().w_full().gap(5.0).items_center().justify_end().child(
+        text(strings::legend_less())
+            .font(theme::ui_small(400.0))
+            .color(theme.text_faint)
+            .nowrap(),
+    );
+    for reviews in [0, 1, 4, 10] {
+        legend = legend.child(
+            el().size(10.0, 10.0)
+                .radius(2.0)
+                .fill(heatmap_tone(theme, reviews)),
+        );
+    }
+    legend.child(
+        text(strings::legend_more())
+            .font(theme::ui_small(400.0))
+            .color(theme.text_faint)
+            .nowrap(),
+    )
+}
+
+/// Observed retention of each folder and exam over the last 30 days, one row each, with a dash
+/// before a subject has a review in the window.
+fn retention_section(theme: &Theme, rows: &[SubjectRetention]) -> El {
+    let mut section = col()
+        .key("study:retention")
+        .w_full()
+        .gap(0.0)
+        .child(sub_title(
+            theme,
+            strings::retention_by_subject_title(),
+            None,
+        ));
+    if rows.is_empty() {
+        return section.child(col().mt(6.0).child(hint(theme, strings::retention_empty())));
+    }
+    // Reviewed subjects lead, so a vault with many folders keeps its useful rows in reach.
+    let mut rows: Vec<&SubjectRetention> = rows.iter().collect();
+    rows.sort_by(|left, right| {
+        right
+            .reviews
+            .cmp(&left.reviews)
+            .then_with(|| left.subject.cmp(&right.subject))
+    });
+    let shown = rows.len().min(RETENTION_SHOWN);
+    section = section.child(retention_header(theme));
+    for row in &rows[..shown] {
+        section = section.child(retention_row(theme, row));
+    }
+    if rows.len() > shown {
+        section = section.child(
+            text(strings::retention_more(rows.len() - shown))
+                .font(theme::ui_small(400.0))
+                .color(theme.text_faint)
+                .w_full()
+                .mt(4.0),
+        );
+    }
+    section
+}
+
+fn retention_header(theme: &Theme) -> El {
+    row()
+        .w_full()
+        .py(6.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(strings::subject_column())
+                .font(theme::ui_small(500.0))
+                .color(theme.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .nowrap(),
+        )
+        .child(
+            text(strings::reviews_column())
+                .font(theme::ui_small(500.0))
+                .color(theme.text_faint)
+                .w(REVIEWS_WIDTH)
+                .align(Align::End)
+                .nowrap(),
+        )
+        .child(
+            text(strings::retention_column())
+                .font(theme::ui_small(500.0))
+                .color(theme.text_faint)
+                .w(RETENTION_WIDTH)
+                .align(Align::End)
+                .nowrap(),
+        )
+}
+
+fn retention_row(theme: &Theme, subject: &SubjectRetention) -> El {
+    row()
+        .key(format!("study:retention-row:{}", subject.subject))
+        .w_full()
+        .py(5.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.60))
+        .child(
+            text(subject.subject.clone())
+                .font(theme.ui(400.0))
+                .color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(subject.reviews.to_string())
+                .font(theme::ui_small(500.0))
+                .color(theme.text_muted)
+                .w(REVIEWS_WIDTH)
+                .align(Align::End)
+                .nowrap(),
+        )
+        .child(
+            text(strings::observed_retention(subject.retention))
+                .font(theme::ui_small(600.0))
+                .color(if subject.retention.is_some() {
+                    theme.text_normal
+                } else {
+                    theme.text_faint
+                })
+                .w(RETENTION_WIDTH)
+                .align(Align::End)
+                .nowrap(),
+        )
+}
+
+/// The next 30 days of due cards as one bar each: the first day stacks whatever is already
+/// overdue above the cards due today, and the rest grow from the baseline.
+fn forecast_section(theme: &Theme, days: &[ForecastDay]) -> El {
+    let overdue = days.first().map_or(0, |day| day.overdue);
+    let due: usize = days.iter().map(|day| day.due).sum();
+    let daily: Vec<usize> = days
+        .iter()
+        .enumerate()
+        .map(|(index, day)| day.due + if index == 0 { day.overdue } else { 0 })
+        .collect();
+    let peak = daily.iter().copied().max().unwrap_or(0);
+    let mut section = col()
+        .key("study:forecast")
+        .w_full()
+        .gap(8.0)
+        .child(sub_title(
+            theme,
+            strings::forecast_title(),
+            (overdue > 0).then(|| {
+                chip(
+                    theme.warning.alpha(0.14),
+                    theme.warning,
+                    theme.warning.alpha(0.32),
+                    &strings::forecast_overdue(overdue),
+                )
+                .key("study:forecast-overdue")
+            }),
+        ));
+    if due + overdue == 0 {
+        return section.child(hint(theme, strings::forecast_empty()));
+    }
+    let mut summary = row().w_full().gap(6.0).items_center();
+    if let Some(index) = daily.iter().position(|count| *count == peak) {
+        summary = summary.child(chip(
+            theme.tint,
+            theme.text_muted,
+            theme.border,
+            &strings::forecast_peak(peak, &format_date(days[index].date)),
+        ));
+    }
+    section = section
+        .child(summary.child(chip(
+            theme.tint,
+            theme.text_muted,
+            theme.border,
+            &strings::forecast_total(due),
+        )))
+        .child(forecast_bars(theme, days, peak))
+        .child(forecast_axis(theme, days));
+    section
+}
+
+fn forecast_bars(theme: &Theme, days: &[ForecastDay], peak: usize) -> El {
+    let scale = peak.max(1) as f32;
+    let due: usize = days.iter().map(|day| day.due).sum();
+    let mut bars = row()
+        .key("study:forecast-bars")
+        .role("img")
+        .label(strings::forecast_total(due))
+        .w_full()
+        .h(FORECAST_HEIGHT)
+        .gap(FORECAST_BAR_GAP)
+        .items_end()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border);
+    for (index, day) in days.iter().enumerate() {
+        let mut column = col()
+            .key(format!("study:forecast-day:{index}"))
+            .label(strings::forecast_day(
+                &format_date(day.date),
+                day.due + if index == 0 { day.overdue } else { 0 },
+            ))
+            .grow(1.0)
+            .min_w(0.0)
+            .h(FORECAST_HEIGHT)
+            .justify_end();
+        if index == 0 && day.overdue > 0 {
+            column = column.child(forecast_bar(
+                theme,
+                day.overdue as f32 / scale,
+                theme.warning,
+            ));
+        }
+        if day.due > 0 || day.overdue == 0 {
+            column = column.child(forecast_bar(theme, day.due as f32 / scale, theme.accent));
+        }
+        bars = bars.child(column);
+    }
+    bars
+}
+
+fn forecast_bar(theme: &Theme, fraction: f32, tone: Color) -> El {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let height = if fraction > 0.0 {
+        (FORECAST_HEIGHT * fraction).max(4.0)
+    } else {
+        2.0
+    };
+    el().w_full()
+        .h(height)
+        .radius(2.0)
+        .fill(if fraction > 0.0 { tone } else { theme.track })
+}
+
+fn forecast_axis(theme: &Theme, days: &[ForecastDay]) -> El {
+    let mut axis = row()
+        .key("study:forecast-range")
+        .w_full()
+        .items_center()
+        .child(
+            text(strings::today_label())
+                .font(theme::ui_small(400.0))
+                .color(theme.text_faint)
+                .nowrap(),
+        )
+        .child(spacer());
+    if let Some(last) = days.last() {
+        axis = axis.child(
+            text(format_date(last.date))
+                .font(theme::ui_small(400.0))
+                .color(theme.text_faint)
+                .nowrap(),
+        );
+    }
+    axis
+}
+
+/// A hairline between two sections of the same card.
+fn divider(theme: &Theme) -> El {
+    el().w_full().h(1.0).fill(theme.border)
+}
+
+/// A small label above a chart or a table, with an optional trailing summary.
+fn sub_title(theme: &Theme, title: &str, trailing: Option<El>) -> El {
+    let mut line = row().w_full().gap(8.0).items_center().child(
+        text(title.to_owned())
+            .font(theme::ui_small(600.0))
+            .color(theme.text_faint),
+    );
+    if let Some(trailing) = trailing {
+        line = line.child(spacer()).child(trailing);
+    }
+    line
 }
 
 // Pieces the screens share.

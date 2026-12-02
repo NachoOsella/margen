@@ -13,8 +13,9 @@ use std::path::Path;
 use core_config::Study;
 use core_markdown::PropertyValue;
 use core_review::{
-    DailyQueue, EXAM_WINDOW_DAYS, EXAMS_PATH, Exam, ExamPlan, PlanConfig, Progress, QueueConfig,
-    REVIEWS_PATH, Rating, Record, ReviewLog, Scheduler, Subject,
+    ActivityDay, DailyQueue, EXAM_WINDOW_DAYS, EXAMS_PATH, Exam, ExamPlan, FORECAST_DAYS,
+    ForecastDay, PlanConfig, Progress, QueueConfig, RETENTION_DAYS, REVIEWS_PATH, Rating, Record,
+    RetentionWindow, ReviewLog, Scheduler, Subject, SubjectRetention,
 };
 use core_study::{Card, CardKind, extract};
 use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultError, VaultPath};
@@ -86,6 +87,9 @@ pub enum Mode {
 
 /// Most cards a mock exam asks.
 pub const MOCK_CARDS: usize = 30;
+
+/// Days the progress view's activity heatmap covers: twelve whole weeks.
+pub const HEATMAP_DAYS: usize = 84;
 
 /// Seconds a mock exam allows per card.
 pub const MOCK_SECONDS_PER_CARD: f64 = 60.0;
@@ -194,6 +198,16 @@ fn load_session(
         // The plan's pace is a floor: a far exam still allows the usual new cards, and a near
         // one raises the limit to what the deadline needs.
         config.new_limit = config.new_limit.max(plan.new_cards_per_day());
+        // An exam's priority notes come first in both lists of the queue. The notes are paths,
+        // so the filter runs over the card's source note, not its key.
+        let priority: Vec<String> = cards
+            .values()
+            .filter(|card| exam.prioritizes(&card.note))
+            .map(|card| card.key.clone())
+            .collect();
+        if !priority.is_empty() {
+            config = config.with_priority(priority);
+        }
     }
     let queue = DailyQueue::build(&keys, &states, day_end(now), &config);
     loaded.due = queue.due.len();
@@ -869,6 +883,13 @@ pub struct Overview {
     pub progress: Progress,
     /// Cards in the vault.
     pub cards: usize,
+    /// Daily review counts for the trailing [`HEATMAP_DAYS`] days, oldest first.
+    pub activity: Vec<ActivityDay>,
+    /// Observed retention of each folder and exam over the last [`RETENTION_DAYS`] days, by
+    /// name.
+    pub retention: Vec<SubjectRetention>,
+    /// Cards due on each of the coming [`FORECAST_DAYS`] days, starting today.
+    pub forecast: Vec<ForecastDay>,
     pub skipped: Vec<String>,
 }
 
@@ -906,7 +927,18 @@ pub fn overview_with_config(
     let all: Vec<String> = notes.iter().flat_map(|(_, _, keys)| keys.clone()).collect();
     overview.cards = all.len();
     overview.progress = Progress::build(&log, &states, &all, now.date());
-    for exam in read_exams(&fs)? {
+    overview.activity = ActivityDay::heatmap(&log, HEATMAP_DAYS, now);
+    overview.forecast = ForecastDay::build(&all, &states, now, FORECAST_DAYS);
+    let exams = read_exams(&fs)?;
+    overview.retention = SubjectRetention::build(
+        &log,
+        &card_subjects(&notes, &exams),
+        RetentionWindow::Trailing {
+            today: now.date(),
+            days: usize::try_from(RETENTION_DAYS).unwrap_or_default(),
+        },
+    );
+    for exam in exams {
         let keys: Vec<String> = notes
             .iter()
             .filter(|(note, tags, _)| exam.subject.contains(note, tags))
@@ -925,6 +957,33 @@ pub fn overview_with_config(
         });
     }
     Ok(overview)
+}
+
+/// Which cards each subject of the retention table holds: the top folder of the card's note, and
+/// the name of every exam whose subject covers it. A card without a folder and outside every exam
+/// has no subject, and a card in two of them counts for both.
+fn card_subjects(
+    notes: &[(String, Vec<String>, Vec<String>)],
+    exams: &[Exam],
+) -> BTreeMap<String, Vec<String>> {
+    let mut subjects: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (note, tags, keys) in notes {
+        let folder = note.split_once('/').map(|(folder, _)| folder);
+        let names: Vec<&str> = exams
+            .iter()
+            .filter(|exam| !exam.name.is_empty() && exam.subject.contains(note, tags))
+            .map(|exam| exam.name.as_str())
+            .collect();
+        for key in keys {
+            let subjects = subjects.entry(key.clone()).or_default();
+            for name in folder.into_iter().chain(names.iter().copied()) {
+                if !subjects.iter().any(|known| known.as_str() == name) {
+                    subjects.push(name.to_owned());
+                }
+            }
+        }
+    }
+    subjects
 }
 
 /// Builds the record for a rating. The id is random per process (std's hasher keys), so two
@@ -1809,6 +1868,165 @@ mod tests {
 
     fn overview_rows(vault: &Temp) -> Vec<ExamRow> {
         overview(&vault.0, NOW).unwrap().exams
+    }
+
+    fn review(vault: &Temp, key: &str, rating: Rating, at: OffsetDateTime) {
+        append_review(&vault.0, record(key, rating, at, 0).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_overview_reports_activity_retention_and_the_forecast() {
+        let vault = Temp::new("analytics");
+        vault.write(
+            "Bio/Cells.md",
+            "#flashcards\n\nCell :: Unit\nWall :: Membrane\n",
+        );
+        vault.write("Root.md", "#flashcards\n\nRoot :: Card\n");
+        let exam = Exam {
+            id: "e1".to_owned(),
+            name: "Midterm".to_owned(),
+            date: NOW.date() + time::Duration::days(20),
+            subject: Subject::parse("Bio/"),
+            priority_notes: Vec::new(),
+        };
+        append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
+
+        let loaded = load(
+            &vault.0,
+            &Scope::Vault,
+            Mode::Review,
+            NOW,
+            &QueueConfig::default(),
+            true,
+        )
+        .unwrap();
+        let key = |front: &str| {
+            loaded
+                .cards
+                .iter()
+                .find(|card| card.front == front)
+                .expect("the card was loaded")
+                .key
+                .clone()
+        };
+        let cell = key("Cell");
+        let root = key("Root");
+        review(&vault, &cell, Rating::Good, NOW - time::Duration::days(2));
+        review(&vault, &cell, Rating::Again, NOW - time::Duration::days(1));
+        review(&vault, &root, Rating::Good, NOW - time::Duration::days(40));
+
+        let overview = overview(&vault.0, NOW).unwrap();
+        assert_eq!(overview.cards, 3);
+
+        assert_eq!(overview.activity.len(), HEATMAP_DAYS);
+        assert_eq!(overview.activity.len(), 84);
+        assert_eq!(overview.activity[83].date, NOW.date(), "today is last");
+        assert_eq!(
+            overview.activity[83].date - overview.activity[0].date,
+            time::Duration::days(83)
+        );
+        let reviewed: usize = overview.activity.iter().map(|day| day.reviews).sum();
+        assert_eq!(reviewed, 3, "all three reviews fall in the 12 weeks");
+        let yesterday = overview
+            .activity
+            .iter()
+            .find(|day| day.date == NOW.date().previous_day().unwrap())
+            .expect("yesterday");
+        assert_eq!((yesterday.reviews, yesterday.again), (1, 1));
+
+        assert_eq!(
+            overview
+                .retention
+                .iter()
+                .map(|row| row.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["Bio", "Midterm"],
+            "the folder and the exam over it are the subjects"
+        );
+        for row in &overview.retention {
+            assert_eq!((row.reviews, row.passed), (2, 1));
+            assert_eq!(row.retention, Some(0.5));
+        }
+
+        assert_eq!(overview.forecast.len(), FORECAST_DAYS);
+        assert_eq!(overview.forecast[0].date, NOW.date());
+        let due: usize = overview.forecast.iter().map(|day| day.due).sum();
+        assert_eq!(
+            due, 1,
+            "the card due today counts on its day, not as overdue"
+        );
+        assert_eq!(overview.forecast[0].overdue, 1, "the card from 40 days ago");
+    }
+
+    #[test]
+    fn an_exam_puts_the_cards_of_its_priority_notes_first() {
+        let vault = Temp::new("priority");
+        vault.write("Alpha.md", "#flashcards\n\nA1 :: 1\nA2 :: 2\n");
+        vault.write("Zeta.md", "#flashcards\n\nZ1 :: 1\n");
+        let exam = |notes: &[&str]| {
+            Exam {
+                id: "e1".to_owned(),
+                name: "Final".to_owned(),
+                date: NOW.date() + time::Duration::days(10),
+                subject: Subject::parse("#flashcards"),
+                priority_notes: Vec::new(),
+            }
+            .with_priority_notes(notes.iter().copied())
+        };
+        let order = |exam: Exam| {
+            let loaded = load(
+                &vault.0,
+                &Scope::Exam(exam),
+                Mode::Review,
+                NOW,
+                &QueueConfig::default(),
+                true,
+            )
+            .unwrap();
+            loaded
+                .cards
+                .into_iter()
+                .map(|card| (card.note, card.front))
+                .collect::<Vec<_>>()
+        };
+
+        let plain = order(exam(&[]));
+        assert_eq!(plain[0].0, "Alpha.md");
+        assert_eq!(plain[2].0, "Zeta.md");
+        let prioritized = order(exam(&["Zeta.md"]));
+        assert_eq!(
+            prioritized[0],
+            ("Zeta.md".to_owned(), "Z1".to_owned()),
+            "the priority note leads the new cards"
+        );
+        assert_eq!(prioritized[1..], plain[..2]);
+        assert_eq!(
+            order(exam(&["Missing.md"])),
+            plain,
+            "a note with no cards changes nothing"
+        );
+
+        // The same holds for cards that are already due: the priority group leads even when the
+        // rest is more overdue.
+        let mut keys: Vec<String> = Vec::new();
+        for note in ["Alpha.md", "Zeta.md"] {
+            keys.extend(
+                refresh_note(&vault.0, note)
+                    .unwrap()
+                    .into_iter()
+                    .map(|card| card.key),
+            );
+        }
+        for key in &keys {
+            let days = if key.starts_with("Zeta") { 60 } else { 90 };
+            review(&vault, key, Rating::Good, NOW - time::Duration::days(days));
+        }
+        let due = order(exam(&["Zeta.md"]));
+        assert_eq!(due[0].0, "Zeta.md", "a priority card leads the due list");
+        assert!(
+            due[1..].iter().all(|(note, _)| note == "Alpha.md"),
+            "the rest keeps its overdue order"
+        );
     }
 
     #[test]

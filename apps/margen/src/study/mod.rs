@@ -269,6 +269,8 @@ pub struct Planner {
     pub name: TextEdit,
     pub date: TextEdit,
     pub subject: TextEdit,
+    /// Comma-separated notes whose cards the exam shows first.
+    pub priority: TextEdit,
     /// Folders, `#tags` and notes to review or quick-review now.
     pub filter: TextEdit,
     pub error: Option<String>,
@@ -457,7 +459,8 @@ impl State {
             date,
             subject,
             priority_notes: Vec::new(),
-        };
+        }
+        .with_priority_notes(planner.priority.text.split(','));
         self.save_exam_line(exam.to_jsonl());
     }
 
@@ -792,6 +795,7 @@ impl State {
                             planner.name = TextEdit::default();
                             planner.date = TextEdit::default();
                             planner.subject = TextEdit::default();
+                            planner.priority = TextEdit::default();
                             if matches!(self.study.overlay, Some(Overlay::Planner)) {
                                 self.open_planner();
                             }

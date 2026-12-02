@@ -13,7 +13,7 @@
 use core_review::{ExamPlan, PlanStatus, Rating};
 
 use super::{Mode, RATINGS, Scope};
-use crate::i18n::{self, Msg};
+use crate::i18n::{self, Lang, Msg};
 
 /// The name of a rating.
 pub fn rating_name(rating: Rating) -> &'static str {
@@ -216,6 +216,215 @@ pub fn percent(value: f64) -> String {
 /// A number of cards, singular when it is one.
 pub fn cards(count: usize) -> String {
     counted(count, Msg::StudyCardOne, Msg::StudyCardMany)
+}
+
+/// The activity heatmap's section title.
+pub fn heatmap_title() -> &'static str {
+    both("Activity", "Actividad")
+}
+
+/// The activity heatmap's headline: how many reviews the twelve weeks hold.
+pub fn heatmap_summary(reviews: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} {} en 12 semanas",
+            number(reviews),
+            if reviews == 1 { "repaso" } else { "repasos" }
+        ),
+        Lang::En => format!(
+            "{} {} in 12 weeks",
+            number(reviews),
+            if reviews == 1 { "review" } else { "reviews" }
+        ),
+    }
+}
+
+/// One heatmap cell's accessible name: its day and how many reviews it holds.
+pub fn heatmap_day(date: &str, reviews: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{date}: {} {}",
+            number(reviews),
+            if reviews == 1 { "repaso" } else { "repasos" }
+        ),
+        Lang::En => format!(
+            "{date}: {} {}",
+            number(reviews),
+            if reviews == 1 { "review" } else { "reviews" }
+        ),
+    }
+}
+
+/// The ends of the heatmap legend.
+pub fn legend_less() -> &'static str {
+    both("Less", "Menos")
+}
+
+pub fn legend_more() -> &'static str {
+    both("More", "Más")
+}
+
+/// The title of the observed-retention table.
+pub fn retention_by_subject_title() -> &'static str {
+    both("Retention by subject", "Retención por materia")
+}
+
+/// The table's column headers.
+pub fn subject_column() -> &'static str {
+    both("Subject", "Materia")
+}
+
+pub fn reviews_column() -> &'static str {
+    both("Reviews", "Repasos")
+}
+
+pub fn retention_column() -> &'static str {
+    both("Retention", "Retención")
+}
+
+/// A subject's observed retention, or a dash before it has a review in the window.
+pub fn observed_retention(share: Option<f64>) -> String {
+    share.map_or_else(|| "\u{2014}".to_owned(), |share| percent(share * 100.0))
+}
+
+/// What the retention table says while no folder or exam names a subject.
+pub fn retention_empty() -> &'static str {
+    both(
+        "Add an exam, or keep notes in folders, to compare retention by subject.",
+        "Añade un examen o guarda notas en carpetas para comparar la retención por materia.",
+    )
+}
+
+/// The subjects the retention table leaves out.
+pub fn retention_more(count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!("y {} más", number(count)),
+        Lang::En => format!("and {} more", number(count)),
+    }
+}
+
+/// The workload forecast's section title.
+pub fn forecast_title() -> &'static str {
+    both("30-day workload", "Carga de 30 días")
+}
+
+/// The busiest day of the forecast and how many cards it holds.
+pub fn forecast_peak(count: usize, day: &str) -> String {
+    match i18n::active() {
+        Lang::Es => format!("Máximo {} el {day}", number(count)),
+        Lang::En => format!("Peak {} on {day}", number(count)),
+    }
+}
+
+/// The cards due in the forecast window.
+pub fn forecast_total(count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} {}",
+            number(count),
+            if count == 1 {
+                "pendiente en 30 días"
+            } else {
+                "pendientes en 30 días"
+            }
+        ),
+        Lang::En => format!("{} due in 30 days", number(count)),
+    }
+}
+
+/// The cards already due before today, shown ahead of the forecast's first day.
+pub fn forecast_overdue(count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} {}",
+            number(count),
+            if count == 1 { "atrasada" } else { "atrasadas" }
+        ),
+        Lang::En => format!("{} overdue", number(count)),
+    }
+}
+
+/// What the forecast says when no card comes due in the window.
+pub fn forecast_empty() -> &'static str {
+    both(
+        "Nothing is due in the next 30 days.",
+        "No hay nada pendiente en los próximos 30 días.",
+    )
+}
+
+/// One forecast bar's accessible name: its day and how many cards it holds.
+pub fn forecast_day(date: &str, count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{date}: {} {}",
+            number(count),
+            if count == 1 {
+                "pendiente"
+            } else {
+                "pendientes"
+            }
+        ),
+        Lang::En => format!("{date}: {} due", number(count)),
+    }
+}
+
+/// The label of the first forecast bar, the day the plan starts.
+pub fn today_label() -> &'static str {
+    i18n::t(Msg::StudyExamToday)
+}
+
+/// An exam's priority note count, as its row's badge reads.
+pub fn priority_notes_badge(count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} {}",
+            number(count),
+            if count == 1 {
+                "nota prioritaria"
+            } else {
+                "notas prioritarias"
+            }
+        ),
+        Lang::En => format!(
+            "{} {}",
+            number(count),
+            if count == 1 {
+                "priority note"
+            } else {
+                "priority notes"
+            }
+        ),
+    }
+}
+
+/// The planner's priority-notes field and its placeholder.
+pub fn priority_notes_field() -> &'static str {
+    both("Priority notes", "Notas prioritarias")
+}
+
+pub fn priority_notes_placeholder() -> &'static str {
+    both("Cells.md, Locks.md", "Células.md, Cerraduras.md")
+}
+
+/// English or Spanish, whichever the thread is set to.
+fn both(english: &'static str, spanish: &'static str) -> &'static str {
+    match i18n::active() {
+        Lang::Es => spanish,
+        Lang::En => english,
+    }
+}
+
+/// A count with the active language's thousands separator.
+fn number(count: usize) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(i18n::group_separator());
+        }
+        grouped.push(character);
+    }
+    grouped
 }
 
 /// The cards in each state: new, learning and mature.
@@ -557,6 +766,68 @@ mod tests {
             assert_eq!(answer_label(), "Respuesta");
             assert_eq!(cloze_label(), "Huecos");
             assert_eq!(cloze_blank_label(), "Texto oculto");
+        });
+    }
+
+    #[test]
+    fn the_progress_sections_read_in_both_languages() {
+        in_language(Lang::En, || {
+            assert_eq!(heatmap_title(), "Activity");
+            assert_eq!(heatmap_summary(0), "0 reviews in 12 weeks");
+            assert_eq!(heatmap_summary(1), "1 review in 12 weeks");
+            assert_eq!(heatmap_summary(1240), "1,240 reviews in 12 weeks");
+            assert_eq!(heatmap_day("2026-03-10", 3), "2026-03-10: 3 reviews");
+            assert_eq!(heatmap_day("2026-03-10", 1), "2026-03-10: 1 review");
+            assert_eq!((legend_less(), legend_more()), ("Less", "More"));
+            assert_eq!(retention_by_subject_title(), "Retention by subject");
+            assert_eq!(subject_column(), "Subject");
+            assert_eq!(reviews_column(), "Reviews");
+            assert_eq!(retention_column(), "Retention");
+            assert_eq!(observed_retention(None), "\u{2014}");
+            assert_eq!(observed_retention(Some(0.5)), "50%");
+            assert_eq!(forecast_title(), "30-day workload");
+            assert_eq!(forecast_peak(12, "2026-03-18"), "Peak 12 on 2026-03-18");
+            assert_eq!(forecast_total(1240), "1,240 due in 30 days");
+            assert_eq!(forecast_overdue(1), "1 overdue");
+            assert_eq!(forecast_overdue(3), "3 overdue");
+            assert_eq!(forecast_day("2026-03-10", 4), "2026-03-10: 4 due");
+            assert_eq!(today_label(), "Today");
+            assert_eq!(priority_notes_badge(1), "1 priority note");
+            assert_eq!(priority_notes_badge(2), "2 priority notes");
+            assert_eq!(priority_notes_field(), "Priority notes");
+            assert_eq!(retention_more(2), "and 2 more");
+            for text in [retention_empty(), forecast_empty()] {
+                assert!(!text.is_empty());
+            }
+        });
+        in_language(Lang::Es, || {
+            assert_eq!(heatmap_title(), "Actividad");
+            assert_eq!(heatmap_summary(0), "0 repasos en 12 semanas");
+            assert_eq!(heatmap_summary(1), "1 repaso en 12 semanas");
+            assert_eq!(heatmap_summary(1240), "1.240 repasos en 12 semanas");
+            assert_eq!(heatmap_day("2026-03-10", 3), "2026-03-10: 3 repasos");
+            assert_eq!((legend_less(), legend_more()), ("Menos", "Más"));
+            assert_eq!(retention_by_subject_title(), "Retención por materia");
+            assert_eq!(subject_column(), "Materia");
+            assert_eq!(reviews_column(), "Repasos");
+            assert_eq!(retention_column(), "Retención");
+            assert_eq!(observed_retention(None), "\u{2014}");
+            assert_eq!(observed_retention(Some(0.5)), "50%");
+            assert_eq!(forecast_title(), "Carga de 30 días");
+            assert_eq!(forecast_peak(12, "2026-03-18"), "Máximo 12 el 2026-03-18");
+            assert_eq!(forecast_total(1240), "1.240 pendientes en 30 días");
+            assert_eq!(forecast_total(1), "1 pendiente en 30 días");
+            assert_eq!(forecast_overdue(1), "1 atrasada");
+            assert_eq!(forecast_overdue(3), "3 atrasadas");
+            assert_eq!(forecast_day("2026-03-10", 4), "2026-03-10: 4 pendientes");
+            assert_eq!(forecast_day("2026-03-10", 1), "2026-03-10: 1 pendiente");
+            assert_eq!(today_label(), "Hoy");
+            assert_eq!(priority_notes_badge(1), "1 nota prioritaria");
+            assert_eq!(priority_notes_badge(2), "2 notas prioritarias");
+            assert_eq!(priority_notes_field(), "Notas prioritarias");
+            assert_eq!(retention_more(2), "y 2 más");
+            assert!(retention_empty().contains("examen"));
+            assert!(forecast_empty().contains("pendiente"));
         });
     }
 }

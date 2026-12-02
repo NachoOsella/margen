@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
+use super::store;
 use super::*;
 use std::sync::Arc;
 
@@ -56,6 +57,77 @@ fn press(rt: &mut Runtime<State>, text: &str) {
 
 fn read(vault: &Temp, relative: &str) -> String {
     std::fs::read_to_string(vault.0.join(relative)).unwrap_or_default()
+}
+
+fn texts(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect()
+}
+
+fn count_keys(rt: &Runtime<State>, prefix: &str) -> usize {
+    rt.elements()
+        .iter()
+        .filter(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(prefix))
+        })
+        .count()
+}
+
+/// A vault with three cards, a reviewed history and an exam that prioritizes one note, so every
+/// progress section has something to draw.
+fn seeded() -> Temp {
+    let vault = Temp::new("analytics");
+    std::fs::create_dir_all(vault.0.join("Bio")).unwrap();
+    std::fs::write(
+        vault.0.join("Bio/Cells.md"),
+        "#flashcards\n\nCell :: Unit\nWall :: Membrane\n",
+    )
+    .unwrap();
+    std::fs::write(vault.0.join("Root.md"), "#flashcards\n\nRoot :: Card\n").unwrap();
+    let now = now();
+    let loaded = store::load_with_config(
+        &vault.0,
+        &Scope::Vault,
+        Mode::Review,
+        now,
+        &core_review::QueueConfig::default(),
+        true,
+        &core_config::Study::default(),
+    )
+    .unwrap();
+    let key = |front: &str| {
+        loaded
+            .cards
+            .iter()
+            .find(|card| card.front == front)
+            .expect("the card was loaded")
+            .key
+            .clone()
+    };
+    for (front, rating, days) in [
+        ("Cell", Rating::Good, 2),
+        ("Cell", Rating::Again, 1),
+        ("Root", Rating::Good, 40),
+    ] {
+        let record =
+            store::record(&key(front), rating, now - time::Duration::days(days), 0).unwrap();
+        store::append_review(&vault.0, record).unwrap();
+    }
+    let exam = Exam {
+        id: "midterm".to_owned(),
+        name: "Networks midterm".to_owned(),
+        date: now.date() + time::Duration::days(20),
+        subject: core_review::Subject::parse("Bio/"),
+        priority_notes: Vec::new(),
+    }
+    .with_priority_notes(["Bio/Cells.md"]);
+    store::append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
+    vault
 }
 
 fn two_cards() -> Temp {
@@ -391,14 +463,18 @@ fn the_first_card_is_not_rateable_until_its_note_is_read_again() {
     let mut rt = session(&vault);
     rt.state.study.inline = false;
     rt.state.start_study(Scope::Vault);
-    wait_until(&mut rt, |rt| {
-        matches!(&rt.state.study.overlay, Some(Overlay::Card(_)))
-    });
-    assert!(!card(&rt).confirmed);
+    // The worker has not answered yet: there is no card, so a key changes nothing.
+    assert!(matches!(rt.state.study.overlay, Some(Overlay::Loading(_))));
     rt.state.reveal_card();
     rt.state.rate_card(Rating::Good, 0.0);
     assert!(rt.state.study.current_pending().is_none());
     assert_eq!(log_lines(&vault), 0);
+
+    // Once its note has been read again, the card takes a rating.
+    wait_until(&mut rt, card_confirmed);
+    rt.state.reveal_card();
+    rt.state.rate_card(Rating::Good, 0.0);
+    assert_eq!(rt.state.study.in_flight, 1);
 }
 
 #[test]
@@ -413,11 +489,13 @@ fn a_card_is_not_rateable_until_its_note_is_read_again() {
     std::fs::remove_file(vault.0.join("Locks.md")).unwrap();
     drop(stalled);
 
-    wait_until(
-        &mut rt,
-        |rt| matches!(&rt.state.study.overlay, Some(Overlay::Card(c)) if c.index == 1),
-    );
-    // The save is confirmed and the refresh is queued but not applied: a fast key does nothing.
+    wait_until(&mut rt, |rt| {
+        // The refresh may land with the save, so the note's cards are either gone already or
+        // still the snapshot the session holds.
+        matches!(&rt.state.study.overlay, Some(Overlay::Card(c)) if c.index == 1)
+            || matches!(&rt.state.study.overlay, Some(Overlay::Summary(_)))
+    });
+    // A key that arrives before the next note is read does nothing.
     rt.state.reveal_card();
     rt.state.rate_card(Rating::Good, 0.0);
     assert_eq!(rt.state.study.in_flight, 0);
@@ -601,4 +679,181 @@ fn the_planner_keeps_typing_keys_from_rating_shortcuts() {
     assert!(matches!(rt.state.study.overlay, Some(Overlay::Planner)));
     press(&mut rt, "esc");
     assert!(!rt.state.study.is_open());
+}
+
+#[test]
+fn the_planner_draws_the_activity_retention_and_forecast() {
+    let vault = seeded();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+
+    assert!(rt.find("study:heatmap").is_some());
+    assert_eq!(count_keys(&rt, "study:heatmap-day:"), 84, "twelve weeks");
+    assert!(rt.find("study:retention-row:Bio").is_some());
+    assert!(
+        rt.find("study:retention-row:Networks midterm").is_some(),
+        "the exam names a subject too"
+    );
+    assert_eq!(count_keys(&rt, "study:forecast-day:"), 30);
+    assert!(
+        rt.find("study:forecast-overdue").is_some(),
+        "the card from forty days ago is overdue"
+    );
+
+    let texts = texts(&rt);
+    assert!(
+        texts.iter().any(|text| text == "3 reviews in 12 weeks"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "50%"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "1 due in 30 days"));
+    assert!(texts.iter().any(|text| text.starts_with("Peak 2 on")));
+    assert!(texts.iter().any(|text| text == "1 overdue"));
+
+    // The day with reviews is shaded; a quiet day stays in the recessed track.
+    let cells: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("study:heatmap-day:"))
+        })
+        .collect();
+    let labelled = |label: &str| {
+        cells
+            .iter()
+            .find(|cell| {
+                cell.label
+                    .as_deref()
+                    .is_some_and(|known| known.contains(label))
+            })
+            .unwrap_or_else(|| panic!("a cell labelled {label}"))
+    };
+    let reviewed = labelled(": 1 review");
+    let quiet = labelled(": 0 reviews");
+    assert_eq!(reviewed.rect[3], 16.0, "the grid rows share one height");
+    assert!(reviewed.radius > 0.0);
+    assert_ne!(reviewed.fill, quiet.fill, "the tiers differ");
+
+    // The forecast bars reach the day they describe and the chart stays inside the panel.
+    let (first, _) = rt.presented("study:forecast-day:0").expect("the first bar");
+    let (last, _) = rt.presented("study:forecast-day:29").expect("the last bar");
+    assert!(first[0] < last[0], "time runs left to right");
+    assert!(first[3] > 0.0 && last[3] > 0.0);
+}
+
+#[test]
+fn the_retention_table_keeps_the_reviewed_subjects_and_counts_the_rest() {
+    let vault = Temp::new("many-subjects");
+    for index in 0..10 {
+        let folder = format!("S{index}");
+        std::fs::create_dir_all(vault.0.join(&folder)).unwrap();
+        std::fs::write(
+            vault.0.join(format!("{folder}/Card.md")),
+            "#flashcards\n\nQ :: A\n",
+        )
+        .unwrap();
+    }
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    assert_eq!(
+        count_keys(&rt, "study:retention-row:"),
+        8,
+        "the table stays compact"
+    );
+    assert!(
+        texts(&rt).iter().any(|text| text == "and 2 more"),
+        "the rest is counted"
+    );
+}
+
+#[test]
+fn the_planner_saves_priority_notes_and_marks_the_exam() {
+    let vault = two_cards();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    rt.state.study.planner.name = TextEdit::new("Midterm");
+    rt.state.study.planner.date = TextEdit::new("2999-01-01");
+    rt.state.study.planner.subject = TextEdit::new("Locks.md");
+    rt.state.study.planner.priority = TextEdit::new(" ./Locks.md , Locks.md,, Notes/Gone.md ");
+    rt.update(|state, _| state.add_exam());
+    rt.frame(0.0);
+
+    let exams = Exam::parse_all(&read(&vault, ".app/study/exams.jsonl"));
+    let [exam] = &exams[..] else {
+        panic!("one exam is recorded");
+    };
+    assert_eq!(exam.priority_notes, ["Locks.md", "Notes/Gone.md"]);
+    assert!(
+        rt.find(&format!("study:exam-priority:{}", exam.id))
+            .is_some(),
+        "the row carries the count badge"
+    );
+    assert!(
+        texts(&rt).iter().any(|text| text == "2 priority notes"),
+        "the badge reads in the planner"
+    );
+    assert!(rt.state.study.planner.priority.text.is_empty());
+}
+
+#[test]
+fn the_progress_sections_read_in_spanish_and_english() {
+    let vault = seeded();
+    let mut rt = session(&vault);
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    let english = texts(&rt);
+    for label in [
+        "Progress",
+        "Activity",
+        "Retention by subject",
+        "30-day workload",
+        "1 priority note",
+    ] {
+        assert!(
+            english.iter().any(|text| text == label),
+            "{label} in {english:?}"
+        );
+    }
+    let priority_field = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("study:exam-priority"))
+            .expect("the priority field")
+            .label
+    };
+    assert_eq!(priority_field(&rt).as_deref(), Some("Priority notes"));
+
+    rt.state.settings.config.general.language = core_config::Language::Es;
+    rt.update(|state, _| state.open_planner());
+    rt.frame(0.0);
+    let spanish = texts(&rt);
+    for label in [
+        "Progreso",
+        "Actividad",
+        "Retención por materia",
+        "Carga de 30 días",
+        "1 nota prioritaria",
+    ] {
+        assert!(
+            spanish.iter().any(|text| text == label),
+            "{label} in {spanish:?}"
+        );
+    }
+    assert_eq!(priority_field(&rt).as_deref(), Some("Notas prioritarias"));
+    assert!(
+        spanish.iter().any(|text| text == "3 repasos en 12 semanas"),
+        "{spanish:?}"
+    );
+    assert!(
+        spanish.iter().any(|text| text == "1 atrasada"),
+        "{spanish:?}"
+    );
+    rt.state.settings.config.general.language = core_config::Language::En;
+    rt.frame(0.0);
 }
