@@ -306,7 +306,6 @@ fn tab_view(
 
 fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
     let tab = pane.active_tab();
-    let note = tab.note.as_ref();
     let mut crumbs = row()
         .grow(1.0)
         .min_w(0.0)
@@ -320,8 +319,8 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 .color(theme.text_muted)
                 .nowrap(),
         );
-    } else if let Some(note) = note {
-        let parts = breadcrumbs(&note.path);
+    } else if let Some(path) = tab.file_path() {
+        let parts = breadcrumbs(path);
         let last = parts.len().saturating_sub(1);
         for (index, part) in parts.iter().enumerate() {
             if index > 0 {
@@ -373,13 +372,10 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 )),
         )
         .child(crumbs)
-        .child(
-            row()
-                .w(110.0)
-                .gap(2.0)
-                .items_center()
-                .justify_end()
-                .child(
+        .child({
+            let mut actions = row().w(110.0).gap(2.0).items_center().justify_end();
+            if tab.pdf.is_none() {
+                actions = actions.child(
                     icon_button(
                         theme,
                         &pane_key(pane_index, "reading-mode"),
@@ -390,20 +386,21 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                         state.toggle_editor_mode(pane_index, tx);
                     }),
+                );
+            }
+            actions.child(
+                icon_button(
+                    theme,
+                    &pane_key(pane_index, "view-more"),
+                    t(Msg::MoreOptions),
+                    &icons::MORE,
                 )
-                .child(
-                    icon_button(
-                        theme,
-                        &pane_key(pane_index, "view-more"),
-                        t(Msg::MoreOptions),
-                        &icons::MORE,
-                    )
-                    .size(24.0, 24.0)
-                    .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                        state.toggle_more(pane_index);
-                    }),
-                ),
-        )
+                .size(24.0, 24.0)
+                .on_press_tx(move |state: &mut State, _: &mut Tx| {
+                    state.toggle_more(pane_index);
+                }),
+            )
+        })
 }
 
 fn nav_button(
@@ -476,7 +473,12 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
                 *scroll = pos.offset[1];
             }
         });
-    if let Some(note) = &tab.note {
+    if tab.pdf.is_some() {
+        // A zoomed page can be wider than the pane, so the viewer scrolls both ways.
+        viewport = viewport
+            .scroll_xy()
+            .child(crate::pdf::view(theme, state, pane_index, tab));
+    } else if let Some(note) = &tab.note {
         viewport = viewport.child(if tab.editor.mode == editor_view::Mode::Live {
             editor_view::view(theme, state, pane_index, note, tab)
         } else {

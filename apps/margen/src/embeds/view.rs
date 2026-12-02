@@ -71,7 +71,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, source: &str, embed: &Tar
     };
     match Kind::of(&path) {
         Kind::Image => image(theme, state, key, &path, &label, size),
-        Kind::Pdf => open_card(theme, key, &FILE, "PDF", &path),
+        Kind::Pdf => crate::pdf::embed(theme, state, pane, key, &path, heading, size),
         Kind::Audio => open_card(theme, key, &AUDIO, "Audio", &path),
         Kind::Video => open_card(theme, key, &FILE, "Video", &path),
         Kind::Other => open_card(theme, key, &FILE, "File", &path),

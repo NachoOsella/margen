@@ -220,6 +220,16 @@ impl State {
         };
         let mods = tx.mods();
         let new_tab = mods.cmd || mods.ctrl;
+        // A wikilink to a PDF names an attachment, not a note in the index: it opens the viewer
+        // instead of offering to create a note with that name.
+        if !target.is_empty()
+            && let Some(path) = self.resolve_link(&source, target)
+            && crate::pdf::is_pdf(&path)
+        {
+            let page = crate::pdf::page_of(heading);
+            self.open_pdf(pane, &path, page, tx, new_tab);
+            return;
+        }
         match resolve(&self.index, &source, target, heading) {
             Resolution::Missing => self.wikilinks.create = Some(target.to_owned()),
             Resolution::Note { path, .. } if new_tab && mods.alt => {

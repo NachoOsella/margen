@@ -586,6 +586,9 @@ pub const DIALOG_PAD: f32 = 20.0;
 pub const MENU_WIDTH: f32 = 220.0;
 pub const MENU_ROW_HEIGHT: f32 = 28.0;
 
+/// Widest an inline PDF preview draws when readable line length is off.
+pub const PDF_EMBED_WIDTH: f32 = 700.0;
+
 pub const UI_SIZE: f32 = 13.0;
 pub const UI_LINE: f32 = 18.0;
 /// Small UI labels: panel headers, count badges and graph labels.

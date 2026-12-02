@@ -20,6 +20,7 @@ mod link_complete;
 mod motion;
 mod notes_ops;
 mod palette;
+mod pdf;
 mod properties;
 mod reading;
 mod ribbon;
@@ -57,6 +58,8 @@ use crate::vault::{LoadMessage, LoadedNote, Loader, TreeIndex};
 pub const PITCH_NOTE: &str = "Pitches/Local LLMs make note-taking private again.md";
 pub const KITCHEN_SINK_NOTE: &str = "System & Maintenance/Markdown kitchen sink.md";
 pub const ACTIVE_PROJECTS_NOTE: &str = "index/active-projects.md";
+/// The read-only reference PDF the sample vault ships, for the viewer and preview scenes.
+pub const REFERENCE_PDF: &str = "REF_color-theory-fundamentals.pdf";
 
 /// The persisted split ratio stays inside this margin of either edge, so no pane starts empty.
 const SPLIT_RATIO_MIN: f32 = 0.1;
@@ -164,6 +167,8 @@ pub struct Tab {
     /// A graph tab draws the vault's link graph instead of a note.
     pub graph: bool,
     pub note: Option<LoadedNote>,
+    /// A PDF tab draws a document instead of a note; `note` is then `None`.
+    pub pdf: Option<pdf::Doc>,
     pub editor: editor_view::EditorTab,
     pub history: Vec<HistoryEntry>,
     pub history_index: usize,
@@ -179,6 +184,7 @@ impl Tab {
             id,
             graph: false,
             note: None,
+            pdf: None,
             editor: editor_view::EditorTab::empty(),
             history: Vec::new(),
             history_index: 0,
@@ -193,10 +199,21 @@ impl Tab {
         if self.graph {
             return "Graph view".to_owned();
         }
+        if let Some(pdf) = &self.pdf {
+            return pdf.title();
+        }
         self.note
             .as_ref()
             .map(|note| vault::note_title(&note.path))
             .unwrap_or_else(|| i18n::t(i18n::Msg::NewTab).to_owned())
+    }
+
+    /// The vault file the tab shows, whether it is a note or a PDF.
+    pub fn file_path(&self) -> Option<&str> {
+        self.pdf
+            .as_ref()
+            .map(|doc| doc.path.as_str())
+            .or_else(|| self.note.as_ref().map(|note| note.path.as_str()))
     }
 
     pub fn can_back(&self) -> bool {
@@ -274,6 +291,8 @@ pub struct State {
     pub sync_ui: sync::SyncUi,
     /// Creating, renaming, trashing and watching notes, with their dialogs.
     pub notes: notes_ops::Notes,
+    /// Page rasters and page counts for PDF viewer tabs and inline previews.
+    pub pdf: pdf::Viewer,
     pub commands: Vec<Command>,
     pub palette: Palette,
     pub wikilinks: wikilinks::Links,
@@ -357,6 +376,7 @@ impl State {
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             notes: notes_ops::Notes::default(),
+            pdf: pdf::Viewer::with_sync(sync),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -427,6 +447,7 @@ impl State {
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
             notes: notes_ops::Notes::default(),
+            pdf: pdf::Viewer::with_sync(true),
             commands: command_registry(),
             palette: Palette::new(),
             wikilinks: wikilinks::Links::default(),
@@ -879,6 +900,14 @@ impl State {
     }
 
     pub fn open_sync(&mut self, path: &str) -> Result<(), String> {
+        if pdf::is_pdf(path) {
+            let pane = self.active_pane;
+            self.capture_scroll(pane);
+            let index = self.panes[pane].active;
+            let mut tx = Tx::default();
+            self.open_pdf_tab(pane, index, path, None, OpenKind::Replace, &mut tx);
+            return Ok(());
+        }
         let pane = self.active_pane;
         let tab_index = self.panes[pane].active;
         self.capture_scroll(pane);
@@ -978,9 +1007,19 @@ impl State {
 
     pub fn resolve_link(&self, source: &str, target: &str) -> Option<String> {
         let source = VaultPath::new(source).ok()?;
-        self.index
-            .resolve(&source, target)
-            .map(|path| path.as_str().to_owned())
+        if let Some(path) = self.index.resolve(&source, target) {
+            return Some(path.as_str().to_owned());
+        }
+        // The note index holds Markdown only: a link that names a PDF resolves from the vault
+        // listing, by the same rule an embed uses. Without the extension the link still means a
+        // note to create, as before.
+        if !pdf::is_pdf(target) {
+            return None;
+        }
+        let attachments = &self.settings.config.files.attachment_folder;
+        self.embeds
+            .resolve(source.as_str(), target, attachments, true)
+            .filter(|path| pdf::is_pdf(path))
     }
 
     /// Whether `path` names an indexed note exactly. Markdown links use this after normalizing
@@ -1329,11 +1368,7 @@ impl State {
         if pane >= self.panes.len() {
             return;
         }
-        let path = self.panes[pane]
-            .active_tab()
-            .note
-            .as_ref()
-            .map(|note| note.path.clone());
+        let path = self.panes[pane].active_tab().file_path().map(str::to_owned);
         self.split_pane(pane, path.as_deref(), tx);
     }
 
@@ -1531,6 +1566,10 @@ impl State {
             _ => self.panes[pane].active,
         };
         self.panes[pane].tabs[tab_index].graph = false;
+        if pdf::is_pdf(path) {
+            self.open_pdf_tab(pane, tab_index, path, heading, kind, tx);
+            return;
+        }
         self.next_request += 1;
         let request = self.next_request;
         {
@@ -1665,6 +1704,8 @@ impl State {
         let landing = target.as_ref().map(|target| locate(&note.source, target));
         let tab = &mut self.panes[pane].tabs[tab_index];
         tab.note = Some(note);
+        // The tab draws the note it just loaded, not the PDF it may have shown before.
+        tab.pdf = None;
         tab.request = 0;
         tab.scroll = restore_scroll.unwrap_or(0.0);
         if let Some(step) = history_step {
@@ -1742,8 +1783,13 @@ impl State {
         let active = self.panes[pane].active;
         if let Some(tab) = self.panes[pane].tabs.get_mut(active) {
             tab.scroll = scroll;
+            // A PDF tab's page travels in the history entry's fragment, so Back returns to it.
+            let page = tab.pdf.as_ref().map(|doc| format!("page={}", doc.page));
             if let Some(entry) = tab.history.get_mut(tab.history_index) {
                 entry.scroll = scroll;
+                if let Some(page) = page {
+                    entry.heading = Some(page);
+                }
             }
         }
     }
@@ -1907,6 +1953,7 @@ impl State {
                 };
                 self.indexed_saves.clear();
                 self.embeds.adopt(&self.root, &vault.tree);
+                self.pdf.adopt(&self.root);
                 self.tree = vault.tree;
                 self.tree_index = vault.tree_index;
                 self.install_index(vault.index);
@@ -2344,6 +2391,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if graph::on_key(state, event, tx) {
         return true;
     }
+    if pdf::on_key(state, event, tx) {
+        return true;
+    }
     if event.mods != Mods::default() {
         return false;
     }
@@ -2427,6 +2477,7 @@ pub(crate) fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
     changed |= state.embeds.take_dirty();
+    changed |= state.pdf.take_dirty();
     changed |= state.drain_study(tx.clock());
     if let Some(due) = state.study_wake(tx.clock()) {
         tx.wake_at(due);
@@ -2461,6 +2512,38 @@ fn scene_pitches(state: &mut State) {
         return;
     }
     let _ = state.open_sync(PITCH_NOTE);
+}
+
+/// A PDF open in its viewer tab, as the toolbar, the page shadow and the page counter look.
+fn scene_pdf(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(REFERENCE_PDF);
+}
+
+fn scene_pdf_light(state: &mut State) {
+    scene_pdf(state);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
+}
+
+/// A note that embeds a PDF, for the inline preview card. The note lives in memory, so the
+/// read-only sample vault is never written.
+fn scene_pdf_embed(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let source = format!("![[{REFERENCE_PDF}]]\n");
+    let tab = &mut state.panes[0].tabs[0];
+    tab.note = Some(vault::LoadedNote {
+        path: "References/PDF preview.md".to_owned(),
+        document: core_markdown::parse(&source),
+        source,
+    });
+    tab.editor.mode = editor_view::Mode::Reading;
 }
 
 fn scene_kitchen_sink(state: &mut State) {
@@ -2756,6 +2839,7 @@ fn main() {
         min_size: Some((900.0, 600.0)),
         setup: Some(|state: &mut State, waker: Waker| {
             state.embeds.set_waker(waker.clone());
+            state.pdf.set_waker(waker.clone());
             state.study.set_waker(waker.clone());
             state.loader.set_waker(waker.clone());
             state.saver.set_waker(waker.clone());
@@ -2768,6 +2852,9 @@ fn main() {
         on_key: Some(on_key),
         scenes: &[
             ("pitches", scene_pitches),
+            ("pdf", scene_pdf),
+            ("pdf-light", scene_pdf_light),
+            ("pdf-embed", scene_pdf_embed),
             ("kitchen-sink", scene_kitchen_sink),
             ("split", scene_split),
             ("sidebar-narrow", |state| {

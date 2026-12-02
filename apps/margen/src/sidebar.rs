@@ -348,7 +348,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         row = row.expanded(open).on_press(move |s: &mut State| {
             s.toggle_folder(&toggle);
         });
-    } else if node.path.is_markdown() {
+    } else if node.path.is_markdown() || crate::pdf::is_pdf(&path) {
         let target = path.clone();
         row = row.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
             let new_tab = tx.mods().cmd || tx.mods().ctrl;

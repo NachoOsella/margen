@@ -672,6 +672,24 @@ catalog! {
         "Una sesión empieza con las tarjetas nuevas que aún caben hoy y después muestra todas las que tocan. La retención deseada es la proporción de repasos que quieres recordar cuando una tarjeta vuelve. En la última semana antes de un examen el objetivo sube a la retención del examen para que los últimos repasos caigan más cerca del día del examen.";
     StudyCardOne => "{} card", "{} tarjeta";
     StudyCardMany => "{} cards", "{} tarjetas";
+
+    // PDF viewer
+    PdfViewer => "PDF viewer", "Visor de PDF";
+    PdfPage => "Page", "Página";
+    PdfPreviousPage => "Previous page", "Página anterior";
+    PdfNextPage => "Next page", "Página siguiente";
+    PdfFitWidth => "Fit width", "Ajustar al ancho";
+    PdfFit => "Fit", "Ajustar";
+    PdfZoomIn => "Zoom in", "Acercar";
+    PdfZoomOut => "Zoom out", "Alejar";
+    PdfOpenExternally => "Open externally", "Abrir externamente";
+    PdfOpenInTab => "Open in tab", "Abrir en pestaña";
+    PdfLoadingPage => "Rendering page...", "Procesando la página...";
+    PdfMissingTools => "Showing PDFs needs poppler: install pdftoppm and pdfinfo.",
+        "Para mostrar PDFs hace falta poppler: instala pdftoppm y pdfinfo.";
+    PdfUnreadable => "Margen could not read this PDF.", "Margen no pudo leer este PDF.";
+    PdfRefused => "This file is missing or outside the vault, so Margen does not open it.",
+        "Este archivo falta o está fuera de la bóveda, así que Margen no lo abre.";
 }
 
 #[cfg(test)]

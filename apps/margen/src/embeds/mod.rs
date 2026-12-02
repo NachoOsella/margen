@@ -263,8 +263,9 @@ impl Job {
 /// `root` is the canonical path `LocalFs` stored when the vault opened and is never resolved
 /// again: a root replaced by a link makes the canonical path of every file leave it, so reads
 /// are refused. A swap between this check and the later open remains possible; the std library
-/// has no portable `openat`, so that window is accepted, as in `LocalFs`.
-fn safe_file(root: &Path, path: &str) -> Option<PathBuf> {
+/// has no portable `openat`, so that window is accepted, as in `LocalFs`. The PDF viewer checks
+/// every path through this too, so both agree on what a vault file is.
+pub(crate) fn safe_file(root: &Path, path: &str) -> Option<PathBuf> {
     VaultPath::new(path).ok()?;
     let mut current = root.to_path_buf();
     for segment in path.split('/') {
