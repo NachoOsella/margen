@@ -13,6 +13,7 @@
 //! 4. Commit the remote side in one non-forced batch.
 //! 5. Write downloads.
 //! 6. Record the new baselines and cache the base blobs for the next three-way merge.
+//! 7. Remove the base blobs the written state no longer references.
 //!
 //! Every local write and deletion checks the blob the plan expected first, so an edit made
 //! between the listing and the write aborts that path instead of losing it. A failed conflict
@@ -640,6 +641,7 @@ pub async fn sync<H: HttpClient>(
     apply_state(&mut state, &plan, &blocked, &snapshot, &mut written);
     write_state(&fs, &state)?;
     cache_bases(&fs, &written, &mut summary.warnings);
+    prune_cache(root, &state, &mut summary.warnings);
 
     Ok(summary)
 }
@@ -1056,6 +1058,58 @@ fn cache_bases(fs: &LocalFs, written: &BTreeMap<VaultPath, Vec<u8>>, warnings: &
             ));
         }
     }
+}
+
+/// Removes the base blobs in `.app/cache/` that the written state no longer references.
+///
+/// The cache is keyed by blob SHA, so only file names shaped like one are considered: a stray
+/// file the vault never wrote is left alone. Cleanup happens after the state is durable, and a
+/// failure only costs disk space, so it is reported as a warning instead of failing the sync.
+fn prune_cache(root: &Path, state: &SyncState, warnings: &mut Vec<String>) {
+    let folder = root.join(CACHE_DIR);
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            warnings.push(format!(
+                "could not inspect the base blobs in {CACHE_DIR} ({error})"
+            ));
+            return;
+        }
+    };
+    let mut cache = BlobCache::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            warnings.push(format!("could not list a base blob in {CACHE_DIR}"));
+            continue;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_blob_sha(&name) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        // Only the keys matter; reading every cached note back to prune would cost the bytes.
+        cache.insert(name, Vec::new());
+    }
+    for sha in core_sync::stale_cache_blobs(&cache, state) {
+        let path = folder.join(&sha);
+        if let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warnings.push(format!(
+                "could not remove the stale base blob {sha} ({error})"
+            ));
+        }
+    }
+}
+
+/// Whether `name` is a lowercase, 40-character git blob SHA.
+fn is_blob_sha(name: &str) -> bool {
+    name.len() == 40
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 /// Reads the base contents the plan needs: one `Vec<u8>` per blob the sync state remembers for a

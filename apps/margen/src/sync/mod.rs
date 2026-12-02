@@ -5,6 +5,10 @@
 //! from memory and every request, disk walk and sync happens on a task thread. The same machine
 //! is what the tests drive, without a socket or a vault.
 //!
+//! Besides the connection, the panel reports the token's pairing scope, creates a branch the
+//! target fields name, and shows the active note's version history with a guarded restore. Every
+//! one of those requests also runs on a task thread.
+//!
 //! The credential lives in `.app/local/github.toml` ([`core_config::GITHUB_CREDENTIAL_PATH`]),
 //! a reserved tree the sync planner never uploads. Nothing here logs it: every error is passed
 //! through [`redact::redacted`] before it reaches the panel, and the credential's own `Debug`
@@ -16,8 +20,11 @@
 //! it does. Signing out, signing in again and changing the target are refused in the same state,
 //! so a batch is never built on a credential that changed under it.
 
+mod connect;
 mod engine;
+mod history;
 mod redact;
+mod strings;
 pub mod view;
 
 use std::collections::BTreeMap;
@@ -25,9 +32,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use core_config::{GithubCredential, commands as ids};
-use core_github::{DeviceCode, Token, TokenPoll};
+use core_github::{DeviceCode, PairingScopeReport, Repo, Token, TokenPoll};
+
+use connect::BranchError;
 use core_vault::{LocalFs, Storage, VaultPath};
+use history::{HistoryEntry, NoteBytes, RestoreBlocker, RestoreError, Version, VersionError};
 use rune::{TextEdit, Tx};
+use strings::Label;
 
 use crate::State;
 use crate::commands::Command;
@@ -85,6 +96,60 @@ impl Phase {
             Self::Running => "Syncing",
             Self::Failed => "Sync stopped",
         }
+    }
+}
+
+/// What the pairing-scope check reported, as the panel shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// The token has not been checked on this target yet.
+    #[default]
+    Unknown,
+    /// A worker is asking GitHub for the repository permissions and the token's scopes.
+    Checking,
+    /// The last check finished; the value is safe to describe in the panel.
+    Checked(PairingScopeReport),
+}
+
+/// The note-history view inside the sync panel.
+///
+/// The panel shows the commit list, one selected version's diff, and the restore action. The
+/// fields are plain data so a task thread can deliver one answer without touching the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteHistory {
+    /// Whether the panel is showing history instead of the connection.
+    pub open: bool,
+    /// The note the history belongs to.
+    pub path: String,
+    /// Whether the commit list request is in flight.
+    pub loading: bool,
+    /// Commits that touched the note, newest first.
+    pub entries: Vec<HistoryEntry>,
+    /// A redacted failure for the commit list.
+    pub error: Option<String>,
+    /// The commit whose version is selected.
+    pub selected: Option<String>,
+    /// Whether the selected version is being read.
+    pub reading: bool,
+    /// The selected version's diff and bytes, once loaded.
+    pub version: Option<Version>,
+    /// A failure while reading the selected version.
+    pub version_error: Option<VersionError>,
+    /// Whether a restore write is in flight.
+    pub restoring: bool,
+    /// A redacted notice, such as the commit a restore came from.
+    pub notice: Option<String>,
+}
+
+impl NoteHistory {
+    /// Leaves the history view and forgets everything it loaded.
+    pub fn close(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The SHA shown in the restore notice, when a version is selected.
+    pub fn selected_short(&self) -> Option<&str> {
+        self.selected.as_deref().map(history::short_sha)
     }
 }
 
@@ -150,6 +215,27 @@ pub enum Event {
     PublicRepository(String),
     /// The confirmation to upload to a public repository was written.
     PublicConfirmed(Result<(), String>),
+    /// The pairing-scope check finished.
+    ScopeChecked(Result<PairingScopeReport, String>),
+    /// The note's commit list was read.
+    HistoryLoaded {
+        /// The note the request named, so a stale answer is dropped.
+        path: String,
+        /// The commits, or a redacted failure.
+        result: Result<Vec<HistoryEntry>, String>,
+    },
+    /// One historical version was read and diffed.
+    HistoryVersionLoaded {
+        /// The commit the answer belongs to.
+        sha: String,
+        /// The version, or a redacted failure.
+        result: Result<Version, VersionError>,
+    },
+    /// A version was written back over the note.
+    HistoryRestored(Result<(), RestoreError>),
+    /// A branch was created on GitHub. The pair is the repository it was created in and the
+    /// branch name, in that order.
+    BranchCreated(Result<(String, String), BranchError>),
 }
 
 /// Work the shell starts after [`SyncUi::apply`] returns.
@@ -176,6 +262,38 @@ pub enum Effect {
     Sync(GithubCredential),
     /// Remember that this vault may upload to the named public repository.
     ConfirmPublic(String),
+    /// Check the token's pairing scope against the target repository.
+    CheckScope,
+    /// List the commits that touched the note at `path`.
+    NoteHistory {
+        /// Vault-relative note path.
+        path: String,
+    },
+    /// Read one commit's version and diff it against `current`.
+    HistoryVersion {
+        /// Vault-relative note path.
+        path: String,
+        /// The commit to read.
+        sha: String,
+        /// The note text the panel diffed against.
+        current: NoteBytes,
+    },
+    /// Write a historical version over the note.
+    RestoreVersion {
+        /// Vault-relative note path.
+        path: String,
+        /// The bytes the editor last saved, which the file must still hold.
+        expected: NoteBytes,
+        /// The historical bytes to write.
+        content: NoteBytes,
+    },
+    /// Create the branch the target fields name, at the default branch's head.
+    CreateBranch {
+        /// `owner/name` from the repository field.
+        repository: String,
+        /// The branch to create.
+        branch: String,
+    },
 }
 
 /// The sync panel's state.
@@ -194,6 +312,14 @@ pub struct SyncUi {
     pub notice: Option<String>,
     /// The public repository waiting for the person's confirmation.
     pub public_repository: Option<String>,
+    /// What the pairing-scope check reported for the stored token.
+    pub scope: Scope,
+    /// A redacted failure from the scope check.
+    pub scope_error: Option<String>,
+    /// Whether the branch-creation request is in flight.
+    pub creating_branch: bool,
+    /// The note-history view inside the panel.
+    pub history: NoteHistory,
     /// Set when the last sync changed files in the vault, so the app reloads its tree and index.
     refresh_wanted: bool,
     /// Conflict copies from the last sync.
@@ -246,6 +372,10 @@ impl SyncUi {
             error: None,
             notice: None,
             public_repository: None,
+            scope: Scope::Unknown,
+            scope_error: None,
+            creating_branch: false,
+            history: NoteHistory::default(),
             refresh_wanted: false,
             copies: Vec::new(),
             user_code: None,
@@ -277,6 +407,10 @@ impl SyncUi {
         self.notice = None;
         self.copies.clear();
         self.public_repository = None;
+        self.history.close();
+        self.scope = Scope::Unknown;
+        self.scope_error = None;
+        self.creating_branch = false;
         if !persist {
             self.phase = Phase::SignedOut;
             return;
@@ -321,7 +455,14 @@ impl SyncUi {
         if !matches!(self.pending, Pending::Known(_)) {
             self.pending = Pending::Counting;
         }
-        vec![Effect::Scan]
+        let mut effects = vec![Effect::Scan];
+        if self.is_linked() && !matches!(self.scope, Scope::Checked(_)) {
+            // The scope only moves with the token or the target, so a known answer stays.
+            self.scope = Scope::Checking;
+            self.scope_error = None;
+            effects.push(Effect::CheckScope);
+        }
+        effects
     }
 
     /// Hands a task-thread event to the machine and returns the work it wants next.
@@ -341,7 +482,14 @@ impl SyncUi {
                 } else {
                     Phase::SignedOut
                 };
-                vec![Effect::Scan]
+                let mut effects = vec![Effect::Scan];
+                if linked && self.open {
+                    // The panel opened before the credential file was read; check its scope now.
+                    self.scope = Scope::Checking;
+                    self.scope_error = None;
+                    effects.push(Effect::CheckScope);
+                }
+                effects
             }
             Event::LinkLoaded(Err(message)) => {
                 self.fail(message);
@@ -380,7 +528,8 @@ impl SyncUi {
                 self.notice = Some("Signed in".to_owned());
                 self.error = None;
                 self.pending = Pending::Counting;
-                vec![Effect::Scan]
+                self.scope = Scope::Checking;
+                vec![Effect::Scan, Effect::CheckScope]
             }
             Event::TokenStoreFailed(message) => {
                 self.phase = Phase::SignedOut;
@@ -396,7 +545,12 @@ impl SyncUi {
                     };
                 }
                 match result {
-                    Ok(()) => self.error = None,
+                    Ok(()) => {
+                        self.error = None;
+                        if self.scope == Scope::Checking && self.is_linked() {
+                            return vec![Effect::CheckScope];
+                        }
+                    }
                     Err(message) => self.fail(message),
                 }
                 vec![]
@@ -445,6 +599,7 @@ impl SyncUi {
             }
             Event::PublicRepository(repository) => {
                 self.phase = Phase::Failed;
+                self.scope = Scope::Checked(PairingScopeReport::PublicRepository);
                 self.public_repository = Some(repository);
                 self.notice = None;
                 self.error = Some(
@@ -467,6 +622,118 @@ impl SyncUi {
                 self.fail(message);
                 self.pending = Pending::Counting;
                 vec![Effect::Scan]
+            }
+            Event::ScopeChecked(result) => {
+                match result {
+                    Ok(report) => {
+                        let report = match report {
+                            // A scope name is not a credential, but a header that echoed one
+                            // must not paint it.
+                            PairingScopeReport::BroadClassicScopes(scopes) => {
+                                PairingScopeReport::BroadClassicScopes(
+                                    scopes.into_iter().map(|scope| self.redact(scope)).collect(),
+                                )
+                            }
+                            other => other,
+                        };
+                        self.scope = Scope::Checked(report);
+                        self.scope_error = None;
+                    }
+                    Err(message) => {
+                        self.scope = Scope::Unknown;
+                        self.scope_error = Some(self.redact(message));
+                    }
+                }
+                vec![]
+            }
+            Event::HistoryLoaded { path, result } => {
+                // A late answer for a note the panel no longer shows must not replace the list.
+                if !self.history.open || self.history.path != path {
+                    return vec![];
+                }
+                self.history.loading = false;
+                match result {
+                    Ok(entries) => {
+                        self.history.entries = entries;
+                        self.history.error = None;
+                    }
+                    Err(message) => {
+                        self.history.entries.clear();
+                        self.history.error = Some(format!(
+                            "{}: {}",
+                            strings::label(Label::HistoryFailed),
+                            self.redact(message)
+                        ));
+                    }
+                }
+                vec![]
+            }
+            Event::HistoryVersionLoaded { sha, result } => {
+                if !self.history.open || self.history.selected.as_deref() != Some(sha.as_str()) {
+                    return vec![];
+                }
+                self.history.reading = false;
+                match result {
+                    Ok(version) => {
+                        self.history.version = Some(version);
+                        self.history.version_error = None;
+                    }
+                    Err(error) => {
+                        self.history.version = None;
+                        self.history.version_error = Some(self.redact_version(error));
+                    }
+                }
+                vec![]
+            }
+            Event::HistoryRestored(result) => {
+                self.history.restoring = false;
+                match result {
+                    Ok(()) => {
+                        let sha = self.history.selected_short().unwrap_or_default().to_owned();
+                        self.history.selected = None;
+                        self.history.version = None;
+                        self.history.version_error = None;
+                        self.history.notice = Some(strings::restored(&sha));
+                        self.history.error = None;
+                        self.refresh_wanted = true;
+                    }
+                    Err(error) => {
+                        if error == RestoreError::Changed {
+                            // The clean tab still holds the older bytes; reload the file the user
+                            // actually has instead of leaving a stale buffer on screen.
+                            self.refresh_wanted = true;
+                        }
+                        self.history.error = Some(self.redact_restore(error));
+                    }
+                }
+                vec![]
+            }
+            Event::BranchCreated(result) => {
+                self.creating_branch = false;
+                match result {
+                    Ok((repository, branch)) => {
+                        let moved = self.credential.repository != repository;
+                        self.credential.repository = repository.clone();
+                        self.credential.branch = branch.clone();
+                        self.repository_field = edit_of(&repository);
+                        self.branch_field = edit_of(&branch);
+                        self.notice = Some(strings::branch_created(&branch));
+                        self.error = None;
+                        self.history.close();
+                        if moved {
+                            self.scope = Scope::Checking;
+                            self.scope_error = None;
+                        }
+                        if self.persist {
+                            return vec![Effect::Save(self.credential.clone())];
+                        }
+                    }
+                    Err(error) => {
+                        self.notice = None;
+                        self.error = Some(self.redact_branch(error));
+                    }
+                }
+                vec![]
             }
         }
     }
@@ -560,8 +827,19 @@ impl SyncUi {
             return Ok(());
         }
         parse_target(&repository, &branch)?;
+        let repository_moved = self.credential.repository != repository;
+        let target_moved = repository_moved || self.credential.branch != branch;
         self.credential.repository = repository;
         self.credential.branch = branch;
+        if target_moved {
+            // Another repository or branch has its own history.
+            self.history.close();
+        }
+        if repository_moved {
+            // Another repository has its own scopes.
+            self.scope = Scope::Checking;
+            self.scope_error = None;
+        }
         Ok(())
     }
 
@@ -638,6 +916,117 @@ impl SyncUi {
         vec![Effect::Scan]
     }
 
+    /// Creates the branch the target fields name.
+    ///
+    /// The branch is read from the field, not from the stored target, so a person can type a new
+    /// name and create it before saving. The worker builds it at the repository's default branch
+    /// head; an existing branch or an empty repository is reported in the panel.
+    pub fn request_create_branch(&mut self) -> Vec<Effect> {
+        if self.phase.is_running() || self.phase.is_waiting() || self.creating_branch {
+            return vec![];
+        }
+        let repository = self.repository_field.text.trim().to_owned();
+        let branch = self.branch_field.text.trim().to_owned();
+        if branch.is_empty() {
+            self.fail("set the branch to create");
+            return vec![];
+        }
+        if let Err(message) = parse_target(&repository, &branch) {
+            self.fail(message);
+            return vec![];
+        }
+        if !self.credential.is_linked() {
+            self.fail("sign in with GitHub first");
+            return vec![];
+        }
+        self.creating_branch = true;
+        self.error = None;
+        self.notice = Some(strings::creating_branch(&branch));
+        self.history.close();
+        vec![Effect::CreateBranch { repository, branch }]
+    }
+
+    /// Whether the panel offers a branch-creation action for the typed branch.
+    pub fn can_create_branch(&self) -> bool {
+        let branch = self.branch_field.text.trim();
+        self.is_linked()
+            && !self.phase.is_running()
+            && !self.creating_branch
+            && !branch.is_empty()
+            && branch != self.credential.branch
+    }
+
+    /// Opens the note-history view, keeping the connection below it.
+    ///
+    /// A path is required: the command and the panel both pass the active note. Without a link
+    /// or a note the view explains why in the active language and starts no request.
+    pub fn open_history(&mut self, path: Option<String>) -> Vec<Effect> {
+        self.history = NoteHistory {
+            open: true,
+            ..NoteHistory::default()
+        };
+        if !self.is_linked() {
+            self.history.error = Some(strings::label(Label::HistoryNeedsLink).to_owned());
+            return vec![];
+        }
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            self.history.error = Some(strings::label(Label::HistoryNeedsNote).to_owned());
+            return vec![];
+        };
+        self.history.path = path.clone();
+        self.history.loading = true;
+        vec![Effect::NoteHistory { path }]
+    }
+
+    /// Leaves the history view. The commit list and its selected version are dropped.
+    pub fn close_history(&mut self) {
+        self.history.close();
+    }
+
+    /// Selects one commit's version, starting a worker read. A version already being read or a
+    /// restore in flight refuses a second selection.
+    pub fn begin_version(&mut self, sha: &str) -> Option<String> {
+        if !self.history.open || self.history.reading || self.history.restoring {
+            return None;
+        }
+        if !self.history.entries.iter().any(|entry| entry.sha == sha) {
+            return None;
+        }
+        self.history.selected = Some(sha.to_owned());
+        self.history.reading = true;
+        self.history.version = None;
+        self.history.version_error = None;
+        self.history.notice = None;
+        Some(self.history.path.clone())
+    }
+
+    /// The selected historical bytes, when a restore can start.
+    pub fn begin_restore(&mut self) -> Option<(String, NoteBytes)> {
+        if !self.history.open || self.history.restoring || self.history.reading {
+            return None;
+        }
+        let version = self.history.version.as_ref()?;
+        let path = self.history.path.clone();
+        let content = version.content.clone();
+        self.history.restoring = true;
+        self.history.error = None;
+        self.history.notice = None;
+        Some((path, content))
+    }
+
+    /// Records a failure while reading a version, in the active language.
+    pub fn fail_version(&mut self, message: String) {
+        self.history.reading = false;
+        self.history.version = None;
+        self.history.version_error = Some(VersionError::Blocked(self.redact(message)));
+    }
+
+    /// Records a failure for a restore, in the active language.
+    pub fn fail_restore(&mut self, message: String) {
+        self.history.restoring = false;
+        self.history.error = Some(self.redact(message));
+    }
+
     /// Takes the events that arrived since the last frame.
     pub fn take_events(&self) -> Vec<Event> {
         self.worker.take()
@@ -677,6 +1066,7 @@ impl SyncUi {
         self.copies = vec![
             "Pitches/Local LLMs make note-taking private again (conflict 2026-11-30).md".to_owned(),
         ];
+        self.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
         self.now = now;
     }
 
@@ -698,6 +1088,10 @@ impl SyncUi {
         self.repository_field = edit_of(&credential.repository);
         self.branch_field = edit_of(&credential.branch);
         self.credential = credential;
+        self.history.close();
+        self.scope = Scope::Unknown;
+        self.scope_error = None;
+        self.creating_branch = false;
     }
 
     fn clear_code(&mut self) {
@@ -706,10 +1100,39 @@ impl SyncUi {
         self.verification_uri = None;
     }
 
+    /// Replaces every occurrence of the stored token with the redaction placeholder.
+    fn redact(&self, message: impl Into<String>) -> String {
+        let secrets = [self.credential.token.as_str()];
+        redact::redacted(message, &secrets)
+    }
+
+    fn redact_version(&self, error: VersionError) -> VersionError {
+        match error {
+            VersionError::Remote(message) => VersionError::Remote(self.redact(message)),
+            other => other,
+        }
+    }
+
+    fn redact_restore(&self, error: RestoreError) -> String {
+        match error {
+            RestoreError::Local(message) => {
+                strings::restore_error(&RestoreError::Local(self.redact(message)))
+            }
+            RestoreError::Changed => strings::restore_error(&RestoreError::Changed),
+        }
+    }
+
+    fn redact_branch(&self, error: BranchError) -> String {
+        let error = match error {
+            BranchError::Remote(message) => BranchError::Remote(self.redact(message)),
+            other => other,
+        };
+        strings::branch_error(&error)
+    }
+
     /// Stores a redacted failure.
     fn fail(&mut self, message: impl Into<String>) {
-        let secrets = [self.credential.token.as_str()];
-        self.error = Some(redact::redacted(message, &secrets));
+        self.error = Some(self.redact(message));
     }
 }
 
@@ -740,11 +1163,15 @@ fn client_id() -> Result<String, String> {
 
 /// The commands the panel adds to the palette and the hotkeys.
 pub fn commands() -> Vec<Command> {
-    vec![Command::new(
-        ids::SYNC,
-        "GitHub: Open the sync panel",
-        |state, tx| state.open_sync_panel(tx),
-    )]
+    vec![
+        Command::new(ids::SYNC, "GitHub: Open the sync panel", |state, tx| {
+            state.open_sync_panel(tx)
+        }),
+        Command::new("sync:history", "GitHub: Note history", |state, tx| {
+            state.open_note_history(tx)
+        })
+        .when(|state| state.sync_ui.is_linked() && state.active_path().is_some()),
+    ]
 }
 
 impl State {
@@ -836,6 +1263,105 @@ impl State {
         }
     }
 
+    /// Opens the panel on the active note's version history.
+    pub fn open_note_history(&mut self, tx: &mut Tx) {
+        let path = self.active_path().map(str::to_owned);
+        if !self.sync_ui.open {
+            self.open_sync_panel(tx);
+        }
+        for effect in self.sync_ui.open_history(path) {
+            self.run_sync_effect(effect);
+        }
+        tx.focus("sync:history-back", true);
+    }
+
+    /// Leaves the history view and returns to the connection.
+    pub fn close_note_history(&mut self, tx: &mut Tx) {
+        self.sync_ui.close_history();
+        tx.focus("sync:history", true);
+    }
+
+    /// Reads one commit's version of the open note and diffs it against the editor's text.
+    pub fn select_history_commit(&mut self, sha: &str) {
+        let Some(path) = self.sync_ui.begin_version(sha) else {
+            return;
+        };
+        let current = match self.active_note_bytes(&path) {
+            Ok(current) => current,
+            Err(message) => {
+                self.sync_ui.fail_version(message);
+                return;
+            }
+        };
+        self.run_sync_effect(Effect::HistoryVersion {
+            path,
+            sha: sha.to_owned(),
+            current,
+        });
+    }
+
+    /// Writes the selected version back, refusing while the open tab has unsaved changes.
+    ///
+    /// The editor's last saved bytes are the expected base, so the storage layer refuses when the
+    /// file changed on disk in the meantime. A clean tab reloads from the vault once the write
+    /// lands, and the file it replaced stays in the vault's trash.
+    pub fn restore_history_version(&mut self) {
+        let path = self.sync_ui.history.path.clone();
+        let open = self.active_tab().and_then(|tab| {
+            tab.note.as_ref().map(|note| {
+                let clean = !tab.editor.dirty && !tab.editor.conflict && tab.editor.in_flight == 0;
+                (note.path.as_str(), clean)
+            })
+        });
+        if let Some(blocker) = history::restore_blocker(&path, open) {
+            let message = match blocker {
+                RestoreBlocker::NoNote => strings::label(Label::RestoreNeedsNote),
+                RestoreBlocker::DifferentNote => strings::label(Label::RestoreOtherNote),
+                RestoreBlocker::UnsavedChanges => strings::label(Label::RestoreUnsaved),
+            };
+            self.sync_ui.fail_restore(message.to_owned());
+            return;
+        }
+        let expected = match self.active_tab() {
+            Some(tab) => NoteBytes::new(tab.editor.saved.as_bytes().to_vec()),
+            None => {
+                self.sync_ui
+                    .fail_restore(strings::label(Label::RestoreNeedsNote).to_owned());
+                return;
+            }
+        };
+        let Some((path, content)) = self.sync_ui.begin_restore() else {
+            return;
+        };
+        self.run_sync_effect(Effect::RestoreVersion {
+            path,
+            expected,
+            content,
+        });
+    }
+
+    /// Creates the branch the panel's fields name.
+    pub fn create_sync_branch(&mut self) {
+        for effect in self.sync_ui.request_create_branch() {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    /// The open note's whole source, including its frontmatter, when it is the requested note.
+    fn active_note_bytes(&self, path: &str) -> Result<NoteBytes, String> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| strings::label(Label::RestoreNeedsNote).to_owned())?;
+        let note = tab
+            .note
+            .as_ref()
+            .ok_or_else(|| strings::label(Label::RestoreNeedsNote).to_owned())?;
+        if note.path != path {
+            return Err(strings::label(Label::RestoreOtherNote).to_owned());
+        }
+        Ok(NoteBytes::new(tab.editor.source().into_bytes()))
+    }
+
     /// Starts the work one effect names, unless this run must not touch disk or network.
     pub(crate) fn run_sync_effect(&mut self, effect: Effect) {
         if !self.persist {
@@ -862,6 +1388,21 @@ impl State {
             Effect::Scan => spawn_scan(worker, root, self.sync_ui.credential.clone()),
             Effect::Sync(credential) => spawn_sync(worker, root, credential),
             Effect::ConfirmPublic(repository) => spawn_confirm_public(worker, root, repository),
+            Effect::CheckScope => spawn_scope(worker, self.sync_ui.credential.clone()),
+            Effect::NoteHistory { path } => {
+                spawn_history(worker, self.sync_ui.credential.clone(), path)
+            }
+            Effect::HistoryVersion { path, sha, current } => {
+                spawn_version(worker, self.sync_ui.credential.clone(), path, sha, current)
+            }
+            Effect::RestoreVersion {
+                path,
+                expected,
+                content,
+            } => spawn_restore(worker, root, path, expected, content),
+            Effect::CreateBranch { repository, branch } => {
+                spawn_create_branch(worker, self.sync_ui.credential.clone(), repository, branch)
+            }
         }
     }
 }
@@ -1184,6 +1725,215 @@ fn spawn_confirm_public(worker: Worker, root: PathBuf, repository: String) {
     });
     if let Err(error) = result {
         worker.deliver(Event::PublicConfirmed(Err(error.to_string())));
+    }
+}
+
+fn spawn_scope(worker: Worker, credential: GithubCredential) {
+    let Ok(repo) = Repo::parse(&credential.repository) else {
+        worker.deliver(Event::ScopeChecked(Err(
+            "the repository is written as owner/name".to_owned(),
+        )));
+        return;
+    };
+    let token = Token::new(credential.token.clone());
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-scope", move || {
+        let event = match flatten(
+            http().and_then(|http| blocking(connect::check_scope(http, token, &repo))),
+        ) {
+            Ok(report) => Event::ScopeChecked(Ok(report)),
+            Err(message) => Event::ScopeChecked(Err(redact_with(&credential, message))),
+        };
+        task.deliver(event);
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::ScopeChecked(Err(error.to_string())));
+    }
+}
+
+fn spawn_history(worker: Worker, credential: GithubCredential, path: String) {
+    let Ok(repo) = Repo::parse(&credential.repository) else {
+        worker.deliver(Event::HistoryLoaded {
+            path,
+            result: Err("the repository is written as owner/name".to_owned()),
+        });
+        return;
+    };
+    let token = Token::new(credential.token.clone());
+    let branch = credential.branch.clone();
+    let request_path = path.clone();
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-history", move || {
+        let loaded = flatten(http().and_then(|http| {
+            blocking(history::list_commits(
+                http,
+                token,
+                &repo,
+                &branch,
+                &request_path,
+            ))
+        }));
+        let event = match loaded {
+            Ok(entries) => Event::HistoryLoaded {
+                path: request_path,
+                result: Ok(entries),
+            },
+            Err(message) => Event::HistoryLoaded {
+                path: request_path,
+                result: Err(redact_with(&credential, message)),
+            },
+        };
+        task.deliver(event);
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::HistoryLoaded {
+            path,
+            result: Err(error.to_string()),
+        });
+    }
+}
+
+fn spawn_version(
+    worker: Worker,
+    credential: GithubCredential,
+    path: String,
+    sha: String,
+    current: NoteBytes,
+) {
+    let Ok(repo) = Repo::parse(&credential.repository) else {
+        worker.deliver(Event::HistoryVersionLoaded {
+            sha,
+            result: Err(VersionError::Remote(
+                "the repository is written as owner/name".to_owned(),
+            )),
+        });
+        return;
+    };
+    let token = Token::new(credential.token.clone());
+    let loaded_sha = sha.clone();
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-version", move || {
+        let loaded = flatten_error(
+            http().and_then(|http| {
+                blocking(history::version_at(
+                    http,
+                    token,
+                    &repo,
+                    &path,
+                    &loaded_sha,
+                    &current,
+                ))
+            }),
+            VersionError::Remote,
+        );
+        let event = match loaded {
+            Ok(version) => Event::HistoryVersionLoaded {
+                sha: loaded_sha,
+                result: Ok(version),
+            },
+            Err(error) => Event::HistoryVersionLoaded {
+                sha: loaded_sha,
+                result: Err(redact_version(error, &credential)),
+            },
+        };
+        task.deliver(event);
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::HistoryVersionLoaded {
+            sha,
+            result: Err(VersionError::Remote(error.to_string())),
+        });
+    }
+}
+
+fn spawn_restore(
+    worker: Worker,
+    root: PathBuf,
+    path: String,
+    expected: NoteBytes,
+    content: NoteBytes,
+) {
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-restore", move || {
+        task.deliver(Event::HistoryRestored(history::restore(
+            &root,
+            &path,
+            expected.as_bytes(),
+            content.as_bytes(),
+        )));
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::HistoryRestored(Err(RestoreError::Local(
+            error.to_string(),
+        ))));
+    }
+}
+
+fn spawn_create_branch(
+    worker: Worker,
+    credential: GithubCredential,
+    repository: String,
+    branch: String,
+) {
+    let Ok(repo) = Repo::parse(&repository) else {
+        worker.deliver(Event::BranchCreated(Err(BranchError::Remote(
+            "the repository is written as owner/name".to_owned(),
+        ))));
+        return;
+    };
+    let token = Token::new(credential.token.clone());
+    let requested = branch.clone();
+    let task = worker.clone();
+    let result = rune::task::spawn("margen-sync-branch", move || {
+        let created = flatten_error(
+            http()
+                .and_then(|http| blocking(connect::create_branch(http, token, &repo, &requested))),
+            BranchError::Remote,
+        );
+        let event = match created {
+            Ok(name) => Event::BranchCreated(Ok((repository, name))),
+            Err(error) => Event::BranchCreated(Err(redact_branch(error, &credential))),
+        };
+        task.deliver(event);
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::BranchCreated(Err(BranchError::Remote(
+            error.to_string(),
+        ))));
+    }
+}
+
+/// Collapses a runtime failure and a call failure into one answer.
+fn flatten<T>(outcome: Result<Result<T, String>, String>) -> Result<T, String> {
+    match outcome {
+        Ok(inner) => inner,
+        Err(message) => Err(message),
+    }
+}
+
+/// Like [`flatten`], for a call whose own failure type is not a string.
+fn flatten_error<T, E>(
+    outcome: Result<Result<T, E>, String>,
+    wrapper: impl FnOnce(String) -> E,
+) -> Result<T, E> {
+    match outcome {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error),
+        Err(message) => Err(wrapper(message)),
+    }
+}
+
+fn redact_version(error: VersionError, credential: &GithubCredential) -> VersionError {
+    match error {
+        VersionError::Remote(message) => VersionError::Remote(redact_with(credential, message)),
+        other => other,
+    }
+}
+
+fn redact_branch(error: BranchError, credential: &GithubCredential) -> BranchError {
+    match error {
+        BranchError::Remote(message) => BranchError::Remote(redact_with(credential, message)),
+        other => other,
     }
 }
 

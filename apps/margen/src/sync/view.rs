@@ -1,16 +1,21 @@
-//! The sync panel: the connection state, the last sync, the local change count and one button.
+//! The sync panel: the connection state, the last sync, the local change count, the pairing
+//! scope, the branch action and the note's version history.
 //!
 //! The panel paints from [`SyncUi`](super::SyncUi) only. Every action queues an effect that runs
 //! on a task thread, so pressing Sync returns the frame immediately and the panel keeps
 //! reporting the phase the machine is in.
 
-use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
+use core_sync::DiffLine;
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
 
-use super::{Pending, Phase};
+use super::history::restore_blocker;
+use super::strings::{self, Label};
+use super::{Pending, Phase, Scope};
 use crate::State;
 use crate::icons;
 use crate::settings::controls;
 use crate::theme::{self, Theme};
+use crate::widgets;
 
 /// The whole modal layer: the scrim and the dialog.
 pub fn view(theme: &Theme, state: &State) -> El {
@@ -26,7 +31,11 @@ fn modal(theme: &Theme, state: &State) -> El {
     col()
         .key("sync:panel")
         .role("dialog")
-        .label("GitHub sync")
+        .label(if state.sync_ui.history.open {
+            strings::label(Label::NoteHistory)
+        } else {
+            "GitHub sync"
+        })
         .modal_tx(true, |state: &mut State, tx: &mut Tx| {
             state.close_sync_panel(tx)
         })
@@ -53,19 +62,25 @@ fn header(theme: &Theme, state: &State) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(icon(&icons::SYNC, 16.0).color(theme.text_muted))
         .child(
-            text("GitHub sync")
-                .font(theme.ui(600.0))
-                .color(theme.text_normal),
+            text(if state.sync_ui.history.open {
+                strings::label(Label::NoteHistory)
+            } else {
+                "GitHub sync"
+            })
+            .font(theme.ui(600.0))
+            .color(theme.text_normal),
         )
-        .child(if state.sync_ui.phase == Phase::SignedOut {
-            el().w(0.0).h(0.0)
-        } else {
-            text(state.sync_ui.phase.title())
-                .key("sync:phase")
-                .font(theme::palette_footer())
-                .color(theme.text_faint)
-                .ml(6.0)
-        })
+        .child(
+            if state.sync_ui.phase == Phase::SignedOut || state.sync_ui.history.open {
+                el().w(0.0).h(0.0)
+            } else {
+                text(state.sync_ui.phase.title())
+                    .key("sync:phase")
+                    .font(theme::palette_footer())
+                    .color(theme.text_faint)
+                    .ml(6.0)
+            },
+        )
 }
 
 fn body(theme: &Theme, state: &State) -> El {
@@ -79,6 +94,10 @@ fn body(theme: &Theme, state: &State) -> El {
         .pb(theme::SYNC_PAD)
         .gap(12.0)
         .scroll(ScrollSpec::default());
+
+    if ui.history.open {
+        return body.child(history_view(theme, state));
+    }
 
     if let Some(error) = &ui.error {
         body = body.child(banner(theme, "sync:error", error, theme.warning));
@@ -245,6 +264,24 @@ fn connected(theme: &Theme, state: &State) -> El {
         body = body.child(info_row(theme, "sync:notice", "Result", notice.clone()));
     }
     body = body.child(target_fields(theme, state));
+    body = body.child(scope_row(theme, state));
+    if let Some(action) = branch_action(theme, state) {
+        body = body.child(action);
+    }
+    if ui.is_linked() && state.active_path().is_some() {
+        body = body.child(
+            row().w_full().child(
+                widgets::button(
+                    theme,
+                    "sync:history",
+                    strings::label(Label::History),
+                    widgets::Tier::Secondary,
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_note_history(tx)),
+            ),
+        );
+    }
     if let Some(repository) = &ui.public_repository {
         body = body.child(
             secondary(
@@ -317,6 +354,413 @@ fn target_fields(theme: &Theme, state: &State) -> El {
                 |state| state.save_sync_target(),
             ),
         ))
+}
+
+/// The pairing-scope check: a dot, its label, and the reason when the token is not safe to pair.
+fn scope_row(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let (ink, message) = match &ui.scope {
+        Scope::Unknown => (
+            theme.text_faint,
+            match &ui.scope_error {
+                Some(detail) => strings::scope_failure(detail),
+                None => strings::label(Label::ScopeUnknown).to_owned(),
+            },
+        ),
+        Scope::Checking => (
+            theme.text_faint,
+            strings::label(Label::ScopeChecking).to_owned(),
+        ),
+        Scope::Checked(report) => (
+            if report.is_safe() {
+                theme.accent
+            } else {
+                theme.warning
+            },
+            strings::scope(report),
+        ),
+    };
+    row()
+        .key("sync:scope")
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(
+            text(strings::label(Label::ScopeTitle))
+                .font(theme.ui(400.0))
+                .color(theme.text_faint)
+                .w(theme::SYNC_LABEL_WIDTH),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .gap(8.0)
+                .items_start()
+                .child(el().size(8.0, 8.0).radius(4.0).fill(ink).mt(5.0))
+                .child(
+                    text(message)
+                        .font(theme::palette_meta())
+                        .color(ink)
+                        .grow(1.0)
+                        .wrap(),
+                ),
+        )
+}
+
+/// The branch-creation action, when the typed branch differs from the stored one.
+fn branch_action(theme: &Theme, state: &State) -> Option<El> {
+    let ui = &state.sync_ui;
+    let branch = ui.branch_field.text.trim();
+    if !ui.is_linked() || ui.phase == Phase::Running || branch.is_empty() || branch == ui.branch() {
+        return None;
+    }
+    let label = if ui.creating_branch {
+        strings::creating_branch(branch)
+    } else {
+        strings::create_branch(branch)
+    };
+    let mut button = widgets::button(
+        theme,
+        "sync:create-branch",
+        &label,
+        widgets::Tier::Secondary,
+    )
+    .cursor(Cursor::Pointer);
+    if ui.can_create_branch() {
+        button = button.on_press_tx(|state: &mut State, _: &mut Tx| state.create_sync_branch());
+    } else {
+        button = button.disabled(true);
+    }
+    Some(row().w_full().child(button))
+}
+
+/// The note-history view: the commit list, one version's diff and the restore action.
+fn history_view(theme: &Theme, state: &State) -> El {
+    let book = &state.sync_ui.history;
+    let mut view = col().key("sync:history").w_full().gap(10.0);
+
+    view = view.child(
+        row()
+            .key("sync:history-bar")
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(
+                widgets::button(
+                    theme,
+                    "sync:history-back",
+                    strings::label(Label::Back),
+                    widgets::Tier::Ghost,
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_note_history(tx)),
+            )
+            .child(
+                text(book.path.clone())
+                    .key("sync:history-path")
+                    .font(theme.mono_at(11.5))
+                    .color(theme.text_muted)
+                    .grow(1.0)
+                    .wrap_anywhere(),
+            ),
+    );
+
+    if let Some(error) = &book.error {
+        view = view.child(banner(theme, "sync:history-error", error, theme.warning));
+    }
+    if let Some(notice) = &book.notice {
+        view = view.child(
+            text(notice.clone())
+                .key("sync:history-notice")
+                .font(theme::palette_meta())
+                .color(theme.accent)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if book.loading {
+        view = view.child(muted(theme, "sync:history-loading", Label::HistoryLoading));
+    } else if book.entries.is_empty() {
+        if book.error.is_none() {
+            view = view.child(muted(theme, "sync:history-empty", Label::HistoryEmpty));
+        }
+    } else {
+        let mut list = col().key("sync:history-list").w_full().gap(2.0);
+        for (index, entry) in book.entries.iter().enumerate() {
+            let selected = book.selected.as_deref() == Some(entry.sha.as_str());
+            list = list.child(commit_row(theme, entry, selected, index));
+            if selected {
+                // The diff sits under the commit it belongs to instead of a page further down.
+                list = list.child(version_section(theme, state));
+            }
+        }
+        view = view.child(list);
+    }
+    view
+}
+
+fn commit_row(
+    theme: &Theme,
+    entry: &super::history::HistoryEntry,
+    selected: bool,
+    index: usize,
+) -> El {
+    let sha = entry.sha.clone();
+    row()
+        .key(format!("sync:history-commit:{index}"))
+        .role("button")
+        .label(strings::show_version(entry.short_sha()))
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .gap(10.0)
+        .px(8.0)
+        .py(6.0)
+        .items_start()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(if selected {
+            theme.item_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.99)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |state: &mut State, _: &mut Tx| state.select_history_commit(&sha))
+        .child(
+            text(entry.short_sha().to_owned())
+                .font(theme.mono_at(11.0))
+                .color(theme.text_faint)
+                .w(52.0),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(
+                    text(entry.subject().to_owned())
+                        .font(theme.ui(400.0))
+                        .color(theme.text_normal)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(commit_meta(entry))
+                        .font(theme::palette_footer())
+                        .color(theme.text_faint)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+}
+
+fn commit_meta(entry: &super::history::HistoryEntry) -> String {
+    let mut parts = Vec::new();
+    if let Some(author) = entry
+        .author
+        .as_deref()
+        .filter(|author| !author.trim().is_empty())
+    {
+        parts.push(author.to_owned());
+    }
+    if let Some(date) = entry.date_label() {
+        parts.push(date);
+    }
+    parts.join(" · ")
+}
+
+/// The selected version: its message, colored line diff and restore action.
+fn version_section(theme: &Theme, state: &State) -> El {
+    let book = &state.sync_ui.history;
+    let mut section = col().key("sync:version").w_full().gap(8.0);
+
+    if book.reading {
+        return section.child(muted(theme, "sync:version-loading", Label::VersionLoading));
+    }
+    let Some(version) = &book.version else {
+        if let Some(error) = &book.version_error {
+            return section.child(banner(
+                theme,
+                "sync:version-error",
+                &strings::version_error(error),
+                theme.warning,
+            ));
+        }
+        return section;
+    };
+
+    let entry = book.entries.iter().find(|entry| entry.sha == version.sha);
+    if let Some(entry) = entry {
+        section = section
+            .child(
+                text(entry.subject().to_owned())
+                    .key("sync:version-subject")
+                    .font(theme.ui(500.0))
+                    .color(theme.text_normal)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text(commit_meta(entry))
+                    .font(theme::palette_footer())
+                    .color(theme.text_faint)
+                    .w_full()
+                    .wrap(),
+            );
+    }
+    section = section.child(
+        row()
+            .key("sync:version-meta")
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(
+                text(version.short_sha().to_owned())
+                    .font(theme.mono_at(11.5))
+                    .color(theme.text_faint),
+            )
+            .child(
+                text(strings::diff_counts(
+                    version.diff.added,
+                    version.diff.removed,
+                ))
+                .font(theme.mono_at(11.5))
+                .color(theme.text_muted),
+            ),
+    );
+
+    if version.diff.is_empty() {
+        section = section.child(
+            text(strings::label(Label::VersionMatches))
+                .key("sync:version-matches")
+                .font(theme::palette_meta())
+                .color(theme.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        section = section.child(diff_view(theme, version));
+    }
+
+    section = section.child(restore_row(theme, state, version));
+    section
+}
+
+fn diff_view(theme: &Theme, version: &super::history::Version) -> El {
+    let mut view = col().key("sync:diff").w_full().gap(2.0);
+    for (hunk_index, hunk) in version.diff.hunks.iter().enumerate() {
+        view = view.child(
+            text(format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+            ))
+            .key(format!("sync:diff:hunk:{hunk_index}"))
+            .font(theme.mono_at(11.0))
+            .color(theme.text_faint)
+            .w_full(),
+        );
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            view = view.child(diff_line(theme, line, hunk_index, line_index));
+        }
+    }
+    view
+}
+
+fn diff_line(theme: &Theme, line: &DiffLine, hunk: usize, index: usize) -> El {
+    let (fill, ink, sign, number) = match line {
+        DiffLine::Added { new_line, .. } => (theme.accent_soft, theme.accent, "+", *new_line),
+        DiffLine::Removed { old_line, .. } => (
+            theme.danger.alpha(if theme.dark { 0.12 } else { 0.08 }),
+            theme.danger,
+            "-",
+            *old_line,
+        ),
+        DiffLine::Context { new_line, .. } => {
+            (Color::TRANSPARENT, theme.text_muted, " ", *new_line)
+        }
+    };
+    row()
+        .key(format!("sync:diff:{hunk}:{index}"))
+        .w_full()
+        .gap(6.0)
+        .px(6.0)
+        .py(1.0)
+        .radius(3.0)
+        .fill(fill)
+        .child(
+            text(number.to_string())
+                .font(theme.mono_at(10.5))
+                .color(theme.text_faint)
+                .w(30.0),
+        )
+        .child(text(sign).font(theme.mono_at(11.5)).color(ink).w(10.0))
+        .child(
+            text(line.text().to_owned())
+                .font(theme.mono_at(11.5))
+                .color(ink)
+                .grow(1.0)
+                .wrap_anywhere(),
+        )
+}
+
+fn restore_row(theme: &Theme, state: &State, version: &super::history::Version) -> El {
+    let book = &state.sync_ui.history;
+    let active = state.active_tab().and_then(|tab| {
+        tab.note.as_ref().map(|note| {
+            let clean = !tab.editor.dirty && !tab.editor.conflict && tab.editor.in_flight == 0;
+            (note.path.as_str(), clean)
+        })
+    });
+    let blocker = restore_blocker(&book.path, active);
+    let label = if book.restoring {
+        strings::label(Label::Restoring)
+    } else {
+        strings::label(Label::RestoreThisVersion)
+    };
+    let mut button = widgets::button(theme, "sync:history-restore", label, widgets::Tier::Danger)
+        .cursor(Cursor::Pointer);
+    if blocker.is_none() && !book.restoring && !version.diff.is_empty() {
+        button =
+            button.on_press_tx(|state: &mut State, _: &mut Tx| state.restore_history_version());
+    } else {
+        button = button.disabled(true);
+    }
+
+    let hint = match blocker {
+        Some(blocker) => (
+            theme.warning,
+            strings::label(match blocker {
+                super::history::RestoreBlocker::NoNote => Label::RestoreNeedsNote,
+                super::history::RestoreBlocker::DifferentNote => Label::RestoreOtherNote,
+                super::history::RestoreBlocker::UnsavedChanges => Label::RestoreUnsaved,
+            }),
+        ),
+        None => (theme.text_faint, strings::label(Label::RestoreKeepsTrash)),
+    };
+    row()
+        .key("sync:restore")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(button)
+        .child(
+            text(hint.1.to_owned())
+                .font(theme::palette_footer())
+                .color(hint.0)
+                .grow(1.0)
+                .wrap(),
+        )
+}
+
+fn muted(theme: &Theme, key: &str, label: Label) -> El {
+    text(strings::label(label))
+        .key(key)
+        .font(theme::palette_meta())
+        .color(theme.text_faint)
+        .w_full()
+        .wrap()
 }
 
 fn field_row(theme: &Theme, label: &str, control: El) -> El {

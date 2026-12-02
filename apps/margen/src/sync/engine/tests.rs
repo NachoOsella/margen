@@ -125,6 +125,53 @@ fn the_first_sync_uploads_the_vault_and_seeds_an_empty_repository() {
 }
 
 #[test]
+fn a_sync_prunes_the_base_blobs_the_written_state_no_longer_references() {
+    let root = temp_vault("prune");
+    write(&root, "A.md", "a one\n");
+    write(&root, "B.md", "b one\n");
+    let fake = Fake::default();
+    run_sync(&fake, &root).expect("the first sync succeeds");
+
+    let stale = blob_sha(b"a one\n");
+    let kept_b = blob_sha(b"b one\n");
+    assert!(root.join(CACHE_DIR).join(&stale).exists());
+    assert!(root.join(CACHE_DIR).join(&kept_b).exists());
+
+    write(&root, "A.md", "a two\n");
+    let summary = run_sync(&fake, &root).expect("the second sync succeeds");
+    let kept_a = blob_sha(b"a two\n");
+
+    assert!(
+        !root.join(CACHE_DIR).join(&stale).exists(),
+        "the unreferenced base is gone"
+    );
+    assert!(root.join(CACHE_DIR).join(&kept_a).exists());
+    assert!(
+        root.join(CACHE_DIR).join(&kept_b).exists(),
+        "the unchanged note's base stays"
+    );
+    assert!(summary.warnings.is_empty(), "{summary:?}");
+
+    let state = core_sync::SyncState::from_json(
+        &std::fs::read_to_string(root.join(core_sync::SYNC_STATE_PATH))
+            .expect("the state is written"),
+    )
+    .expect("the state parses");
+    for entry in std::fs::read_dir(root.join(CACHE_DIR)).expect("the cache folder") {
+        let name = entry
+            .expect("a cache entry")
+            .file_name()
+            .into_string()
+            .expect("a UTF-8 blob name");
+        assert!(
+            state.blobs().any(|blob| blob == name),
+            "every cached base is referenced: {name}"
+        );
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn a_second_sync_with_no_edits_transfers_nothing() {
     let root = temp_vault("repeat");
     write(&root, "Notes/Today.md", "first draft\n");
@@ -579,6 +626,14 @@ struct Remote {
     move_after: Option<usize>,
     truncate: bool,
     public: bool,
+    scopes: Option<String>,
+    read_only: bool,
+    /// Commits returned by `GET /commits?path=...`, keyed by the note path.
+    history: BTreeMap<String, Vec<Value>>,
+    /// Raw file bytes returned by `GET /contents/{path}?ref=...`, keyed by `path@ref`.
+    versions: BTreeMap<String, Vec<u8>>,
+    /// Created branch heads, by branch name.
+    branches: BTreeMap<String, String>,
     /// A file to create on the given ref read: it appears after the plan, before the writes.
     create_on_read: Option<(usize, PathBuf)>,
     calls: Vec<String>,
@@ -589,7 +644,7 @@ impl Fake {
         self.inner.lock().unwrap().files.clone()
     }
 
-    fn head(&self) -> String {
+    pub(crate) fn head(&self) -> String {
         self.inner.lock().unwrap().head.clone().unwrap_or_default()
     }
 
@@ -598,7 +653,7 @@ impl Fake {
     }
 
     /// Another device edits a path, moving the branch.
-    fn set_remote(&self, path: &str, content: &str) {
+    pub(crate) fn set_remote(&self, path: &str, content: &str) {
         let mut remote = self.inner.lock().unwrap();
         remote
             .files
@@ -628,8 +683,41 @@ impl Fake {
         remote.create_on_read = Some((remote.ref_reads + 2, path));
     }
 
-    fn make_public(&self) {
+    pub(crate) fn make_public(&self) {
         self.inner.lock().unwrap().public = true;
+    }
+
+    /// Scripts the commits the history route returns for `path`.
+    pub(crate) fn script_history(&self, path: &str, commits: Vec<Value>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .history
+            .insert(path.to_owned(), commits);
+    }
+
+    /// Scripts the bytes the Contents route returns for `path` at `reference`.
+    pub(crate) fn script_version(&self, path: &str, reference: &str, content: &str) {
+        self.inner
+            .lock()
+            .unwrap()
+            .versions
+            .insert(format!("{path}@{reference}"), content.as_bytes().to_vec());
+    }
+
+    /// Sets the `X-OAuth-Scopes` header the repository answer carries.
+    pub(crate) fn set_scopes(&self, scopes: &str) {
+        self.inner.lock().unwrap().scopes = Some(scopes.to_owned());
+    }
+
+    /// Makes the token read-only on the repository.
+    pub(crate) fn set_read_only(&self) {
+        self.inner.lock().unwrap().read_only = true;
+    }
+
+    /// The commit a created branch points at, when it exists.
+    pub(crate) fn created_branch(&self, branch: &str) -> Option<String> {
+        self.inner.lock().unwrap().branches.get(branch).cloned()
     }
 
     fn truncate(&self) {
@@ -651,17 +739,41 @@ impl Fake {
             return reply(404, json!({"message": "not found"}));
         };
         match (request.method, path) {
-            (Method::Get, "") => reply(
-                200,
-                json!({
-                    "name": "vault",
-                    "full_name": "o/vault",
-                    "private": !remote.public,
-                    "default_branch": "main",
-                    "permissions": {"admin": false, "push": true, "pull": true},
-                }),
-            ),
-            (Method::Get, "/git/ref/heads/main") => {
+            (Method::Get, "") => {
+                let mut headers = Vec::new();
+                if let Some(scopes) = &remote.scopes {
+                    headers.push(("X-OAuth-Scopes".to_owned(), scopes.clone()));
+                }
+                reply_with(
+                    200,
+                    json!({
+                        "name": "vault",
+                        "full_name": "o/vault",
+                        "private": !remote.public,
+                        "default_branch": "main",
+                        "permissions": {
+                            "admin": false,
+                            "push": !remote.read_only,
+                            "pull": true
+                        },
+                    }),
+                    headers,
+                )
+            }
+            (Method::Get, path) if path.starts_with("/git/ref/heads/") => {
+                let branch = decode_component(path.trim_start_matches("/git/ref/heads/"));
+                if branch != "main" {
+                    return match remote.branches.get(&branch) {
+                        Some(sha) => reply(
+                            200,
+                            json!({
+                                "ref": format!("refs/heads/{branch}"),
+                                "object": {"sha": sha, "type": "commit"}
+                            }),
+                        ),
+                        None => reply(404, json!({"message": "Not Found"})),
+                    };
+                }
                 remote.ref_reads += 1;
                 if let Some((at, path)) = remote.create_on_read.clone()
                     && at == remote.ref_reads
@@ -684,6 +796,53 @@ impl Fake {
                     ),
                     None => reply(409, json!({"message": "Git Repository is empty."})),
                 }
+            }
+            (Method::Get, path) if path.starts_with("/commits?") => {
+                let query = path.trim_start_matches("/commits?");
+                let note = query_value(query, "path");
+                let commits = note
+                    .and_then(|note| remote.history.get(&note).cloned())
+                    .unwrap_or_default();
+                reply(200, Value::Array(commits))
+            }
+            (Method::Get, path) if path.starts_with("/contents/") => {
+                let rest = path.trim_start_matches("/contents/");
+                let (note, reference) = rest.split_once("?ref=").unwrap_or((rest, ""));
+                let note = decode_component(note);
+                let reference = decode_component(reference);
+                match remote.versions.get(&format!("{note}@{reference}")).cloned() {
+                    Some(content) => HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: content,
+                    },
+                    None => reply(404, json!({"message": "Not Found"})),
+                }
+            }
+            (Method::Post, "/git/refs") => {
+                let body = body_of(request);
+                let name = body["ref"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("refs/heads/")
+                    .to_owned();
+                let sha = body["sha"].as_str().unwrap_or_default().to_owned();
+                let exists = (name == "main" && remote.head.is_some())
+                    || remote.branches.contains_key(&name);
+                if exists {
+                    return reply(422, json!({"message": "Reference already exists"}));
+                }
+                if remote.head.is_none() {
+                    return reply(409, json!({"message": "Git Repository is empty."}));
+                }
+                remote.branches.insert(name.clone(), sha.clone());
+                reply(
+                    201,
+                    json!({
+                        "ref": format!("refs/heads/{name}"),
+                        "object": {"sha": sha, "type": "commit"}
+                    }),
+                )
             }
             (Method::Get, path) if path.starts_with("/git/commits/") => {
                 let sha = path.trim_start_matches("/git/commits/");
@@ -817,9 +976,28 @@ fn body_of(request: &HttpRequest) -> Value {
 }
 
 fn reply(status: u16, body: Value) -> HttpResponse {
+    reply_with(status, body, Vec::new())
+}
+
+fn reply_with(status: u16, body: Value, headers: Vec<(String, String)>) -> HttpResponse {
     HttpResponse {
         status,
-        headers: Vec::new(),
+        headers,
         body: serde_json::to_vec(&body).expect("a JSON reply"),
     }
+}
+
+/// The value of one query parameter, decoded enough for a test note path.
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{key}=")).map(decode_component))
+}
+
+/// Decodes the escapes `core-github` uses for the characters a note path may hold.
+fn decode_component(value: &str) -> String {
+    value
+        .replace("%2F", "/")
+        .replace("%20", " ")
+        .replace("%23", "#")
 }

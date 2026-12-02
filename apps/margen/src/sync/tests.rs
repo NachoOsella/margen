@@ -4,8 +4,13 @@
 //! events a task thread would deliver, and the panel snapshot runs with `persist == false`.
 
 use core_config::GithubCredential;
-use core_github::{DeviceCode, Token, TokenPoll};
+use core_github::{DeviceCode, PairingScopeReport, Repo, Token, TokenPoll};
+use core_sync::TextDiff;
 
+use super::connect::BranchError;
+use super::history::{HistoryEntry, NoteBytes, RestoreError, Version, VersionError};
+use super::strings::Label;
+use super::{connect, history};
 use super::{view, *};
 use crate::theme::Theme;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -181,7 +186,7 @@ fn the_device_flow_asks_for_a_code_then_stores_the_token() {
     assert_eq!(ui.phase, Phase::Idle);
     assert_eq!(ui.login(), Some("octocat"));
     assert_eq!(ui.user_code, None, "the code is gone once it is used");
-    assert_eq!(effects, vec![Effect::Scan]);
+    assert_eq!(effects, vec![Effect::Scan, Effect::CheckScope]);
 }
 
 #[test]
@@ -672,4 +677,473 @@ fn every_error_event_masks_a_token_shaped_string() {
         assert!(!shown.contains("gho_16C7"), "{label}: {shown}");
         assert!(shown.contains("<redacted>"), "{label}: {shown}");
     }
+}
+
+fn temp_folder(tag: &str) -> std::path::PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "margen-history-{tag}-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("Notes")).expect("the temporary vault");
+    root
+}
+
+/// Whether any file under `folder` holds `content`, walking subfolders.
+fn any_file_holds(folder: &std::path::Path, content: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if any_file_holds(&path, content) {
+                return true;
+            }
+        } else if std::fs::read(&path).is_ok_and(|bytes| bytes == content) {
+            return true;
+        }
+    }
+    false
+}
+
+fn commit() -> serde_json::Value {
+    serde_json::json!({
+        "sha": "c0ffee1d",
+        "commit": {
+            "message": "write the note\n\nwith a body",
+            "author": { "name": "Nacho", "date": "2026-11-29T10:00:00Z" }
+        }
+    })
+}
+
+#[test]
+fn a_note_history_lists_commits_and_diffs_one_version() {
+    let fake = engine::tests::Fake::default();
+    fake.script_history("Notes/One.md", vec![commit()]);
+    let repo = Repo::parse("o/vault").expect("a repository");
+    let token = Token::new("gho_test_secret_value");
+
+    let commits = block_on(history::list_commits(
+        fake.clone(),
+        token.clone(),
+        &repo,
+        "main",
+        "Notes/One.md",
+    ))
+    .expect("the history reads");
+
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].short_sha(), "c0ffee1");
+    assert_eq!(commits[0].subject(), "write the note");
+    assert_eq!(commits[0].author.as_deref(), Some("Nacho"));
+    assert_eq!(commits[0].date_label().as_deref(), Some("2026-11-29 10:00"));
+
+    fake.script_version("Notes/One.md", "c0ffee1d", "one\ntwo\nthree\n");
+    let current = NoteBytes::new(b"one\nTWO\nthree\nfour\n".to_vec());
+    let version = block_on(history::version_at(
+        fake,
+        token,
+        &repo,
+        "Notes/One.md",
+        "c0ffee1d",
+        &current,
+    ))
+    .expect("the version reads");
+
+    assert_eq!(version.content.as_bytes(), b"one\ntwo\nthree\n");
+    assert_eq!(version.diff.added, 2);
+    assert_eq!(version.diff.removed, 1);
+    assert_eq!(version.diff.hunks.len(), 1);
+    let hunk = &version.diff.hunks[0];
+    assert!(hunk.lines.iter().any(|line| line.is_added()));
+    assert!(hunk.lines.iter().any(|line| line.is_removed()));
+}
+
+#[test]
+fn a_restore_writes_when_the_note_still_holds_the_saved_bytes() {
+    let root = temp_folder("restore");
+    let note = root.join("Notes/One.md");
+    std::fs::write(&note, "current\n").expect("the note");
+
+    history::restore(&root, "Notes/One.md", b"current\n", b"restored\n")
+        .expect("the version is restored");
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("the note"),
+        "restored\n"
+    );
+    assert!(
+        any_file_holds(&root.join(".trash"), b"current\n"),
+        "the displaced original is kept in the trash"
+    );
+
+    let failure =
+        history::restore(&root, "Notes/One.md", b"current\n", b"again\n").expect_err("changed");
+    assert_eq!(failure, RestoreError::Changed);
+    assert_eq!(
+        std::fs::read_to_string(&note).expect("the note"),
+        "restored\n",
+        "a mismatched base never replaces the file"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_dirty_tab_blocks_restore_and_leaves_the_file_alone() {
+    let root = sample_vault();
+    let mut state = State::open(vec![root.clone()], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    let original = std::fs::read_to_string(root.join("Welcome.md")).expect("the note");
+    state.panes[0].tabs[0].editor.dirty = true;
+
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state.sync_ui.open_history(Some("Welcome.md".to_owned()));
+    state.sync_ui.history.selected = Some("c0ffee1".to_owned());
+    state.sync_ui.history.version = Some(Version {
+        sha: "c0ffee1".to_owned(),
+        content: NoteBytes::new(b"an older version\n".to_vec()),
+        diff: TextDiff::default(),
+    });
+
+    state.restore_history_version();
+
+    let error = state
+        .sync_ui
+        .history
+        .error
+        .clone()
+        .expect("the restore is refused");
+    assert!(
+        error.contains(strings::label(Label::RestoreUnsaved)),
+        "{error}"
+    );
+    assert!(!error.contains("gho_test_secret_value"), "{error}");
+    assert!(!state.sync_ui.history.restoring);
+    assert_eq!(
+        std::fs::read_to_string(root.join("Welcome.md")).expect("the note"),
+        original,
+        "the file was not replaced"
+    );
+
+    state.panes[0].tabs[0].editor.dirty = false;
+    state.sync_ui.history.error = None;
+    state.restore_history_version();
+    assert!(
+        state.sync_ui.history.restoring,
+        "a clean tab starts the write; the headless run never executes it"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Welcome.md")).expect("the note"),
+        original
+    );
+}
+
+#[test]
+fn the_pairing_scope_check_classifies_each_answer() {
+    let repo = Repo::parse("o/vault").expect("a repository");
+    let token = Token::new("gho_test_secret_value");
+
+    let safe = engine::tests::Fake::default();
+    safe.set_scopes("");
+    assert_eq!(
+        block_on(connect::check_scope(safe, token.clone(), &repo)),
+        Ok(PairingScopeReport::SafeSingleRepo)
+    );
+
+    let broad = engine::tests::Fake::default();
+    broad.set_scopes("repo, workflow");
+    assert_eq!(
+        block_on(connect::check_scope(broad, token.clone(), &repo)),
+        Ok(PairingScopeReport::BroadClassicScopes(vec![
+            "repo".to_owned(),
+            "workflow".to_owned()
+        ]))
+    );
+
+    let write = engine::tests::Fake::default();
+    write.set_scopes("");
+    write.set_read_only();
+    assert_eq!(
+        block_on(connect::check_scope(write, token.clone(), &repo)),
+        Ok(PairingScopeReport::MissingWritePermission)
+    );
+
+    let public = engine::tests::Fake::default();
+    public.set_scopes("");
+    public.make_public();
+    assert_eq!(
+        block_on(connect::check_scope(public, token, &repo)),
+        Ok(PairingScopeReport::PublicRepository)
+    );
+}
+
+#[test]
+fn the_scope_badge_paints_each_classification_without_the_token() {
+    let reports = [
+        PairingScopeReport::SafeSingleRepo,
+        PairingScopeReport::BroadClassicScopes(vec!["repo".to_owned()]),
+        PairingScopeReport::MissingWritePermission,
+        PairingScopeReport::PublicRepository,
+    ];
+    for report in reports {
+        let mut state = State::open(vec![sample_vault()], true);
+        state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+        state.sync_ui.open = true;
+        state.sync_ui.apply(Event::ScopeChecked(Ok(report.clone())));
+        let rt = runtime(state);
+        let texts = texts(&rt);
+        let expected = strings::scope(&report);
+        assert!(
+            texts.iter().any(|text| text == &expected),
+            "{report:?}: {texts:?}"
+        );
+        assert!(rt.find("sync:scope").is_some());
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("gho_test_secret_value")),
+            "{texts:?}"
+        );
+    }
+}
+
+#[test]
+fn every_history_failure_masks_the_stored_token() {
+    let mut ui = linked();
+    ui.open_history(Some("Notes/One.md".to_owned()));
+    ui.apply(Event::ScopeChecked(Err(
+        "scope request used gho_test_secret_value".to_owned(),
+    )));
+    assert!(
+        !ui.scope_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("gho_test_secret_value")
+    );
+
+    ui.apply(Event::ScopeChecked(Ok(
+        PairingScopeReport::BroadClassicScopes(vec![
+            "gho_16C7e42F292c6912E7710c838347Ae178B4a".to_owned(),
+        ]),
+    )));
+    let Scope::Checked(report) = &ui.scope else {
+        panic!("the scope check is kept");
+    };
+    assert!(!strings::scope(report).contains("gho_16C7"), "{report:?}");
+
+    ui.apply(Event::HistoryLoaded {
+        path: "Notes/One.md".to_owned(),
+        result: Err("history request used gho_test_secret_value".to_owned()),
+    });
+    assert!(
+        !ui.history
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("gho_test_secret_value")
+    );
+
+    ui.history.selected = Some("c0ffee1".to_owned());
+    ui.apply(Event::HistoryVersionLoaded {
+        sha: "c0ffee1".to_owned(),
+        result: Err(VersionError::Remote(
+            "version request used gho_test_secret_value".to_owned(),
+        )),
+    });
+    let version_error = ui.history.version_error.clone().expect("an error");
+    assert!(!strings::version_error(&version_error).contains("gho_test_secret_value"));
+
+    ui.apply(Event::HistoryRestored(Err(RestoreError::Local(
+        "write used gho_test_secret_value".to_owned(),
+    ))));
+    assert!(
+        !ui.history
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("gho_test_secret_value")
+    );
+
+    ui.apply(Event::BranchCreated(Err(BranchError::Remote(
+        "branch request used gho_test_secret_value".to_owned(),
+    ))));
+    assert!(
+        !ui.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("gho_test_secret_value")
+    );
+}
+
+#[test]
+fn the_history_view_paints_commits_and_added_and_removed_lines() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state.sync_ui.open = true;
+    state.sync_ui.open_history(Some("Welcome.md".to_owned()));
+    state.sync_ui.apply(Event::HistoryLoaded {
+        path: "Welcome.md".to_owned(),
+        result: Ok(vec![HistoryEntry {
+            sha: "c0ffee1d".to_owned(),
+            message: "write the note".to_owned(),
+            author: Some("Nacho".to_owned()),
+            date: Some("2026-11-29T10:00:00Z".to_owned()),
+        }]),
+    });
+    state.sync_ui.history.selected = Some("c0ffee1d".to_owned());
+    state.sync_ui.history.version = Some(Version {
+        sha: "c0ffee1d".to_owned(),
+        content: NoteBytes::new(b"one\ntwo\n".to_vec()),
+        diff: core_sync::diff_lines("one\ntwo\n", "one\nTWO\nthree\n", 3),
+    });
+
+    let rt = runtime(state);
+    let texts = texts(&rt);
+
+    assert!(
+        texts.iter().any(|text| text == "write the note"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "two"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "TWO"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains("2 added")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("1 removed")),
+        "{texts:?}"
+    );
+    assert!(rt.find("sync:history-commit:0").is_some());
+    assert!(rt.find("sync:diff:hunk:0").is_some());
+    assert!(rt.find("sync:history-restore").is_some());
+}
+
+#[test]
+fn the_panel_offers_history_when_a_note_is_open_and_linked() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state.sync_ui.open = true;
+
+    let rt = runtime(state);
+    assert!(rt.find("sync:history").is_some());
+}
+
+#[test]
+fn the_history_command_opens_the_panel_on_the_active_note() {
+    let root = sample_vault();
+    let mut state = State::open(vec![root], true);
+    state.open_sync("Welcome.md").expect("the note opens");
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    let mut rt = runtime(state);
+
+    rt.update(|state, tx| crate::commands::run(state, "sync:history", tx));
+    rt.frame(0.0);
+
+    assert!(rt.state.sync_ui.open);
+    assert!(rt.state.sync_ui.history.open);
+    assert_eq!(rt.state.sync_ui.history.path, "Welcome.md");
+    assert!(rt.find("sync:history-back").is_some());
+}
+
+#[test]
+fn a_branch_creation_flow_reaches_github_and_saves_the_target() {
+    let fake = engine::tests::Fake::default();
+    fake.set_remote("A.md", "a\n");
+    let repo = Repo::parse("o/vault").expect("a repository");
+    let token = Token::new("gho_test_secret_value");
+
+    let created = block_on(connect::create_branch(
+        fake.clone(),
+        token.clone(),
+        &repo,
+        "notes",
+    ))
+    .expect("the branch is created");
+    assert_eq!(created, "notes");
+    assert_eq!(
+        fake.created_branch("notes").as_deref(),
+        Some(fake.head().as_str()),
+        "the branch starts at the default branch head"
+    );
+
+    assert_eq!(
+        block_on(connect::create_branch(
+            fake.clone(),
+            token.clone(),
+            &repo,
+            "notes"
+        )),
+        Err(BranchError::Exists)
+    );
+
+    let empty = engine::tests::Fake::default();
+    assert_eq!(
+        block_on(connect::create_branch(empty, token, &repo, "notes")),
+        Err(BranchError::Empty)
+    );
+
+    let mut ui = writable();
+    ui.branch_field.replace_text("notes");
+    assert_eq!(
+        ui.request_create_branch(),
+        vec![Effect::CreateBranch {
+            repository: "margen/notes".to_owned(),
+            branch: "notes".to_owned(),
+        }]
+    );
+    assert!(ui.creating_branch);
+    let effects = ui.apply(Event::BranchCreated(Ok((
+        "margen/notes".to_owned(),
+        "notes".to_owned(),
+    ))));
+    assert_eq!(ui.branch(), "notes");
+    assert_eq!(ui.repository(), "margen/notes");
+    assert!(!ui.creating_branch);
+    assert!(
+        matches!(effects.as_slice(), [Effect::Save(credential)] if credential.branch == "notes"),
+        "{effects:?}"
+    );
+
+    let effects = ui.apply(Event::BranchCreated(Err(BranchError::Exists)));
+    assert!(effects.is_empty());
+    assert_eq!(ui.error, Some(strings::branch_error(&BranchError::Exists)));
+}
+
+#[test]
+fn a_finished_restore_clears_the_stale_diff_and_asks_for_a_reload() {
+    let mut ui = linked();
+    ui.open_history(Some("Notes/One.md".to_owned()));
+    ui.history.selected = Some("c0ffee1d".to_owned());
+    ui.history.version = Some(Version {
+        sha: "c0ffee1d".to_owned(),
+        content: NoteBytes::new(b"older\n".to_vec()),
+        diff: core_sync::diff_lines("older\n", "current\n", 3),
+    });
+    ui.history.restoring = true;
+
+    let effects = ui.apply(Event::HistoryRestored(Ok(())));
+
+    assert!(effects.is_empty());
+    assert!(!ui.history.restoring);
+    assert!(ui.history.version.is_none());
+    assert!(ui.history.selected.is_none());
+    assert_eq!(ui.history.notice, Some(strings::restored("c0ffee1")));
+    assert!(ui.take_refresh(), "the opened note reloads from the vault");
+}
+
+#[test]
+fn the_panel_offers_a_create_branch_action_for_a_typed_branch() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.sync_ui.apply(Event::LinkLoaded(Ok(credential())));
+    state.sync_ui.open = true;
+    state.sync_ui.branch_field.replace_text("notes");
+
+    let rt = runtime(state);
+    assert!(rt.find("sync:create-branch").is_some());
 }
