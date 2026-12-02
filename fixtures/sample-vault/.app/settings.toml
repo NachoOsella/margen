@@ -1,4 +1,4 @@
 [appearance]
 theme = "gruvbox-material-dark-hard"
-ui_font = "JetBrains Mono"
-code_font = "JetBrains Mono"
+ui_font = "JetBrains Mono Nerd Font"
+code_font = ""
