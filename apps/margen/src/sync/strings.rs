@@ -7,6 +7,7 @@
 
 use core_github::PairingScopeReport;
 
+use super::SyncStatus;
 use super::connect::BranchError;
 use super::history::{RestoreError, VersionError};
 use crate::i18n::{Lang, active};
@@ -17,11 +18,11 @@ fn lang() -> Lang {
 }
 
 macro_rules! labels {
-    ($($variant:ident => $en:literal, $es:literal;)*) => {
+    ($($(#[$meta:meta])* $variant:ident => $en:literal, $es:literal;)*) => {
         /// One label of the sync panel.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Label {
-            $($variant),*
+            $($(#[$meta])* $variant),*
         }
 
         impl Label {
@@ -52,6 +53,27 @@ macro_rules! labels {
 }
 
 labels! {
+    #[allow(dead_code)]
+    PatInput => "Personal access token", "Token de acceso personal";
+    #[allow(dead_code)]
+    PatButton => "Sign in with token", "Iniciar sesión con un token";
+    PatRequired => "Enter a GitHub token.", "Introduce un token de GitHub.";
+    #[allow(dead_code)]
+    AutoSync => "Automatic sync", "Sincronización automática";
+    #[allow(dead_code)]
+    ConflictDiff => "Conflict diff", "Diferencias del conflicto";
+    #[allow(dead_code)]
+    KeepCurrent => "Keep current", "Conservar la versión actual";
+    #[allow(dead_code)]
+    UseCopy => "Use conflict copy", "Usar la copia del conflicto";
+    InvalidConflictCopy => "This is not a conflict copy.", "Este archivo no es una copia de conflicto.";
+    StatusDisconnected => "Not connected", "Sin conexión a GitHub";
+    StatusSynced => "Synced", "Sincronizado";
+    StatusPending => "Pending: {}", "Pendientes: {}";
+    StatusSyncing => "Syncing", "Sincronizando";
+    StatusConflict => "Conflicts: {}", "Conflictos: {}";
+    StatusOffline => "Offline", "Sin conexión a Internet";
+    StatusError => "Sync error", "Error de sincronización";
     History => "History", "Historial";
     NoteHistory => "Note history", "Historial de la nota";
     Back => "Back", "Volver";
@@ -113,6 +135,20 @@ pub fn label(key: Label) -> &'static str {
 /// The text of a label with its `{}` replaced by `value`.
 fn fill(key: Label, value: &str) -> String {
     key.text().replacen("{}", value, 1)
+}
+
+#[allow(dead_code, reason = "called by the status bar when wired")]
+pub fn status(status: SyncStatus) -> String {
+    let key = match status {
+        SyncStatus::Disconnected => Label::StatusDisconnected,
+        SyncStatus::Synced => Label::StatusSynced,
+        SyncStatus::Pending(count) => return fill(Label::StatusPending, &count.to_string()),
+        SyncStatus::Syncing => Label::StatusSyncing,
+        SyncStatus::Conflict(count) => return fill(Label::StatusConflict, &count.to_string()),
+        SyncStatus::Offline => Label::StatusOffline,
+        SyncStatus::Error => Label::StatusError,
+    };
+    label(key).to_owned()
 }
 
 /// The accessible name of one history row.

@@ -24,7 +24,7 @@ mod connect;
 mod engine;
 mod history;
 mod redact;
-mod strings;
+pub mod strings;
 pub mod view;
 
 use std::collections::BTreeMap;
@@ -51,6 +51,46 @@ pub use engine::{PendingChanges, SyncSummary};
 /// build rather than to the repository, so it is read from the environment instead of being
 /// committed.
 pub const CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_CLIENT_ID";
+pub const AUTO_PUSH_DEBOUNCE_SECS: f64 = 30.0;
+pub const REMOTE_POLL_INTERVAL_SECS: f64 = 60.0;
+const RETRY_DELAYS_SECS: [f64; 4] = [30.0, 60.0, 120.0, 300.0];
+const REF_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[allow(
+    dead_code,
+    reason = "the status bar consumes this when it is wired to auto-sync"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncStatus {
+    Disconnected,
+    Synced,
+    Pending(usize),
+    Syncing,
+    Conflict(usize),
+    Offline,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    #[allow(dead_code, reason = "selected by the conflict panel when wired")]
+    KeepOriginal,
+    KeepConflictCopy,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictView {
+    pub open: bool,
+    pub original_path: String,
+    pub copy_path: String,
+    pub loading: bool,
+    pub resolving: bool,
+    pub diff: Vec<core_sync::DiffLine>,
+    pub original_bytes: Option<Vec<u8>>,
+    pub copy_bytes: Option<Vec<u8>>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
 
 /// Scopes the device flow asks for: read and write access to the vault's private repository.
 const SCOPES: &[&str] = &["repo"];
@@ -211,6 +251,20 @@ pub enum Event {
     Synced(Box<SyncSummary>),
     /// A sync stopped.
     SyncFailed(String),
+    RemoteChecked {
+        head: Option<String>,
+        etag: Option<String>,
+        not_modified: bool,
+    },
+    RemoteCheckFailed(String),
+    ConflictLoaded {
+        copy_path: String,
+        result: Result<engine::ConflictSnapshot, String>,
+    },
+    ConflictResolved {
+        copy_path: String,
+        result: Result<(), String>,
+    },
     /// A sync stopped because the repository is public and not yet confirmed.
     PublicRepository(String),
     /// The confirmation to upload to a public repository was written.
@@ -260,6 +314,23 @@ pub enum Effect {
     Scan,
     /// Run one sync session.
     Sync(GithubCredential),
+    CheckRemote {
+        credential: GithubCredential,
+        etag: Option<String>,
+    },
+    #[allow(dead_code, reason = "requested by the conflict panel when wired")]
+    LoadConflict {
+        original_path: String,
+        copy_path: String,
+    },
+    #[allow(dead_code, reason = "requested by the conflict panel when wired")]
+    ResolveConflict {
+        choice: ConflictChoice,
+        original_path: String,
+        copy_path: String,
+        expected_original_bytes: NoteBytes,
+        copy_bytes: NoteBytes,
+    },
     /// Remember that this vault may upload to the named public repository.
     ConfirmPublic(String),
     /// Check the token's pairing scope against the target repository.
@@ -322,8 +393,23 @@ pub struct SyncUi {
     pub history: NoteHistory,
     /// Set when the last sync changed files in the vault, so the app reloads its tree and index.
     refresh_wanted: bool,
-    /// Conflict copies from the last sync.
+    /// Unresolved conflict copies reported by sync.
     pub copies: Vec<String>,
+    pub conflict: ConflictView,
+    pub auto_sync: bool,
+    clock: f64,
+    idle_push_at: Option<f64>,
+    next_poll_at: f64,
+    last_etag: Option<String>,
+    last_remote_head: Option<String>,
+    poll_in_flight: bool,
+    discard_poll: bool,
+    remote_sync_pending: bool,
+    retry_count: usize,
+    backoff_until: f64,
+    scan_wanted: bool,
+    offline: bool,
+    sync_error: Option<String>,
     /// The code the person types at [`SyncUi::verification_uri`].
     pub user_code: Option<String>,
     /// The page where the code is entered.
@@ -332,6 +418,7 @@ pub struct SyncUi {
     pub repository_field: TextEdit,
     /// Branch field, committed on Return.
     pub branch_field: TextEdit,
+    pub pat_field: TextEdit,
     /// The clock the last-sync line is relative to.
     pub now: u64,
     /// The device code being polled. Its own `Debug` redacts the secret half.
@@ -367,6 +454,7 @@ impl SyncUi {
             phase: Phase::SignedOut,
             repository_field: edit_of(&credential.repository),
             branch_field: edit_of(&credential.branch),
+            pat_field: TextEdit::default().secure(),
             credential,
             pending: Pending::Unknown,
             error: None,
@@ -378,6 +466,21 @@ impl SyncUi {
             history: NoteHistory::default(),
             refresh_wanted: false,
             copies: Vec::new(),
+            conflict: ConflictView::default(),
+            auto_sync: true,
+            clock: 0.0,
+            idle_push_at: None,
+            next_poll_at: 0.0,
+            last_etag: None,
+            last_remote_head: None,
+            poll_in_flight: false,
+            discard_poll: false,
+            remote_sync_pending: false,
+            retry_count: 0,
+            backoff_until: 0.0,
+            scan_wanted: false,
+            offline: false,
+            sync_error: None,
             user_code: None,
             verification_uri: None,
             now: engine::unix_now(),
@@ -402,17 +505,30 @@ impl SyncUi {
     pub fn attach(&mut self, root: PathBuf, persist: bool) {
         self.root = Some(root.clone());
         self.persist = persist;
+        self.worker = self.worker.fresh();
+        self.poll_in_flight = false;
+        self.idle_push_at = None;
+        self.set_credential(GithubCredential::default());
+        self.phase = if persist {
+            Phase::Saving
+        } else {
+            Phase::SignedOut
+        };
+        self.pat_field.replace_text("");
+        self.clear_code();
         self.pending = Pending::Unknown;
+        self.scan_wanted = false;
+        self.refresh_wanted = false;
         self.error = None;
         self.notice = None;
         self.copies.clear();
+        self.conflict = ConflictView::default();
         self.public_repository = None;
         self.history.close();
         self.scope = Scope::Unknown;
         self.scope_error = None;
         self.creating_branch = false;
         if !persist {
-            self.phase = Phase::SignedOut;
             return;
         }
         spawn_load(self.worker.clone(), root);
@@ -492,6 +608,7 @@ impl SyncUi {
                 effects
             }
             Event::LinkLoaded(Err(message)) => {
+                self.phase = Phase::SignedOut;
                 self.fail(message);
                 vec![]
             }
@@ -522,19 +639,39 @@ impl SyncUi {
                 self.fail(message);
                 vec![]
             }
-            Event::TokenStored(credential) => {
+            Event::TokenStored(mut credential) => {
+                credential.login = credential
+                    .login
+                    .take()
+                    .map(|login| redact_with(&credential, login));
                 self.set_credential(credential);
+                self.public_repository = None;
                 self.phase = Phase::Idle;
                 self.notice = Some("Signed in".to_owned());
                 self.error = None;
                 self.pending = Pending::Counting;
-                self.scope = Scope::Checking;
-                vec![Effect::Scan, Effect::CheckScope]
+                let mut effects = vec![Effect::Scan];
+                if self.is_linked() {
+                    self.scope = Scope::Checking;
+                    effects.push(Effect::CheckScope);
+                }
+                effects
             }
             Event::TokenStoreFailed(message) => {
-                self.phase = Phase::SignedOut;
+                self.phase = if self.credential.is_linked() {
+                    Phase::Idle
+                } else {
+                    Phase::SignedOut
+                };
                 self.fail(message);
-                vec![]
+                self.pending = Pending::Counting;
+                let mut effects = vec![Effect::Scan];
+                if self.is_linked() {
+                    self.scope = Scope::Checking;
+                    self.scope_error = None;
+                    effects.push(Effect::CheckScope);
+                }
+                effects
             }
             Event::LinkSaved(result) => {
                 if self.phase == Phase::Saving {
@@ -556,10 +693,12 @@ impl SyncUi {
                 vec![]
             }
             Event::Forgotten(Ok(())) => {
+                self.idle_push_at = None;
                 self.set_credential(GithubCredential::default());
                 self.phase = Phase::SignedOut;
                 self.pending = Pending::Unknown;
                 self.copies.clear();
+                self.public_repository = None;
                 self.notice = Some("Signed out".to_owned());
                 self.error = None;
                 vec![]
@@ -583,14 +722,25 @@ impl SyncUi {
                 let summary = *summary;
                 self.phase = Phase::Idle;
                 self.credential.last_synced_at = Some(summary.finished_at);
-                self.refresh_wanted = summary.downloaded > 0
+                self.refresh_wanted |= summary.downloaded > 0
                     || summary.deleted_locally > 0
                     || !summary.copies.is_empty();
-                self.copies = summary.copies.clone();
+                for copy in &summary.copies {
+                    if !self.copies.contains(copy) {
+                        self.copies.push(copy.clone());
+                    }
+                }
+                if self.last_remote_head != summary.head {
+                    self.last_etag = None;
+                }
+                self.last_remote_head = summary.head.clone();
+                self.reset_backoff();
+                self.sync_error = None;
                 self.notice = Some(summary.describe());
                 self.error = None;
                 self.now = engine::unix_now();
                 self.pending = Pending::Counting;
+                self.scan_wanted = false;
                 let mut effects = vec![Effect::Scan];
                 if self.persist {
                     effects.push(Effect::Save(self.credential.clone()));
@@ -619,9 +769,75 @@ impl SyncUi {
             }
             Event::SyncFailed(message) => {
                 self.phase = Phase::Failed;
-                self.fail(message);
+                if self.record_sync_failure(message) && self.auto_sync {
+                    self.idle_push_at.get_or_insert(self.backoff_until);
+                }
                 self.pending = Pending::Counting;
                 vec![Effect::Scan]
+            }
+            Event::RemoteChecked {
+                head,
+                etag,
+                not_modified,
+            } => {
+                if self.finish_poll() {
+                    return vec![];
+                }
+                self.last_etag = etag;
+                if self.retry_count > 0 {
+                    self.clear_sync_error();
+                }
+                self.reset_backoff();
+                if !not_modified && head.is_some() && head != self.last_remote_head {
+                    self.last_remote_head = head;
+                    self.remote_sync_pending = true;
+                    if self.can_auto_sync() {
+                        return self.start_sync_effects();
+                    }
+                }
+                vec![]
+            }
+            Event::RemoteCheckFailed(message) => {
+                if !self.finish_poll() && self.record_sync_failure(message) {
+                    self.next_poll_at = self.backoff_until;
+                }
+                vec![]
+            }
+            Event::ConflictLoaded { copy_path, result } => {
+                if self.conflict.loading && self.conflict.copy_path == copy_path {
+                    self.conflict.loading = false;
+                    match result {
+                        Ok(snapshot) => {
+                            self.conflict.original_bytes = Some(snapshot.original);
+                            self.conflict.copy_bytes = Some(snapshot.copy);
+                            self.conflict.diff = snapshot.diff;
+                        }
+                        Err(message) => self.conflict.error = Some(self.redact(message)),
+                    }
+                }
+                vec![]
+            }
+            Event::ConflictResolved { copy_path, result } => {
+                match result {
+                    Ok(()) => {
+                        self.copies.retain(|copy| copy != &copy_path);
+                        if self.conflict.copy_path == copy_path {
+                            self.conflict = ConflictView::default();
+                        }
+                        self.refresh_wanted = true;
+                        self.clear_sync_error();
+                        self.note_local_change(self.clock);
+                        self.pending = Pending::Counting;
+                        self.scan_wanted = false;
+                        return vec![Effect::Scan];
+                    }
+                    Err(message) if self.conflict.copy_path == copy_path => {
+                        self.conflict.resolving = false;
+                        self.conflict.error = Some(self.redact(message));
+                    }
+                    Err(_) => {}
+                }
+                vec![]
             }
             Event::ScopeChecked(result) => {
                 match result {
@@ -720,6 +936,7 @@ impl SyncUi {
                         self.notice = Some(strings::branch_created(&branch));
                         self.error = None;
                         self.history.close();
+                        self.reset_target_sync();
                         if moved {
                             self.scope = Scope::Checking;
                             self.scope_error = None;
@@ -778,6 +995,48 @@ impl SyncUi {
         }
     }
 
+    /// Verifies and stores a pasted token without starting OAuth device flow.
+    #[allow(dead_code, reason = "called by the PAT field when the panel is wired")]
+    pub fn submit_pat(&mut self) -> Vec<Effect> {
+        let token = self.pat_field.text.trim().to_owned();
+        self.pat_field.replace_text("");
+        if self.phase.is_running() || self.phase.is_waiting() {
+            return vec![];
+        }
+        if token.is_empty() {
+            self.fail(strings::label(Label::PatRequired));
+            return vec![];
+        }
+        let mut credential = self.credential.clone();
+        if !self.repository_field.text.trim().is_empty() {
+            credential.repository = self.repository_field.text.trim().to_owned();
+        }
+        if !self.branch_field.text.trim().is_empty() {
+            credential.branch = self.branch_field.text.trim().to_owned();
+        } else if credential.branch.is_empty() {
+            credential.branch = GithubCredential::default().branch;
+        }
+        if !credential.repository.is_empty()
+            && let Err(message) = parse_target(&credential.repository, &credential.branch)
+        {
+            self.fail(message);
+            return vec![];
+        }
+        if self.credential.repository != credential.repository
+            || self.credential.branch != credential.branch
+        {
+            credential.last_synced_at = None;
+        }
+        credential.token = token;
+        credential.login = None;
+        credential.scopes.clear();
+        self.phase = Phase::Saving;
+        self.clear_sync_error();
+        self.error = None;
+        self.notice = None;
+        vec![Effect::Store(credential)]
+    }
+
     /// Starts the device flow. Refused while a sync runs or a write is under way.
     pub fn request_sign_in(&mut self) -> Vec<Effect> {
         if self.phase.is_running() || self.phase.is_waiting() {
@@ -832,8 +1091,11 @@ impl SyncUi {
         self.credential.repository = repository;
         self.credential.branch = branch;
         if target_moved {
-            // Another repository or branch has its own history.
+            // Another repository or branch has its own history and remote ref.
+            self.credential.last_synced_at = None;
             self.history.close();
+            self.reset_target_sync();
+            self.public_repository = None;
         }
         if repository_moved {
             // Another repository has its own scopes.
@@ -845,7 +1107,7 @@ impl SyncUi {
 
     /// Runs one sync. A second request while one is running does nothing.
     pub fn request_sync(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() || self.phase.is_waiting() {
+        if !self.can_start_sync() {
             return vec![];
         }
         // A target typed but not committed still counts: the person pressed Sync, not Return.
@@ -859,11 +1121,32 @@ impl SyncUi {
             self.fail("sign in with GitHub first");
             return vec![];
         }
-        self.phase = Phase::Running;
+        self.reset_backoff();
+        self.idle_push_at = None;
         self.public_repository = None;
+        self.start_sync_effects()
+    }
+
+    fn can_start_sync(&self) -> bool {
+        !self.phase.is_running()
+            && !self.phase.is_waiting()
+            && !self.conflict.resolving
+            && !self.history.restoring
+            && !self.creating_branch
+    }
+
+    fn start_sync(&mut self) -> Effect {
+        self.phase = Phase::Running;
+        self.discard_poll = self.poll_in_flight;
+        self.remote_sync_pending = false;
+        self.sync_error = None;
         self.error = None;
         self.notice = Some("Syncing".to_owned());
-        vec![Effect::Sync(self.credential.clone())]
+        Effect::Sync(self.credential.clone())
+    }
+
+    fn start_sync_effects(&mut self) -> Vec<Effect> {
+        vec![self.start_sync()]
     }
 
     /// The person confirmed uploading to the public repository the last sync refused.
@@ -878,7 +1161,7 @@ impl SyncUi {
 
     /// Removes the credential. Refused while a sync runs.
     pub fn request_sign_out(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() {
+        if self.phase.is_running() || self.phase == Phase::Saving {
             return vec![];
         }
         self.phase = Phase::Saving;
@@ -887,7 +1170,7 @@ impl SyncUi {
 
     /// Applies the repository and branch fields, writing the device file.
     pub fn save_target(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() {
+        if self.phase.is_running() || self.phase == Phase::Saving {
             return vec![];
         }
         if self.repository_field.text.trim().is_empty() {
@@ -1002,7 +1285,7 @@ impl SyncUi {
 
     /// The selected historical bytes, when a restore can start.
     pub fn begin_restore(&mut self) -> Option<(String, NoteBytes)> {
-        if !self.history.open || self.history.restoring || self.history.reading {
+        if !self.history.open || self.history.reading || !self.can_start_sync() {
             return None;
         }
         let version = self.history.version.as_ref()?;
@@ -1037,9 +1320,237 @@ impl SyncUi {
         std::mem::take(&mut self.refresh_wanted)
     }
 
-    /// Refreshes the clock the last-sync line is relative to.
-    pub fn tick(&mut self, now: u64) {
-        self.now = now;
+    #[allow(
+        dead_code,
+        reason = "called by the auto-sync toggle when the panel is wired"
+    )]
+    pub fn set_auto_sync(&mut self, enabled: bool) {
+        self.auto_sync = enabled;
+        if !enabled {
+            self.idle_push_at = None;
+        }
+    }
+
+    #[allow(dead_code, reason = "called by the status bar when wired")]
+    pub fn status_summary(&self) -> SyncStatus {
+        if !self.is_linked() {
+            SyncStatus::Disconnected
+        } else if self.phase.is_running() {
+            SyncStatus::Syncing
+        } else if !self.copies.is_empty() {
+            SyncStatus::Conflict(self.copies.len())
+        } else if self.offline {
+            SyncStatus::Offline
+        } else if self.error.is_some() || self.phase == Phase::Failed {
+            SyncStatus::Error
+        } else if let Pending::Known(changes) = &self.pending
+            && changes.total() > 0
+        {
+            SyncStatus::Pending(changes.total())
+        } else {
+            SyncStatus::Synced
+        }
+    }
+
+    /// Records a saved change and coalesces scans while a walk is already in flight.
+    pub fn note_local_change(&mut self, now_secs: f64) {
+        if self.is_linked() {
+            self.clock = now_secs;
+            self.scan_wanted = true;
+            if self.auto_sync {
+                self.idle_push_at = Some(now_secs + AUTO_PUSH_DEBOUNCE_SECS);
+            }
+        }
+    }
+
+    fn take_scheduled_scan(&mut self) -> bool {
+        self.is_linked()
+            && self.can_start_sync()
+            && self.pending != Pending::Counting
+            && std::mem::take(&mut self.scan_wanted)
+    }
+
+    fn can_auto_sync(&self) -> bool {
+        self.auto_sync
+            && self.is_linked()
+            && self.can_start_sync()
+            && self.public_repository.is_none()
+    }
+
+    /// Returns the next scheduler deadline on the same clock as `tick`.
+    pub fn next_auto_sync_at(&self, window_focused: bool) -> Option<f64> {
+        if !self.can_auto_sync() {
+            return None;
+        }
+        let mut due = self.idle_push_at;
+        if self.remote_sync_pending {
+            due = Some(due.map_or(self.clock, |push| push.min(self.clock)));
+        }
+        if window_focused && !self.poll_in_flight {
+            due = Some(due.map_or(self.next_poll_at, |push| push.min(self.next_poll_at)));
+        }
+        due.map(|due| due.max(self.backoff_until))
+    }
+
+    /// Starts at most one worker request; only polling needs window focus.
+    pub fn tick(&mut self, now_secs: f64, window_focused: bool) -> Vec<Effect> {
+        self.clock = now_secs;
+        if !self.can_auto_sync() || now_secs < self.backoff_until {
+            return vec![];
+        }
+        if self.idle_push_at.is_some_and(|due| due <= now_secs) {
+            self.idle_push_at = None;
+            return self.start_sync_effects();
+        }
+        if self.remote_sync_pending {
+            return self.start_sync_effects();
+        }
+        if window_focused && !self.poll_in_flight && now_secs >= self.next_poll_at {
+            self.next_poll_at = now_secs + REMOTE_POLL_INTERVAL_SECS;
+            self.poll_in_flight = true;
+            return vec![Effect::CheckRemote {
+                credential: self.credential.clone(),
+                etag: self.last_etag.clone(),
+            }];
+        }
+        vec![]
+    }
+
+    /// A last sync for queued local work, without waiting for the debounce or backoff.
+    #[allow(
+        dead_code,
+        reason = "called by the shell's shutdown handler when wired"
+    )]
+    pub fn sync_on_close(&mut self) -> Option<Effect> {
+        let pending = matches!(&self.pending, Pending::Known(changes) if changes.total() > 0);
+        if self.is_linked()
+            && self.can_start_sync()
+            && self.public_repository.is_none()
+            && (pending || self.idle_push_at.is_some())
+        {
+            self.idle_push_at = None;
+            Some(self.start_sync())
+        } else {
+            None
+        }
+    }
+
+    fn finish_poll(&mut self) -> bool {
+        self.poll_in_flight = false;
+        std::mem::take(&mut self.discard_poll)
+    }
+
+    fn reset_target_sync(&mut self) {
+        self.last_etag = None;
+        self.last_remote_head = None;
+        self.next_poll_at = 0.0;
+        self.discard_poll = self.poll_in_flight;
+        self.remote_sync_pending = false;
+        self.clear_sync_error();
+        self.idle_push_at = None;
+        self.reset_backoff();
+    }
+
+    fn reset_backoff(&mut self) {
+        if self.retry_count > 0 && self.next_poll_at == self.backoff_until {
+            self.next_poll_at = self.clock + REMOTE_POLL_INTERVAL_SECS;
+        }
+        self.retry_count = 0;
+        self.backoff_until = 0.0;
+        self.offline = false;
+    }
+
+    fn record_sync_failure(&mut self, message: String) -> bool {
+        let detail = message.strip_prefix("GitHub: ").unwrap_or(&message);
+        let detail = detail.to_ascii_lowercase();
+        self.offline = [
+            "github request failed:",
+            "network ",
+            "offline",
+            "connection ",
+        ]
+        .into_iter()
+        .any(|prefix| detail.starts_with(prefix));
+        let transient = self.offline
+            || detail
+                .strip_prefix("github returned ")
+                .and_then(|response| response.split_once(':'))
+                .and_then(|(status, _)| status.parse::<u16>().ok())
+                .is_some_and(|status| status == 429 || (500..600).contains(&status))
+            || (detail.starts_with("github denied access:") && detail.contains("rate limit"));
+        let message = self.redact(message);
+        self.sync_error = Some(message.clone());
+        self.error = Some(message);
+        if transient {
+            self.backoff_until = self.clock + RETRY_DELAYS_SECS[self.retry_count];
+            self.retry_count = (self.retry_count + 1).min(RETRY_DELAYS_SECS.len() - 1);
+        } else {
+            self.reset_backoff();
+        }
+        transient
+    }
+
+    fn clear_sync_error(&mut self) {
+        if let Some(error) = self.sync_error.take()
+            && self.error.as_ref() == Some(&error)
+        {
+            self.error = None;
+            if self.phase == Phase::Failed {
+                self.phase = Phase::Idle;
+            }
+        }
+    }
+
+    #[allow(dead_code, reason = "called by the conflict panel when wired")]
+    pub fn inspect_conflict(&mut self, copy_path: String) -> Vec<Effect> {
+        if self.conflict.resolving {
+            return vec![];
+        }
+        let original_path = engine::original_path_for_conflict(&copy_path);
+        self.conflict = ConflictView {
+            open: true,
+            copy_path: copy_path.clone(),
+            ..ConflictView::default()
+        };
+        let Some(original_path) = original_path else {
+            self.conflict.error = Some(strings::label(Label::InvalidConflictCopy).to_owned());
+            return vec![];
+        };
+        self.conflict.original_path = original_path.clone();
+        self.conflict.loading = true;
+        vec![Effect::LoadConflict {
+            original_path,
+            copy_path,
+        }]
+    }
+
+    #[allow(dead_code, reason = "called by the conflict panel when wired")]
+    pub fn resolve_conflict(&mut self, choice: ConflictChoice) -> Vec<Effect> {
+        if !self.conflict.open || self.conflict.loading || !self.can_start_sync() {
+            return vec![];
+        }
+        let (Some(original), Some(copy)) =
+            (&self.conflict.original_bytes, &self.conflict.copy_bytes)
+        else {
+            return vec![];
+        };
+        self.conflict.resolving = true;
+        self.conflict.error = None;
+        self.conflict.notice = None;
+        vec![Effect::ResolveConflict {
+            choice,
+            original_path: self.conflict.original_path.clone(),
+            copy_path: self.conflict.copy_path.clone(),
+            expected_original_bytes: NoteBytes::new(original.clone()),
+            copy_bytes: NoteBytes::new(copy.clone()),
+        }]
+    }
+
+    #[allow(dead_code, reason = "called by the conflict panel when wired")]
+    pub fn close_conflict(&mut self) {
+        if !self.conflict.resolving {
+            self.conflict = ConflictView::default();
+        }
     }
 
     /// A connected panel for a headless snapshot or a layout test.
@@ -1088,6 +1599,7 @@ impl SyncUi {
         self.repository_field = edit_of(&credential.repository);
         self.branch_field = edit_of(&credential.branch);
         self.credential = credential;
+        self.reset_target_sync();
         self.history.close();
         self.scope = Scope::Unknown;
         self.scope_error = None;
@@ -1184,9 +1696,33 @@ impl State {
                 self.run_sync_effect(effect);
             }
         }
-        self.sync_ui.tick(engine::unix_now());
+        self.sync_ui.now = engine::unix_now();
         if self.sync_ui.take_refresh() {
             self.refresh_after_sync();
+        }
+        changed
+    }
+
+    /// Runs the scheduler from the shell's monotonic frame clock after collecting worker events.
+    #[allow(
+        dead_code,
+        reason = "the shell supplies window focus when it wires auto-sync"
+    )]
+    pub(crate) fn poll_sync_at(&mut self, now: f64, window_focused: bool, tx: &mut Tx) -> bool {
+        self.sync_ui.clock = now;
+        let mut changed = self.poll_sync();
+        if self.persist {
+            for effect in self.sync_ui.tick(now, window_focused) {
+                self.run_sync_effect(effect);
+                changed = true;
+            }
+            if self.sync_ui.take_scheduled_scan() {
+                self.rescan_sync();
+                changed = true;
+            }
+            if let Some(due) = self.sync_ui.next_auto_sync_at(window_focused) {
+                tx.wake_at(due);
+            }
         }
         changed
     }
@@ -1367,10 +1903,6 @@ impl State {
         if !self.persist {
             return;
         }
-        if matches!(effect, Effect::Scan) && !self.sync_ui.open {
-            // A scan only feeds the panel; skip it while the panel is closed.
-            return;
-        }
         let Some(root) = self.sync_ui.root().map(Path::to_path_buf) else {
             return;
         };
@@ -1387,6 +1919,14 @@ impl State {
             Effect::Forget => spawn_forget(worker, root),
             Effect::Scan => spawn_scan(worker, root, self.sync_ui.credential.clone()),
             Effect::Sync(credential) => spawn_sync(worker, root, credential),
+            Effect::CheckRemote { credential, etag } => {
+                spawn_remote_check(worker, credential, etag)
+            }
+            Effect::LoadConflict {
+                original_path,
+                copy_path,
+            } => spawn_load_conflict(worker, root, original_path, copy_path),
+            effect @ Effect::ResolveConflict { .. } => spawn_resolve_conflict(worker, root, effect),
             Effect::ConfirmPublic(repository) => spawn_confirm_public(worker, root, repository),
             Effect::CheckScope => spawn_scope(worker, self.sync_ui.credential.clone()),
             Effect::NoteHistory { path } => {
@@ -1458,6 +1998,13 @@ struct WorkerInner {
 }
 
 impl Worker {
+    fn fresh(&self) -> Self {
+        let worker = Self::default();
+        let waker = self.inner.lock().unwrap().waker.clone();
+        worker.inner.lock().unwrap().waker = waker;
+        worker
+    }
+
     /// The waker Rune hands the app in `setup`, so a delivered event reaches the next frame.
     pub fn set_waker(&self, waker: rune::Waker) {
         let pending = {
@@ -1608,7 +2155,7 @@ async fn store_token<H: core_github::HttpClient>(
     match engine::account(http, token).await {
         Ok(login) => {
             let mut stored = credential.clone();
-            stored.login = Some(login);
+            stored.login = Some(redact_with(&credential, login));
             match gate.write(generation, root, &stored) {
                 Ok(true) => Event::TokenStored(stored),
                 Ok(false) => Event::TokenStoreFailed("signed out while signing in".to_owned()),
@@ -1712,6 +2259,110 @@ fn spawn_sync(worker: Worker, root: PathBuf, credential: GithubCredential) {
     });
     if let Err(error) = result {
         worker.deliver(Event::SyncFailed(error.to_string()));
+    }
+}
+
+async fn check_remote<H: core_github::HttpClient>(
+    http: H,
+    credential: &GithubCredential,
+    etag: Option<&str>,
+) -> Result<Event, core_github::GithubError> {
+    let repo = Repo::parse(&credential.repository)?;
+    let client = core_github::GithubClient::new(http, Token::new(credential.token.clone()));
+    let response = match client.get_ref(&repo, &credential.branch, etag).await {
+        Ok(response) => response,
+        Err(core_github::GithubError::EmptyRepository { .. }) => {
+            return Ok(Event::RemoteChecked {
+                head: None,
+                etag: None,
+                not_modified: false,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Event::RemoteChecked {
+        not_modified: response.git_ref.is_none(),
+        head: response
+            .git_ref
+            .map(|reference| reference.commit_sha().to_owned()),
+        etag: response.etag,
+    })
+}
+
+fn spawn_remote_check(worker: Worker, credential: GithubCredential, etag: Option<String>) {
+    let task = worker.clone();
+    let result =
+        rune::task::spawn("margen-sync-ref", move || {
+            let checked = http().and_then(|http| {
+                blocking(async {
+                    tokio::time::timeout(
+                        REF_REQUEST_TIMEOUT,
+                        check_remote(http, &credential, etag.as_deref()),
+                    )
+                    .await
+                    .map_err(|_| "GitHub request failed: remote check timed out".to_owned())?
+                    .map_err(|error| error.to_string())
+                })?
+            });
+            task.deliver(checked.unwrap_or_else(|message| {
+                Event::RemoteCheckFailed(redact_with(&credential, message))
+            }));
+        });
+    if let Err(error) = result {
+        worker.deliver(Event::RemoteCheckFailed(error.to_string()));
+    }
+}
+
+fn spawn_load_conflict(worker: Worker, root: PathBuf, original_path: String, copy_path: String) {
+    let task = worker.clone();
+    let path = copy_path.clone();
+    let result = rune::task::spawn("margen-sync-conflict", move || {
+        let result = engine::load_conflict(&root, &original_path, &path);
+        task.deliver(Event::ConflictLoaded {
+            copy_path: path,
+            result,
+        });
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::ConflictLoaded {
+            copy_path,
+            result: Err(error.to_string()),
+        });
+    }
+}
+
+fn spawn_resolve_conflict(worker: Worker, root: PathBuf, effect: Effect) {
+    let Effect::ResolveConflict {
+        choice,
+        original_path,
+        copy_path,
+        expected_original_bytes,
+        copy_bytes,
+    } = effect
+    else {
+        unreachable!("the worker only executes a resolution here");
+    };
+    let task = worker.clone();
+    let path = copy_path.clone();
+    let result = rune::task::spawn("margen-sync-resolve", move || {
+        let result = engine::resolve_conflict(
+            &root,
+            choice,
+            &original_path,
+            &path,
+            expected_original_bytes.as_bytes(),
+            copy_bytes.as_bytes(),
+        );
+        task.deliver(Event::ConflictResolved {
+            copy_path: path,
+            result,
+        });
+    });
+    if let Err(error) = result {
+        worker.deliver(Event::ConflictResolved {
+            copy_path,
+            result: Err(error.to_string()),
+        });
     }
 }
 

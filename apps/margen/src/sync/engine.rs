@@ -31,7 +31,9 @@ use core_sync::{
     SyncIgnore, SyncPlan, SyncState, SyncTarget, blob_sha, commit_message, detect_changes,
     plan_changes,
 };
-use core_vault::{LocalFs, Storage, VaultPath};
+use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultPath};
+
+use super::ConflictChoice;
 
 use crate::vault::block_on;
 
@@ -227,6 +229,125 @@ pub fn count_pending(
         }
     }
     pending
+}
+
+/// Reverses the dated sibling name produced by `core_sync::conflict_copy_path`.
+pub fn original_path_for_conflict(copy_path: &str) -> Option<String> {
+    let path = VaultPath::new(copy_path).ok()?;
+    let (folder, name) = path
+        .as_str()
+        .rsplit_once('/')
+        .unwrap_or(("", path.as_str()));
+    let (stem, extension) = match name.rfind('.') {
+        None | Some(0) => (name, ""),
+        Some(dot) => name.split_at(dot),
+    };
+    let (stem, suffix) = stem.strip_suffix(')')?.rsplit_once(" (conflict ")?;
+    let (date, index) = suffix
+        .split_once(' ')
+        .map_or((suffix, None), |(date, index)| (date, Some(index)));
+    if date.len() != 10
+        || !date.bytes().enumerate().all(|(i, byte)| {
+            if i == 4 || i == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+        || index.is_some_and(|index| {
+            index.starts_with('0')
+                || !index.bytes().all(|b| b.is_ascii_digit())
+                || !index.parse::<usize>().is_ok_and(|n| n >= 2)
+        })
+        || stem.is_empty()
+    {
+        return None;
+    }
+    let original = if folder.is_empty() {
+        format!("{stem}{extension}")
+    } else {
+        format!("{folder}/{stem}{extension}")
+    };
+    VaultPath::new(&original)
+        .ok()
+        .map(|path| path.as_str().to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictSnapshot {
+    pub original: Vec<u8>,
+    pub copy: Vec<u8>,
+    pub diff: Vec<core_sync::DiffLine>,
+}
+
+fn conflict_paths(original: &str, copy: &str) -> Result<(VaultPath, VaultPath), String> {
+    if original_path_for_conflict(copy).as_deref() != Some(original) {
+        return Err("not a conflict copy for this file".to_owned());
+    }
+    let path = |path| VaultPath::new(path).map_err(|error| error.to_string());
+    Ok((path(original)?, path(copy)?))
+}
+
+pub fn load_conflict(root: &Path, original: &str, copy: &str) -> Result<ConflictSnapshot, String> {
+    let (original, copy) = conflict_paths(original, copy)?;
+    let fs = LocalFs::open(root).map_err(|error| error.to_string())?;
+    block_on(async {
+        let original = fs
+            .read(&original)
+            .await
+            .map_err(|error| error.to_string())?;
+        let copy = fs.read(&copy).await.map_err(|error| error.to_string())?;
+        let diff = match (std::str::from_utf8(&original), std::str::from_utf8(&copy)) {
+            (Ok(old), Ok(new)) => core_sync::diff_lines(old, new, 3)
+                .hunks
+                .into_iter()
+                .flat_map(|hunk| hunk.lines)
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(ConflictSnapshot {
+            original,
+            copy,
+            diff,
+        })
+    })
+}
+
+pub fn resolve_conflict(
+    root: &Path,
+    choice: ConflictChoice,
+    original: &str,
+    copy: &str,
+    expected_original: &[u8],
+    copy_bytes: &[u8],
+) -> Result<(), String> {
+    let (original, copy) = conflict_paths(original, copy)?;
+    let fs = LocalFs::open(root).map_err(|error| error.to_string())?;
+    block_on(async {
+        if fs.read(&copy).await.map_err(|error| error.to_string())? != copy_bytes {
+            return Err("the conflict copy changed on disk; reopen it before resolving".to_owned());
+        }
+        let original_unchanged = match choice {
+            ConflictChoice::KeepOriginal => {
+                fs.read(&original)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    == expected_original
+            }
+            ConflictChoice::KeepConflictCopy => {
+                fs.replace_if(&original, expected_original, copy_bytes)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    == ReplaceOutcome::Replaced
+            }
+        };
+        if !original_unchanged {
+            return Err(
+                "the original changed on disk; reopen the conflict before resolving".to_owned(),
+            );
+        }
+        fs.delete(&copy).await.map_err(|error| error.to_string())
+    })
 }
 
 /// Reads the device's GitHub link. A missing file is an unlinked credential, not an error.

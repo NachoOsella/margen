@@ -1147,3 +1147,433 @@ fn the_panel_offers_a_create_branch_action_for_a_typed_branch() {
     let rt = runtime(state);
     assert!(rt.find("sync:create-branch").is_some());
 }
+
+struct HttpReply {
+    path: &'static str,
+    expected_etag: Option<&'static str>,
+    status: u16,
+    etag: Option<&'static str>,
+    body: &'static [u8],
+}
+
+impl core_github::HttpClient for HttpReply {
+    async fn request(
+        &self,
+        request: core_github::HttpRequest,
+    ) -> Result<core_github::HttpResponse, core_github::TransportError> {
+        assert_eq!(request.method, core_github::Method::Get);
+        assert_eq!(request.url, format!("https://api.github.com{}", self.path));
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("If-None-Match"))
+                .map(|(_, value)| value.as_str()),
+            self.expected_etag
+        );
+        Ok(core_github::HttpResponse {
+            status: self.status,
+            headers: self
+                .etag
+                .map(|tag| ("ETag".to_owned(), tag.to_owned()))
+                .into_iter()
+                .collect(),
+            body: self.body.to_vec(),
+        })
+    }
+}
+
+#[test]
+fn a_pat_is_stored_without_oauth_and_the_secure_field_clears_before_verification() {
+    let root = temp_folder("pat");
+    let mut ui = SyncUi::new();
+    assert!(ui.pat_field.is_secure());
+    assert!(ui.submit_pat().is_empty());
+    assert_eq!(
+        ui.error.as_deref(),
+        Some(strings::label(Label::PatRequired))
+    );
+    ui.repository_field.replace_text(" margen/notes ");
+    ui.branch_field.replace_text(" ");
+    ui.pat_field
+        .replace_text(" github_pat_synthetic_test_token ");
+    let effects = ui.submit_pat();
+    assert_eq!(ui.phase, Phase::Saving);
+    assert!(ui.pat_field.text.is_empty());
+    assert!(ui.error.is_none());
+    assert!(!format!("{effects:?}").contains("github_pat_synthetic_test_token"));
+    let [Effect::Store(pending)] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(pending.repository, "margen/notes");
+    assert_eq!(pending.branch, "main");
+    assert_eq!(pending.token, "github_pat_synthetic_test_token");
+    let event = block_on(store_token(
+        engine::tests::Fake::default(),
+        &CredentialGate::default(),
+        0,
+        &root,
+        pending.clone(),
+    ));
+    assert_eq!(ui.apply(event), vec![Effect::Scan, Effect::CheckScope]);
+    assert_eq!(ui.phase, Phase::Idle);
+    assert_eq!(ui.login(), Some("octocat"));
+    assert_eq!(engine::read_credential(&root).unwrap().token, pending.token);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_rejected_pat_is_redacted_and_keeps_the_previous_link() {
+    let mut ui = linked();
+    ui.repository_field.replace_text("");
+    ui.branch_field.replace_text("");
+    ui.pat_field.replace_text("synthetic_unshaped_secret");
+    let effects = ui.submit_pat();
+    let [Effect::Store(pending)] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    assert_eq!(pending.repository, credential().repository);
+    assert_eq!(pending.branch, credential().branch);
+    let reply = HttpReply {
+        path: "/user",
+        expected_etag: None,
+        status: 401,
+        etag: None,
+        body: br#"{"message":"rejected synthetic_unshaped_secret"}"#,
+    };
+    let event = block_on(store_token(
+        reply,
+        &CredentialGate::default(),
+        0,
+        Path::new("unused"),
+        pending.clone(),
+    ));
+    assert!(!format!("{event:?}").contains(&pending.token));
+    assert_eq!(ui.apply(event), vec![Effect::Scan, Effect::CheckScope]);
+    assert!(ui.error.as_deref().unwrap().contains("<redacted>"));
+    assert_eq!(ui.credential, credential());
+    assert_eq!(ui.phase, Phase::Idle);
+    assert!(ui.pat_field.text.is_empty());
+}
+
+#[test]
+fn auto_push_coalesces_local_changes_and_can_be_disabled() {
+    let mut ui = linked();
+    assert!(ui.auto_sync);
+    ui.note_local_change(5.0);
+    ui.note_local_change(20.0);
+    assert_eq!(ui.next_auto_sync_at(false), Some(50.0));
+    assert!(ui.tick(35.0, false).is_empty());
+    assert!(ui.tick(49.99, false).is_empty());
+    assert!(matches!(ui.tick(50.0, false).as_slice(), [Effect::Sync(_)]));
+    assert_eq!(ui.status_summary(), SyncStatus::Syncing);
+    assert!(ui.tick(80.0, true).is_empty());
+    ui.apply(Event::Synced(Box::default()));
+    ui.note_local_change(90.0);
+    ui.set_auto_sync(false);
+    assert_eq!(ui.next_auto_sync_at(true), None);
+    assert!(ui.tick(120.0, true).is_empty());
+    ui.set_auto_sync(true);
+    assert!(ui.tick(121.0, false).is_empty());
+}
+
+#[test]
+fn focused_polls_reuse_etags_and_sync_only_when_the_head_moves() {
+    const REF: &str = "/repos/margen/notes/git/ref/heads/main";
+    let mut ui = linked();
+    ui.apply(Event::Synced(Box::new(SyncSummary {
+        head: Some("c1".to_owned()),
+        ..SyncSummary::default()
+    })));
+    assert!(ui.tick(0.0, false).is_empty());
+    let effects = ui.tick(0.0, true);
+    let [Effect::CheckRemote { credential, etag }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let original = HttpReply {
+        path: REF,
+        expected_etag: None,
+        etag: Some("v1"),
+        status: 200,
+        body: br#"{"ref":"refs/heads/main","object":{"sha":"c1","type":"commit"}}"#,
+    };
+    assert!(
+        ui.apply(block_on(check_remote(original, credential, etag.as_deref())).unwrap())
+            .is_empty()
+    );
+    assert!(ui.tick(59.9, true).is_empty());
+    assert!(ui.tick(60.0, false).is_empty());
+    let effects = ui.tick(60.0, true);
+    let [Effect::CheckRemote { credential, etag }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    assert!(ui.tick(120.0, true).is_empty(), "one poll in flight");
+    let unchanged = HttpReply {
+        path: REF,
+        expected_etag: Some("v1"),
+        etag: None,
+        status: 304,
+        body: b"",
+    };
+    assert!(
+        ui.apply(block_on(check_remote(unchanged, credential, etag.as_deref())).unwrap())
+            .is_empty()
+    );
+    let effects = ui.tick(120.0, true);
+    let [Effect::CheckRemote { credential, etag }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let moved = HttpReply {
+        path: REF,
+        expected_etag: Some("v1"),
+        etag: Some("v2"),
+        status: 200,
+        body: br#"{"ref":"refs/heads/main","object":{"sha":"c2","type":"commit"}}"#,
+    };
+    assert!(matches!(
+        ui.apply(block_on(check_remote(moved, credential, etag.as_deref())).unwrap())
+            .as_slice(),
+        [Effect::Sync(_)]
+    ));
+    assert_eq!(ui.last_remote_head.as_deref(), Some("c2"));
+}
+
+#[test]
+fn stale_poll_answers_cannot_sync_a_new_target() {
+    let mut ui = linked();
+    assert!(matches!(
+        ui.tick(0.0, true).as_slice(),
+        [Effect::CheckRemote { .. }]
+    ));
+    ui.branch_field.replace_text("other");
+    ui.save_target();
+    assert!(
+        ui.apply(Event::RemoteChecked {
+            head: Some("old".to_owned()),
+            etag: Some("old-tag".to_owned()),
+            not_modified: false
+        })
+        .is_empty()
+    );
+    assert!(
+        matches!(ui.tick(1.0, true).as_slice(), [Effect::CheckRemote { credential, etag: None }] if credential.branch == "other")
+    );
+}
+
+#[test]
+fn transient_failures_back_off_and_success_or_manual_sync_resets_the_delay() {
+    let mut ui = linked();
+    let network = || "GitHub request failed: connection refused".to_owned();
+    assert!(matches!(
+        ui.tick(0.0, true).as_slice(),
+        [Effect::CheckRemote { .. }]
+    ));
+    let mut now = 0.0;
+    for delay in [30.0, 60.0, 120.0, 300.0, 300.0] {
+        ui.apply(Event::RemoteCheckFailed(network()));
+        assert_eq!(ui.status_summary(), SyncStatus::Offline);
+        assert!(ui.tick(now + delay - 0.1, true).is_empty());
+        now += delay;
+        assert!(matches!(
+            ui.tick(now, true).as_slice(),
+            [Effect::CheckRemote { .. }]
+        ));
+    }
+    ui.apply(Event::RemoteChecked {
+        head: None,
+        etag: None,
+        not_modified: true,
+    });
+    assert_eq!(ui.status_summary(), SyncStatus::Synced);
+    assert!(ui.error.is_none());
+    now += 60.0;
+    assert!(matches!(
+        ui.tick(now, true).as_slice(),
+        [Effect::CheckRemote { .. }]
+    ));
+    ui.apply(Event::RemoteCheckFailed(network()));
+    assert_eq!(ui.next_auto_sync_at(true), Some(now + 30.0));
+    assert!(matches!(ui.request_sync().as_slice(), [Effect::Sync(_)]));
+    assert!(!ui.offline);
+    ui.apply(Event::SyncFailed(network()));
+    assert_eq!(ui.next_auto_sync_at(false), Some(now + 30.0));
+    assert!(matches!(
+        ui.tick(now + 30.0, false).as_slice(),
+        [Effect::Sync(_)]
+    ));
+    ui.apply(Event::Synced(Box::default()));
+    assert_eq!(ui.status_summary(), SyncStatus::Synced);
+    assert_eq!(ui.next_auto_sync_at(false), None);
+    ui.apply(Event::RemoteCheckFailed(
+        "GitHub rejected the token: invalid credentials".to_owned(),
+    ));
+    assert_eq!(ui.status_summary(), SyncStatus::Error);
+    assert!(!ui.offline);
+}
+
+#[test]
+fn sync_on_close_uses_a_known_count_or_an_armed_debounce() {
+    let mut ui = linked();
+    assert!(ui.sync_on_close().is_none());
+    ui.note_local_change(0.0);
+    assert!(matches!(ui.sync_on_close(), Some(Effect::Sync(_))));
+    assert!(ui.sync_on_close().is_none(), "never starts a second sync");
+    ui.apply(Event::Synced(Box::default()));
+    ui.apply(Event::Scanned(PendingChanges {
+        modified: 2,
+        ..PendingChanges::default()
+    }));
+    assert_eq!(ui.status_summary(), SyncStatus::Pending(2));
+    assert!(strings::status(ui.status_summary()).contains('2'));
+    ui.set_auto_sync(false);
+    ui.public_repository = Some("margen/notes".to_owned());
+    assert!(ui.sync_on_close().is_none());
+    ui.public_repository = None;
+    assert!(matches!(ui.sync_on_close(), Some(Effect::Sync(_))));
+}
+
+#[test]
+fn conflict_paths_follow_the_core_naming_and_collision_rules() {
+    use std::collections::BTreeSet;
+    for name in [
+        "Notes/a.b.md",
+        "Notes/no-extension",
+        "Notes/.hidden",
+        "a (conflict 2026-11-28).md",
+    ] {
+        let original = VaultPath::new(name).unwrap();
+        let first =
+            core_sync::conflict_copy_path(&original, "2026-11-29", &BTreeSet::new()).unwrap();
+        let second = core_sync::conflict_copy_path(
+            &original,
+            "2026-11-29",
+            &BTreeSet::from([first.clone()]),
+        )
+        .unwrap();
+        for copy in [first, second] {
+            assert_eq!(
+                engine::original_path_for_conflict(copy.as_str()).as_deref(),
+                Some(name)
+            );
+        }
+    }
+    for invalid in [
+        "Notes/ordinary.md",
+        "../a (conflict 2026-11-29).md",
+        "a (conflict no-date).md",
+        "a (conflict 2026-11-29 1).md",
+    ] {
+        assert_eq!(engine::original_path_for_conflict(invalid), None);
+    }
+}
+
+#[test]
+fn conflict_resolution_reviews_the_diff_and_keeps_displaced_bytes_in_trash() {
+    const ORIGINAL: &str = "Notes/One.md";
+    const COPY: &str = "Notes/One (conflict 2026-11-29).md";
+    for (choice, changed, expected) in [
+        (
+            ConflictChoice::KeepOriginal,
+            false,
+            b"original\n".as_slice(),
+        ),
+        (
+            ConflictChoice::KeepConflictCopy,
+            false,
+            b"incoming\n".as_slice(),
+        ),
+        (
+            ConflictChoice::KeepConflictCopy,
+            true,
+            b"external edit\n".as_slice(),
+        ),
+    ] {
+        let root = temp_folder("conflict");
+        std::fs::write(root.join(ORIGINAL), b"original\n").unwrap();
+        std::fs::write(root.join(COPY), b"incoming\n").unwrap();
+        let mut ui = linked();
+        ui.copies = vec![COPY.to_owned()];
+        ui.apply(Event::Synced(Box::default()));
+        assert_eq!(ui.status_summary(), SyncStatus::Conflict(1));
+        let effects = ui.inspect_conflict(COPY.to_owned());
+        let [
+            Effect::LoadConflict {
+                original_path,
+                copy_path,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}")
+        };
+        assert!(ui.conflict.loading);
+        assert!(ui.resolve_conflict(choice).is_empty());
+        ui.apply(Event::ConflictLoaded {
+            copy_path: copy_path.clone(),
+            result: engine::load_conflict(&root, original_path, copy_path),
+        });
+        assert!(
+            ui.conflict
+                .diff
+                .iter()
+                .any(|line| matches!(line, core_sync::DiffLine::Removed { .. })
+                    && line.text() == "original")
+        );
+        assert!(
+            ui.conflict
+                .diff
+                .iter()
+                .any(|line| matches!(line, core_sync::DiffLine::Added { .. })
+                    && line.text() == "incoming")
+        );
+        let effects = ui.resolve_conflict(choice);
+        let [
+            Effect::ResolveConflict {
+                choice,
+                original_path,
+                copy_path,
+                expected_original_bytes,
+                copy_bytes,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("{effects:?}")
+        };
+        if changed {
+            std::fs::write(root.join(ORIGINAL), expected).unwrap();
+        }
+        let result = engine::resolve_conflict(
+            &root,
+            *choice,
+            original_path,
+            copy_path,
+            expected_original_bytes.as_bytes(),
+            copy_bytes.as_bytes(),
+        );
+        assert_eq!(result.is_err(), changed, "{result:?}");
+        let effects = ui.apply(Event::ConflictResolved {
+            copy_path: copy_path.clone(),
+            result,
+        });
+        assert_eq!(std::fs::read(root.join(ORIGINAL)).unwrap(), expected);
+        if changed {
+            assert!(effects.is_empty());
+            assert_eq!(std::fs::read(root.join(COPY)).unwrap(), b"incoming\n");
+            assert!(ui.conflict.open);
+            assert!(ui.conflict.error.is_some());
+            assert_eq!(ui.copies, [COPY]);
+        } else {
+            assert_eq!(effects, [Effect::Scan]);
+            assert!(!root.join(COPY).exists());
+            assert!(any_file_holds(&root.join(".trash"), b"incoming\n"));
+            if *choice == ConflictChoice::KeepConflictCopy {
+                assert!(any_file_holds(&root.join(".trash"), b"original\n"));
+            }
+            assert!(!ui.conflict.open);
+            assert!(ui.copies.is_empty());
+            assert!(ui.take_refresh());
+        }
+        ui.close_conflict();
+        assert!(!ui.conflict.open);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
