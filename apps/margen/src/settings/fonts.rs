@@ -5,7 +5,7 @@ use rune::{El, Span, Tx, col, rich, row, text};
 
 use crate::State;
 use crate::i18n::{Msg, t};
-use crate::theme::{FONT_LIST_MAX_BYTES, Theme};
+use crate::theme::{self, FONT_LIST_MAX_BYTES, Theme};
 
 use super::controls::{self, Slider, card, heading};
 use super::{Menu, pages};
@@ -111,23 +111,40 @@ impl Target {
     }
 }
 
+/// The choices the menu lists, in order: the platform default, the presets, then every face the
+/// system actually has. A preference that names an installed family always appears, and one that
+/// names a missing family still resolves through the theme's fallback stack.
+pub(super) fn choices(target: Target) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> =
+        vec![(target.default_label().to_owned(), String::new())];
+    for (label, font) in target.presets() {
+        if choices.iter().any(|(existing, _)| existing == label) {
+            continue;
+        }
+        choices.push(((*label).to_owned(), (*font).to_owned()));
+    }
+    for name in theme::installed_names(target == Target::Code) {
+        if choices.iter().any(|(existing, _)| existing == name) {
+            continue;
+        }
+        choices.push((name.to_owned(), name.to_owned()));
+    }
+    choices
+}
+
 pub(super) fn options(state: &State, target: Target) -> Vec<(String, bool)> {
     let value = target.font(&state.settings.config.appearance);
-    std::iter::once((target.default_label(), ""))
-        .chain(target.presets().iter().copied())
-        .map(|(label, font)| (label.to_owned(), value == font))
+    choices(target)
+        .into_iter()
+        .map(|(label, font)| (label, &font == value))
         .collect()
 }
 
 pub(super) fn pick(state: &mut State, target: Target, index: usize) {
-    let value = if index == 0 {
-        ""
-    } else if let Some((_, value)) = target.presets().get(index - 1) {
-        value
-    } else {
+    let Some((_, value)) = choices(target).into_iter().nth(index) else {
         return;
     };
-    set(state, target, value.to_owned());
+    set(state, target, value);
 }
 
 fn set(state: &mut State, target: Target, value: String) {

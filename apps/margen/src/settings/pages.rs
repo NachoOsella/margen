@@ -813,13 +813,18 @@ pub(super) fn open_menu(state: &mut State, tx: &mut Tx, menu: Menu) {
 /// The menu of the dropdown that is open, anchored under its trigger.
 pub fn menu(theme: &Theme, state: &State, menu: Menu) -> El {
     let entries = options(menu, state);
-    controls::dropdown_menu(
+    let menu_el = controls::dropdown_menu(
         theme,
         menu.trigger(),
         menu.label(),
         &entries,
         move |state, tx, index| pick(menu, state, tx, index),
-    )
+    );
+    // Font families carry long names, so their menu gets room before it truncates.
+    match menu {
+        Menu::Font(_) => menu_el.min_w(300.0),
+        _ => menu_el,
+    }
 }
 
 /// The options of the open dropdown, in the order the enum lists them.

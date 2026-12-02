@@ -319,11 +319,94 @@ const GENERIC_FAMILIES: &[&str] = &[
     "math",
 ];
 
-/// The CSS family list Rune resolves for a configured font preference: the user's families,
-/// each followed by its Nerd Font build (installed under another name, such as
-/// `JetBrainsMono Nerd Font` for `JetBrains Mono`), then the role's stack. A family that is not
-/// installed falls through to the next one instead of to the system's generic sans.
+/// A family name reduced to the letters and digits that identify it: case, spaces, hyphens and
+/// underscores do not distinguish `JetBrains Mono` from `JetBrainsMono`.
+fn normalize_family(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The normalized name with a Nerd Font suffix spelled out, so `jetbrainsmononf` and
+/// `jetbrainsmononerd font` compare equal.
+fn canonical_nerd(name: &str) -> String {
+    let normalized = normalize_family(name);
+    for (short, long) in [
+        ("nfm", "nerdfontmono"),
+        ("nfp", "nerdfontpropo"),
+        ("nf", "nerdfont"),
+    ] {
+        if let Some(base) = normalized.strip_suffix(short)
+            && !base.is_empty()
+        {
+            return format!("{base}{long}");
+        }
+    }
+    normalized
+}
+
+/// The installed families whose name this preference names, best match first.
+///
+/// Fontconfig lists a Nerd Font build under a short alias as well (`JetBrainsMono NF` for
+/// `JetBrainsMono Nerd Font`), and the alias is not an OpenType family name, so Rune registers
+/// only the long one. Matching through [`canonical_nerd`] finds the registered name the user
+/// meant, and an exact name that is installed always wins.
+pub(crate) fn installed_matches(name: &str) -> Vec<&'static str> {
+    let name = name.trim().trim_matches(|c| c == '"' || c == '\'');
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let families = rune::text::installed_families();
+    let mut exact: Vec<&'static str> = Vec::new();
+    let mut aliased: Vec<&'static str> = Vec::new();
+    let wanted = canonical_nerd(name);
+    let lowered = name.to_lowercase();
+    for family in families {
+        let installed = family.name();
+        if installed.eq_ignore_ascii_case(name) {
+            exact.push(installed);
+        } else if canonical_nerd(installed) == wanted && !lowered.is_empty() {
+            aliased.push(installed);
+        }
+    }
+    // A shorter name is the build's plain face; `… Nerd Font Mono` and `… Propo` come after it.
+    aliased.sort_by_key(|family| family.len());
+    exact.extend(aliased);
+    exact
+}
+
+/// The CSS family list Rune resolves for a configured font preference: the installed family the
+/// preference names (its exact spelling, so a short alias reaches the registered face), the
+/// preference as written, each followed by its Nerd Font build, then the role's stack. A family
+/// that is not installed falls through to the next one instead of to the system's generic sans.
+/// The resolved list for `name`, interned so a per-frame read costs one lookup.
+pub(crate) fn interned_stack(name: &str, role: FontRole) -> &'static str {
+    const MAX_FAMILIES: usize = 512;
+    type Interned = HashMap<(FontRole, String), &'static str>;
+    static NAMES: OnceLock<Mutex<Interned>> = OnceLock::new();
+    let key = (role, name.trim().to_owned());
+    let mut names = NAMES.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(list) = names.get(&key) {
+        return list;
+    }
+    if names.len() >= MAX_FAMILIES {
+        return match role {
+            FontRole::Text => "\"Inter\"",
+            FontRole::Code => "ui-monospace",
+        };
+    }
+    let interned = Box::leak(build_stack(&key.1, role).into_boxed_str());
+    names.insert(key, interned);
+    interned
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn font_stack(name: &str, role: FontRole) -> String {
+    interned_stack(name, role).to_owned()
+}
+
+fn build_stack(name: &str, role: FontRole) -> String {
     let mut families: Vec<String> = Vec::new();
     let mut push = |family: &str| {
         let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
@@ -335,6 +418,9 @@ pub(crate) fn font_stack(name: &str, role: FontRole) -> String {
     if name.len() <= FONT_LIST_MAX_BYTES {
         for family in name.split(',') {
             let family = family.trim().trim_matches(|c| c == '"' || c == '\'');
+            for installed in installed_matches(family) {
+                push(installed);
+            }
             push(family);
             // A Nerd Font build ships under its own family name, so a configured code font
             // written without the suffix still finds the copy that is installed.
@@ -374,26 +460,24 @@ pub(crate) fn font_stack(name: &str, role: FontRole) -> String {
         .join(", ")
 }
 
-/// Rune's named family takes a static string. Bound both the number and size of interned lists.
+/// The installed family names a picker offers: every proportional face, or only monospaced ones
+/// when the preference selects a code font. Sorted, with the `Nerd Font` builds' short aliases
+/// left out: typing `JetBrainsMono NF` resolves to the same installed face without a duplicate.
+pub(crate) fn installed_names(monospace_only: bool) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = rune::text::installed_families()
+        .iter()
+        .filter(|family| !monospace_only || family.monospace())
+        .map(|family| family.name())
+        .collect();
+    names.sort_unstable_by_key(|name| name.to_lowercase());
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    names
+}
+
+/// Rune's named family takes a static string. Bound both the number and size of interned lists./// Rune's named family takes a static string. Bound both the number and size of interned lists./// Rune's named family takes a static string. Bound both the number and size of interned lists.
 pub(crate) const FONT_LIST_MAX_BYTES: usize = 256;
 fn font_family(name: &str, role: FontRole) -> Family {
-    const MAX_FAMILIES: usize = 512;
-    type Interned = HashMap<(FontRole, String), &'static str>;
-    static NAMES: OnceLock<Mutex<Interned>> = OnceLock::new();
-    let key = (role, name.trim().to_owned());
-    let mut names = NAMES.get_or_init(Mutex::default).lock().unwrap();
-    if let Some(list) = names.get(&key) {
-        return Family::Named(list);
-    }
-    if names.len() >= MAX_FAMILIES {
-        return match role {
-            FontRole::Text => Family::Sans,
-            FontRole::Code => Family::Mono,
-        };
-    }
-    let interned = Box::leak(font_stack(&key.1, role).into_boxed_str());
-    names.insert(key, interned);
-    Family::Named(interned)
+    Family::Named(interned_stack(name, role))
 }
 
 /// Black or white, whichever reads better on `fill` by the WCAG contrast ratio.
@@ -617,6 +701,51 @@ mod tests {
             assert!(contrast(theme.on_accent, theme.accent_hover) >= rest);
             assert!(contrast(theme.on_accent, theme.accent_press) >= rest);
         }
+    }
+
+    /// A Nerd Font build is installed under one OpenType family name, while fontconfig also
+    /// knows a short alias. Both must reach the registered face instead of Rune's generic sans.
+    #[test]
+    fn a_short_nerd_font_alias_resolves_to_the_installed_face() {
+        let installed: Vec<&str> = rune::text::installed_families()
+            .iter()
+            .map(|family| family.name())
+            .collect();
+        let Some(face) = installed
+            .iter()
+            .find(|name| name.starts_with("JetBrainsMono") && name.contains("Nerd Font"))
+            .copied()
+        else {
+            // A machine without the Nerd Font build has nothing to alias; the stack still names
+            // the bundled Inter first.
+            assert!(font_stack("JetBrainsMono NF", FontRole::Code).starts_with("\"Inter\""));
+            return;
+        };
+        for spelling in ["JetBrainsMono NF", "JetBrains Mono Nerd Font", face] {
+            let stack = font_stack(spelling, FontRole::Code);
+            assert!(
+                stack.contains(&format!("\"{face}\"")),
+                "{spelling} names the installed face in {stack}"
+            );
+        }
+
+        // The alias reaches a distinct face: its advance width differs from the UI sans.
+        let mono = Family::Named(Box::leak(
+            font_stack("JetBrainsMono NF", FontRole::Code).into_boxed_str(),
+        ));
+        let sans = Family::Named(Box::leak(
+            font_stack("Inter", FontRole::Text).into_boxed_str(),
+        ));
+        let sample = "WWWW mmmm 0123456789";
+        let (mono_width, _) =
+            rune::text::measure(sample, &[], TextStyle::new(13.0, 400.0).family(mono), None);
+        let (sans_width, _) =
+            rune::text::measure(sample, &[], TextStyle::new(13.0, 400.0).family(sans), None);
+        assert!(mono_width > 0.0 && sans_width > 0.0);
+        assert!(
+            (mono_width - sans_width).abs() > 1.0,
+            "the alias shapes like the sans ({mono_width} vs {sans_width})"
+        );
     }
 
     #[test]

@@ -517,24 +517,30 @@ fn rating_button(theme: &Theme, rating: Rating) -> El {
         .gap(7.0)
         .radius(RADIUS)
         .center()
-        .fill(tone.alpha(if theme.dark { 0.13 } else { 0.07 }))
-        .border(1.0, tone.alpha(if theme.dark { 0.30 } else { 0.24 }))
-        .hover_fill(tone.alpha(if theme.dark { 0.21 } else { 0.13 }))
-        .press_fill(tone.alpha(if theme.dark { 0.29 } else { 0.19 }))
+        // A neutral raised fill carrying a hint of the rating's hue: the label keeps its
+        // contrast in every state, where a stronger tint of the label's own color washed it out.
+        .fill(theme.bg_elevated.mix(tone, 0.04))
+        .border(1.0, tone.alpha(if theme.dark { 0.38 } else { 0.30 }))
+        .hover_fill(theme.bg_elevated.mix(tone, 0.06))
+        .hover_border(tone.alpha(if theme.dark { 0.60 } else { 0.48 }))
+        .press_fill(theme.bg_elevated.mix(tone, 0.09))
+        .press_scale(0.98)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.rate_card(rating, tx.clock()))
         .child(text(name).font(theme.ui(600.0)).color(tone).nowrap())
         .child(tone_keycap(rating.level().to_string(), tone))
 }
 
-/// The four ratings, at AA text contrast on both palettes.
+/// The four ratings, at AA text contrast on their own tinted fill in every state.
 fn rating_tone(theme: &Theme, rating: Rating) -> Color {
     match (rating, theme.dark) {
-        (Rating::Again, true) => semantic("#e0605a"),
+        (Rating::Again, true) => semantic("#f5a8a2"),
         (Rating::Again, false) => semantic("#b5403a"),
         (Rating::Hard, _) => theme.warning,
-        (Rating::Good, true) => semantic("#4cb36b"),
+        (Rating::Good, true) => semantic("#93d9a6"),
         (Rating::Good, false) => semantic("#2e7d4f"),
-        (Rating::Easy, _) => theme.accent,
+        // Lifted off the theme accent so the label stays AA while the button is pressed.
+        (Rating::Easy, true) => theme.accent.mix(Color::WHITE, 0.15),
+        (Rating::Easy, false) => theme.accent,
     }
 }
 
@@ -1238,8 +1244,8 @@ fn tone_keycap(glyph: String, tone: Color) -> El {
         .min_w(20.0)
         .px(5.0)
         .radius(4.0)
-        .fill(tone.alpha(0.16))
-        .border_sides([1.0, 1.0, 2.0, 1.0], tone.alpha(0.34))
+        .fill(tone.alpha(0.11))
+        .border_sides([1.0, 1.0, 2.0, 1.0], tone.alpha(0.30))
         .center()
         .child(
             text(glyph)
@@ -1360,4 +1366,40 @@ pub fn unsaved_bar(theme: &Theme, state: &State) -> Option<El> {
                 |state| state.discard_unsaved(),
             )),
     )
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::*;
+
+    fn contrast(foreground: Color, background: Color) -> f32 {
+        let (a, b) = (foreground.luminance(), background.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_rating_label_stays_aa_while_hovered_and_pressed() {
+        for dark in [true, false] {
+            let mut config = core_config::Settings::default();
+            if dark {
+                config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+            } else {
+                config.appearance.theme = "obsidian-light".to_owned();
+                config.appearance.mode = core_config::ThemeMode::Light;
+            }
+            let theme = Theme::from_config(&config, dark);
+            for rating in RATINGS {
+                let tone = rating_tone(&theme, rating);
+                // The three fills the button paints: at rest, hovered and pressed.
+                for tint in [0.04, 0.06, 0.09] {
+                    let fill = theme.bg_elevated.mix(tone, tint);
+                    let ratio = contrast(tone, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{rating:?} at {tint:.2} is {ratio:.2}:1 (dark={dark})"
+                    );
+                }
+            }
+        }
+    }
 }

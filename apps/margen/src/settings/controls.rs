@@ -2,7 +2,8 @@
 //! a setting's name and description with one of them.
 
 use rune::{
-    Align, Color, Drag, El, Phase, Shadow, Side, TextEdit, Tx, col, el, icon, row, text, text_input,
+    Align, Color, Drag, El, Phase, ScrollSpec, Shadow, Side, TextEdit, Tx, col, el, icon, row,
+    text, text_input,
 };
 
 use crate::State;
@@ -119,8 +120,11 @@ pub fn dropdown_menu(
         .label(label)
         .anchored_fit(trigger, Side::Bottom, Align::Start, 4.0)
         .min_w(180.0)
+        // Ten 28-point rows plus the list's own padding: a scrolling menu never cuts a row.
+        .max_h(288.0)
+        .scroll(ScrollSpec::default())
         .py(4.0)
-        .radius(6.0)
+        .radius(7.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.menu_shadow())

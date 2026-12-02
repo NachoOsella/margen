@@ -385,8 +385,8 @@ impl SettingsUi {
     /// text without a theme family (status bar, palette, rich-text mono spans) matches the rest.
     pub fn sync_font_slots(&mut self, tx: &mut Tx) {
         let appearance = &self.config.appearance;
-        let sans = theme::font_stack(&appearance.ui_font, theme::FontRole::Text);
-        let mono = theme::font_stack(&appearance.code_font, theme::FontRole::Code);
+        let sans = theme::interned_stack(&appearance.ui_font, theme::FontRole::Text).to_owned();
+        let mono = theme::interned_stack(&appearance.code_font, theme::FontRole::Code).to_owned();
         if self
             .applied_font_slots
             .as_ref()
