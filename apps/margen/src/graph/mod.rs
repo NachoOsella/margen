@@ -16,7 +16,7 @@ use core_index::Index;
 use rune::{Color, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, Waker, task};
 
 use crate::theme::Theme;
-use crate::{State, Tab, pane_key};
+use crate::{State, pane_key};
 
 pub use view::view;
 
@@ -855,7 +855,7 @@ pub fn open_in(state: &mut State, pane: usize) {
             .map(|note| note.path.clone());
         state.graph.current = from;
         let id = state.allocate_tab_id();
-        let mut tab = Tab::empty(id);
+        let mut tab = state.new_tab(id);
         tab.graph = true;
         state.panes[pane].tabs.push(tab);
         state.panes[pane].active = state.panes[pane].tabs.len() - 1;

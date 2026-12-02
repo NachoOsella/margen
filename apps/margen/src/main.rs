@@ -1204,8 +1204,9 @@ impl State {
     /// Appends and activates an empty tab in the active pane, for headless scenes.
     pub fn add_empty_tab_for_scene(&mut self) {
         let id = self.allocate_tab_id();
+        let tab = self.new_tab(id);
         let pane = &mut self.panes[self.active_pane];
-        pane.tabs.push(Tab::empty(id));
+        pane.tabs.push(tab);
         pane.active = pane.tabs.len() - 1;
     }
 
@@ -1218,7 +1219,8 @@ impl State {
         self.active_pane = pane;
         self.more_menu = None;
         self.tab_menu = None;
-        self.panes[pane].tabs.push(Tab::empty(id));
+        let tab = self.new_tab(id);
+        self.panes[pane].tabs.push(tab);
         self.panes[pane].active = self.panes[pane].tabs.len() - 1;
         self.set_pane_scroll(pane, 0.0);
         let active = self.panes[pane].active;
@@ -1306,8 +1308,9 @@ impl State {
             return;
         }
         let id = self.allocate_tab_id();
+        let tab = self.new_tab(id);
         self.panes[pane].tabs.clear();
-        self.panes[pane].tabs.push(Tab::empty(id));
+        self.panes[pane].tabs.push(tab);
         self.panes[pane].active = 0;
         self.set_pane_scroll(pane, 0.0);
         tx.scroll_to_instant(pane_viewport(pane), 0.0, 0.0);
@@ -1329,7 +1332,7 @@ impl State {
     fn split_pane(&mut self, pane: usize, path: Option<&str>, tx: &mut Tx) {
         let id = self.allocate_tab_id();
         let at = (pane + 1).min(self.panes.len());
-        let mut created = Pane::new(Tab::empty(id));
+        let mut created = Pane::new(self.new_tab(id));
         if self.panes.len() == 1 {
             self.panes[0].weight = self.split_ratio;
             created.weight = 1.0 - self.split_ratio;
@@ -1511,7 +1514,8 @@ impl State {
         let tab_index = match kind {
             OpenKind::NewTab => {
                 let id = self.allocate_tab_id();
-                self.panes[pane].tabs.push(Tab::empty(id));
+                let tab = self.new_tab(id);
+                self.panes[pane].tabs.push(tab);
                 self.panes[pane].active = self.panes[pane].tabs.len() - 1;
                 self.set_pane_scroll(pane, 0.0);
                 self.panes[pane].active
@@ -1925,6 +1929,7 @@ impl State {
                 self.more_menu = None;
                 let settings_root = self.persist.then(|| self.root.clone());
                 self.settings.adopt(vault.settings, settings_root);
+                self.panes[0].tabs[0].editor.mode = self.default_view();
                 self.sync_ui.attach(self.root.clone(), self.persist);
                 self.hotkeys
                     .set_bindings(self.settings.config.hotkeys.clone());
@@ -2072,6 +2077,22 @@ impl State {
     /// as the graph layout may settle inline.
     pub fn sync_loads(&self) -> bool {
         self.sync
+    }
+
+    /// An empty tab that shows notes in the view the vault's settings choose for new tabs.
+    pub(crate) fn new_tab(&self, id: u64) -> Tab {
+        let mut tab = Tab::empty(id);
+        tab.editor.mode = self.default_view();
+        tab
+    }
+
+    /// The view `[editor] view_mode` asks for. Margen's editable view shows the Markdown source
+    /// with live decorations, so both `source` and `live` open it.
+    fn default_view(&self) -> editor_view::Mode {
+        match self.settings.config.editor.view_mode {
+            core_config::ViewMode::Reading => editor_view::Mode::Reading,
+            core_config::ViewMode::Live | core_config::ViewMode::Source => editor_view::Mode::Live,
+        }
     }
 
     pub(crate) fn allocate_tab_id(&mut self) -> u64 {

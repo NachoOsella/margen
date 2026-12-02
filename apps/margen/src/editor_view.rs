@@ -437,7 +437,11 @@ impl State {
                 }
                 match &tab.note {
                     Some(note) => tab.editor.load(note),
-                    None => tab.editor = EditorTab::empty(),
+                    None => {
+                        let mode = tab.editor.mode;
+                        tab.editor = EditorTab::empty();
+                        tab.editor.mode = mode;
+                    }
                 }
                 changed = true;
             }
