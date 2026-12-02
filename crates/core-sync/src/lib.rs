@@ -17,11 +17,16 @@
 //!   a baseline, so no deletion is inferred.
 //! - [`merge3`] merges text over the last synced version. A conflict falls back to
 //!   [`conflict_copy_path`], which preserves the remote version next to the note without using a
-//!   case alias or a file-versus-directory collision.
+//!   case alias or a file-versus-directory collision. The study logs use [`merge_jsonl`] instead:
+//!   their lines are events, so both devices' lines are kept without a conflict copy.
 //! - [`plan_changes`] turns the comparison into uploads, downloads, deletions, conflict copies,
 //!   state updates, and warnings. Each local write and deletion carries the blob it expects to
 //!   find; the plan also carries the remote head it was based on, whether it needs a commit, and
 //!   action groups that tie a conflict copy to its source upload.
+//! - [`stale_cache_blobs`] names the base blobs in `.app/cache/` that the current state no longer
+//!   references, so a caller can prune them without removing a merge base.
+//! - [`diff_lines`] produces a line diff with hunks and 1-based line numbers for version history
+//!   and conflict views.
 //! - [`commit_message`] formats the batch commit.
 //!
 //! ```
@@ -56,19 +61,23 @@ mod blob;
 mod change;
 mod commit;
 mod conflict;
+mod diff;
 mod error;
 mod ignore;
+mod jsonl;
 mod merge;
 mod paths;
 mod plan;
 mod state;
 
-pub use blob::{BlobCache, blob_sha};
+pub use blob::{BlobCache, blob_sha, stale_cache_blobs};
 pub use change::{Change, ChangeKind, classify, detect_changes};
 pub use commit::commit_message;
 pub use conflict::conflict_copy_path;
+pub use diff::{DiffHunk, DiffLine, TextDiff, diff_lines};
 pub use error::{Result, SyncError};
 pub use ignore::{IgnoreWarning, SYNCIGNORE_PATH, SyncIgnore};
+pub use jsonl::{EXAMS_LOG_PATH, REVIEWS_LOG_PATH, is_study_log, merge_jsonl};
 pub use merge::{MergeResult, merge3};
 pub use plan::{
     AbortScope, ConflictCopy, Deletion, Download, LocalFile, MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS,

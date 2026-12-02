@@ -9,6 +9,7 @@ use crate::{
     conflict_copy_path,
     error::Result,
     ignore::SyncIgnore,
+    jsonl::{is_study_log, merge_jsonl},
     merge::{MergeResult, merge3},
     paths::{PathSet, ancestors, identity},
     state::{SyncState, SyncTarget},
@@ -418,6 +419,12 @@ impl SyncPlan {
 /// deferred with a warning. If either side of a conflict, or a merge result, is too large to
 /// upload, the path is left alone.
 ///
+/// The two study logs, [`REVIEWS_LOG_PATH`](crate::REVIEWS_LOG_PATH) and
+/// [`EXAMS_LOG_PATH`](crate::EXAMS_LOG_PATH), are the exception: their lines are events, so a
+/// conflict is reconciled with [`merge_jsonl`](crate::merge_jsonl) and never becomes a conflict
+/// copy. An edit concurrent with a deletion on the other side keeps the edited side's events, as
+/// [`detect_changes`](crate::detect_changes) already does for a note.
+///
 /// A remote file that needs the name of a local directory is deferred as a
 /// [`Warning::PathCollision`], because the plan cannot remove empty directories. The opposite
 /// direction, a local file that a downloaded directory must replace, is resolved by applying
@@ -812,6 +819,22 @@ fn plan_conflict(
         return Ok(());
     }
 
+    if is_study_log(path) {
+        plan_study_log(
+            plan,
+            group,
+            path,
+            StudyLogSides {
+                local: &file.content,
+                local_blob,
+                remote: remote_content,
+                remote_blob,
+            },
+            updates,
+        );
+        return Ok(());
+    }
+
     if let Some(merged) = merged_text(path, &file.content, remote_content, input) {
         let content = merged.into_bytes();
         let blob = blob_sha(&content);
@@ -857,6 +880,53 @@ fn plan_conflict(
     updates.insert(path.clone(), Some(local_blob.clone()));
     updates.insert(copy_path, Some(remote_blob.clone()));
     Ok(())
+}
+
+/// The two versions of an append-only study log and the blobs they hash to.
+struct StudyLogSides<'a> {
+    local: &'a [u8],
+    local_blob: &'a str,
+    remote: &'a [u8],
+    remote_blob: &'a str,
+}
+
+/// Reconciles the two versions of an append-only study log line by line.
+///
+/// The union keeps every event from both devices and updates the baseline to the merged blob, so
+/// the next sync converges instead of merging again. When the remote log already holds every
+/// event, the plan pulls it; otherwise it uploads the merged log. A study log never gets a
+/// conflict copy: the log is the history, and a copy would hide events from the scheduler.
+fn plan_study_log(
+    plan: &mut SyncPlan,
+    group: u32,
+    path: &VaultPath,
+    sides: StudyLogSides<'_>,
+    updates: &mut BTreeMap<VaultPath, Option<String>>,
+) {
+    let merged = merge_jsonl(sides.local, sides.remote);
+    if merged == sides.remote {
+        // The remote side is the union; pull it without a ref update.
+        plan.downloads.push(Download {
+            group,
+            path: path.clone(),
+            blob: sides.remote_blob.to_owned(),
+            expected_local_blob: Some(sides.local_blob.to_owned()),
+        });
+        updates.insert(path.clone(), Some(sides.remote_blob.to_owned()));
+        return;
+    }
+
+    let blob = blob_sha(&merged);
+    if push_upload(
+        plan,
+        group,
+        path.clone(),
+        merged,
+        blob.clone(),
+        sides.local_blob.to_owned(),
+    ) {
+        updates.insert(path.clone(), Some(blob));
+    }
 }
 
 /// The first conflict copy name that is not excluded by `.syncignore`.

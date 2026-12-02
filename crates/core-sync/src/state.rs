@@ -119,6 +119,11 @@ impl SyncState {
         self.files.keys()
     }
 
+    /// Every recorded blob SHA, in path order and with duplicates.
+    pub fn blobs(&self) -> impl Iterator<Item = &str> {
+        self.files.values().map(String::as_str)
+    }
+
     /// Number of recorded paths.
     pub fn len(&self) -> usize {
         self.files.len()
