@@ -682,6 +682,66 @@ pub(crate) fn classify_fence(text: &str, state: Fence) -> (FenceLine, Fence) {
     }
 }
 
+/// A cheap pre-check before decoding a line for a fence.
+///
+/// Most lines are list items or paragraphs and fail after one character lookup. It walks a rope
+/// slice directly, so a fence scan over a long note does not allocate or resolve a byte offset
+/// per line.
+pub(crate) fn fence_candidate(slice: ropey::RopeSlice<'_>) -> bool {
+    let chars = slice.len_chars();
+    if chars == 0 {
+        return false;
+    }
+    let first = slice
+        .chunks()
+        .next()
+        .and_then(|chunk| chunk.as_bytes().first())
+        .copied();
+    match first {
+        Some(b' ' | b'\t' | b'>' | b'`' | b'~') => {}
+        _ => return false,
+    }
+    let mut at = 0;
+    loop {
+        let mut spaces = 0;
+        while at < chars && spaces < 4 && slice.char(at) == ' ' {
+            at += 1;
+            spaces += 1;
+        }
+        if spaces > 3 || at >= chars || slice.char(at) != '>' {
+            break;
+        }
+        at += 1;
+        if at < chars && matches!(slice.char(at), ' ' | '\t') {
+            at += 1;
+        }
+    }
+    let mut spaces = 0;
+    while at < chars && spaces < 4 && slice.char(at) == ' ' {
+        at += 1;
+        spaces += 1;
+    }
+    at < chars && matches!(slice.char(at), '`' | '~')
+}
+
+/// The leading YAML block, `---` included. It is shown as source and never scanned as prose.
+pub(crate) fn frontmatter_range(buffer: &Buffer) -> Option<Range<usize>> {
+    let first = buffer.line(0);
+    let first = first.strip_prefix('\u{feff}').unwrap_or(&first);
+    if first.trim_end() != "---" {
+        return None;
+    }
+    for line in 1..buffer.line_count() {
+        let text = buffer.line(line);
+        let trimmed = text.trim_end();
+        if trimmed == "---" || trimmed == "..." {
+            return Some(0..line + 1);
+        }
+    }
+    // An unterminated block is body text, as in core-markdown.
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

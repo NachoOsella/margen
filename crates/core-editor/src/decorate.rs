@@ -3,7 +3,7 @@ use std::ops::Range;
 
 use crate::Buffer;
 use crate::change::EditSpan;
-use crate::text::{Fence, classify_fence, parse_line_start};
+use crate::text::{Fence, classify_fence, frontmatter_range, parse_line_start};
 
 /// What a styled span is. The view maps each to a style; the crate does not know about colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -742,24 +742,6 @@ impl Decorator {
             fence = after;
         }
     }
-}
-
-/// The leading YAML block, `---` included. It is shown as source and never scanned as prose.
-fn frontmatter_range(buffer: &Buffer) -> Option<Range<usize>> {
-    let first = buffer.line(0);
-    let first = first.strip_prefix('\u{feff}').unwrap_or(&first);
-    if first.trim_end() != "---" {
-        return None;
-    }
-    for line in 1..buffer.line_count() {
-        let text = buffer.line(line);
-        let trimmed = text.trim_end();
-        if trimmed == "---" || trimmed == "..." {
-            return Some(0..line + 1);
-        }
-    }
-    // An unterminated block is body text, as in core-markdown.
-    None
 }
 
 fn decorate_line(

@@ -4,7 +4,7 @@ use crate::Buffer;
 use crate::change::{Bias, ChangeSet, Plan};
 use crate::command::{Outcome, finish};
 use crate::selection::{Selection, Selections};
-use crate::text::{Fence, LineStart, classify_fence, parse_line_start};
+use crate::text::{Fence, LineStart, classify_fence, fence_candidate, parse_line_start};
 
 /// Indent added by [`crate::Command::Indent`] and removed by [`crate::Command::Outdent`].
 const INDENT: &str = "  ";
@@ -47,48 +47,6 @@ fn fence_mask(buffer: &Buffer) -> Vec<bool> {
         state = next;
     }
     mask
-}
-
-/// A cheap pre-check before decoding a line for a fence.
-///
-/// Most lines are list items or paragraphs and fail after one character lookup. It walks a rope
-/// slice directly, so a fence scan over a long note does not allocate or resolve a byte offset
-/// per line.
-fn fence_candidate(slice: ropey::RopeSlice<'_>) -> bool {
-    let chars = slice.len_chars();
-    if chars == 0 {
-        return false;
-    }
-    let first = slice
-        .chunks()
-        .next()
-        .and_then(|chunk| chunk.as_bytes().first())
-        .copied();
-    match first {
-        Some(b' ' | b'\t' | b'>' | b'`' | b'~') => {}
-        _ => return false,
-    }
-    let mut at = 0;
-    loop {
-        let mut spaces = 0;
-        while at < chars && spaces < 4 && slice.char(at) == ' ' {
-            at += 1;
-            spaces += 1;
-        }
-        if spaces > 3 || at >= chars || slice.char(at) != '>' {
-            break;
-        }
-        at += 1;
-        if at < chars && matches!(slice.char(at), ' ' | '\t') {
-            at += 1;
-        }
-    }
-    let mut spaces = 0;
-    while at < chars && spaces < 4 && slice.char(at) == ' ' {
-        at += 1;
-        spaces += 1;
-    }
-    at < chars && matches!(slice.char(at), '`' | '~')
 }
 
 /// The newline to use when adding a line at `line`: the file's own style.

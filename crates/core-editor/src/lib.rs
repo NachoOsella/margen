@@ -30,6 +30,8 @@
 //! - [`Decorator`]: per-line style spans and Markdown marker ranges to conceal, except on the
 //!   lines that hold a caret. [`Editor::take_edit`] tells it which lines an edit touched.
 //! - Find and replace: [`find_all`] and [`Editor::replace_all`].
+//! - Folding: [`compute_fold_ranges`] for headings, lists and blockquotes, and [`FoldState`] for
+//!   the collapsed ones.
 //!
 //! Every position and range this crate accepts or reports is a UTF-8 byte offset, the unit Rune
 //! uses for carets. Byte offsets are clamped to character boundaries.
@@ -40,6 +42,7 @@ mod change;
 mod command;
 mod decorate;
 mod editor;
+mod fold;
 mod history;
 mod inline;
 mod search;
@@ -51,6 +54,7 @@ pub use change::{EditSpan, MarkerEdit};
 pub use command::Command;
 pub use decorate::{Decorator, LineDecoration, StyledSpan, Syntax};
 pub use editor::Editor;
+pub use fold::{FoldKind, FoldRange, FoldState, compute_fold_ranges};
 pub use history::TYPING_GROUP_MS;
 pub use search::{SearchError, SearchMatch, SearchMode, SearchOptions, find_all};
 pub use selection::{Selection, Selections};
