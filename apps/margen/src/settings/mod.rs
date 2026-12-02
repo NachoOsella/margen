@@ -8,14 +8,18 @@
 //! paints, so a change applies without a restart or a reload.
 
 pub(crate) mod controls;
+mod fonts;
 mod pages;
+mod palette;
+mod picker;
+pub(crate) mod themes;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
-use core_config::{SettingValue, Settings, commands as command_ids};
+use core_config::{SettingValue, Settings, Theme as Palette, ThemeMode, commands as command_ids};
 use core_vault::{LocalFs, Storage, VaultPath};
 use rune::{El, Key, KeyEvent, Mods, TextEdit, Tx, col, el, icon, row, spacer, text};
 
@@ -54,6 +58,26 @@ impl Page {
         }
     }
 
+    fn subtitle(self) -> &'static str {
+        t(match self {
+            Self::General => Msg::SettingsGeneralSummary,
+            Self::Editor => Msg::SettingsEditorSummary,
+            Self::Files => Msg::SettingsFilesSummary,
+            Self::Appearance => Msg::SettingsAppearanceSummary,
+            Self::Hotkeys => Msg::SettingsHotkeysSummary,
+        })
+    }
+
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Self::General => &icons::SETTINGS,
+            Self::Editor => &icons::NEW_NOTE,
+            Self::Files => &icons::FILES,
+            Self::Appearance => &icons::PALETTE,
+            Self::Hotkeys => &icons::KEYBOARD,
+        }
+    }
+
     /// The stable segment of the page's keys.
     pub fn key(self) -> &'static str {
         match self {
@@ -72,33 +96,30 @@ impl Page {
 
 /// The dropdown currently open, one per enum setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Menu {
-    ViewMode,
+pub(crate) enum Menu {
     NewNoteLocation,
     LinkFormat,
-    ThemeMode,
     Language,
+    Font(fonts::Target),
 }
 
 impl Menu {
     /// The trigger's key, which the menu also extends with `:menu` and `:option:<index>`.
     pub fn trigger(self) -> &'static str {
         match self {
-            Menu::ViewMode => "settings:dropdown:view-mode",
             Menu::NewNoteLocation => "settings:dropdown:new-note-location",
             Menu::LinkFormat => "settings:dropdown:link-format",
-            Menu::ThemeMode => "settings:dropdown:theme-mode",
             Menu::Language => "settings:dropdown:language",
+            Menu::Font(target) => target.trigger(),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Menu::ViewMode => t(Msg::DefaultView),
             Menu::NewNoteLocation => t(Msg::NewNoteLocation),
             Menu::LinkFormat => t(Msg::LinkFormat),
-            Menu::ThemeMode => t(Msg::ColorScheme),
             Menu::Language => t(Msg::Language),
+            Menu::Font(target) => target.label(),
         }
     }
 }
@@ -197,7 +218,11 @@ pub struct SettingsUi {
     pub hotkey_filter: TextEdit,
     pub attachment_folder: TextEdit,
     pub new_note_folder: TextEdit,
-    pub open_menu: Option<Menu>,
+    fonts: [TextEdit; 3],
+    applied_font_slots: Option<(String, String)>,
+    studio: palette::Studio,
+    themes: themes::Themes,
+    pub(crate) open_menu: Option<Menu>,
     pub error: Option<String>,
     pub warnings: Vec<String>,
     /// False when the file exists but could not be parsed at load; the writer then stays off
@@ -205,7 +230,8 @@ pub struct SettingsUi {
     writable: bool,
     previous_focus: Option<String>,
     saver: Option<Saver>,
-    saves: Arc<Mutex<Vec<Result<(), String>>>>,
+    saves: Arc<Mutex<Vec<SaveResult>>>,
+    waker: Arc<Mutex<Option<rune::Waker>>>,
 }
 
 impl Default for SettingsUi {
@@ -229,6 +255,10 @@ impl SettingsUi {
             hotkey_filter: TextEdit::default(),
             attachment_folder: edit_of(&config.files.attachment_folder),
             new_note_folder: edit_of(&config.files.new_note_folder),
+            fonts: Default::default(),
+            applied_font_slots: None,
+            studio: palette::Studio::default(),
+            themes: themes::Themes::new(),
             config,
             open_menu: None,
             error: None,
@@ -237,6 +267,7 @@ impl SettingsUi {
             previous_focus: None,
             saver: None,
             saves: Arc::new(Mutex::new(Vec::new())),
+            waker: Arc::default(),
         }
     }
 
@@ -249,8 +280,20 @@ impl SettingsUi {
         self.error = loaded.error;
         self.attachment_folder = edit_of(&self.config.files.attachment_folder);
         self.new_note_folder = edit_of(&self.config.files.new_note_folder);
-        self.saves.lock().unwrap().clear();
-        self.saver = root.and_then(|root| Saver::start(root, Arc::clone(&self.saves)));
+        self.fonts = [
+            edit_of(&self.config.appearance.ui_font),
+            edit_of(&self.config.appearance.text_font),
+            edit_of(&self.config.appearance.code_font),
+        ];
+        self.studio = palette::Studio::default();
+        self.themes = loaded.themes;
+        self.saves = Arc::new(Mutex::new(Vec::new()));
+        self.saver = root
+            .and_then(|root| Saver::start(root, Arc::clone(&self.saves), Arc::clone(&self.waker)));
+    }
+
+    pub fn set_waker(&self, waker: rune::Waker) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
 
     /// Applies a value to the frame without writing it, as a slider drag does between release.
@@ -267,7 +310,7 @@ impl SettingsUi {
             return;
         };
         let path: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
-        if !saver.save(path, value) {
+        if !saver.send(SaveRequest::Setting(path, value)) {
             self.error = Some(t(Msg::SettingsWriterStopped).to_owned());
         }
     }
@@ -279,16 +322,107 @@ impl SettingsUi {
         let mut changed = false;
         for result in results {
             changed = true;
-            if let Err(error) = result {
-                self.error = Some(i18n::fill(Msg::SettingsSaveFailed, &error.to_string()));
+            match result {
+                SaveResult::Setting(Err(error)) => {
+                    self.error = Some(i18n::fill(Msg::SettingsSaveFailed, &error));
+                }
+                SaveResult::Setting(Ok(())) => {}
+                SaveResult::Theme { id, saved, result } => {
+                    if let Some(theme) = self.themes.get_mut(&id) {
+                        theme.pending = false;
+                    }
+                    match (saved, result) {
+                        (Some((draft, source)), Ok(())) => {
+                            if let Some(theme) = self.themes.get_mut(&id) {
+                                theme.saved(draft, source);
+                            }
+                            if self.config.appearance.theme == id {
+                                self.persist(&["appearance", "theme"], id.into());
+                            }
+                        }
+                        (None, Ok(())) => self.remove_theme(&id),
+                        (_, Err(error)) => {
+                            self.error = Some(i18n::fill(Msg::ThemeWriteFailed, &error))
+                        }
+                    }
+                }
             }
         }
         changed
     }
+
+    fn remove_theme(&mut self, id: &str) {
+        self.themes.remove(id);
+        if self.config.appearance.theme == id {
+            self.config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+            self.persist(&["appearance", "theme"], core_config::DEFAULT_THEME.into());
+            self.studio.show_themes();
+        }
+    }
+
+    pub fn sync_font_slots(&mut self, tx: &mut Tx) {
+        let valid =
+            |name: &str| !name.trim().is_empty() && name.len() <= theme::FONT_LIST_MAX_BYTES;
+        let appearance = &self.config.appearance;
+        let sans = if valid(&appearance.ui_font) {
+            appearance.ui_font.as_str()
+        } else {
+            "system-ui"
+        };
+        let mono = if valid(&appearance.code_font) {
+            appearance.code_font.as_str()
+        } else {
+            "ui-monospace"
+        };
+        if self
+            .applied_font_slots
+            .as_ref()
+            .map(|(sans, mono)| (sans.as_str(), mono.as_str()))
+            != Some((sans, mono))
+        {
+            // Both code blocks and rich-text mono spans use the same slot and system fallback.
+            self.applied_font_slots = Some((sans.to_owned(), mono.to_owned()));
+            if mono == "ui-monospace" {
+                tx.set_font_families(sans, mono);
+            } else {
+                tx.set_font_families(sans, format!("{mono}, ui-monospace"));
+            }
+        }
+    }
+
+    fn active_theme_id(&self, system_dark: bool) -> &str {
+        let id = self.config.appearance.theme.as_str();
+        if !matches!(id, "" | core_config::DEFAULT_THEME | "obsidian-light")
+            && (Palette::builtin(id).is_some() || self.themes.contains_key(id))
+        {
+            id
+        } else {
+            self.config.appearance.mode_theme_id(system_dark)
+        }
+    }
 }
 
-/// One change for the writer: the dotted path of the key and its new value.
-type SaveRequest = (Vec<String>, SettingValue);
+enum SaveRequest {
+    Setting(Vec<String>, SettingValue),
+    Theme {
+        id: String,
+        expected: Option<String>,
+        draft: themes::Draft,
+    },
+    DeleteTheme {
+        id: String,
+        expected: String,
+    },
+}
+
+enum SaveResult {
+    Setting(Result<(), String>),
+    Theme {
+        id: String,
+        saved: Option<(themes::Draft, String)>,
+        result: Result<(), String>,
+    },
+}
 
 /// Writes the settings file on a task thread, one key at a time and in order.
 struct Saver {
@@ -296,25 +430,61 @@ struct Saver {
 }
 
 impl Saver {
-    fn start(root: PathBuf, results: Arc<Mutex<Vec<Result<(), String>>>>) -> Option<Self> {
+    fn start(
+        root: PathBuf,
+        results: Arc<Mutex<Vec<SaveResult>>>,
+        waker: Arc<Mutex<Option<rune::Waker>>>,
+    ) -> Option<Self> {
         let (requests, incoming) = mpsc::channel::<SaveRequest>();
         let delivered = Arc::clone(&results);
-        let served = rune::task::serve("margen-settings", incoming, move |(path, value)| {
-            let result = write_setting(&root, &path, value);
+        let served = rune::task::serve("margen-settings", incoming, move |request| {
+            let result = match request {
+                SaveRequest::Setting(path, value) => {
+                    SaveResult::Setting(write_setting(&root, &path, value))
+                }
+                SaveRequest::Theme {
+                    id,
+                    expected,
+                    draft,
+                } => {
+                    let source = draft.palette.to_toml(Some(&draft.base));
+                    let result = themes::save(&root, &id, expected.as_deref(), &source);
+                    SaveResult::Theme {
+                        id,
+                        saved: Some((draft, source)),
+                        result,
+                    }
+                }
+                SaveRequest::DeleteTheme { id, expected } => {
+                    let result = themes::delete(&root, &id, &expected);
+                    SaveResult::Theme {
+                        id,
+                        saved: None,
+                        result,
+                    }
+                }
+            };
             delivered.lock().unwrap().push(result);
+            let wake = waker.lock().unwrap().clone();
+            if let Some(wake) = wake {
+                wake();
+            }
             ControlFlow::Continue(())
         });
         match served {
             Ok(()) => Some(Self { requests }),
             Err(error) => {
-                results.lock().unwrap().push(Err(error.to_string()));
+                results
+                    .lock()
+                    .unwrap()
+                    .push(SaveResult::Setting(Err(error.to_string())));
                 None
             }
         }
     }
 
-    fn save(&self, path: Vec<String>, value: SettingValue) -> bool {
-        self.requests.send((path, value)).is_ok()
+    fn send(&self, request: SaveRequest) -> bool {
+        self.requests.send(request).is_ok()
     }
 }
 
@@ -343,7 +513,61 @@ impl State {
 
     /// The tokens for the vault's current settings and the system's color scheme.
     pub fn theme(&self, system_dark: bool) -> Theme {
-        Theme::from_config(&self.settings.config, system_dark)
+        let settings = &self.settings;
+        if let Some(custom) = settings.themes.get(&settings.config.appearance.theme) {
+            let mode_base = settings.config.appearance.mode_theme_id(system_dark);
+            Theme::from_palette(&settings.config, custom.palette(mode_base))
+        } else {
+            Theme::from_config(&settings.config, system_dark)
+        }
+    }
+
+    fn select_theme(&mut self, id: &str) {
+        if self
+            .settings
+            .themes
+            .get(id)
+            .is_some_and(|theme| theme.source.is_none())
+        {
+            self.settings.config.appearance.theme = id.to_owned();
+        } else {
+            self.set_setting(&["appearance", "theme"], id.into(), |config| {
+                config.appearance.theme = id.to_owned();
+            });
+        }
+        if matches!(id, core_config::DEFAULT_THEME | "obsidian-light") {
+            let mode = if id == "obsidian-light" {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            self.set_color_mode(mode);
+        }
+        self.settings.studio.close_picker();
+    }
+
+    fn set_color_mode(&mut self, mode: ThemeMode) {
+        if !matches!(
+            self.settings.config.appearance.theme.as_str(),
+            "" | core_config::DEFAULT_THEME | "obsidian-light"
+        ) {
+            self.set_setting(
+                &["appearance", "theme"],
+                core_config::DEFAULT_THEME.into(),
+                |config| {
+                    config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+                },
+            );
+        }
+        let value = match mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+            ThemeMode::System => "system",
+        };
+        self.set_setting(&["appearance", "mode"], value.into(), |config| {
+            config.appearance.mode = mode
+        });
+        self.settings.studio.show_themes();
     }
 
     /// Applies one setting and writes its single key. `change` updates the parsed settings the
@@ -384,6 +608,7 @@ impl State {
         }
         self.settings.open = false;
         self.settings.open_menu = None;
+        self.settings.studio.close_picker();
         let target = self
             .settings
             .previous_focus
@@ -395,6 +620,7 @@ impl State {
     pub fn select_page(&mut self, page: Page, tx: &mut Tx) {
         self.settings.page = page;
         self.settings.open_menu = None;
+        self.settings.studio.close_picker();
         let key = page.focus_key();
         tx.focus(key, true);
     }
@@ -412,7 +638,7 @@ impl State {
 }
 
 /// The whole modal layer: the scrim, the dialog and, while one is open, its anchored menu.
-pub fn view(theme: &Theme, state: &State) -> El {
+pub fn view(theme: &Theme, state: &State, system_dark: bool) -> El {
     let mut layer = col()
         .key("settings:overlay")
         .absolute(0.0, 0.0)
@@ -420,14 +646,18 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .h_full()
         .center()
         .fill(theme.scrim())
-        .child(modal(theme, state));
+        .child(modal(theme, state, system_dark));
     if let Some(menu) = state.settings.open_menu {
         layer = layer.child(pages::menu(theme, state, menu));
+    }
+    if let Some(picker) = picker::view(theme, state, system_dark) {
+        layer = layer.child(picker);
     }
     crate::motion::popover(layer)
 }
 
-fn modal(theme: &Theme, state: &State) -> El {
+fn modal(theme: &Theme, state: &State, system_dark: bool) -> El {
+    let compact = state.window_width < 1100.0;
     col()
         .key("settings:modal")
         .role("dialog")
@@ -436,6 +666,7 @@ fn modal(theme: &Theme, state: &State) -> El {
             state.close_settings(tx)
         })
         .w_frac(theme::SETTINGS_WIDTH_FRACTION)
+        .min_w((state.window_width * 0.95).min(855.0))
         .max_w(theme::SETTINGS_MAX_WIDTH)
         .h_frac(theme::SETTINGS_HEIGHT_FRACTION)
         .max_h(theme::SETTINGS_MAX_HEIGHT)
@@ -449,46 +680,65 @@ fn modal(theme: &Theme, state: &State) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(nav(theme, state))
-                .child(pages::content(theme, state)),
+                .child(nav(theme, state, compact))
+                .child(pages::content(theme, state, system_dark)),
         )
         .child(close_button(theme))
 }
 
-fn nav(theme: &Theme, state: &State) -> El {
+fn nav(theme: &Theme, state: &State, compact: bool) -> El {
     let mut tabs = col()
         .key("settings:nav")
         .role("tablist")
         .label(t(Msg::SettingsSections))
         .focus_group()
         .w_full()
-        .gap(1.0);
+        .gap(4.0);
     for page in Page::ALL {
         tabs = tabs.child(nav_item(theme, state, page));
     }
     col()
         .key("settings:nav-rail")
-        .w(theme::SETTINGS_NAV_WIDTH)
+        .w(if compact {
+            184.0
+        } else {
+            theme::SETTINGS_NAV_WIDTH
+        })
         .h_full()
         .min_h(0.0)
         .fill(theme.bg_secondary)
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+        .child(
+            row()
+                .gap(8.0)
+                .px(theme::SETTINGS_NAV_PAD)
+                .pt(19.0)
+                .pb(20.0)
+                .items_center()
+                .child(
+                    el().size(26.0, 26.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(theme.accent_soft)
+                        .child(icon(&icons::SETTINGS, 14.0).color(theme.accent)),
+                )
+                .child(
+                    text(t(Msg::SettingsTitle))
+                        .font(theme.ui_at(15.0, 650.0))
+                        .color(theme.text_normal)
+                        .truncate(),
+                ),
+        )
         .child(
             text(t(Msg::Options))
-                .font(theme::settings_caption().tracking(0.4))
-                .color(theme.text_faint)
-                .pl(theme::SETTINGS_NAV_PAD)
-                .pt(20.0)
-                .pb(8.0),
+                .font(theme.ui_small(650.0).tracking(0.7))
+                .color(theme.text_muted)
+                .px(theme::SETTINGS_NAV_PAD)
+                .pb(7.0),
         )
-        .child(tabs.px(8.0))
+        .child(tabs.px(9.0))
         .child(spacer())
-        .child(
-            text(format!("Margen v{}", env!("CARGO_PKG_VERSION")))
-                .font(theme::settings_caption())
-                .color(theme.text_faint)
-                .pl(theme::SETTINGS_NAV_PAD)
-                .pb(14.0),
-        )
+        .child(nav_footer(theme, state))
         .on_key(|state: &mut State, event: &KeyEvent, tx: &mut Tx| {
             if event.mods != Mods::default() {
                 return false;
@@ -514,24 +764,81 @@ fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
         .controls(format!("settings:page:{}", page.key()))
         .w_full()
         .h(theme::SETTINGS_NAV_ITEM_HEIGHT)
-        .px(10.0)
+        .px(7.0)
+        .gap(6.0)
         .items_center()
-        .radius(4.0)
+        .radius(6.0)
         .fill(if selected {
-            theme.item_active
+            theme.bg_secondary.mix(theme.accent, 0.105)
         } else {
             rune::Color::TRANSPARENT
         })
         .hover_fill(theme.item_hover)
+        .focus_border(theme.accent)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.select_page(page, tx))
         .child(
+            el().size(3.0, 16.0)
+                .radius(2.0)
+                .fill(if selected {
+                    theme.accent
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            icon(page.icon(), 15.0)
+                .color(if selected {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .a11y_hidden(),
+        )
+        .child(
             text(page.title())
-                .font(theme.ui(400.0))
+                .font(theme.ui(if selected { 650.0 } else { 500.0 }))
                 .color(if selected {
                     theme.text_normal
                 } else {
                     theme.text_muted
                 })
+                .min_w(0.0)
+                .truncate()
+                .help(page.title()),
+        )
+}
+
+fn nav_footer(theme: &Theme, state: &State) -> El {
+    let name = state
+        .vault_root()
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or_else(|| t(Msg::SettingsVault));
+    col()
+        .w_full()
+        .gap(3.0)
+        .px(theme::SETTINGS_NAV_PAD)
+        .py(13.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .min_w(0.0)
+                .child(icon(&icons::FILES, 13.0).color(theme.text_muted))
+                .child(
+                    text(name.to_owned())
+                        .font(theme.ui_small(600.0))
+                        .color(theme.text_normal)
+                        .truncate()
+                        .help(name),
+                ),
+        )
+        .child(
+            text(format!("Margen v{}", env!("CARGO_PKG_VERSION")))
+                .font(theme.ui_small(400.0))
+                .color(theme.text_muted)
                 .truncate(),
         )
 }
@@ -548,6 +855,65 @@ fn close_button(theme: &Theme) -> El {
         .hover_fill(theme.item_hover)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_settings(tx))
         .child(icon(&icons::CLOSE, 16.0).color(theme.text_muted))
+}
+
+pub enum SettingsScene {
+    Files,
+    Appearance,
+    Light,
+    Gruvbox,
+    Studio,
+    Picker,
+    Typography,
+    Workspace,
+}
+
+pub fn scene(state: &mut State, scene: SettingsScene) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(crate::PITCH_NOTE);
+    state.settings.open = !matches!(scene, SettingsScene::Workspace);
+    state.settings.page = if matches!(scene, SettingsScene::Files) {
+        Page::Files
+    } else {
+        Page::Appearance
+    };
+    match scene {
+        SettingsScene::Files | SettingsScene::Appearance => {}
+        SettingsScene::Light => state.settings.config.appearance.mode = ThemeMode::Light,
+        SettingsScene::Gruvbox
+        | SettingsScene::Studio
+        | SettingsScene::Picker
+        | SettingsScene::Workspace => {
+            let base = "gruvbox-material-dark-hard";
+            state.settings.config.appearance.theme = base.to_owned();
+            if matches!(scene, SettingsScene::Studio | SettingsScene::Picker) {
+                let mut palette = Palette::builtin(base).unwrap();
+                palette.accent = core_config::Rgba::rgb(0xd7, 0x83, 0x71);
+                let accent = palette.accent;
+                state.settings.themes.insert(
+                    "field-notes".to_owned(),
+                    themes::CustomTheme::new(themes::Draft {
+                        palette,
+                        base: base.to_owned(),
+                    }),
+                );
+                state.settings.config.appearance.theme = "field-notes".to_owned();
+                state.settings.studio.section = palette::Section::Studio;
+                if matches!(scene, SettingsScene::Picker) {
+                    picker::Picker::open(state, &mut Tx::default(), "accent", accent);
+                }
+            }
+        }
+        SettingsScene::Typography => {
+            state.settings.studio.section = palette::Section::Typography;
+            state.settings.config.appearance.text_font = "DejaVu Serif, Georgia, serif".to_owned();
+            state.settings.config.appearance.code_font = "JetBrains Mono".to_owned();
+            state.settings.fonts[1] = edit_of(&state.settings.config.appearance.text_font);
+            state.settings.fonts[2] = edit_of(&state.settings.config.appearance.code_font);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -784,30 +1150,16 @@ mod tests {
     }
 
     #[test]
-    fn the_dropdown_picks_with_the_keyboard_and_switches_the_light_palette() {
+    fn the_mode_segments_switch_palette_with_the_keyboard() {
         let mut rt = shell();
         click(&mut rt, "settings");
         click(&mut rt, "settings:nav:appearance");
         assert_eq!(rt.state.settings.config.appearance.mode, ThemeMode::Dark);
-        click(&mut rt, "settings:dropdown:theme-mode");
-        assert!(rt.find("settings:dropdown:theme-mode:menu").is_some());
-        assert_eq!(
-            rt.presented_focus_key(),
-            Some("settings:dropdown:theme-mode:option:0"),
-            "the selected option takes focus"
-        );
-        press(&mut rt, Key::Down);
-        assert_eq!(
-            rt.presented_focus_key(),
-            Some("settings:dropdown:theme-mode:option:1")
-        );
-        press(&mut rt, Key::Enter);
+        rt.update(|_, tx| tx.focus("settings:mode:dark", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Right);
         assert_eq!(rt.state.settings.config.appearance.mode, ThemeMode::Light);
-        assert!(rt.find("settings:dropdown:theme-mode:menu").is_none());
-        assert_eq!(
-            rt.presented_focus_key(),
-            Some("settings:dropdown:theme-mode")
-        );
+        assert_eq!(rt.presented_focus_key(), Some("settings:mode:light"));
         settle(&mut rt);
 
         let theme = rt.state.theme(true);
@@ -823,16 +1175,230 @@ mod tests {
             "Obsidian's light sidebar"
         );
 
-        // Escape closes a menu before the modal.
-        click(&mut rt, "settings:dropdown:theme-mode");
-        assert!(rt.find("settings:dropdown:theme-mode:menu").is_some());
+        click(&mut rt, "settings:nav:general");
+        click(&mut rt, "settings:dropdown:language");
+        assert!(rt.find("settings:dropdown:language:menu").is_some());
         press(&mut rt, Key::Escape);
-        assert!(rt.find("settings:dropdown:theme-mode:menu").is_none());
-        assert!(rt.state.settings.open, "the modal stays open");
-        assert_eq!(
-            rt.presented_focus_key(),
-            Some("settings:dropdown:theme-mode")
+        assert!(rt.find("settings:dropdown:language:menu").is_none());
+        assert!(
+            rt.state.settings.open,
+            "Escape closes the dropdown before the modal"
         );
+        assert_eq!(rt.presented_focus_key(), Some("settings:dropdown:language"));
+    }
+
+    fn appearance(tag: &str) -> (PathBuf, Runtime<State>) {
+        let root = temp_vault(tag);
+        let mut rt = runtime(
+            State::open_with(vec![root.clone()], true, true),
+            (1500.0, 844.0),
+        );
+        click(&mut rt, "settings");
+        click(&mut rt, "settings:nav:appearance");
+        (root, rt)
+    }
+
+    fn wait_for(rt: &mut Runtime<State>, condition: impl Fn(&State) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            rt.frame(1.0 / 60.0);
+            if condition(&rt.state) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the worker did not finish: {:?}", rt.state.settings.error);
+    }
+
+    fn settings_on_disk(root: &Path) -> Option<Settings> {
+        let source = std::fs::read_to_string(root.join(core_config::VAULT_SETTINGS_PATH)).ok()?;
+        Settings::parse(&source, core_config::Platform::current())
+            .ok()
+            .map(|loaded| loaded.value)
+    }
+
+    #[test]
+    fn gruvbox_card_applies_live_and_reopens_from_vault_settings() {
+        let (root, mut rt) = appearance("gruvbox");
+        click(&mut rt, "settings:mode:light");
+        click(&mut rt, "settings:preset:gruvbox-material-dark-hard");
+        let live = rt.state.theme(false);
+        assert!(live.dark);
+        assert_eq!(live.bg_primary.hex(), "#1d2021ff");
+        assert_eq!(live.link.hex(), "#7daea3ff");
+        wait_for(&mut rt, |_| {
+            settings_on_disk(&root)
+                .is_some_and(|s| s.appearance.theme == "gruvbox-material-dark-hard")
+        });
+        let reopened = State::open(vec![root.clone()], true);
+        assert_eq!(reopened.theme(false).accent, live.accent);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn custom_palette_previews_pointer_and_hex_edits_then_saves_and_trashes() {
+        let (root, mut rt) = appearance("palette");
+        click(&mut rt, "settings:preset:gruvbox-material-dark-hard");
+        click(&mut rt, "settings:theme:create");
+        click(&mut rt, "settings:theme:name");
+        press(&mut rt, Key::Text("field-notes".to_owned()));
+        press(&mut rt, Key::Enter);
+        let file = root.join(".app/themes/field-notes.toml");
+        assert_eq!(rt.state.settings.config.appearance.theme, "field-notes");
+        assert!(!file.exists());
+        click(&mut rt, "settings:token:accent");
+        let original = rt.state.theme(true).accent;
+        let (x, y) = rt.find("settings:picker:sv").expect("the SV plane");
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 28.0, y - 30.0);
+        rt.pointer_up(x + 28.0, y - 30.0);
+        rt.frame(0.0);
+        let dragged = rt.state.theme(true).accent;
+        assert_ne!(dragged, original);
+        click(&mut rt, "settings:picker:hue");
+        assert_ne!(rt.state.theme(true).accent, dragged);
+        click(&mut rt, "settings:picker:hex");
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("#oops".to_owned()));
+        assert!(texts(&rt).iter().any(|text| text.contains("#rrggbb or")));
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("#7daea3".to_owned()));
+        assert_eq!(rt.state.theme(true).accent.hex(), "#7daea3ff");
+        click(&mut rt, "settings:picker:reset");
+        assert_eq!(rt.state.theme(true).accent, original);
+        click(&mut rt, "settings:picker:swatch:#a9b665");
+        assert_eq!(rt.state.theme(true).accent.hex(), "#a9b665ff");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.settings.open);
+        assert_eq!(rt.presented_focus_key(), Some("settings:token:accent"));
+        click(&mut rt, "settings:theme:save");
+        wait_for(&mut rt, |_| {
+            settings_on_disk(&root).is_some_and(|s| s.appearance.theme == "field-notes")
+        });
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            source.contains("base = \"gruvbox-material-dark-hard\""),
+            "{source}"
+        );
+        let reopened = State::open(vec![root.clone()], true);
+        assert_eq!(reopened.theme(false).accent.hex(), "#a9b665ff");
+
+        click(&mut rt, "settings:theme:back");
+        click(&mut rt, "settings:theme:duplicate");
+        click(&mut rt, "settings:theme:name");
+        press(&mut rt, Key::Text("field-notes-copy".to_owned()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.theme(true).accent.hex(), "#a9b665ff");
+        assert!(!root.join(".app/themes/field-notes-copy.toml").exists());
+        click(&mut rt, "settings:theme:back");
+        click(&mut rt, "settings:preset:field-notes");
+        click(&mut rt, "settings:theme:edit");
+        click(&mut rt, "settings:theme:reset-all");
+        assert_eq!(rt.state.theme(true).accent, original);
+        click(&mut rt, "settings:theme:delete");
+        click(&mut rt, "settings:theme:confirm-delete");
+        wait_for(&mut rt, |_| {
+            !file.exists()
+                && settings_on_disk(&root)
+                    .is_some_and(|s| s.appearance.theme == core_config::DEFAULT_THEME)
+        });
+        assert!(root.join(".trash").is_dir());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn theme_writes_preserve_conflicting_edits() {
+        let root = temp_vault("palette-conflict");
+        let original = Palette::obsidian_dark().to_toml(Some(core_config::DEFAULT_THEME));
+        themes::save(&root, "field-notes", None, &original).unwrap();
+        let path = root.join(".app/themes/field-notes.toml");
+        let external = format!("# Edited outside Margen\n{original}");
+        std::fs::write(&path, &external).unwrap();
+        assert!(themes::save(&root, "field-notes", None, &original).is_err());
+        assert!(themes::save(&root, "field-notes", Some(&original), &original).is_err());
+        assert!(themes::delete(&root, "field-notes", &original).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), external);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_discovery_and_writes_refuse_a_symlinked_theme_directory() {
+        let root = temp_vault("palette-symlink");
+        let other = temp_vault("palette-outside");
+        let directory = other.join(".app");
+        let source = Palette::obsidian_dark().to_toml(Some(core_config::DEFAULT_THEME));
+        std::fs::write(directory.join("outside.toml"), &source).unwrap();
+        std::os::unix::fs::symlink(&directory, root.join(".app/themes")).unwrap();
+        assert!(
+            themes::discover(&LocalFs::open(&root).unwrap())
+                .0
+                .is_empty()
+        );
+        assert!(themes::save(&root, "outside", Some(&source), &source).is_err());
+        assert!(themes::save(&root, "new", None, &source).is_err());
+        assert!(themes::delete(&root, "outside", &source).is_err());
+        assert_eq!(
+            std::fs::read_to_string(directory.join("outside.toml")).unwrap(),
+            source
+        );
+        assert!(!directory.join("new.toml").exists());
+        std::fs::remove_dir_all(root).ok();
+        std::fs::remove_dir_all(other).ok();
+    }
+
+    #[test]
+    fn typography_selects_presets_and_custom_lists_in_the_live_styles() {
+        let (root, mut rt) = appearance("fonts");
+        click(&mut rt, "settings:typography");
+        for key in ["ui-font", "text-font", "code-font"] {
+            click(&mut rt, &format!("settings:dropdown:{key}"));
+            press(&mut rt, Key::Down);
+            press(&mut rt, Key::Enter);
+        }
+        assert_eq!(
+            rt.state.theme(true).ui(400.0).family,
+            rune::Family::Named("Inter")
+        );
+        assert_eq!(
+            rt.state.theme(true).heading(1).family,
+            rune::Family::Named("Inter")
+        );
+        assert_eq!(rt.state.theme(true).code().family, rune::Family::Mono);
+        assert!(
+            rt.state
+                .settings
+                .applied_font_slots
+                .as_ref()
+                .is_some_and(|(_, mono)| mono == "JetBrains Mono")
+        );
+        click(&mut rt, "settings:font:text_font");
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("Georgia, serif".to_owned()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.theme(true).note(400.0).family,
+            rune::Family::Named("Georgia, serif")
+        );
+        rt.update(|_, tx| tx.focus("settings:slider:code-font-size", true));
+        rt.frame(0.0);
+        press(&mut rt, Key::Right);
+        let code = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("settings:font-specimen:code"))
+            .unwrap()
+            .text_style
+            .unwrap();
+        assert_eq!(code.size, 14.0);
+        wait_for(&mut rt, |_| {
+            settings_on_disk(&root).is_some_and(|s| s.appearance.code_font_size == 14.0)
+        });
+        let loaded = settings_on_disk(&root).unwrap();
+        assert_eq!(loaded.appearance.ui_font, "Inter");
+        assert_eq!(loaded.appearance.text_font, "Georgia, serif");
+        assert_eq!(loaded.appearance.code_font, "JetBrains Mono");
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

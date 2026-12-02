@@ -1,12 +1,9 @@
-//! Margen's visual tokens: Obsidian's default dark and light themes, in sRGB hex.
-//!
-//! Rune works in linear light, so every token is decoded through `rune::color::hex`. Views take a
-//! [`Theme`] rather than reading the constants, which keeps a light theme or a user theme later a
-//! matter of building another value. The palette itself comes from `core-config`: the vault's
-//! `[appearance]` chooses between the built-in palettes and the mode, and the `[editor]` metrics
-//! travel with the notes, so changing a setting applies to the next frame without a restart.
+//! Converts the vault's sRGB palette and typography settings into Rune styles.
 
-use core_config::Settings;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use core_config::{Rgba, Settings, Theme as Palette};
 use rune::{Color, Family, Shadow, TextStyle};
 
 /// Everything the shell paints, named as Obsidian names it.
@@ -37,6 +34,9 @@ pub struct Theme {
     /// Note text size and line height in points, from `[editor]`.
     pub note_size: f32,
     pub note_line: f32,
+    pub ui_family: Family,
+    pub note_family: Family,
+    pub code_size: f32,
     /// Widest a line of note text may get, and whether that limit applies.
     pub readable_width: f32,
     pub readable_line_length: bool,
@@ -76,16 +76,25 @@ impl Theme {
     /// The tokens for a vault's settings. `system_dark` is the operating system's preference,
     /// used when the vault asks the palette to follow it.
     pub fn from_config(config: &Settings, system_dark: bool) -> Self {
-        let palette = config.appearance.builtin_theme(system_dark);
-        let dark = config.appearance.is_dark(system_dark);
+        Self::from_palette(config, &config.appearance.builtin_theme(system_dark))
+    }
+
+    pub fn from_palette(config: &Settings, palette: &Palette) -> Self {
+        let dark = palette.is_dark();
+        let bg_primary = convert(palette.bg_primary);
+        let bg_secondary = convert(palette.bg_secondary);
+        let border = convert(palette.border);
+        let text_normal = convert(palette.text_normal);
+        let accent = convert(palette.accent);
+        let ui_family = font_family(&config.appearance.ui_font, Family::Sans);
         Self {
-            bg_primary: convert(palette.bg_primary),
-            bg_secondary: convert(palette.bg_secondary),
-            border: convert(palette.border),
-            text_normal: convert(palette.text_normal),
+            bg_primary,
+            bg_secondary,
+            border,
+            text_normal,
             text_muted: convert(palette.text_muted),
             text_faint: convert(palette.text_faint),
-            accent: convert(palette.accent),
+            accent,
             link: convert(palette.link),
             item_active: convert(palette.item_active),
             item_hover: convert(palette.item_hover),
@@ -96,27 +105,24 @@ impl Theme {
             ui_size: config.appearance.ui_font_size,
             note_size: config.editor.font_size,
             note_line: config.editor.font_size * config.editor.line_height,
+            ui_family,
+            note_family: font_family(&config.appearance.text_font, ui_family),
+            code_size: config.appearance.code_font_size,
             readable_width: config.editor.line_width,
             readable_line_length: config.editor.readable_line_length,
-            modal_border: if dark { hex("#3f3f3f") } else { hex("#d0d0d0") },
+            modal_border: border.mix(text_normal, if dark { 0.025 } else { 0.12 }),
             search_match: hex("#f0c674").alpha(0.30),
-            snippet_bg: if dark {
-                hex("#ffffff").alpha(0.035)
-            } else {
-                hex("#000000").alpha(0.03)
-            },
-            input_bg: if dark { hex("#2a2a2a") } else { hex("#f4f4f5") },
-            text_error: hex("#e93147"),
-            graph_node: hex("#8a8a8a"),
-            graph_edge: if dark { hex("#3a3a3a") } else { hex("#d0d0d0") },
-            bg_elevated: if dark { hex("#252525") } else { hex("#ffffff") },
-            tint: if dark {
-                hex("#ffffff").alpha(0.06)
-            } else {
-                hex("#000000").alpha(0.045)
-            },
-            accent_soft: convert(palette.accent).alpha(if dark { 0.16 } else { 0.10 }),
-            shadow: Color::BLACK.alpha(if dark { 0.5 } else { 0.14 }),
+            snippet_bg: text_normal.alpha(0.035),
+            input_bg: bg_secondary.mix(border, if dark { 0.22 } else { 0.10 }),
+            text_error: if dark { hex("#ff8390") } else { hex("#ad2438") },
+            graph_node: bg_primary.mix(text_normal, if dark { 0.42 } else { 0.70 }),
+            graph_edge: border.mix(text_normal, if dark { 0.01 } else { 0.12 }),
+            bg_elevated: bg_primary.mix(border, if dark { 0.23 } else { 0.03 }),
+            tint: text_normal.alpha(if dark { 0.07 } else { 0.05 }),
+            accent_soft: accent.alpha(if dark { 0.16 } else { 0.10 }),
+            shadow: Color::BLACK
+                .mix(bg_secondary, 0.16)
+                .alpha(if dark { 0.50 } else { 0.20 }),
         }
     }
 
@@ -146,12 +152,51 @@ impl Theme {
 
     /// UI text: tabs, tree rows, breadcrumbs and buttons.
     pub fn ui(&self, weight: f32) -> TextStyle {
-        TextStyle::new(self.ui_size, weight).lh(self.ui_size * UI_LINE / UI_SIZE)
+        self.ui_at(self.ui_size, weight)
+            .lh(self.ui_size * UI_LINE / UI_SIZE)
+    }
+
+    pub fn ui_at(&self, size: f32, weight: f32) -> TextStyle {
+        TextStyle::new(size, weight).family(self.ui_family)
+    }
+
+    pub fn ui_small(&self, weight: f32) -> TextStyle {
+        ui_small(weight).family(self.ui_family)
     }
 
     /// Note body text.
     pub fn note(&self, weight: f32) -> TextStyle {
-        TextStyle::new(self.note_size, weight).lh(self.note_line)
+        TextStyle::new(self.note_size, weight)
+            .family(self.note_family)
+            .lh(self.note_line)
+    }
+
+    pub fn heading(&self, level: u8) -> TextStyle {
+        match level {
+            1 => h1(),
+            2 => h2(),
+            3 => h3(),
+            4 => h4(),
+            5 => h5(),
+            _ => h6(),
+        }
+        .family(self.note_family)
+    }
+
+    pub fn note_title(&self) -> TextStyle {
+        inline_title().family(self.note_family)
+    }
+
+    pub fn table_text(&self, weight: f32) -> TextStyle {
+        table(weight).family(self.note_family)
+    }
+
+    pub fn code(&self) -> TextStyle {
+        self.mono_at(self.code_size)
+    }
+
+    pub fn mono_at(&self, size: f32) -> TextStyle {
+        mono(size)
     }
 
     /// The scroll-away scrim under a modal.
@@ -160,8 +205,35 @@ impl Theme {
     }
 }
 
-fn convert(value: core_config::Rgba) -> Color {
-    hex(&value.to_hex())
+pub(crate) fn convert(value: Rgba) -> Color {
+    let decode = |channel| rune::color::srgb_decode(f32::from(channel) / 255.0);
+    Color {
+        r: decode(value.red),
+        g: decode(value.green),
+        b: decode(value.blue),
+        a: f32::from(value.alpha) / 255.0,
+    }
+}
+
+/// Rune's named family takes a static string. Bound both the number and size of interned lists.
+pub(crate) const FONT_LIST_MAX_BYTES: usize = 256;
+fn font_family(name: &str, fallback: Family) -> Family {
+    const MAX_FAMILIES: usize = 512;
+    static NAMES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let name = name.trim();
+    if name.is_empty() || name.len() > FONT_LIST_MAX_BYTES {
+        return fallback;
+    }
+    let mut names = NAMES.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(name) = names.get(name) {
+        return Family::Named(name);
+    }
+    if names.len() >= MAX_FAMILIES {
+        return fallback;
+    }
+    let interned = Box::leak(name.to_owned().into_boxed_str());
+    names.insert(name.to_owned(), interned);
+    Family::Named(interned)
 }
 
 /// Layout dimensions shared by the shell views. Keeping them here keeps the ribbon, explorer,
@@ -213,21 +285,18 @@ pub const SETTINGS_MAX_WIDTH: f32 = 1000.0;
 pub const SETTINGS_HEIGHT_FRACTION: f32 = 0.85;
 pub const SETTINGS_MAX_HEIGHT: f32 = 1000.0;
 pub const SETTINGS_NAV_WIDTH: f32 = 200.0;
-pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 30.0;
+pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 36.0;
 pub const SETTINGS_NAV_PAD: f32 = 14.0;
 pub const SETTINGS_PAD: f32 = 28.0;
 pub const SETTINGS_ROW_PAD: f32 = 12.0;
-pub const SETTINGS_RADIUS: f32 = 8.0;
-pub const SETTINGS_TITLE_SIZE: f32 = 20.0;
-pub const SETTINGS_NAME_SIZE: f32 = 15.0;
-pub const SETTINGS_DESCRIPTION_SIZE: f32 = 13.0;
+pub const SETTINGS_RADIUS: f32 = 12.0;
 /// The Obsidian toggle: a 36 by 20 pill with a 16-point knob.
 pub const TOGGLE_WIDTH: f32 = 36.0;
 pub const TOGGLE_HEIGHT: f32 = 20.0;
 pub const TOGGLE_KNOB: f32 = 16.0;
 /// Text fields, dropdown triggers and sliders in a settings row.
 pub const CONTROL_HEIGHT: f32 = 30.0;
-pub const CONTROL_RADIUS: f32 = 4.0;
+pub const CONTROL_RADIUS: f32 = 6.0;
 pub const SLIDER_WIDTH: f32 = 180.0;
 pub const SLIDER_HIT_HEIGHT: f32 = 24.0;
 pub const SLIDER_BAR: f32 = 4.0;
@@ -344,31 +413,6 @@ pub fn palette_footer() -> TextStyle {
 
 pub fn property_heading() -> TextStyle {
     TextStyle::new(15.0, 600.0).lh(22.0)
-}
-
-/// A settings page title.
-pub fn settings_title() -> TextStyle {
-    TextStyle::new(SETTINGS_TITLE_SIZE, 600.0).lh(26.0)
-}
-
-/// A setting's name.
-pub fn settings_name() -> TextStyle {
-    TextStyle::new(SETTINGS_NAME_SIZE, 400.0).lh(20.0)
-}
-
-/// The description under a setting's name.
-pub fn settings_description() -> TextStyle {
-    TextStyle::new(SETTINGS_DESCRIPTION_SIZE, 400.0).lh(18.0)
-}
-
-/// A hotkey chip.
-pub fn settings_kbd() -> TextStyle {
-    mono(11.0)
-}
-
-/// The nav group title and the version line.
-pub fn settings_caption() -> TextStyle {
-    TextStyle::new(12.0, 500.0).lh(16.0)
 }
 
 /// Section headers inside a pane, such as "Linked mentions".

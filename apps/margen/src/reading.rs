@@ -14,7 +14,7 @@ use rune::{Align, Color, El, Link, Span, SpanBox, Tx, col, el, icon, rich, row, 
 use crate::icons;
 use crate::properties;
 use crate::table;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::vault::{self, LoadedNote};
 use crate::{State, pane_key};
 
@@ -134,7 +134,7 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
 pub(crate) fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
     text(vault::note_title(&note.path))
         .key(pane_key(pane, "note-title"))
-        .font(theme::inline_title())
+        .font(theme.note_title())
         .color(theme.text_normal)
         .w_full()
         .wrap()
@@ -391,7 +391,7 @@ pub(crate) fn block_view(
         ),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
         BlockKind::Html(html) => text(html.clone())
-            .font(theme::mono(13.0))
+            .font(theme.code())
             .color(theme.text_faint)
             .w_full()
             .wrap(),
@@ -426,13 +426,14 @@ fn heading_view(
     heading: &Heading,
     links: &LinkSeq,
 ) -> El {
-    let (font, margin) = match heading.level {
-        1 => (theme::h1(), 2.0),
-        2 => (theme::h2(), 16.0),
-        3 => (theme::h3(), 14.0),
-        4 => (theme::h4(), 12.0),
-        5 => (theme::h5(), 10.0),
-        _ => (theme::h6(), 8.0),
+    let font = theme.heading(heading.level);
+    let margin = match heading.level {
+        1 => 2.0,
+        2 => 16.0,
+        3 => 14.0,
+        4 => 12.0,
+        5 => 10.0,
+        _ => 8.0,
     };
     let size = font.size;
     flow(
@@ -581,7 +582,7 @@ fn callout_view(
     }
     let title_view = flow(theme, state, path, pane, &callout.title, 13.0, links).into_el(
         theme,
-        theme::h4(),
+        theme.heading(4),
         theme.text_normal,
     );
     header = header
@@ -749,7 +750,7 @@ fn code_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         .py(12.0)
         .child(
             text(source.to_owned())
-                .font(theme::mono(14.0))
+                .font(theme.code())
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
@@ -768,7 +769,7 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         .justify_center()
         .child(
             text(source.to_owned())
-                .font(theme::mono(14.0))
+                .font(theme.code())
                 .color(theme.text_muted)
                 .wrap(),
         )
@@ -796,7 +797,7 @@ fn table_block(
     let mut headers = Vec::with_capacity(columns);
     for (index, cell) in table.header.iter().enumerate() {
         headers.push(
-            render_cell(cell, theme::table(600.0), theme.text_normal)
+            render_cell(cell, theme.table_text(600.0), theme.text_normal)
                 .align(alignment(table.alignments.get(index).copied())),
         );
     }
@@ -810,7 +811,7 @@ fn table_block(
                 theme.text_muted
             };
             cells.push(
-                render_cell(cell, theme::table(400.0), color)
+                render_cell(cell, theme.table_text(400.0), color)
                     .align(alignment(table.alignments.get(index).copied())),
             );
         }
@@ -1292,9 +1293,9 @@ impl Flow {
                     self.spans.push(
                         Span::new(start, self.len())
                             .mono()
-                            .size(code_size)
+                            .size(cx.theme.code_size)
                             .color(cx.theme.text_normal)
-                            .bg(cx.theme.code_bg, code_size * 0.1),
+                            .bg(cx.theme.code_bg, cx.theme.code_size * 0.1),
                     );
                 }
                 Inline::Emphasis(children) => {

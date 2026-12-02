@@ -99,6 +99,7 @@ pub struct LoadedSettings {
     pub writable: bool,
     pub error: Option<String>,
     pub warnings: Vec<String>,
+    pub(crate) themes: crate::settings::themes::Themes,
 }
 
 pub struct NodeMeta {
@@ -282,11 +283,20 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
 /// Reads `.app/settings.toml`. A missing file is not an error: the defaults apply and the first
 /// edit creates the file.
 fn read_settings(fs: &LocalFs) -> LoadedSettings {
+    let mut loaded = read_settings_file(fs);
+    let (themes, warnings) = crate::settings::themes::discover(fs);
+    loaded.themes = themes;
+    loaded.warnings.extend(warnings);
+    loaded
+}
+
+fn read_settings_file(fs: &LocalFs) -> LoadedSettings {
     let defaults = || LoadedSettings {
         config: Settings::default(),
         writable: true,
         error: None,
         warnings: Vec::new(),
+        themes: Default::default(),
     };
     let path =
         VaultPath::new(core_config::VAULT_SETTINGS_PATH).expect("the settings path is valid");
@@ -311,8 +321,7 @@ fn read_settings(fs: &LocalFs) -> LoadedSettings {
                 .map(|warning| warning.to_string())
                 .collect(),
             config: loaded.value,
-            writable: true,
-            error: None,
+            ..defaults()
         },
         Err(error) => LoadedSettings {
             error: Some(format!(

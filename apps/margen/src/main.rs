@@ -2256,7 +2256,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         root = root.child(bar);
     }
     if state.settings.open {
-        root = root.child(settings::view(&theme, state));
+        root = root.child(settings::view(&theme, state, cx.system_dark()));
     }
     if let Some(layer) = notes_ops::view(&theme, state) {
         root = root.child(layer);
@@ -2449,6 +2449,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= search::poll(state, now, tx);
     changed |= rightpanel::poll(state);
     changed |= graph::poll(state, now, tx);
+    state.settings.sync_font_slots(tx);
     changed
 }
 
@@ -2734,6 +2735,7 @@ fn main() {
             state.saver.set_waker(waker.clone());
             state.graph.set_engine_waker(waker.clone());
             state.sync_ui.worker().set_waker(waker.clone());
+            state.settings.set_waker(waker.clone());
             state.notes.set_waker(waker);
         }),
         poll: Some(poll),
@@ -2767,6 +2769,30 @@ fn main() {
             ("settings-es", scene_settings_spanish),
             ("settings-editor", scene_settings_editor),
             ("settings-hotkeys", scene_settings_hotkeys),
+            ("settings-files", |state| {
+                settings::scene(state, settings::SettingsScene::Files)
+            }),
+            ("settings-appearance", |state| {
+                settings::scene(state, settings::SettingsScene::Appearance)
+            }),
+            ("settings-appearance-light", |state| {
+                settings::scene(state, settings::SettingsScene::Light)
+            }),
+            ("settings-appearance-gruvbox", |state| {
+                settings::scene(state, settings::SettingsScene::Gruvbox)
+            }),
+            ("settings-studio", |state| {
+                settings::scene(state, settings::SettingsScene::Studio)
+            }),
+            ("settings-picker", |state| {
+                settings::scene(state, settings::SettingsScene::Picker)
+            }),
+            ("settings-typography", |state| {
+                settings::scene(state, settings::SettingsScene::Typography)
+            }),
+            ("workspace-gruvbox", |state| {
+                settings::scene(state, settings::SettingsScene::Workspace)
+            }),
             ("palette-switcher", scene_switcher),
             ("palette-commands", scene_commands),
             ("search", scene_search),

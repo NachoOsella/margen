@@ -308,13 +308,24 @@ catalog! {
     PageFiles => "Files and links", "Archivos y enlaces";
     PageAppearance => "Appearance", "Apariencia";
     PageHotkeys => "Hotkeys", "Atajos";
+    SettingsGeneralSummary => "Choose the interface language and how notes open.", "Elige el idioma de la interfaz y cómo se abren las notas.";
+    SettingsEditorSummary => "Adjust the size, spacing, and width of note text.", "Ajusta el tamaño, el interlineado y el ancho del texto de las notas.";
+    SettingsFilesSummary => "Choose where new files go and how links are written.", "Elige dónde se crean los archivos y cómo se escriben los enlaces.";
+    SettingsAppearanceSummary => "Choose a palette and fonts for Margen.", "Elige una paleta y las fuentes de Margen.";
+    SettingsHotkeysSummary => "Find the keyboard shortcuts for this vault.", "Busca los atajos de teclado de esta bóveda.";
+    SettingsDefaults => "Defaults", "Preferencias";
+    SettingsVault => "Vault", "Bóveda";
+    SettingsNoteText => "Note text", "Texto de las notas";
+    SettingsPageLayout => "Page layout", "Diseño de página";
+    SettingsFolders => "Folders", "Carpetas";
+    SettingsLinks => "Links", "Enlaces";
     SettingsWriterStopped => "The settings writer stopped; changes stay in memory.",
         "El escritor de ajustes se detuvo; los cambios quedan en memoria.";
     SettingsSaveFailed => "Could not save the settings: {}", "No se pudieron guardar los ajustes: {}";
 
     // Settings rows
     DefaultView => "Default view", "Vista predeterminada";
-    DefaultViewRow => "Default view for new tabs", "Vista predeterminada para pestañas nuevas";
+    DefaultViewRow => "Default view for new tabs", "Vista de pestañas nuevas";
     DefaultViewHelp => "The view a note opens in.", "La vista en la que se abre una nota.";
     VaultFolder => "Vault folder", "Carpeta de la bóveda";
     VaultFolderHelp => "The notes this settings file belongs to.",
@@ -352,21 +363,82 @@ catalog! {
     LinkFormat => "New link format", "Formato de enlaces nuevos";
     LinkFormatHelp => "How the editor writes a link to another note.",
         "Cómo escribe el editor un enlace a otra nota.";
-    ColorScheme => "Base color scheme", "Esquema de color base";
-    ColorSchemeHelp => "Dark, light, or the color scheme the system uses.",
-        "Oscuro, claro o el esquema de color del sistema.";
+    ColorScheme => "Obsidian mode", "Modo de Obsidian";
+    ColorSchemeHelp => "Choose Dark, Light, or follow the system. Other themes use their own colors.",
+        "Elige oscuro, claro o según el sistema. Los demás temas usan sus propios colores.";
     InterfaceFontSize => "Interface font size", "Tamaño de fuente de la interfaz";
-    InterfaceFontSizeHelp => "Text size for the shell in pixels.",
-        "Tamaño del texto de la interfaz en píxeles.";
-    Theme => "Theme", "Tema";
-    ThemeHelp => "The palette the shell paints with in the selected mode.",
-        "La paleta con la que se pinta la interfaz en el modo elegido.";
-    ThemeObsidianDark => "Obsidian dark", "Obsidian oscuro";
-    ThemeObsidianLight => "Obsidian light", "Obsidian claro";
+    ThemeObsidianDark => "Obsidian Dark", "Obsidian oscuro";
+    ThemeObsidianLight => "Obsidian Light", "Obsidian claro";
+    Themes => "Themes", "Temas";
+    Typography => "Typography", "Tipografía";
+    BuiltInThemes => "Built-in themes", "Temas integrados";
+    CustomThemes => "Custom themes", "Temas personalizados";
+    CreateTheme => "New theme", "Nuevo tema";
+    DuplicateTheme => "Duplicate active", "Duplicar activo";
+    ThemeEmpty => "No custom themes in this vault.", "Esta bóveda no tiene temas personalizados.";
+    EditPalette => "Edit palette", "Editar paleta";
+    ThemeName => "Theme name", "Nombre del tema";
+    ThemeNameFormat => "Use up to 64 lowercase letters, numbers, hyphens, or underscores.",
+        "Usa hasta 64 letras minúsculas, números, guiones o guiones bajos.";
+    ThemeNameTaken => "That name is already in use.", "Ese nombre ya está en uso.";
+    ThemeUnavailable => "Theme '{}' is unavailable. Showing the Obsidian palette.",
+        "El tema «{}» no está disponible. Se muestra la paleta de Obsidian.";
+    ThemeWriteFailed => "Could not update the theme: {}", "No se pudo actualizar el tema: {}";
+    ThemeBasedOn => "Based on {}", "Basado en {}";
+    ThemeSaving => "Saving…", "Guardando…";
+    ThemeUnsaved => "Unsaved", "Sin guardar";
+    ThemeSaved => "Saved", "Guardado";
+    SaveTheme => "Save theme", "Guardar tema";
+    DeleteTheme => "Delete theme", "Eliminar tema";
+    ConfirmDeleteTheme => "Move theme to trash", "Mover tema a la papelera";
+    Continue => "Continue", "Continuar";
+    Done => "Done", "Listo";
+    ResetPalette => "Reset palette to base", "Restablecer paleta base";
+    ResetToken => "Reset to base", "Restablecer color base";
+    PaletteSurfaces => "Surfaces", "Superficies";
+    PaletteText => "Text", "Texto";
+    PaletteAccents => "Accent and links", "Acento y enlaces";
+    PaletteInteractive => "Borders and states", "Bordes y estados";
+    PalettePrimary => "Main background", "Fondo principal";
+    PaletteSecondary => "Sidebar background", "Fondo de la barra lateral";
+    PaletteCode => "Code background", "Fondo del código";
+    PaletteTab => "Active tab", "Pestaña activa";
+    PaletteNormal => "Body text", "Texto principal";
+    PaletteMuted => "Secondary text", "Texto secundario";
+    PaletteFaint => "Subtle text", "Texto tenue";
+    PaletteAccent => "Accent", "Acento";
+    PaletteLink => "Links", "Enlaces";
+    PaletteBorder => "Borders", "Bordes";
+    PaletteHover => "Hover", "Al pasar el puntero";
+    PaletteActive => "Selection", "Selección";
+    BelowAa => "Below AA", "No cumple AA";
+    ColorPicker => "Color picker", "Selector de color";
+    HexColor => "Hexadecimal color", "Color hexadecimal";
+    InvalidHexColor => "Enter #rrggbb or #rrggbbaa.", "Escribe #rrggbb o #rrggbbaa.";
+    ColorOriginal => "Original", "Original";
+    ColorCurrent => "Current", "Actual";
+    SuggestedColors => "Suggested colors", "Colores sugeridos";
+    SaturationValue => "Color saturation and value", "Saturación y valor del color";
+    Hue => "Hue", "Matiz";
+    InterfaceFont => "Interface font", "Fuente de la interfaz";
+    NoteFont => "Note font", "Fuente de las notas";
+    CodeFont => "Code font", "Fuente del código";
+    CodeFontSize => "Code font size", "Tamaño de fuente del código";
+    SystemDefault => "System default", "Del sistema";
+    SameAsInterface => "Same as interface", "Igual que la interfaz";
+    SystemMonospace => "System monospace", "Monoespaciada del sistema";
+    CustomFont => "Custom", "Personalizada";
+    CustomFontFor => "Custom font: {}", "Fuente personalizada: {}";
+    CustomFontPlaceholder => "Font family or list", "Familia o lista de fuentes";
+    FontListTooLong => "The font list is too long.", "La lista de fuentes es demasiado larga.";
+    TypeSpecimen => "Typography preview", "Vista previa de tipografía";
+    SpecimenTitle => "A week in notes", "Una semana en notas";
+    SpecimenProse => "Start with one idea. Keep related notes nearby in", "Empieza por una idea. Reúne las notas relacionadas en";
+    SpecimenLink => "[[Weekly index]]", "[[Índice semanal]]";
 
     // Settings options
-    ViewSource => "Source mode", "Modo código fuente";
-    ViewLive => "Live preview", "Vista previa en vivo";
+    ViewSource => "Source mode", "Código fuente";
+    ViewLive => "Live preview", "Vista en vivo";
     LocationRoot => "Vault folder", "Carpeta de la bóveda";
     LocationCurrent => "Same folder as current file", "La misma carpeta que el archivo actual";
     LocationFolder => "In the folder specified below", "En la carpeta indicada abajo";
@@ -378,6 +450,11 @@ catalog! {
 
     // Hotkeys page
     SearchHotkeys => "Search hotkeys", "Buscar atajos";
+    NoHotkeysFound => "No matching hotkeys.", "No se encontraron atajos.";
+    HotkeyNavigation => "Navigation and search", "Navegación y búsqueda";
+    HotkeyNotes => "Notes and editor", "Notas y editor";
+    HotkeyWorkspace => "Workspace", "Espacio de trabajo";
+    HotkeyOther => "Other commands", "Otros comandos";
     ConflictingHotkey => "{} conflicting hotkey", "{} atajo en conflicto";
     ConflictingHotkeys => "{} conflicting hotkeys", "{} atajos en conflicto";
     NotBound => "Not bound", "Sin asignar";

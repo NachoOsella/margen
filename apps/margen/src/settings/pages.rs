@@ -1,12 +1,13 @@
 //! The five settings pages and the dropdown menus that belong to them.
 
 use core_config::{Language, LinkFormat, NewNoteLocation, Platform, ThemeMode, ViewMode};
-use rune::{Color, El, ScrollSpec, Tx, col, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use crate::State;
 use crate::i18n::{self, Msg, t};
+use crate::icons;
 use crate::settings::controls::{self, Slider};
-use crate::settings::{Menu, commands};
+use crate::settings::{Menu, Page, commands, fonts, palette};
 use crate::theme::{self, Theme};
 
 const FONT_SIZE: [&str; 2] = ["editor", "font_size"];
@@ -18,8 +19,6 @@ const NEW_NOTE_LOCATION: [&str; 2] = ["files", "new_note_location"];
 const NEW_NOTE_FOLDER: [&str; 2] = ["files", "new_note_folder"];
 const ATTACHMENT_FOLDER: [&str; 2] = ["files", "attachment_folder"];
 const LINK_FORMAT: [&str; 2] = ["files", "link_format"];
-const THEME_MODE: [&str; 2] = ["appearance", "mode"];
-const UI_FONT_SIZE: [&str; 2] = ["appearance", "ui_font_size"];
 
 const VIEW_MODES: [ViewMode; 3] = [ViewMode::Source, ViewMode::Live, ViewMode::Reading];
 const NEW_NOTE_LOCATIONS: [NewNoteLocation; 3] = [
@@ -32,35 +31,67 @@ const LANGUAGES: [Language; 3] = [Language::Auto, Language::En, Language::Es];
 const LANGUAGE: [&str; 2] = ["general", "language"];
 const THEME_MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
 
-/// The scrolling page: its title, any load diagnostics, and the rows of the selected section.
-pub fn content(theme: &Theme, state: &State) -> El {
+/// Keep the title and appearance tabs visible while settings scroll independently.
+pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
     let settings = &state.settings;
     let page = settings.page;
-    let mut body = col().key("settings:body").w_full().min_w(0.0).child(
-        text(page.title())
-            .key("settings:title")
-            .font(theme::settings_title())
-            .color(theme.text_normal)
-            .w_full()
-            .pr(32.0)
-            .mb(10.0),
-    );
+    let mut header = col()
+        .w_full()
+        .px(theme::SETTINGS_PAD)
+        .pt(20.0)
+        .pb(12.0)
+        .gap(3.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(page.title())
+                .key("settings:title")
+                .font(theme.ui_at(24.0, 650.0).lh(30.0))
+                .color(theme.text_normal)
+                .w_full()
+                .pr(32.0),
+        )
+        .child(
+            text(page.subtitle())
+                .font(theme.ui_at(13.0, 400.0).lh(18.0))
+                .color(theme.text_muted)
+                .w_full()
+                .pr(24.0)
+                .wrap(),
+        );
+    if page == Page::Appearance {
+        header = header.child(row().mt(7.0).child(palette::tabs(theme, state)));
+    }
+    let mut body = col().key("settings:body").w_full().min_w(0.0).gap(8.0);
     if let Some(error) = &settings.error {
-        body = body.child(banner("settings:error", error, theme.warning));
+        body = body.child(banner(theme, "settings:error", error, theme.warning));
+    }
+    if let Some(id) = settings
+        .config
+        .appearance
+        .custom_theme()
+        .filter(|id| !settings.themes.contains_key(*id))
+    {
+        body = body.child(banner(
+            theme,
+            "settings:theme:unavailable",
+            &i18n::fill(Msg::ThemeUnavailable, id),
+            theme.warning,
+        ));
     }
     for (index, warning) in settings.warnings.iter().enumerate() {
         body = body.child(banner(
+            theme,
             &format!("settings:warning:{index}"),
             warning,
             theme.text_faint,
         ));
     }
     let rows = match page {
-        crate::settings::Page::General => general(theme, state),
-        crate::settings::Page::Editor => editor(theme, state),
-        crate::settings::Page::Files => files(theme, state),
-        crate::settings::Page::Appearance => appearance(theme, state),
-        crate::settings::Page::Hotkeys => hotkeys(theme, state),
+        Page::General => general(theme, state),
+        Page::Editor => editor(theme, state),
+        Page::Files => files(theme, state),
+        Page::Appearance => appearance(theme, state, system_dark),
+        Page::Hotkeys => hotkeys(theme, state),
     };
     col()
         .key(format!("settings:page:{}", page.key()))
@@ -70,44 +101,78 @@ pub fn content(theme: &Theme, state: &State) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .px(theme::SETTINGS_PAD)
-        .pt(18.0)
-        .pb(12.0)
-        .scroll(ScrollSpec::default())
-        .child(body.child(rows))
+        .child(header)
+        .child(
+            col()
+                .key(format!(
+                    "settings:scroll:{:?}:{}",
+                    settings.studio.section,
+                    page.key()
+                ))
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(body.px(theme::SETTINGS_PAD).pt(16.0).pb(22.0).child(rows)),
+        )
 }
 
-fn banner(key: &str, message: &str, color: Color) -> El {
-    row().key(key).w_full().py(4.0).items_start().child(
-        text(message.to_owned())
-            .font(theme::settings_description())
-            .color(color)
-            .w_full()
-            .wrap(),
-    )
+fn banner(theme: &Theme, key: &str, message: &str, color: Color) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .items_start()
+        .radius(5.0)
+        .fill(color.alpha(0.07))
+        .child(
+            text(message.to_owned())
+                .font(theme.ui_small(500.0))
+                .color(color)
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn section(theme: &Theme, title: Msg, body: El) -> El {
+    col()
+        .w_full()
+        .gap(7.0)
+        .child(controls::heading(theme, t(title)))
+        .child(body)
+}
+
+fn separator(theme: &Theme) -> El {
+    el().h(1.0).mx(14.0).fill(theme.border).a11y_hidden()
 }
 
 fn general(theme: &Theme, state: &State) -> El {
     let view = state.settings.config.editor.view_mode;
-    let trigger = Menu::ViewMode.trigger();
-    col()
-        .w_full()
+    let defaults = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "view-mode",
             t(Msg::DefaultViewRow),
             t(Msg::DefaultViewHelp),
-            controls::dropdown_trigger(
+            controls::segments(
                 theme,
-                trigger,
                 t(Msg::DefaultView),
-                view_mode_label(view),
-                state.settings.open_menu == Some(Menu::ViewMode),
-            )
-            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                open_menu(state, tx, Menu::ViewMode);
-            }),
+                [
+                    ("settings:view-mode:source", t(Msg::ViewSource)),
+                    ("settings:view-mode:live", t(Msg::ViewLive)),
+                    ("settings:view-mode:reading", t(Msg::ReadingView)),
+                ],
+                VIEW_MODES.iter().position(|mode| *mode == view),
+                |state, index| {
+                    let value = VIEW_MODES[index];
+                    state.set_setting(&VIEW_MODE, view_mode_value(value).into(), |config| {
+                        config.editor.view_mode = value
+                    });
+                },
+            ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "language",
@@ -123,7 +188,8 @@ fn general(theme: &Theme, state: &State) -> El {
             .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 open_menu(state, tx, Menu::Language);
             }),
-        ))
+        ));
+    let vault = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "vault-folder",
@@ -131,13 +197,19 @@ fn general(theme: &Theme, state: &State) -> El {
             t(Msg::VaultFolderHelp),
             controls::static_value(theme, &state.vault_root().display().to_string()),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "settings-file",
             t(Msg::SettingsFile),
             t(Msg::SettingsFileHelp),
             controls::static_value(theme, core_config::VAULT_SETTINGS_PATH),
-        ))
+        ));
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section(theme, Msg::SettingsDefaults, defaults))
+        .child(section(theme, Msg::SettingsVault, vault))
 }
 
 fn editor(theme: &Theme, state: &State) -> El {
@@ -146,8 +218,7 @@ fn editor(theme: &Theme, state: &State) -> El {
     let line_height = editor.line_height;
     let width = editor.line_width;
     let readable = editor.readable_line_length;
-    col()
-        .w_full()
+    let text = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "font-size",
@@ -173,6 +244,7 @@ fn editor(theme: &Theme, state: &State) -> El {
                 },
             ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "line-height",
@@ -197,7 +269,8 @@ fn editor(theme: &Theme, state: &State) -> El {
                     });
                 },
             ),
-        ))
+        ));
+    let layout = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "readable-line-length",
@@ -216,6 +289,7 @@ fn editor(theme: &Theme, state: &State) -> El {
                 },
             ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "line-width",
@@ -240,7 +314,12 @@ fn editor(theme: &Theme, state: &State) -> El {
                     });
                 },
             ),
-        ))
+        ));
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(section(theme, Msg::SettingsNoteText, text))
+        .child(section(theme, Msg::SettingsPageLayout, layout))
 }
 
 fn files(theme: &Theme, state: &State) -> El {
@@ -249,8 +328,7 @@ fn files(theme: &Theme, state: &State) -> El {
     let link = files.link_format;
     let location_trigger = Menu::NewNoteLocation.trigger();
     let link_trigger = Menu::LinkFormat.trigger();
-    col()
-        .w_full()
+    let folders = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "new-note-location",
@@ -267,6 +345,7 @@ fn files(theme: &Theme, state: &State) -> El {
                 open_menu(state, tx, Menu::NewNoteLocation);
             }),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "new-note-folder",
@@ -291,6 +370,7 @@ fn files(theme: &Theme, state: &State) -> El {
                 },
             ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "attachment-folder",
@@ -318,88 +398,68 @@ fn files(theme: &Theme, state: &State) -> El {
                     }
                 },
             ),
-        ))
-        .child(controls::setting_row(
+        ));
+    let links = controls::card(theme).child(controls::setting_row(
+        theme,
+        "link-format",
+        t(Msg::LinkFormat),
+        t(Msg::LinkFormatHelp),
+        controls::dropdown_trigger(
             theme,
-            "link-format",
+            link_trigger,
             t(Msg::LinkFormat),
-            t(Msg::LinkFormatHelp),
-            controls::dropdown_trigger(
-                theme,
-                link_trigger,
-                t(Msg::LinkFormat),
-                link_format_label(link),
-                state.settings.open_menu == Some(Menu::LinkFormat),
-            )
-            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                open_menu(state, tx, Menu::LinkFormat);
-            }),
-        ))
-}
-
-fn appearance(theme: &Theme, state: &State) -> El {
-    let config = &state.settings.config;
-    let mode = config.appearance.mode;
-    let ui_size = config.appearance.ui_font_size;
-    let trigger = Menu::ThemeMode.trigger();
-    // Custom theme files are not loaded yet, so the shell always paints a built-in palette.
-    let theme_name = if theme.dark {
-        t(Msg::ThemeObsidianDark)
-    } else {
-        t(Msg::ThemeObsidianLight)
-    };
+            link_format_label(link),
+            state.settings.open_menu == Some(Menu::LinkFormat),
+        )
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            open_menu(state, tx, Menu::LinkFormat);
+        }),
+    ));
     col()
         .w_full()
-        .child(controls::setting_row(
-            theme,
-            "theme-mode",
-            t(Msg::ColorScheme),
-            t(Msg::ColorSchemeHelp),
-            controls::dropdown_trigger(
+        .gap(18.0)
+        .child(section(theme, Msg::SettingsFolders, folders))
+        .child(section(theme, Msg::SettingsLinks, links))
+}
+
+fn appearance(theme: &Theme, state: &State, system_dark: bool) -> El {
+    match state.settings.studio.section {
+        palette::Section::Typography => return fonts::view(theme, state),
+        palette::Section::Studio => return palette::editor(theme, state, system_dark),
+        palette::Section::Themes => {}
+    }
+    let appearance = &state.settings.config.appearance;
+    let obsidian = matches!(
+        state.settings.active_theme_id(system_dark),
+        core_config::DEFAULT_THEME | "obsidian-light"
+    );
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            controls::card(theme).child(controls::setting_row(
                 theme,
-                trigger,
+                "theme-mode",
                 t(Msg::ColorScheme),
-                theme_mode_label(mode),
-                state.settings.open_menu == Some(Menu::ThemeMode),
-            )
-            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                open_menu(state, tx, Menu::ThemeMode);
-            }),
-        ))
-        .child(controls::setting_row(
-            theme,
-            "ui-font-size",
-            t(Msg::InterfaceFontSize),
-            t(Msg::InterfaceFontSizeHelp),
-            controls::slider(
-                theme,
-                Slider {
-                    key: "settings:slider:ui-font-size",
-                    label: t(Msg::InterfaceFontSize),
-                    value: ui_size,
-                    min: 11.0,
-                    max: 20.0,
-                    step: 1.0,
-                    display: format!("{ui_size:.0} px"),
-                    enabled: true,
-                },
-                |state, value| {
-                    state.preview_setting(|config| config.appearance.ui_font_size = value);
-                },
-                |state, value| {
-                    state.set_setting(&UI_FONT_SIZE, value.into(), |config| {
-                        config.appearance.ui_font_size = value;
-                    });
-                },
-            ),
-        ))
-        .child(controls::setting_row(
-            theme,
-            "theme",
-            t(Msg::Theme),
-            t(Msg::ThemeHelp),
-            controls::static_value(theme, theme_name),
-        ))
+                t(Msg::ColorSchemeHelp),
+                controls::segments(
+                    theme,
+                    t(Msg::ColorScheme),
+                    [
+                        ("settings:mode:dark", t(Msg::SchemeDark)),
+                        ("settings:mode:light", t(Msg::SchemeLight)),
+                        ("settings:mode:system", t(Msg::SchemeSystem)),
+                    ],
+                    THEME_MODES
+                        .iter()
+                        .position(|mode| obsidian && *mode == appearance.mode),
+                    |state, index| {
+                        state.set_color_mode(THEME_MODES[index]);
+                    },
+                ),
+            )),
+        )
+        .child(palette::gallery(theme, state, system_dark))
 }
 
 fn hotkeys(theme: &Theme, state: &State) -> El {
@@ -407,20 +467,26 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
     let conflicts = state.settings.config.hotkeys.conflicts(platform);
     let filter = state.settings.hotkey_filter.text.trim().to_lowercase();
 
-    let mut view = col().w_full().child(
-        controls::text_field(
-            theme,
-            "settings:hotkeys-search",
-            t(Msg::SearchHotkeys),
-            &state.settings.hotkey_filter,
-            t(Msg::SearchHotkeys),
-            true,
-            |state| &mut state.settings.hotkey_filter,
-            |_state| {},
-        )
-        .w_full()
-        .min_w(0.0)
-        .mb(8.0),
+    let mut view = col().w_full().gap(13.0).child(
+        row()
+            .w_full()
+            .gap(9.0)
+            .items_center()
+            .child(icon(&icons::SEARCH, 16.0).color(theme.text_muted))
+            .child(
+                controls::text_field(
+                    theme,
+                    "settings:hotkeys-search",
+                    t(Msg::SearchHotkeys),
+                    &state.settings.hotkey_filter,
+                    t(Msg::SearchHotkeys),
+                    true,
+                    |state| &mut state.settings.hotkey_filter,
+                    |_state| {},
+                )
+                .grow(1.0)
+                .min_w(0.0),
+            ),
     );
 
     if !conflicts.is_empty() {
@@ -443,7 +509,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
                     },
                     &conflicts.len().to_string(),
                 ))
-                .font(theme::settings_name())
+                .font(theme.ui(550.0))
                 .color(theme.warning)
                 .w_full(),
             );
@@ -451,7 +517,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
             box_ = box_.child(
                 text(conflict.to_string())
                     .key(format!("settings:hotkey-conflict:{index}"))
-                    .font(theme::settings_description())
+                    .font(theme.ui_small(400.0))
                     .color(theme.text_muted)
                     .w_full()
                     .wrap(),
@@ -460,6 +526,17 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         view = view.child(box_);
     }
 
+    let groups = [
+        Msg::HotkeyNavigation,
+        Msg::HotkeyNotes,
+        Msg::HotkeyWorkspace,
+        Msg::HotkeyOther,
+    ];
+    let mut cards: Vec<_> = groups
+        .iter()
+        .map(|_| controls::card(theme).py(3.0))
+        .collect();
+    let mut counts = [0; 4];
     for (id, name) in hotkey_commands(state) {
         let bindings = state.settings.config.hotkeys.bindings_for(&id);
         let shown: Vec<String> = bindings
@@ -486,12 +563,43 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         if shown.is_empty() {
             chips = chips.child(
                 text(t(Msg::NotBound))
-                    .font(theme::settings_description())
-                    .color(theme.text_faint)
+                    .font(theme.ui_small(400.0))
+                    .color(theme.text_muted)
                     .nowrap(),
             );
         }
-        view = view.child(controls::setting_row(theme, &id, &name, "", chips));
+        let group = match id.split_once(':').map(|(prefix, _)| prefix) {
+            Some("switcher" | "command-palette" | "global-search" | "graph") => 0,
+            Some("file-explorer" | "daily-notes" | "markdown" | "editor") => 1,
+            Some("workspace" | "app" | "sync") => 2,
+            _ => 3,
+        };
+        let label = if name == id {
+            &name
+        } else {
+            name.split_once(": ")
+                .map_or(name.as_str(), |(_, label)| label)
+        };
+        let mut card = std::mem::replace(&mut cards[group], el());
+        if counts[group] > 0 {
+            card = card.child(separator(theme));
+        }
+        cards[group] = card.child(controls::setting_row(theme, &id, label, "", chips));
+        counts[group] += 1;
+    }
+    for ((group, card), count) in groups.into_iter().zip(cards).zip(counts) {
+        if count > 0 {
+            view = view.child(section(theme, group, card));
+        }
+    }
+    if counts.iter().sum::<usize>() == 0 {
+        view = view.child(
+            controls::card(theme).padding(14.0).child(
+                text(t(Msg::NoHotkeysFound))
+                    .font(theme.ui(400.0))
+                    .color(theme.text_muted),
+            ),
+        );
     }
     view
 }
@@ -505,7 +613,12 @@ fn hotkey_commands(state: &State) -> Vec<(String, String)> {
         .collect();
     for (id, _) in state.settings.config.hotkeys.iter() {
         if !entries.iter().any(|(known, _)| known == id) {
-            entries.push((id.to_owned(), id.to_owned()));
+            let name = state
+                .commands
+                .iter()
+                .find(|command| command.id == id)
+                .map_or(id, |command| command.title());
+            entries.push((id.to_owned(), name.to_owned()));
         }
     }
     entries.sort_by_key(|(_, name)| name.to_lowercase());
@@ -518,12 +631,12 @@ fn kbd_chip(theme: &Theme, key: String, binding: String) -> El {
         .h(22.0)
         .px(6.0)
         .items_center()
-        .radius(3.0)
-        .fill(theme.code_bg)
-        .border(1.0, theme.border)
+        .radius(4.0)
+        .fill(theme.input_bg)
+        .border_sides([1.0, 1.0, 2.0, 1.0], theme.modal_border)
         .child(
             text(binding)
-                .font(theme::settings_kbd())
+                .font(theme.mono_at(11.0))
                 .color(theme.text_muted)
                 .nowrap(),
         )
@@ -531,7 +644,7 @@ fn kbd_chip(theme: &Theme, key: String, binding: String) -> El {
 
 /// Opens a dropdown and puts focus on its selected option, so arrow keys and Return work
 /// without reaching for the pointer.
-fn open_menu(state: &mut State, tx: &mut Tx, menu: Menu) {
+pub(super) fn open_menu(state: &mut State, tx: &mut Tx, menu: Menu) {
     if state.settings.open_menu == Some(menu) {
         state.settings.open_menu = None;
         tx.focus(menu.trigger(), true);
@@ -561,15 +674,6 @@ pub fn menu(theme: &Theme, state: &State, menu: Menu) -> El {
 pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
     let config = &state.settings.config;
     match menu {
-        Menu::ViewMode => VIEW_MODES
-            .iter()
-            .map(|mode| {
-                (
-                    view_mode_label(*mode).to_owned(),
-                    *mode == config.editor.view_mode,
-                )
-            })
-            .collect(),
         Menu::NewNoteLocation => NEW_NOTE_LOCATIONS
             .iter()
             .map(|location| {
@@ -597,15 +701,7 @@ pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
                 )
             })
             .collect(),
-        Menu::ThemeMode => THEME_MODES
-            .iter()
-            .map(|mode| {
-                (
-                    theme_mode_label(*mode).to_owned(),
-                    *mode == config.appearance.mode,
-                )
-            })
-            .collect(),
+        Menu::Font(target) => fonts::options(state, target),
     }
 }
 
@@ -613,14 +709,6 @@ pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
 pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
     tx.focus(menu.trigger(), true);
     match menu {
-        Menu::ViewMode => {
-            let Some(value) = VIEW_MODES.get(index).copied() else {
-                return;
-            };
-            state.set_setting(&VIEW_MODE, view_mode_value(value).into(), |config| {
-                config.editor.view_mode = value;
-            });
-        }
         Menu::NewNoteLocation => {
             let Some(value) = NEW_NOTE_LOCATIONS.get(index).copied() else {
                 return;
@@ -647,14 +735,7 @@ pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
                 config.general.language = value;
             });
         }
-        Menu::ThemeMode => {
-            let Some(value) = THEME_MODES.get(index).copied() else {
-                return;
-            };
-            state.set_setting(&THEME_MODE, theme_mode_value(value).into(), |config| {
-                config.appearance.mode = value;
-            });
-        }
+        Menu::Font(target) => fonts::pick(state, target, index),
     }
 }
 
@@ -671,14 +752,6 @@ fn language_value(value: Language) -> &'static str {
         Language::Auto => "auto",
         Language::En => "en",
         Language::Es => "es",
-    }
-}
-
-fn view_mode_label(value: ViewMode) -> &'static str {
-    match value {
-        ViewMode::Source => t(Msg::ViewSource),
-        ViewMode::Live => t(Msg::ViewLive),
-        ViewMode::Reading => t(Msg::ReadingView),
     }
 }
 
@@ -717,21 +790,5 @@ fn link_format_value(value: LinkFormat) -> &'static str {
     match value {
         LinkFormat::Wikilink => "wikilink",
         LinkFormat::Markdown => "markdown",
-    }
-}
-
-fn theme_mode_label(value: ThemeMode) -> &'static str {
-    match value {
-        ThemeMode::Dark => t(Msg::SchemeDark),
-        ThemeMode::Light => t(Msg::SchemeLight),
-        ThemeMode::System => t(Msg::SchemeSystem),
-    }
-}
-
-fn theme_mode_value(value: ThemeMode) -> &'static str {
-    match value {
-        ThemeMode::Dark => "dark",
-        ThemeMode::Light => "light",
-        ThemeMode::System => "system",
     }
 }

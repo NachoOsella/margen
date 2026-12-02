@@ -5,7 +5,7 @@ use rune::{
     row, text, text_input,
 };
 
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::{State, pane_key, pane_viewport};
 
 use super::{
@@ -377,7 +377,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .box_shadow(theme.menu_shadow())
         .child(
             text("Filters")
-                .font(theme::ui_small(600.0))
+                .font(theme.ui_small(600.0))
                 .color(theme.text_faint),
         )
         .child(field)

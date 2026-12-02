@@ -509,7 +509,7 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
         .gap(8.0)
         .child(
             text(t(Msg::NewTab))
-                .font(theme::h3())
+                .font(theme.ui_at(18.0, 600.0).lh(24.0))
                 .color(theme.text_muted)
                 .mb(8.0),
         )

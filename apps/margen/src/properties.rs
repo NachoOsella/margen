@@ -519,7 +519,7 @@ pub fn unparseable(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
         .child(
             text(raw)
                 .key(pane_key(pane, "properties-raw"))
-                .font(theme::mono(12.0))
+                .font(theme.mono_at(12.0))
                 .color(theme.text_muted)
                 .w_full()
                 .wrap(),

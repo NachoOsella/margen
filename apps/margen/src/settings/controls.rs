@@ -9,6 +9,10 @@ use crate::State;
 use crate::icons;
 use crate::theme::{self, Theme};
 
+fn field_height(theme: &Theme) -> f32 {
+    theme::CONTROL_HEIGHT.max(theme.ui(400.0).line_height + 10.0)
+}
+
 /// Obsidian's switch: a 36 by 20 pill, accent when on, with the knob sliding to the other end.
 pub fn toggle(
     theme: &Theme,
@@ -30,6 +34,8 @@ pub fn toggle(
         .focusable(true)
         .size(theme::TOGGLE_WIDTH, theme::TOGGLE_HEIGHT)
         .radius(theme::TOGGLE_HEIGHT / 2.0)
+        .border(1.0, if on { theme.accent } else { theme.modal_border })
+        .focus_border(theme.accent)
         .fill(if on { theme.accent } else { theme.border })
         .hover_fill(if on {
             theme.accent.mix(Color::WHITE, 0.08)
@@ -41,7 +47,11 @@ pub fn toggle(
             el().size(theme::TOGGLE_KNOB, theme::TOGGLE_KNOB)
                 .absolute(left, inset)
                 .radius(theme::TOGGLE_KNOB / 2.0)
-                .fill(Color::WHITE)
+                .fill(if on && theme.accent.luminance() > 0.179 {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                })
                 .a11y_hidden(),
         )
 }
@@ -62,21 +72,22 @@ pub fn dropdown_trigger(
         .expanded(expanded)
         .controls(format!("{key}:menu"))
         .focusable(true)
-        .h(theme::CONTROL_HEIGHT)
+        .h(field_height(theme))
         .min_w(150.0)
         .px(10.0)
         .gap(10.0)
         .items_center()
         .justify_between()
         .radius(theme::CONTROL_RADIUS)
-        .fill(theme.code_bg)
+        .fill(theme.input_bg)
         .border(1.0, if expanded { theme.accent } else { theme.border })
         .hover_border(theme.text_faint)
+        .focus_border(theme.accent)
         .child(
             text(current)
                 .font(theme.ui(400.0))
                 .color(theme.text_normal)
-                .nowrap(),
+                .truncate(),
         )
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_faint))
 }
@@ -102,13 +113,9 @@ pub fn dropdown_menu(
         .min_w(180.0)
         .py(4.0)
         .radius(6.0)
-        .fill(theme.bg_secondary)
-        .border(1.0, theme.border)
-        .shadow(
-            4.0,
-            16.0,
-            Color::BLACK.alpha(if theme.dark { 0.5 } else { 0.2 }),
-        )
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .box_shadow(theme.menu_shadow())
         .modal_tx(true, move |state: &mut State, tx: &mut Tx| {
             state.settings.open_menu = None;
             tx.focus(return_key.clone(), true);
@@ -246,6 +253,8 @@ pub fn slider(
         .range_value(f64::from(value), f64::from(min), f64::from(max))
         .range_step(f64::from(step))
         .size(theme::SLIDER_WIDTH, theme::SLIDER_HIT_HEIGHT)
+        .radius(6.0)
+        .focus_border(theme.accent)
         .child(
             el().size(theme::SLIDER_WIDTH, theme::SLIDER_BAR)
                 .absolute(0.0, (theme::SLIDER_HIT_HEIGHT - theme::SLIDER_BAR) / 2.0)
@@ -320,16 +329,24 @@ pub fn slider(
         control = control.disabled(true);
     }
 
-    let value_text = text(display)
-        .font(theme.ui(400.0))
-        .color(if enabled {
-            theme.text_muted
-        } else {
-            theme.text_faint
-        })
+    let value_text = row()
         .w(64.0)
-        .align(Align::End)
-        .a11y_hidden();
+        .h(24.0)
+        .center()
+        .radius(5.0)
+        .fill(theme.tint)
+        .border(1.0, theme.border)
+        .a11y_hidden()
+        .child(
+            text(display)
+                .font(theme.mono_at(11.0))
+                .color(if enabled {
+                    theme.text_normal
+                } else {
+                    theme.text_faint
+                })
+                .nowrap(),
+        );
 
     row()
         .key(format!("{key}:control"))
@@ -358,23 +375,32 @@ pub fn text_field(
         .key(key)
         .label(label)
         .single_line()
-        .h(theme::CONTROL_HEIGHT)
+        .h(field_height(theme))
         .min_w(200.0)
         .px(9.0)
         .py(5.0)
         .radius(theme::CONTROL_RADIUS)
         .fill(if enabled {
-            theme.code_bg
+            theme.input_bg
         } else {
             theme.bg_primary
         })
         .border(1.0, theme.border)
+        .focus_border(theme.accent)
+        .hover_border(theme.modal_border)
         .color(if enabled {
             theme.text_normal
         } else {
             theme.text_faint
         })
-        .placeholder(placeholder, theme.text_faint)
+        .placeholder(
+            placeholder,
+            if enabled {
+                theme.text_muted
+            } else {
+                theme.text_faint
+            },
+        )
         .on_edit(on_edit);
     if enabled {
         field = field
@@ -390,12 +416,11 @@ pub fn text_field(
     field
 }
 
-/// One setting: name and description on the left, control on the right, a 1-point divider under
-/// it as in Obsidian's settings pages.
+/// One setting: name and description on the left, control on the right.
 pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, control: El) -> El {
-    let mut labels = col().grow(1.0).min_w(0.0).items_start().child(
+    let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).items_start().child(
         text(name)
-            .font(theme::settings_name())
+            .font(theme.ui(550.0))
             .color(theme.text_normal)
             .w_full()
             .wrap(),
@@ -403,8 +428,8 @@ pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, cont
     if !description.is_empty() {
         labels = labels.child(
             text(description)
-                .font(theme::settings_description())
-                .color(theme.text_faint)
+                .font(theme.ui_at(12.0, 400.0).lh(17.0))
+                .color(theme.text_muted)
                 .w_full()
                 .wrap(),
         );
@@ -412,12 +437,129 @@ pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, cont
     row()
         .key(format!("settings:row:{key}"))
         .w_full()
+        .px(14.0)
         .py(theme::SETTINGS_ROW_PAD)
-        .gap(24.0)
+        .gap(14.0)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(labels)
         .child(control)
+}
+
+pub fn card(theme: &Theme) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .radius(9.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.border)
+}
+
+pub fn heading(theme: &Theme, label: &str) -> El {
+    text(label.to_owned())
+        .font(theme.ui_at(13.0, 650.0).lh(18.0))
+        .color(theme.text_normal)
+        .wrap()
+}
+
+pub fn button(theme: &Theme, key: &str, label: &str, accent: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .min_h(30.0)
+        .px(10.0)
+        .py(4.0)
+        .items_center()
+        .radius(6.0)
+        .fill(if accent {
+            theme.bg_primary.mix(theme.accent, 0.1)
+        } else {
+            theme.bg_elevated
+        })
+        .border(1.0, if accent { theme.accent } else { theme.border })
+        .hover_fill(theme.item_hover)
+        .focus_border(theme.accent)
+        .child(
+            text(label.to_owned())
+                .font(theme.ui(550.0))
+                .color(theme.text_normal)
+                .wrap(),
+        )
+}
+
+pub fn segments<const N: usize>(
+    theme: &Theme,
+    label: &str,
+    items: [(&'static str, &'static str); N],
+    selected: Option<usize>,
+    pick: impl Fn(&mut State, usize) + Copy + 'static,
+) -> El {
+    let mut control = row()
+        .role("radiogroup")
+        .label(label)
+        .items_center()
+        .padding(3.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(theme.input_bg)
+        .border(1.0, theme.border);
+    for (index, (key, name)) in items.into_iter().enumerate() {
+        let active = selected == Some(index);
+        control = control.child(
+            row()
+                .key(key)
+                .role("radio")
+                .label(name)
+                .checked(active)
+                .focusable(true)
+                .press_on_return()
+                .min_h(26.0)
+                .px(9.0)
+                .items_center()
+                .radius(5.0)
+                .fill(if active {
+                    theme.bg_primary.mix(theme.accent, 0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if active {
+                        theme.accent
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(theme.item_hover)
+                .focus_border(theme.accent)
+                .on_press(move |state: &mut State| pick(state, index))
+                .on_key(
+                    move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
+                        if event.mods != rune::Mods::default() {
+                            return false;
+                        }
+                        let delta = match event.key {
+                            rune::Key::Left => -1,
+                            rune::Key::Right => 1,
+                            _ => return false,
+                        };
+                        let next = (index as isize + delta).rem_euclid(N as isize) as usize;
+                        pick(state, next);
+                        tx.focus(items[next].0, true);
+                        true
+                    },
+                )
+                .child(
+                    text(name)
+                        .font(theme.ui(if active { 600.0 } else { 450.0 }))
+                        .color(theme.text_normal)
+                        .nowrap(),
+                ),
+        );
+    }
+    control
 }
 
 /// A read-only value shown where a control would be: the vault folder and the settings file.
@@ -427,4 +569,5 @@ pub fn static_value(theme: &Theme, text_value: &str) -> El {
         .color(theme.text_muted)
         .max_w(320.0)
         .truncate()
+        .help(text_value)
 }

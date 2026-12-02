@@ -5,6 +5,21 @@
 
 use rune::Icon;
 
+pub static PALETTE: Icon = Icon {
+    name: "margen-palette",
+    view: 16.0,
+    body: r#"<path d="M8 2a6 6 0 1 0 0 12h.9a1.2 1.2 0 0 0 .9-2 1.1 1.1 0 0 1 .9-1.8h.8A2.5 2.5 0 0 0 14 7.7 5.9 5.9 0 0 0 8 2Z" stroke="currentColor" stroke-linejoin="round"/>
+        <circle cx="4.9" cy="8" r=".75" fill="currentColor"/><circle cx="6.7" cy="5.3" r=".75" fill="currentColor"/>
+        <circle cx="9.8" cy="5.1" r=".75" fill="currentColor"/><circle cx="11.5" cy="7.6" r=".75" fill="currentColor"/>"#,
+};
+
+pub static KEYBOARD: Icon = Icon {
+    name: "margen-keyboard",
+    view: 16.0,
+    body: r#"<rect x="1.7" y="3.4" width="12.6" height="9.2" rx="1.6" stroke="currentColor"/>
+        <path d="M4.2 6.2h.1m2.4 0h.1m2.4 0h.1m2.4 0h.1M4.2 8.4h.1m2.4 0h.1m2.4 0h.1m2.4 0h.1M5.9 10.5h4.2" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
 pub static SIDEBAR: Icon = Icon {
     name: "margen-sidebar",
     view: 16.0,

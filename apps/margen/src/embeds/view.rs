@@ -8,7 +8,7 @@ use core_vault::VaultPath;
 use rune::{El, Icon, col, el, icon, row, text};
 
 use super::{Kind, Picture};
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::{State, pane_key, reading};
 
 /// Widest a picture draws when the note has no readable width.
@@ -225,7 +225,7 @@ fn broken(theme: &Theme, key: String, label: &str) -> El {
         .child(icon(&BROKEN, 16.0).color(theme.warning))
         .child(
             text(label.to_owned())
-                .font(theme::mono(13.0))
+                .font(theme.code())
                 .color(theme.text_muted)
                 .truncate(),
         )
