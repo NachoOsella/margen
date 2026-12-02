@@ -53,27 +53,18 @@ macro_rules! labels {
 }
 
 labels! {
-    #[allow(dead_code)]
     PatInput => "Personal access token", "Token de acceso personal";
-    #[allow(dead_code)]
     PatButton => "Sign in with token", "Iniciar sesión con un token";
     PatRequired => "Enter a GitHub token.", "Introduce un token de GitHub.";
-    #[allow(dead_code)]
     AutoSync => "Automatic sync", "Sincronización automática";
-    #[allow(dead_code)]
-    ConflictDiff => "Conflict diff", "Diferencias del conflicto";
-    #[allow(dead_code)]
-    KeepCurrent => "Keep current", "Conservar la versión actual";
-    #[allow(dead_code)]
-    UseCopy => "Use conflict copy", "Usar la copia del conflicto";
+    ConflictDiff => "Changes", "Cambios";
+    ConflictCopies => "Conflict copies", "Copias en conflicto";
+    ConflictLoading => "Reading both versions", "Leyendo ambas versiones";
+    Or => "or", "o";
+    KeepCurrent => "Keep current", "Conservar actual";
+    UseCopy => "Use copy", "Usar copia";
     InvalidConflictCopy => "This is not a conflict copy.", "Este archivo no es una copia de conflicto.";
-    StatusDisconnected => "Not connected", "Sin conexión a GitHub";
-    StatusSynced => "Synced", "Sincronizado";
-    StatusPending => "Pending: {}", "Pendientes: {}";
-    StatusSyncing => "Syncing", "Sincronizando";
-    StatusConflict => "Conflicts: {}", "Conflictos: {}";
-    StatusOffline => "Offline", "Sin conexión a Internet";
-    StatusError => "Sync error", "Error de sincronización";
+    StatusDisconnected => "Not connected", "Sin conectar";
     History => "History", "Historial";
     NoteHistory => "Note history", "Historial de la nota";
     Back => "Back", "Volver";
@@ -137,18 +128,25 @@ fn fill(key: Label, value: &str) -> String {
     key.text().replacen("{}", value, 1)
 }
 
-#[allow(dead_code, reason = "called by the status bar when wired")]
+/// The status bar's short sync state, such as "Synced" or "2 pending".
 pub fn status(status: SyncStatus) -> String {
-    let key = match status {
-        SyncStatus::Disconnected => Label::StatusDisconnected,
-        SyncStatus::Synced => Label::StatusSynced,
-        SyncStatus::Pending(count) => return fill(Label::StatusPending, &count.to_string()),
-        SyncStatus::Syncing => Label::StatusSyncing,
-        SyncStatus::Conflict(count) => return fill(Label::StatusConflict, &count.to_string()),
-        SyncStatus::Offline => Label::StatusOffline,
-        SyncStatus::Error => Label::StatusError,
-    };
-    label(key).to_owned()
+    use crate::i18n::{Msg, fill as fill_msg, t};
+    match status {
+        SyncStatus::Disconnected => label(Label::StatusDisconnected).to_owned(),
+        SyncStatus::Synced => t(Msg::SyncStatusSynced).to_owned(),
+        SyncStatus::Pending(count) => fill_msg(Msg::SyncStatusPending, &count.to_string()),
+        SyncStatus::Syncing => t(Msg::SyncStatusSyncing).to_owned(),
+        SyncStatus::Conflict(count) => fill_msg(
+            if count == 1 {
+                Msg::SyncStatusConflict
+            } else {
+                Msg::SyncStatusConflicts
+            },
+            &count.to_string(),
+        ),
+        SyncStatus::Offline => t(Msg::SyncStatusOffline).to_owned(),
+        SyncStatus::Error => t(Msg::SyncStatusError).to_owned(),
+    }
 }
 
 /// The accessible name of one history row.

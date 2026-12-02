@@ -10,7 +10,7 @@ use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
 
 use super::history::restore_blocker;
 use super::strings::{self, Label};
-use super::{Pending, Phase, Scope};
+use super::{ConflictChoice, Pending, Phase, Scope};
 use crate::State;
 use crate::icons;
 use crate::settings::controls;
@@ -74,16 +74,31 @@ fn header(theme: &Theme, state: &State) -> El {
             if state.sync_ui.phase == Phase::SignedOut || state.sync_ui.history.open {
                 el().w(0.0).h(0.0)
             } else {
-                text(state.sync_ui.phase.title())
-                    .key("sync:phase")
-                    .font(theme.ui_small(500.0))
-                    .color(theme.text_muted)
-                    .fill(theme.tint)
-                    .px(8.0)
-                    .py(2.0)
-                    .radius(9.0)
-                    .ml(2.0)
+                phase(theme, state.sync_ui.phase)
             },
+        )
+}
+
+/// The machine's phase beside the title: a small dot in the phase's color and its name.
+fn phase(theme: &Theme, phase: Phase) -> El {
+    let ink = match phase {
+        Phase::Idle | Phase::Running => theme.accent,
+        Phase::Failed => theme.warning,
+        _ => theme.text_faint,
+    };
+    row()
+        .key("sync:phase")
+        .role("status")
+        .label(phase.title())
+        .gap(6.0)
+        .ml(4.0)
+        .items_center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(ink).a11y_hidden())
+        .child(
+            text(phase.title())
+                .font(theme.ui_small(400.0))
+                .color(theme.text_muted)
+                .nowrap(),
         )
 }
 
@@ -102,6 +117,9 @@ fn body(theme: &Theme, state: &State) -> El {
     if ui.history.open {
         return body.child(history_view(theme, state));
     }
+    if ui.conflict.open {
+        return body.child(conflict_view(theme, state));
+    }
 
     if let Some(error) = &ui.error {
         body = body.child(banner(theme, "sync:error", error, theme.warning));
@@ -116,19 +134,13 @@ fn body(theme: &Theme, state: &State) -> El {
     if !ui.copies.is_empty() {
         let mut copies = col().key("sync:copies").w_full().gap(2.0);
         copies = copies.child(
-            text("Conflict copies kept")
+            text(strings::label(Label::ConflictCopies))
                 .font(theme.palette_footer())
-                .color(theme.text_faint),
+                .color(theme.text_faint)
+                .mb(2.0),
         );
         for (index, copy) in ui.copies.iter().take(4).enumerate() {
-            copies = copies.child(
-                text(copy.clone())
-                    .key(format!("sync:copy:{index}"))
-                    .font(theme.mono_at(11.5))
-                    .color(theme.text_muted)
-                    .w_full()
-                    .wrap_anywhere(),
-            );
+            copies = copies.child(copy_row(theme, index, copy));
         }
         body = body.child(copies);
     }
@@ -142,27 +154,83 @@ fn signed_out(theme: &Theme, state: &State) -> El {
         .key("sync:signed-out")
         .w_full()
         .gap(12.0)
-        .child(
-            text("Connect this vault to a GitHub repository to sync it across devices.")
-                .font(theme.ui(400.0))
-                .color(theme.text_muted)
-                .w_full()
-                .wrap(),
-        )
         .child(target_fields(theme, state))
-        .child(row().w_full().child(primary(
-            theme,
-            "Sign in with GitHub",
-            !waiting,
-            |state: &mut State, _: &mut Tx| state.sign_in_github(),
-        )))
-        .child(if waiting {
-            text("Requesting a code from GitHub")
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(primary(
+                    theme,
+                    "Sign in with GitHub",
+                    !waiting,
+                    |state: &mut State, _: &mut Tx| state.sign_in_github(),
+                ))
+                .child(if waiting {
+                    text("Requesting a code")
+                        .font(theme.palette_footer())
+                        .color(theme.text_faint)
+                } else {
+                    el().w(0.0).h(0.0)
+                }),
+        )
+        .child(or_rule(theme))
+        .child(pat_row(theme, state, !waiting))
+}
+
+/// A hairline with "or" at its middle, between two ways to sign in.
+fn or_rule(theme: &Theme) -> El {
+    let line = || el().h(1.0).grow(1.0).fill(theme.border).a11y_hidden();
+    row()
+        .w_full()
+        .gap(10.0)
+        .my(2.0)
+        .items_center()
+        .child(line())
+        .child(
+            text(strings::label(Label::Or))
                 .font(theme.palette_footer())
-                .color(theme.text_faint)
-        } else {
-            el().h(0.0)
-        })
+                .color(theme.text_faint),
+        )
+        .child(line())
+}
+
+/// Sign-in with a pasted personal access token. The field is secure, so the token is never
+/// drawn, and it is cleared as soon as it is submitted.
+fn pat_row(theme: &Theme, state: &State, enabled: bool) -> El {
+    let mut submit = widgets::button(
+        theme,
+        "sync:pat-submit",
+        strings::label(Label::PatButton),
+        widgets::Tier::Secondary,
+    )
+    .h(controls::field_height(theme))
+    .cursor(Cursor::Pointer);
+    if enabled {
+        submit = submit.on_press_tx(|state: &mut State, _: &mut Tx| state.submit_github_pat());
+    } else {
+        submit = submit.disabled(true);
+    }
+    row()
+        .key("sync:pat")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            controls::text_field(
+                theme,
+                "sync:pat-field",
+                strings::label(Label::PatInput),
+                &state.sync_ui.pat_field,
+                strings::label(Label::PatInput),
+                enabled,
+                |state| &mut state.sync_ui.pat_field,
+                |_| {},
+            )
+            .grow(1.0)
+            .min_w(0.0),
+        )
+        .child(submit)
 }
 
 fn device_flow(theme: &Theme, state: &State) -> El {
@@ -268,6 +336,26 @@ fn connected(theme: &Theme, state: &State) -> El {
         body = body.child(info_row(theme, "sync:notice", "Result", notice.clone()));
     }
     body = body.child(target_fields(theme, state));
+    body = body.child(
+        row()
+            .key("sync:auto")
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .child(
+                text(strings::label(Label::AutoSync))
+                    .font(theme.ui(400.0))
+                    .color(theme.text_muted)
+                    .grow(1.0),
+            )
+            .child(controls::toggle(
+                theme,
+                "sync:auto-sync",
+                strings::label(Label::AutoSync),
+                ui.auto_sync,
+                |state| state.set_auto_sync(!state.sync_ui.auto_sync),
+            )),
+    );
     body = body.child(scope_row(theme, state));
     if let Some(action) = branch_action(theme, state) {
         body = body.child(action);
@@ -436,6 +524,139 @@ fn branch_action(theme: &Theme, state: &State) -> Option<El> {
         button = button.disabled(true);
     }
     Some(row().w_full().child(button))
+}
+
+/// One kept conflict copy; pressing it opens the copy beside the note it came from.
+fn copy_row(theme: &Theme, index: usize, copy: &str) -> El {
+    let path = copy.to_owned();
+    row()
+        .key(format!("sync:copy:{index}"))
+        .role("button")
+        .label(copy.to_owned())
+        .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .mx(-8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.99)
+        .on_press_tx(move |state: &mut State, _: &mut Tx| state.inspect_sync_conflict(path.clone()))
+        .child(
+            text(copy.to_owned())
+                .font(theme.mono_at(11.5))
+                .color(theme.text_muted)
+                .group_color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(
+            icon(&icons::CHEVRON_RIGHT, 12.0)
+                .color(theme.text_faint)
+                .group_color(theme.text_muted),
+        )
+}
+
+/// One conflict copy against the note it came from: the line diff and the two ways to settle it.
+fn conflict_view(theme: &Theme, state: &State) -> El {
+    let conflict = &state.sync_ui.conflict;
+    let mut view = col().key("sync:conflict").w_full().gap(10.0);
+    view = view.child(
+        row()
+            .key("sync:conflict-bar")
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(
+                widgets::button(
+                    theme,
+                    "sync:conflict-back",
+                    strings::label(Label::Back),
+                    widgets::Tier::Ghost,
+                )
+                .cursor(Cursor::Pointer)
+                .on_press_tx(|state: &mut State, _: &mut Tx| state.close_sync_conflict()),
+            )
+            .child(
+                text(conflict.copy_path.clone())
+                    .key("sync:conflict-path")
+                    .font(theme.mono_at(11.5))
+                    .color(theme.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            ),
+    );
+    if let Some(error) = &conflict.error {
+        view = view.child(banner(theme, "sync:conflict-error", error, theme.warning));
+    }
+    if let Some(notice) = &conflict.notice {
+        view = view.child(
+            text(notice.clone())
+                .key("sync:conflict-notice")
+                .font(theme.palette_meta())
+                .color(theme.accent)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if conflict.loading {
+        return view.child(muted(
+            theme,
+            "sync:conflict-loading",
+            Label::ConflictLoading,
+        ));
+    }
+    if !conflict.diff.is_empty() {
+        let mut diff = col().key("sync:conflict-diff").w_full().gap(2.0).child(
+            text(strings::label(Label::ConflictDiff))
+                .font(theme.palette_footer())
+                .color(theme.text_faint)
+                .mb(2.0),
+        );
+        for (index, line) in conflict.diff.iter().enumerate() {
+            diff = diff.child(diff_line(theme, line, 0, index));
+        }
+        view = view.child(diff);
+    }
+    let ready =
+        !conflict.resolving && conflict.error.is_none() && !conflict.original_path.is_empty();
+    let choice = |key: &str, label: Label, choice: ConflictChoice| {
+        let button = widgets::button(theme, key, strings::label(label), widgets::Tier::Secondary)
+            .cursor(Cursor::Pointer);
+        if ready {
+            button.on_press_tx(move |state: &mut State, _: &mut Tx| {
+                state.resolve_sync_conflict(choice)
+            })
+        } else {
+            button.disabled(true)
+        }
+    };
+    view.child(
+        row()
+            .key("sync:conflict-actions")
+            .w_full()
+            .gap(8.0)
+            .mt(4.0)
+            .items_center()
+            .child(choice(
+                "sync:conflict-keep",
+                Label::KeepCurrent,
+                ConflictChoice::KeepOriginal,
+            ))
+            .child(choice(
+                "sync:conflict-use-copy",
+                Label::UseCopy,
+                ConflictChoice::KeepConflictCopy,
+            )),
+    )
 }
 
 /// The note-history view: the commit list, one version's diff and the restore action.
@@ -919,4 +1140,67 @@ fn close_button(theme: &Theme) -> El {
                 .color(theme.text_faint)
                 .group_color(theme.text_normal),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::{State, on_key, poll, view};
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn sync_panel_exposes_pat_auto_sync_and_conflict_actions() {
+        let state = State::open_with(vec![crate::fixture::root()], true, false);
+        let mut rt = Runtime::new(state, view, (1500.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+
+        rt.update(|state, tx| state.open_sync_panel(tx));
+        rt.frame(0.0);
+        assert!(rt.find("sync:pat-field").is_some());
+        assert!(rt.find("sync:pat-submit").is_some());
+
+        rt.update(|state, _| state.sync_ui.preview_demo());
+        rt.frame(0.0);
+        let initial_auto = rt.state.sync_ui.auto_sync;
+        click(&mut rt, "sync:auto-sync");
+        assert_eq!(rt.state.sync_ui.auto_sync, !initial_auto);
+
+        let copy_path =
+            "Pitches/Local LLMs make note-taking private again (conflict 2026-12-02).md".to_owned();
+        rt.update(|state, _| {
+            state.sync_ui.conflict = crate::sync::ConflictView {
+                open: true,
+                original_path: crate::PITCH_NOTE.to_owned(),
+                copy_path,
+                loading: false,
+                resolving: false,
+                diff: core_sync::diff_lines("old line\n", "new line\n", 3)
+                    .hunks
+                    .into_iter()
+                    .flat_map(|hunk| hunk.lines)
+                    .collect(),
+                original_bytes: None,
+                copy_bytes: None,
+                error: None,
+                notice: None,
+            };
+        });
+        rt.frame(0.0);
+        assert!(rt.find("sync:conflict").is_some());
+        assert!(rt.find("sync:conflict-diff").is_some());
+        assert!(rt.find("sync:conflict-keep").is_some());
+        assert!(rt.find("sync:conflict-use-copy").is_some());
+
+        click(&mut rt, "sync:conflict-back");
+        assert!(!rt.state.sync_ui.conflict.open);
+    }
 }

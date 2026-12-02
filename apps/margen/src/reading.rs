@@ -784,13 +784,58 @@ fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, star
     }
     block.child(
         el().w_full().px(16.0).py(12.0).child(
-            text(source.to_owned())
+            rich(source.to_owned(), code_spans(theme, lang, source, 0))
                 .font(theme.code())
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
         ),
     )
+}
+
+/// The color a highlighted code token draws in. Two hue families from the palette, the accent
+/// and the warning amber, plus the text greys, mixed toward the body text so every ink keeps AA
+/// contrast on `code_bg` in both palettes without reading as neon.
+pub(crate) fn code_ink(theme: &Theme, kind: core_markdown::TokenKind) -> Color {
+    use core_markdown::TokenKind;
+    let calm = |color: Color, amount: f32| color.mix(theme.text_normal, amount);
+    match kind {
+        TokenKind::Plain => theme.text_normal,
+        TokenKind::Keyword | TokenKind::Macro | TokenKind::Tag => {
+            calm(theme.accent, if theme.dark { 0.18 } else { 0.10 })
+        }
+        TokenKind::Type | TokenKind::Function => {
+            calm(theme.link, if theme.dark { 0.48 } else { 0.38 })
+        }
+        TokenKind::String => calm(theme.warning, if theme.dark { 0.30 } else { 0.12 }),
+        TokenKind::Number => calm(theme.warning, if theme.dark { 0.08 } else { 0.0 }),
+        TokenKind::Comment => theme.text_muted.mix(theme.text_faint, 0.5),
+        TokenKind::Operator | TokenKind::Punctuation => theme.text_muted,
+        TokenKind::Property => calm(theme.text_muted, 0.4),
+    }
+}
+
+/// Color spans for highlighted `source`, offset by `base` bytes into the text they style.
+pub(crate) fn code_spans(
+    theme: &Theme,
+    lang: Option<&str>,
+    source: &str,
+    base: usize,
+) -> Vec<Span> {
+    use core_markdown::TokenKind;
+    core_markdown::highlight_code(lang, source)
+        .into_iter()
+        .filter(|token| token.kind != TokenKind::Plain && !token.range.is_empty())
+        .map(|token| {
+            let span = Span::new(base + token.range.start, base + token.range.end)
+                .color(code_ink(theme, token.kind));
+            if token.kind == TokenKind::Comment {
+                span.italic()
+            } else {
+                span
+            }
+        })
+        .collect()
 }
 
 fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
@@ -804,9 +849,9 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         .py(12.0)
         .justify_center()
         .child(
-            text(source.to_owned())
-                .font(theme.code())
-                .color(theme.text_muted)
+            text(core_markdown::format_math(source))
+                .font(theme.note(400.0))
+                .color(theme.text_normal)
                 .wrap(),
         )
 }
@@ -1413,14 +1458,8 @@ impl Flow {
                         .push(Span::new(start, self.len()).color(cx.theme.text_faint));
                 }
                 Inline::Math { text, .. } => {
-                    let start = self.len();
-                    self.text.push_str(text);
-                    self.spans.push(
-                        Span::new(start, self.len())
-                            .mono()
-                            .size(code_size)
-                            .color(cx.theme.text_muted),
-                    );
+                    // Formatted math reads as prose in the note font, like rendered TeX.
+                    self.text.push_str(&core_markdown::format_math(text));
                 }
                 Inline::FootnoteReference { label } => {
                     let start = self.len();

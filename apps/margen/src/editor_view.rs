@@ -1304,9 +1304,36 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         Some(edit) => decorator.decorate_after_edit(&editor.buffer, &active, edit),
         None => decorator.decorate_active(&editor.buffer, &active),
     };
+    // The open fence's language and the byte its body starts at, while walking a code block.
+    let mut fence: Option<(Option<String>, usize)> = None;
+    let highlight = |spans: &mut Vec<Span>, lang: Option<String>, start: usize, stop: usize| {
+        if stop <= start {
+            return;
+        }
+        let body = editor.buffer.slice(start..stop);
+        spans.extend(
+            reading::code_spans(theme, lang.as_deref(), &body, start)
+                .into_iter()
+                .filter(|span| {
+                    let line = editor.buffer.byte_to_line(span.start as usize);
+                    visible
+                        .as_ref()
+                        .is_none_or(|visible| visible.get(line).copied().unwrap_or(true))
+                }),
+        );
+    };
     for line in lines {
         let base = editor.buffer.line_start(line.line);
         let end = editor.buffer.line_end(line.line);
+        if line.is_fence {
+            match fence.take() {
+                Some((lang, start)) => highlight(&mut spans, lang, start, base),
+                None => {
+                    let lang = fence_lang(&editor.buffer.slice(base..end));
+                    fence = Some((lang, next_line_start(&editor.buffer, line.line)));
+                }
+            }
+        }
         let folded = editor.folds.is_folded(line.line);
         let hidden = visible
             .as_ref()
@@ -1396,6 +1423,10 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             spans.push(Span::new(base, end).color(theme.text_faint));
         }
     }
+    if let Some((lang, start)) = fence.take() {
+        // An unclosed fence runs to the end of the note, as Markdown reads it.
+        highlight(&mut spans, lang, start, editor.buffer.len_bytes());
+    }
     if let Some((found, current)) = crate::find::highlights(state, tab.id) {
         for (index, range) in found.into_iter().enumerate() {
             let fill = if Some(index) == current {
@@ -1407,6 +1438,90 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         }
     }
     (spans, strikes, fills)
+}
+
+/// The language a fence's opening marker names, such as `rust` in "```rust".
+fn fence_lang(marker: &str) -> Option<String> {
+    marker
+        .trim_start()
+        .trim_start_matches(['`', '~'])
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+}
+
+/// The byte the line after `line` starts at, or the end of the buffer on the last line.
+fn next_line_start(buffer: &Buffer, line: usize) -> usize {
+    if line + 1 < buffer.line_count() {
+        buffer.line_start(line + 1)
+    } else {
+        buffer.len_bytes()
+    }
+}
+
+/// Source mode keeps every byte in one monospace size and weight. Markdown markers turn faint,
+/// headings keep the body ink at a heavier weight and fenced code takes the reading view's
+/// highlighting, so structure reads without changing the layout of the raw text.
+fn source_spans(theme: &Theme, tab: &Tab) -> Vec<Span> {
+    let editor = &tab.editor;
+    let mut spans = Vec::new();
+    let active = active_lines((editor.text.anchor, editor.text.focus), &editor.buffer);
+    let mut decorator = editor.decorator.borrow_mut();
+    let lines = match editor.pending_edit.take() {
+        Some(edit) => decorator.decorate_after_edit(&editor.buffer, &active, edit),
+        None => decorator.decorate_active(&editor.buffer, &active),
+    };
+    let mut fence: Option<(Option<String>, usize)> = None;
+    for line in lines {
+        let base = editor.buffer.line_start(line.line);
+        let end = editor.buffer.line_end(line.line);
+        if line.in_frontmatter && end > base {
+            spans.push(Span::new(base, end).color(theme.text_muted));
+            continue;
+        }
+        if line.is_fence {
+            spans.push(Span::new(base, end).color(theme.text_faint));
+            match fence.take() {
+                Some((lang, start)) if base > start => {
+                    let body = editor.buffer.slice(start..base);
+                    spans.extend(reading::code_spans(theme, lang.as_deref(), &body, start));
+                }
+                Some(_) => {}
+                None => {
+                    let lang = fence_lang(&editor.buffer.slice(base..end));
+                    fence = Some((lang, next_line_start(&editor.buffer, line.line)));
+                }
+            }
+            continue;
+        }
+        if line.in_code {
+            continue;
+        }
+        for styled in &line.spans {
+            let (start, stop) = (base + styled.range.start, base + styled.range.end);
+            if start >= stop {
+                continue;
+            }
+            spans.push(match styled.syntax {
+                Syntax::Heading(_) | Syntax::Bold => Span::new(start, stop).weight(600.0),
+                Syntax::Italic => Span::new(start, stop).italic(),
+                Syntax::Link | Syntax::WikiLink => Span::new(start, stop).color(theme.link),
+                Syntax::Tag => Span::new(start, stop).color(theme.accent),
+                Syntax::InlineCode => Span::new(start, stop).color(theme.text_muted),
+                Syntax::Strike | Syntax::Highlight => continue,
+                Syntax::ListMarker | Syntax::Quote | Syntax::Task { .. } => {
+                    Span::new(start, stop).color(theme.text_faint)
+                }
+            });
+        }
+    }
+    if let Some((lang, start)) = fence
+        && editor.buffer.len_bytes() > start
+    {
+        let body = editor.buffer.slice(start..editor.buffer.len_bytes());
+        spans.extend(reading::code_spans(theme, lang.as_deref(), &body, start));
+    }
+    spans
 }
 
 /// The live preview or raw source editor: the inline title, the Properties block and the
@@ -1432,7 +1547,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let tab_id = tab.id;
     let press_key = key.clone();
     if source_mode {
-        let mut spans = Vec::new();
+        let mut spans = source_spans(theme, tab);
         if let Some((found, current)) = crate::find::highlights(state, tab.id) {
             for (index, range) in found.into_iter().enumerate() {
                 let fill = if Some(index) == current {

@@ -159,6 +159,24 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
                 state.toggle_editor_mode(pane, tx);
             },
         ));
+        let (source, glyph) = match tab.editor.mode {
+            crate::editor_view::Mode::Source => (t(Msg::LivePreviewMode), &icons::PENCIL),
+            _ => (t(Msg::SourceMode), &icons::TERMINAL),
+        };
+        menu = menu.child(item(
+            theme,
+            state,
+            pane,
+            "more-source",
+            source,
+            glyph,
+            "markdown:source-mode",
+            Danger::No,
+            move |state, tx| {
+                state.close_more();
+                state.toggle_source_mode(pane, tx);
+            },
+        ));
     }
     if let Some(path) = note_path {
         let review_path = path.to_owned();
@@ -389,6 +407,7 @@ mod tests {
         open_more(&mut rt);
         for suffix in [
             "more-mode",
+            "more-source",
             "more-study-note",
             "more-study-quick",
             "split-right",
@@ -420,6 +439,26 @@ mod tests {
             rt.find(&pane_key(0, "more-menu")).is_none(),
             "choosing an item closes the menu"
         );
+    }
+
+    #[test]
+    fn the_source_item_toggles_source_mode_and_closes_the_menu() {
+        use crate::editor_view::Mode as View;
+        let mut rt = shell();
+        open_more(&mut rt);
+        click(&mut rt, &pane_key(0, "more-source"));
+        assert_eq!(rt.state.panes[0].active_tab().editor.mode, View::Source);
+        assert!(rt.find(&pane_key(0, "more-menu")).is_none());
+
+        open_more(&mut rt);
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(&pane_key(0, "more-source")))
+            .and_then(|element| element.label);
+        assert_eq!(label.as_deref(), Some(t(Msg::LivePreviewMode)));
+        click(&mut rt, &pane_key(0, "more-source"));
+        assert_eq!(rt.state.panes[0].active_tab().editor.mode, View::Live);
     }
 
     #[test]

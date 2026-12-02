@@ -767,14 +767,81 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
     if let Some(range) = display.highlight {
         context = context.text_highlight(TextHighlight::new(range, theme.search_match));
     }
+    let item_label = format!(
+        "{}, {}",
+        vault::note_title(&source),
+        fill(Msg::LineNumber, &line.to_string())
+    );
+    if kind == Mentions::Unlinked {
+        let link_source = source.clone();
+        let link_needle = needle.clone();
+        return row()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .mb(4.0)
+            .gap(8.0)
+            .items_start()
+            .radius(6.0)
+            .fill(theme.snippet_bg)
+            .border(1.0, theme.border.alpha(0.6))
+            .hover_fill(theme.item_hover)
+            .hover_border(theme.modal_border)
+            .child(
+                row()
+                    .key(snippet_key(kind, &source, line, ordinal))
+                    .role("treeitem")
+                    .label(item_label)
+                    .level(2)
+                    .focusable(true)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .hover_group_pointer()
+                    .child(context)
+                    .press_on_return()
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        state.open_search_match(
+                            &source,
+                            Some(crate::LineTarget {
+                                line,
+                                needle: needle.clone(),
+                            }),
+                            tx,
+                        );
+                    }),
+            )
+            .child(
+                el().key(format!(
+                    "right-unlinked-link:{link_source}:{line}:{ordinal}"
+                ))
+                .role("button")
+                .label(t(Msg::LinkMention))
+                .focusable(true)
+                .press_on_return()
+                .h(22.0)
+                .px(6.0)
+                .center()
+                .radius(theme::CONTROL_RADIUS)
+                .fill(Color::TRANSPARENT)
+                .hover_group_pointer()
+                .hover_fill(theme.item_active)
+                .press_scale(0.97)
+                .focus_border(theme.accent)
+                .on_press(move |state: &mut State| {
+                    state.link_unlinked_mention(link_source.clone(), line, link_needle.clone());
+                })
+                .child(
+                    text(t(Msg::LinkMention))
+                        .font(theme.ui_small(500.0))
+                        .color(theme.accent)
+                        .nowrap(),
+                ),
+            );
+    }
     row()
         .key(snippet_key(kind, &source, line, ordinal))
         .role("treeitem")
-        .label(format!(
-            "{}, {}",
-            vault::note_title(&source),
-            fill(Msg::LineNumber, &line.to_string())
-        ))
+        .label(item_label)
         .level(2)
         .focusable(true)
         .w_full()
@@ -2299,6 +2366,29 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("right-unlinked-group:Plain.md").is_some());
         assert!(rt.find("right-unlinked-group:Linked.md").is_none());
+    }
+
+    #[test]
+    fn unlinked_mention_link_button_rewrites_source_note_and_keeps_active_tab() {
+        let vault = crate::notes_ops::test_support::TestVault::new(&[
+            ("Target.md", "Body.\n"),
+            ("Plain.md", "A Target is mentioned here.\n"),
+        ]);
+        let mut rt = vault.open("Target.md");
+        open_panel(&mut rt, "right-tab-backlinks");
+        click(&mut rt, "right-unlinked-header");
+        settle(&mut rt);
+        click(&mut rt, "right-unlinked-group:Plain.md");
+        settle(&mut rt);
+
+        assert!(rt.find("right-unlinked-link:Plain.md:1:0").is_some());
+        click(&mut rt, "right-unlinked-link:Plain.md:1:0");
+        crate::notes_ops::test_support::settle(&mut rt);
+        settle(&mut rt);
+
+        let rewritten = std::fs::read_to_string(vault.path().join("Plain.md")).unwrap();
+        assert_eq!(rewritten, "A [[Target]] is mentioned here.\n");
+        assert_eq!(rt.state.active_path(), Some("Target.md"));
     }
 
     #[test]

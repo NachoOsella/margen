@@ -70,9 +70,9 @@ pub fn view_counts_with_sync(
     properties: usize,
     words: usize,
     characters: usize,
-    _sync: crate::sync::SyncStatus,
+    sync: crate::sync::SyncStatus,
 ) -> El {
-    row()
+    let mut bar = row()
         .key("status-bar")
         .role("status")
         .label(i18n::t(Msg::DocumentStatistics))
@@ -84,8 +84,12 @@ pub fn view_counts_with_sync(
         .items_center()
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
-        .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0])
-        .child(backlink_count(theme, backlinks))
+        .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0]);
+    // An unlinked vault has nothing to report, so the box keeps to the note's counts.
+    if sync != crate::sync::SyncStatus::Disconnected {
+        bar = bar.child(sync_status(theme, sync)).child(dot(theme));
+    }
+    bar.child(backlink_count(theme, backlinks))
         .child(dot(theme))
         .child(item(
             theme,
@@ -121,6 +125,46 @@ fn backlink_count(theme: &Theme, backlinks: usize) -> El {
         .on_press_tx(|state: &mut State, _: &mut Tx| {
             state.show_right_view(crate::rightpanel::View::Backlinks);
         })
+        .child(
+            text(label)
+                .font(theme.status())
+                .color(theme.text_muted)
+                .group_color(theme.text_normal)
+                .nowrap(),
+        )
+}
+
+/// The vault's sync state: a small dot in the state's color and its short name. Pressing it
+/// opens the sync panel.
+fn sync_status(theme: &Theme, sync: crate::sync::SyncStatus) -> El {
+    use crate::sync::SyncStatus;
+    let label = crate::sync::strings::status(sync);
+    let ink = match sync {
+        SyncStatus::Synced | SyncStatus::Syncing => theme.accent,
+        SyncStatus::Pending(_) => theme.text_muted,
+        SyncStatus::Conflict(_) => theme.warning,
+        SyncStatus::Error => theme.text_error,
+        SyncStatus::Offline | SyncStatus::Disconnected => theme.text_faint,
+    };
+    row()
+        .key("status-sync")
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .press_on_return()
+        .h(theme::STATUS_HEIGHT - 4.0)
+        .px(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(4.0)
+        .fill(Color::TRANSPARENT)
+        .hover_group_pointer()
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.97)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_sync_panel(tx))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(ink).a11y_hidden())
         .child(
             text(label)
                 .font(theme.status())
@@ -220,6 +264,32 @@ mod tests {
         click(&mut rt, "status-backlinks");
         assert!(rt.state.right.open, "the click opens the right sidebar");
         assert_eq!(rt.state.right.view, crate::rightpanel::View::Backlinks);
+    }
+
+    #[test]
+    fn a_linked_vault_shows_its_sync_state_and_opens_the_panel() {
+        let mut rt = shell();
+        assert!(
+            rt.find("status-sync").is_none(),
+            "an unlinked vault keeps the box to its counts"
+        );
+        rt.update(|state, _| state.sync_ui.preview_demo());
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let element = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("status-sync"))
+            .expect("the sync state is in the box");
+        assert_eq!(element.role, "button");
+        assert_eq!(
+            element.label.as_deref(),
+            Some(crate::sync::strings::status(rt.state.sync_ui.status_summary()).as_str())
+        );
+        let (status, _) = rt.presented("status-bar").expect("status bar is laid out");
+        assert_eq!(status[0] + status[2], 1500.0, "the box stays pinned right");
+
+        click(&mut rt, "status-sync");
+        assert!(rt.state.sync_ui.open, "the click opens the sync panel");
     }
 
     const PITCH: &str = include_str!(

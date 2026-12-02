@@ -453,6 +453,26 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 }),
             );
         }
+        if tab.note.is_some() && tab.editor.mode.is_editable() {
+            let source = tab.editor.mode == editor_view::Mode::Source;
+            actions = actions.child(
+                icon_toggle(
+                    theme,
+                    &pane_key(pane_index, "source-mode"),
+                    t(if source {
+                        Msg::LivePreviewMode
+                    } else {
+                        Msg::SourceMode
+                    }),
+                    &icons::TERMINAL,
+                    source,
+                )
+                .size(26.0, 26.0)
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    state.toggle_source_mode(pane_index, tx);
+                }),
+            );
+        }
         actions.child(
             icon_toggle(
                 theme,
@@ -490,7 +510,7 @@ fn flashcard_count(tab: &crate::Tab) -> usize {
     core_study::extract(source, &path).len()
 }
 
-/// A pill in the view header counting the note's flashcards; pressing it starts a review.
+/// The note's flashcard count as a quiet header control; pressing it starts a review.
 fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Option<El> {
     let note = tab.note.as_ref()?;
     let count = flashcard_count(tab);
@@ -512,27 +532,31 @@ fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Optio
             .label(label.clone())
             .focusable(true)
             .press_on_return()
-            .h(22.0)
-            .pl(7.0)
-            .pr(9.0)
+            .hover_group_pointer()
+            .h(24.0)
+            .px(6.0)
             .gap(5.0)
             .mr(6.0)
             .items_center()
-            .radius(11.0)
-            .fill(theme.accent_soft)
-            .border(1.0, theme.accent.alpha(0.28))
-            .hover_fill(theme.accent.alpha(0.24))
-            .press_fill(theme.accent.alpha(0.32))
-            .press_scale(0.96)
+            .radius(theme::CONTROL_RADIUS)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .press_scale(0.97)
             .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
             .on_press_tx(move |state: &mut State, _: &mut Tx| {
                 state.start_study(crate::study::Scope::Note(path.clone()));
             })
-            .child(icon(&icons::CARDS, 12.0).color(theme.accent))
+            .child(
+                icon(&icons::CARDS, 13.0)
+                    .color(theme.text_faint)
+                    .group_color(theme.accent),
+            )
             .child(
                 text(label)
-                    .font(theme.ui_small(600.0))
-                    .color(theme.accent)
+                    .font(theme.ui_small(500.0))
+                    .color(theme.text_muted)
+                    .group_color(theme.text_normal)
                     .nowrap(),
             ),
     )
