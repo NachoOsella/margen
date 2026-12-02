@@ -39,6 +39,13 @@ fn collect_markdown(directory: &Path, files: &mut Vec<PathBuf>) {
     };
     for entry in entries {
         let path = entry.expect("the fixture entry is readable").path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            continue;
+        }
         if path.is_dir() {
             collect_markdown(&path, files);
         } else if path.extension().is_some_and(|extension| extension == "md") {

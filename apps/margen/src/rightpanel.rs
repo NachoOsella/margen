@@ -1807,7 +1807,7 @@ pub fn poll(state: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use core_markdown::parse;
     use rune::{Color, Env, Key, KeyEvent, Mods, Runtime};
@@ -1817,7 +1817,7 @@ mod tests {
     use crate::{ACTIVE_PROJECTS_NOTE, KITCHEN_SINK_NOTE, PITCH_NOTE};
 
     fn sample_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+        crate::fixture::root()
     }
 
     fn runtime(state: State, size: (f32, f32)) -> Runtime<State> {

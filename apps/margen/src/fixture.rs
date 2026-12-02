@@ -11,10 +11,25 @@ fn source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
 }
 
+const BASELINE_SETTINGS: &str = "\
+[appearance]
+theme = \"gruvbox-material-dark-hard\"
+ui_font = \"JetBrains Mono Nerd Font\"
+code_font = \"\"
+";
+
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("the fixture copy folder");
     for entry in fs::read_dir(from).expect("the fixture folder") {
         let entry = entry.expect("a fixture entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".trash"
+            || (from.file_name().is_some_and(|parent| parent == ".app")
+                && (name == "local" || name == "cache"))
+        {
+            continue;
+        }
         let target = to.join(entry.file_name());
         if entry.file_type().expect("a fixture entry type").is_dir() {
             copy_tree(&entry.path(), &target);
@@ -74,6 +89,10 @@ pub fn root() -> PathBuf {
                 ));
                 let _ = fs::remove_dir_all(&path);
                 copy_tree(&source(), &path);
+                let app_dir = path.join(".app");
+                fs::create_dir_all(&app_dir).expect("the fixture .app folder");
+                fs::write(app_dir.join("settings.toml"), BASELINE_SETTINGS)
+                    .expect("baseline fixture settings");
                 Copy {
                     path,
                     before: snapshot(&source()),

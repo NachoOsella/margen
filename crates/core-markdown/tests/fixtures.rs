@@ -439,6 +439,13 @@ fn every_note_in_the_sample_vault_parses_with_valid_spans() {
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(&directory).expect("sample vault directory") {
             let path = entry.expect("directory entry").path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
             if path.is_dir() {
                 directories.push(path);
             } else if path.extension().is_some_and(|extension| extension == "md") {
