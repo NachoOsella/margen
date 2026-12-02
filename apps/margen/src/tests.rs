@@ -344,11 +344,7 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         844.0,
         "status box meets the bottom edge"
     );
-    for key in [
-        "help".to_owned(),
-        pane_key(0, "back"),
-        pane_key(0, "forward"),
-    ] {
+    for key in [pane_key(0, "back"), pane_key(0, "forward")] {
         let control = elements
             .iter()
             .find(|element| element.key.as_deref() == Some(&key[..]))
@@ -356,6 +352,7 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         assert!(!control.focusable, "{key} is inert or has no history");
     }
     for key in [
+        "help".to_owned(),
         pane_key(0, "reading-mode"),
         pane_key(0, "new-tab"),
         pane_key(0, "view-more"),

@@ -236,6 +236,7 @@ fn study_keys(theme: &Theme) -> El {
             "Mostrar la respuesta",
         ),
         (&["1 - 4"][..], "Rate the card", "Calificar la tarjeta"),
+        (&["s"][..], "Skip / defer the card", "Posponer la tarjeta"),
         (
             &["o"][..],
             "Open the source note",

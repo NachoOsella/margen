@@ -145,9 +145,3 @@ pub fn icon_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) 
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
         .child(icon(glyph, theme::ICON_SIZE).color(theme.text_faint))
 }
-
-/// A control that shows in the shell before its action exists: visible, announced as disabled,
-/// and out of the keyboard Tab order.
-pub fn placeholder_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
-    icon_button(theme, key, label, glyph).disabled(true)
-}

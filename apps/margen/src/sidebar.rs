@@ -10,7 +10,7 @@ use crate::icons;
 use crate::search;
 use crate::theme::{self, Theme};
 use crate::vault::{TreeIndex, attachment_badge, build_tree_index, display_name};
-use crate::widgets::{icon_button, placeholder_button};
+use crate::widgets::icon_button;
 
 /// The sidebar's commands, listed by the command palette.
 pub fn commands() -> Vec<Command> {
@@ -335,8 +335,12 @@ fn footer(theme: &Theme, state: &State) -> El {
         )
         .child(spacer())
         .child(
-            placeholder_button(theme, "help", t(Msg::Help), &icons::HELP)
-                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0),
+            icon_button(theme, "help", t(Msg::Help), &icons::HELP)
+                .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
+                .on_press_tx(|state: &mut State, tx: &mut rune::Tx| {
+                    state.open_help();
+                    tx.focus_when_shown(crate::help::CLOSE_KEY, tx.focus_visible());
+                }),
         )
         .child(
             icon_button(theme, "settings", t(Msg::Settings), &icons::SETTINGS)
