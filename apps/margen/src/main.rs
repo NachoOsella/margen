@@ -2975,6 +2975,30 @@ fn scene_sync_sign_in(state: &mut State) {
     state.open_sync_panel(&mut tx);
 }
 
+fn scene_sync_pairing(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.sync_ui.preview_pairing();
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+}
+
+fn scene_sync_pairing_light(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.preview_setting(|config| {
+        config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
+        config.appearance.mode = core_config::ThemeMode::Light;
+    });
+    state.sync_ui.preview_pairing();
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+}
+
 fn scene_notes_menu(state: &mut State) {
     if !state.sync {
         return;
@@ -3252,6 +3276,8 @@ fn main() {
             ("sync-conflict", scene_sync_conflict),
             ("sync-signed-out", scene_sync_signed_out),
             ("sync-sign-in", scene_sync_sign_in),
+            ("sync-pair", scene_sync_pairing),
+            ("sync-pair-light", scene_sync_pairing_light),
             ("settings-light", scene_settings_light),
             ("settings-search", scene_settings_search),
             ("settings-es", scene_settings_spanish),
