@@ -17,6 +17,9 @@ The sync panel lists the account, the last sync, the local changes waiting to be
 - Every local write checks the blob the plan expected first, so an edit made during the sync aborts that path instead of losing it. A conflict that cannot be merged keeps the remote version as `<note> (conflict <YYYY-MM-DD>).md`; a remote deletion moves the local copy into `.trash/`.
 - If the branch moved between the comparison and the batch, the sync stops before writing anything and asks for another run.
 - Conflict copy names and the commit timestamp use UTC, because the app has no timezone database yet.
+- `.app/study/reviews.jsonl` and `.app/study/exams.jsonl` reconcile at the event line level (deduplicated union; concurrent modifications never create conflict copies for JSONL study logs).
+- After a successful sync, unreferenced blobs in `.app/cache/` are pruned automatically.
+- The sync panel displays token pairing scope warnings, lets users create a new branch from the current remote head, and provides per-note commit history (`GitHub: Open note history`) with colored line diffs and `replace_if`-guarded restore.
 
 ## Push and pull
 

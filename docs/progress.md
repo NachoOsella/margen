@@ -20,30 +20,33 @@ Conventional Commits, one logical change per commit:
 
 ## Latest shutdown checkpoint
 
-Last code commit on `main`: `4fd5d6b`. The four feature branches from the previous stop (note operations, resize, right sidebar, and graph) were integrated. No agents or Cargo commands were running at this checkpoint.
+Last code commit on `main`: `03d7bec` (ahead of `origin/main` `0baf7a9`; nothing pushed to remote). All Waves 4 and 5 feature branches were rebased, verified, and fast-forward merged into `main`. No subagents or Cargo jobs are running. Note: `fixtures/sample-vault/.app/settings.toml` holds an uncommitted local user edit (`JetBrainsMono Nerd Font`, size `14.0`) left intentionally untouched.
 
-### Integrated since the previous stop
+### Integrated since `0baf7a9`
 
 | Area | What landed |
 | --- | --- |
-| Note operations (`09aeebf`, `6d94d7f`) | Create notes and folders, rename with link rewrite, delete to trash, daily notes, and external-change handling. Fixed a test helper that could wait 30 seconds after a result had already been applied. |
-| Layout and navigation (`dce1e0a`, `2679d98`, `da32b85`, `9bed025`) | Resizable panels and saved device layout; right sidebar with backlinks, tags, outline, and unlinked mentions; graph view; search jumps in both Live and Reading modes. |
-| Editor and properties (`a4a23d7`, `3f193c2`) | Deferred actions identify tabs by ID, note parsing after save moved off the UI thread, and property drafts follow the note. List edits preserve untouched source where the layout is supported. |
-| Sync (`2c49e40`) | Device sign-in applies without restart; skipped downloads do not advance sync state; connection and credential safeguards; successful pulls refresh the explorer, index, and clean open notes. No live GitHub run. |
-| Study (`4fd5d6b`) | Ratings save on a worker and remain retryable after closing the overlay. Window close waits or lets the user discard. Study uses a sidecar for card IDs instead of modifying notes. |
-| Vault and tests (`b5c9e4a`, `2605aca`, `71e225c`) | Pruning now requires ownership markers and keeps unresolved originals; atomic exchange keeps the note path present on supported filesystems. Writable tests use private fixture copies. The tab overflow test dropped from about 370 ms to under 100 ms in serial profiling. |
+| Study Quad (`054b217`) | Rich Markdown/code/image/LaTeX/cloze flashcards, complete EN/ES localization, configurable `[study]` settings + `Page::Study`, and theme-agnostic UI test updates. |
+| Typography, buttons & fonts (`cff3be7`, `b3421f6`, `03d7bec`) | Unified font stack (`theme.rs`) with bundled Inter + `rune::text::installed_families()` + `NF`/`NFM`/`NFP` Nerd Font alias resolution (`JetBrainsMono NF`), 4-tier button contrast system (`widgets.rs`), global `Pointer` cursors, and isolated font-picker settings test. |
+| Settings redesign (`31a463c`) | Complete Settings modal overhaul (`design-taste-frontend`): open hairline sections without nested cards, global EN/ES search (`settings/search.rs`), unified font picker + editorial specimen, 300x320 Studio mini-workspace preview, and click-to-record Hotkeys. |
+| Study analytics & priority (`4db20f9`, `4887f4f`, `bf73792`) | `core-review` and Study UI support for 12-week activity heatmap, subject retention table, 30-day workload forecast stacked bar chart (day-0 overdue), and `priority_notes` in Exam Planner/queue. |
+| Sync & GitHub (`ac7b4af`, `34353d1`, `137e2a4`) | `core-github` path history/blob fetch/branch creation/pairing scope check; `core-sync` lossless `.app/study/*.jsonl` reconciliation, `.app/cache/` pruning, and Myers diff; wired in `apps/margen/src/sync` (`GitHub: Open note history`, colored diffs, `replace_if` restore). |
+| Editor & Workspace (`056e434`, `2ce87bc`, `fbeeddc`) | `core-editor` folding ranges/state + UI pill chevrons, dimmed collapsed bodies, auto-unfold on jumps/edits, 4 palette commands EN/ES; `core-workspace` `.app/bookmarks.toml` + rename retargeting, template rendering, and trash listing/restore. |
+| Graph drag (`7003980`) | Pointer node click-and-drag with live `Followers` spring physics (no snap-back), 4 pt click slop, camera pan, and `Pointer`/`Grab`/`Grabbing` cursors. |
+| Native Mermaid diagrams (`9b00c22`) | Pure-Rust GPU-rendered Mermaid diagrams in Reading View (`flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `pie`) with `Diagram`/`Source` toggle and error fallback (`apps/margen/src/mermaid`). |
+| Native PDF viewer & embeds (`351320f`) | In-app PDF viewer tabs and inline `![[file.pdf]]` preview embeds with background `pdfinfo`/`pdftoppm` worker, bounded LRU cache, zoom/page toolbar, keyboard navigation, and vault symlink confinement (`apps/margen/src/pdf.rs`). |
 
-### Resume in this order
+### Verification at `03d7bec`
 
-1. **Vault and editor data safety.** Finish `replace_if` writer coordination, guarded rollback, and safe behavior when hard links or atomic exchange are unavailable. Keep changed originals held, reject non-regular trash manifests without blocking startup, and verify prune ownership and durability. In the editor, keep slow workers tracked until completion, use private recovery copies, and prevent quit when neither a save nor a recovery copy succeeds. Reject stale index results and keep unrelated loads from canceling queued closes.
-2. **Navigation.** Fix delayed search results stealing focus, property hits retaining old scroll, and deep quotes and lists hiding text. Keep search-triggered index parsing and cloning off the UI thread. Move unlinked-mention scans off the UI thread and exclude code and links. Make heading anchors unique, reveal folded targets, and support heading jumps in Live mode. Restart graph layout when the vault changes, and make graph clicks and Enter act only on the visible target.
-3. **Study and end-to-end checks.** Check migration of the older card sidecar and matching when identical cards diverge. Review the macOS quit path separately from window close. Run native interactions and real GitHub sync against a private test repository before relying on these flows.
+- `MARGEN_JOBS=3 margen-cargo test --workspace`: **1,623 passed, 0 failed, 10 ignored** across 71 test/doc suites (0 failures; includes `531 passed, 0 failed, 2 ignored` in `margen`).
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- `MARGEN_JOBS=3 margen-cargo check -p core-config -p core-editor -p core-github -p core-index -p core-markdown -p core-review -p core-study -p core-sync -p core-vault -p core-workspace --target wasm32-unknown-unknown`: **exit 0** (only the pre-existing `build_part` dead-code warning at `crates/core-index/src/lib.rs:74` on wasm32).
 
-Claude Code returned 429s during the final repair round. Preserve these uncommitted worktrees before any cleanup or rebase:
+### Still unverified
 
-- `../Margen-wt/editor_deferred`: partial recovery changes in `apps/margen/src/save.rs`.
-- `../Margen-wt/rightpanel_land`: partial mention and navigation changes across `apps/margen`, `core-index`, and `core-markdown`.
-- `../Margen-wt/trash_fix`: partial `replace_if` changes in `crates/core-vault/src/local.rs`.
+- Live native desktop window interaction (GPU surface, OS event loop, native file/clipboard dialogs).
+- End-to-end GitHub sync against a real private repository.
+- Browser runtime testing and full Margen Web wasm app build.
 
 `../Margen-wt/search_fix` had no uncommitted changes after its interrupted follow-up. Resume it from current `main`.
 
