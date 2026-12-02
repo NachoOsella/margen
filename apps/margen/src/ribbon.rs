@@ -1,11 +1,12 @@
 //! The ribbon: a narrow strip of vault-level actions on the far left.
 
-use rune::{El, Icon, col, el, spacer};
+use rune::{El, Icon, Tx, col, el, spacer};
 
+use crate::State;
 use crate::i18n::{self, Lang, Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
-use crate::widgets::icon_button;
+use crate::widgets::{icon_button, icon_toggle};
 
 /// The study button's name: the planner behind it lists exams and progress.
 fn study_label() -> &'static str {
@@ -23,15 +24,52 @@ fn zen_label() -> &'static str {
     }
 }
 
-/// One ribbon slot: the shared icon button at the ribbon's size.
-fn action(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
-    icon_button(theme, key, label, glyph).size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+/// One ribbon slot: the shared icon button at the ribbon's size, with a subtle left-edge accent
+/// indicator when its panel or mode is active.
+fn slot(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    glyph: &'static Icon,
+    active: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let button = icon_toggle(theme, key, label, glyph, active)
+        .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+        .on_press_tx(on_press);
+    let mut row = el()
+        .w(theme::RIBBON_WIDTH)
+        .h(theme::RIBBON_BUTTON)
+        .center()
+        .child(button);
+    if active {
+        row = row.child(
+            el().absolute(0.0, (theme::RIBBON_BUTTON - 16.0) / 2.0)
+                .w(2.0)
+                .h(16.0)
+                .corners([0.0, 1.0, 1.0, 0.0])
+                .fill(theme.accent)
+                .a11y_hidden(),
+        );
+    }
+    row
 }
 
 /// Vault actions sit at the top; the utilities that open a panel or change the whole window sit
 /// at the bottom, as in Obsidian.
-pub fn view(theme: &Theme, sidebar_open: bool) -> El {
-    let toggle = action(
+pub fn view(theme: &Theme, state: &State) -> El {
+    let sidebar_open = state.sidebar_open;
+    let search_active = sidebar_open && state.sidebar_panel == crate::sidebar::Panel::Search;
+    let graph_active = state
+        .panes
+        .get(state.active_pane)
+        .is_some_and(|pane| pane.active_tab().graph);
+    let study_active = state.study.is_open();
+    let sync_active = state.sync_ui.open;
+    let palette_active = state.palette.mode == Some(crate::palette::Mode::Commands);
+    let zen_active = state.zen.active;
+
+    let toggle = icon_button(
         theme,
         "sidebar-rail-toggle",
         if sidebar_open {
@@ -41,7 +79,8 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
         },
         &icons::SIDEBAR,
     )
-    .on_press_tx(|s: &mut crate::State, tx: &mut rune::Tx| {
+    .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+    .on_press_tx(|s: &mut State, tx: &mut Tx| {
         s.toggle_sidebar();
         let target = if s.sidebar_open {
             "sidebar-toggle"
@@ -53,72 +92,92 @@ pub fn view(theme: &Theme, sidebar_open: bool) -> El {
     let top = col()
         .gap(theme::RIBBON_GAP)
         .items_center()
-        .child(
-            action(theme, "ribbon-new-note", t(Msg::NewNote), &icons::FILE_PLUS).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.new_note(tx);
-                },
-            ),
-        )
-        .child(
-            action(theme, "ribbon-search", t(Msg::Search), &icons::SEARCH).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_sidebar();
-                    state.sidebar_panel = crate::sidebar::Panel::Search;
-                    tx.focus("search-input", true);
-                },
-            ),
-        )
-        .child(
-            action(theme, "ribbon-daily", t(Msg::DailyNotes), &icons::CALENDAR).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_daily_note(tx);
-                },
-            ),
-        )
-        .child(
-            action(theme, "ribbon-graph", t(Msg::GraphView), &icons::GRAPH).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    let pane = crate::graph::open(state);
-                    tx.focus(crate::graph::canvas_key(pane), true);
-                },
-            ),
-        )
-        .child(
-            action(theme, "ribbon-study", study_label(), &icons::CARDS).on_press_tx(
-                |state: &mut crate::State, _: &mut rune::Tx| {
-                    state.open_planner();
-                },
-            ),
-        );
+        .child(slot(
+            theme,
+            "ribbon-new-note",
+            t(Msg::NewNote),
+            &icons::FILE_PLUS,
+            false,
+            |state: &mut State, tx: &mut Tx| {
+                state.new_note(tx);
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-search",
+            t(Msg::Search),
+            &icons::SEARCH,
+            search_active,
+            |state: &mut State, tx: &mut Tx| {
+                state.open_sidebar();
+                state.sidebar_panel = crate::sidebar::Panel::Search;
+                tx.focus("search-input", true);
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-daily",
+            t(Msg::DailyNotes),
+            &icons::CALENDAR,
+            false,
+            |state: &mut State, tx: &mut Tx| {
+                state.open_daily_note(tx);
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-graph",
+            t(Msg::GraphView),
+            &icons::GRAPH,
+            graph_active,
+            |state: &mut State, tx: &mut Tx| {
+                let pane = crate::graph::open(state);
+                tx.focus(crate::graph::canvas_key(pane), true);
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-study",
+            study_label(),
+            &icons::CARDS,
+            study_active,
+            |state: &mut State, _: &mut Tx| {
+                state.open_planner();
+            },
+        ));
     let bottom = col()
         .gap(theme::RIBBON_GAP)
         .items_center()
-        .child(
-            action(theme, "ribbon-sync", t(Msg::GitHubSync), &icons::SYNC).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.open_sync_panel(tx);
-                },
-            ),
-        )
-        .child(
-            action(
-                theme,
-                "ribbon-command",
-                t(Msg::CommandPalette),
-                &icons::TERMINAL,
-            )
-            .on_press_tx(|state: &mut crate::State, _: &mut rune::Tx| {
+        .child(slot(
+            theme,
+            "ribbon-sync",
+            t(Msg::GitHubSync),
+            &icons::SYNC,
+            sync_active,
+            |state: &mut State, tx: &mut Tx| {
+                state.open_sync_panel(tx);
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-command",
+            t(Msg::CommandPalette),
+            &icons::TERMINAL,
+            palette_active,
+            |state: &mut State, _: &mut Tx| {
                 state.open_palette(crate::palette::Mode::Commands);
-            }),
-        )
-        .child(
-            action(theme, "ribbon-zen", zen_label(), &crate::zen::ZEN).on_press_tx(
-                |state: &mut crate::State, tx: &mut rune::Tx| {
-                    state.toggle_zen_mode(tx);
-                },
-            ),
-        );
+            },
+        ))
+        .child(slot(
+            theme,
+            "ribbon-zen",
+            zen_label(),
+            &crate::zen::ZEN,
+            zen_active,
+            |state: &mut State, tx: &mut Tx| {
+                state.toggle_zen_mode(tx);
+            },
+        ));
     col()
         .key("ribbon")
         .role("toolbar")
@@ -272,6 +331,28 @@ mod tests {
             daily.contains('-'),
             "the daily note is named by date: {daily}"
         );
+    }
+
+    #[test]
+    fn active_panels_highlight_their_ribbon_buttons() {
+        let mut rt = shell(crate::fixture::root());
+        let soft = rt.state.theme(true).accent_soft;
+
+        click(&mut rt, "ribbon-search");
+        let search_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ribbon-search"))
+            .expect("ribbon-search");
+        assert_eq!(search_btn.fill, soft);
+
+        click(&mut rt, "ribbon-graph");
+        let graph_btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ribbon-graph"))
+            .expect("ribbon-graph");
+        assert_eq!(graph_btn.fill, soft);
     }
 
     #[test]

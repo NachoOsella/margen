@@ -2297,7 +2297,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         });
     if state.sidebar_open && !state.zen.active {
         shell = shell
-            .child(ribbon::view(&theme, true))
+            .child(ribbon::view(&theme, state))
             .child(sidebar::view(&theme, state))
             .child(splitter::vertical(
                 &theme,
@@ -2315,7 +2315,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 |state: &mut State, width| state.drag_sidebar(width),
             ));
     } else if !state.zen.active {
-        shell = shell.child(ribbon::view(&theme, false));
+        shell = shell.child(ribbon::view(&theme, state));
     }
     shell = shell.child(workspace::view(&theme, state));
     if state.right.open && !state.zen.active {
