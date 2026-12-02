@@ -28,6 +28,8 @@
 //! Cloze is not modelled yet; the study features that need it are P1 in the PRD.
 
 mod frontmatter;
+mod highlight;
+mod math;
 mod model;
 mod parse;
 mod properties;
@@ -36,6 +38,8 @@ mod text;
 mod walk;
 mod wikilink;
 
+pub use highlight::{CodeToken, TokenKind, highlight_code};
+pub use math::format_math;
 pub use model::*;
 pub use properties::{
     EditError, PropertyKind, can_edit_properties, convert_property, remove_property,

@@ -8,10 +8,84 @@ use std::collections::BTreeMap;
 
 use core_config::{Platform, Settings, VAULT_SETTINGS_PATH};
 use core_index::Index;
-use core_vault::{Storage, VaultError, VaultPath};
+use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::change::Change;
-use crate::error::Result;
+use crate::error::{Result, WorkspaceError};
+use crate::link_mention::link_mention_in_source;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::test_support::{MemoryStorage, block_on, path};
+    use super::*;
+
+    #[test]
+    fn link_mention_reads_current_disk_contents_and_updates_the_index() {
+        block_on(async {
+            let storage = MemoryStorage::new()
+                .with_file("Folder/Source.md", "Stale index contents")
+                .with_file("Target Note.md", "")
+                .with_file(".app/settings.toml", "[files]\nlink_format = 'markdown'\n");
+            let mut workspace = Workspace::load(storage.clone()).await.unwrap();
+            let source = path("Folder/Source.md");
+            let target = path("Target Note.md");
+            storage.write(source.as_str(), "See Target Note.\r\n");
+
+            let updated = workspace
+                .link_unlinked_mention(&source, &target, 1, "Target Note")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated, "See [Target Note](../Target%20Note.md).\r\n");
+            assert_eq!(
+                storage.file(source.as_str()).as_deref(),
+                Some(updated.as_str())
+            );
+            assert_eq!(workspace.index().note(&source).unwrap().source(), updated);
+            assert_eq!(workspace.is_dir(&source), Some(false));
+            assert_eq!(
+                workspace
+                    .link_unlinked_mention(&source, &target, 1, "Target Note")
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn link_mention_refuses_a_concurrent_edit_without_updating_the_index() {
+        block_on(async {
+            let storage = MemoryStorage::new().with_file("Source.md", "Target");
+            let mut workspace = Workspace::load(storage.clone()).await.unwrap();
+            let source = path("Source.md");
+            let target = path("Target.md");
+            storage.write(source.as_str(), "Target, with an external edit");
+            storage.force_next_replace(source.as_str());
+            let result = workspace
+                .link_unlinked_mention(&source, &target, 1, "Target")
+                .await;
+            assert!(
+                matches!(result, Err(WorkspaceError::ChangedOnDisk { path }) if path == source)
+            );
+            assert_eq!(
+                storage.file(source.as_str()).as_deref(),
+                Some("Target, with an external edit")
+            );
+            assert_eq!(workspace.index().note(&source).unwrap().source(), "Target");
+
+            storage.write_bytes(source.as_str(), &[0xff]);
+            assert!(
+                matches!(workspace.link_unlinked_mention(&source, &target, 1, "Target").await,
+                Err(WorkspaceError::Vault(VaultError::NotUtf8 { path })) if path == source)
+            );
+        });
+    }
+}
 
 /// A vault loaded into the index, with the operations the app performs on it.
 ///
@@ -90,6 +164,43 @@ impl<S: Storage> Workspace<S> {
     /// The storage the workspace operates on.
     pub fn storage(&self) -> &S {
         &self.storage
+    }
+
+    /// Links a prose mention in the current note on disk and updates the index on success.
+    ///
+    /// Returns `Ok(None)` if the line no longer has a matching mention. If the file changes
+    /// between the read and the write, returns [`WorkspaceError::ChangedOnDisk`].
+    pub async fn link_unlinked_mention(
+        &mut self,
+        source_path: &VaultPath,
+        target_path: &VaultPath,
+        line: usize,
+        needle: &str,
+    ) -> Result<Option<String>> {
+        let source = self.storage.read_to_string(source_path).await?;
+        let Some(updated) = link_mention_in_source(
+            &source,
+            line,
+            needle,
+            source_path,
+            target_path,
+            self.settings.files.link_format,
+        ) else {
+            return Ok(None);
+        };
+        match self
+            .storage
+            .replace_if(source_path, source.as_bytes(), updated.as_bytes())
+            .await?
+        {
+            ReplaceOutcome::Replaced => {
+                self.index.upsert(source_path.clone(), &updated);
+                Ok(Some(updated))
+            }
+            ReplaceOutcome::Changed => Err(WorkspaceError::ChangedOnDisk {
+                path: source_path.clone(),
+            }),
+        }
     }
 
     /// Whether the vault has a file or folder at `path`.
