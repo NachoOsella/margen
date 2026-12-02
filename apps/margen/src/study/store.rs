@@ -1556,6 +1556,7 @@ mod tests {
             name: "Midterm".to_owned(),
             date: NOW.date() + time::Duration::days(3),
             subject: Subject::parse("Bio/"),
+            priority_notes: Vec::new(),
         };
         append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
         let config = QueueConfig::default();
@@ -1701,6 +1702,7 @@ mod tests {
             name: "Midterm".to_owned(),
             date: NOW.date() + time::Duration::days(3),
             subject: Subject::parse("Bio/"),
+            priority_notes: Vec::new(),
         };
         let study = Study {
             desired_retention: 0.70,
@@ -1745,6 +1747,7 @@ mod tests {
             name: "Midterm".to_owned(),
             date: today + time::Duration::days(2),
             subject: Subject::default(),
+            priority_notes: Vec::new(),
         };
         let near = Scope::Exam(exam.clone());
         let far = Scope::Exam(Exam {
@@ -1779,6 +1782,7 @@ mod tests {
             name: "Midterm".to_owned(),
             date: NOW.date() + time::Duration::days(3),
             subject: Subject::parse("Bio/"),
+            priority_notes: Vec::new(),
         };
         append_exam_line(&vault.0, exam.to_jsonl()).unwrap();
 

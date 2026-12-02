@@ -456,6 +456,7 @@ impl State {
             name,
             date,
             subject,
+            priority_notes: Vec::new(),
         };
         self.save_exam_line(exam.to_jsonl());
     }

@@ -2728,6 +2728,7 @@ fn scene_study_planner(state: &mut State) {
         date: time::Date::from_calendar_date(2999, time::Month::January, 1)
             .unwrap_or(time::Date::MAX),
         subject: core_review::Subject::parse("Networks.md"),
+        priority_notes: Vec::new(),
     };
     let written = std::fs::create_dir_all(root.join(".app/study"))
         .and_then(|()| std::fs::write(root.join("Networks.md"), note))

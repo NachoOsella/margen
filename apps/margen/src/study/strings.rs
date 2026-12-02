@@ -447,6 +447,7 @@ mod tests {
             name: "Final".to_owned(),
             date: parse_date("2026-03-10").expect("a date"),
             subject: Subject::default(),
+            priority_notes: Vec::new(),
         };
         in_language(Lang::En, || {
             assert_eq!(
