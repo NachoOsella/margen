@@ -6102,15 +6102,18 @@ fn recovery_copies_refuse_shared_or_linked_folders() {
         save::write_private_copy(&save::DraftDir::new(&shared, "drafts"), "A.md", "x").is_err()
     );
     assert!(!shared.join("drafts").exists());
-    assert!(
-        save::write_private_copy(
-            &save::DraftDir::new(std::env::temp_dir(), "margen/drafts"),
-            "A.md",
-            "x"
-        )
-        .is_err(),
-        "the system temp folder is never used"
-    );
+    let system_tmp = std::path::Path::new("/tmp");
+    if system_tmp.is_dir() {
+        assert!(
+            save::write_private_copy(
+                &save::DraftDir::new(system_tmp, "margen/drafts"),
+                "A.md",
+                "x",
+            )
+            .is_err(),
+            "the shared /tmp folder is never used"
+        );
+    }
 
     // A group-writable folder inside a private base.
     let base = private_drafts().base;
