@@ -91,6 +91,8 @@ jobs:
           fi
           echo "wasm32 check:$flags"
           cargo check --locked --target wasm32-unknown-unknown $flags
+          cargo check --locked --target wasm32-unknown-unknown -p core-github --features fetch
+          cargo check --locked --target wasm32-unknown-unknown -p margen-web --lib
 
   app:
     name: Build app
