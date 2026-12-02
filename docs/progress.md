@@ -20,6 +20,36 @@ Conventional Commits, one logical change per commit:
 
 ## Latest shutdown checkpoint
 
+Last code commit on `main`: `8a4bc75` (ahead of `origin/main` `2fd2fde`; nothing pushed to remote). Waves 6 (Study, Workspace, Shell features) and 7 (dual Opus 5.5 UX/UI overhaul + ribbon active states) were rebased, verified, visually inspected via dark/light headless snapshots, and fast-forward merged into `main`. Note: `fixtures/sample-vault/` holds local user edits (`settings.toml` and `.trash/`) left intentionally untouched; test harnesses isolate from both.
+
+### Integrated since `2fd2fde`
+
+| Area | What landed |
+| --- | --- |
+| Study Mode depth & inspector (`b868fdb`, `eaf6c14`) | `core-review` `Scheduler::preview_intervals`; FSRS interval previews on rating buttons (`1d`, `3d`, `2w`), card kind & maturity metadata, skip/defer (`s`) without touching `reviews.jsonl`, auto-discovered decks in Study Hub, append-only exam editing, clickable weak-topic review/open actions, Summary & Empty Study Hub links, and a 5th `Flashcards` inspector tab in the right sidebar (`study:flashcards-panel`). |
+| Workspace UI & Explorer (`121c0ef`) | `core-vault` `SortOrder` (`NameAsc`/`NameDesc`/`ModifiedDesc`/`ModifiedAsc`) + `VaultTree::resort`; wired explorer sort cycling, collapse/expand all, real vault footer name, persistent `Bookmarks` sidebar tab + context menu pinning, `Insert template` modal (`templates:insert`), and `Restore from trash` browser (`trash:open`). |
+| Shell controls, Zen & Help (`9fa8e96`, `f53cf45`, `7a93ac2`) | Wired all ribbon slots (new note, search, daily note, graph, study, sync, command palette, Zen mode) with active left-edge accent indicators; enabled empty-tab quick actions; added clickable note flashcards badge in the view header; expanded pane More menu; made status-bar backlinks interactive; added transient `ZenState` (`app:toggle-zen-mode`) and EN/ES shortcuts & flashcard syntax reference modal (`app:help`, sidebar Help button). |
+| Fixture isolation (`57f6d70`) | Isolated `core-index`, `core-study`, `core-markdown`, `rightpanel` and `apps/margen/src/fixture.rs` from hidden vault dirs (`.trash/`, `.app/local/`, `.app/cache/`) and local `settings.toml` overrides. |
+| App-wide UX/UI overhaul (`e0444ff`) | Unified `Theme` UI typography scaling across all 22 shell/editor/modal modules, shared `Theme::keycap` + `widgets::{icon_toggle, segment_track, segment_tab, count_pill}`, segmented sidebar tabs, active tab top accent & unsaved dot, editorial empty tab, icon/keycap menus, Reading view code-block headers/callouts/tables/Properties dividers, Find bar count pill, and unified dialog headers. |
+| Study Studio UX/UI overhaul (`4881a35`, `8a4bc75`) | Two-column responsive Study Hub (decks, subject filter, exams with coverage bar, KPI tiles, 12-week heatmap, 30-day forecast with exam markers, retention table, weak topics), typography-first hierarchy with pill clutter and verbose copy removed, distraction-free card stage, and polished Markdown/cloze/code/math card rendering. |
+
+### Verification at `8a4bc75`
+
+- `cargo fmt --all --check`: **exit 0** (zero diffs).
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- `MARGEN_JOBS=3 margen-cargo test --workspace`: **1,665 passed, 0 failed, 10 ignored** across 71 test/doc suites (includes `570 passed, 0 failed, 2 ignored` in `margen`).
+- `MARGEN_JOBS=3 margen-cargo check -p core-config -p core-editor -p core-github -p core-index -p core-markdown -p core-review -p core-study -p core-sync -p core-vault -p core-workspace --target wasm32-unknown-unknown`: **exit 0** (only the pre-existing `build_part` dead-code warning at `crates/core-index/src/lib.rs:74` on wasm32).
+- `MARGEN_JOBS=3 margen-cargo build -p margen`: **exit 0**.
+- Headless PNG snapshots inspected in dark and light modes (`study-planner`, `study-question`, `study`, `pitches`, `split`, `right-panel`, `palette-switcher`, `kitchen-sink`).
+
+### Still unverified
+
+- Live native desktop window interaction (GPU surface, OS event loop, native file/clipboard dialogs).
+- End-to-end GitHub sync against a real private repository.
+- Browser runtime testing and full Margen Web wasm app build.
+
+## Previous checkpoint (`03d7bec`, historical)
+
 Last code commit on `main`: `03d7bec` (ahead of `origin/main` `0baf7a9`; nothing pushed to remote). All Waves 4 and 5 feature branches were rebased, verified, and fast-forward merged into `main`. No subagents or Cargo jobs are running. Note: `fixtures/sample-vault/.app/settings.toml` holds an uncommitted local user edit (`JetBrainsMono Nerd Font`, size `14.0`) left intentionally untouched.
 
 ### Integrated since `0baf7a9`
