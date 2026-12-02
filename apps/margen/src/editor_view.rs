@@ -610,7 +610,9 @@ impl State {
                 None,
             );
         } else {
-            self.saver().start(self.vault_root().to_path_buf(), job);
+            let epoch = self.disk_epoch();
+            self.saver()
+                .start(self.vault_root().to_path_buf(), job, epoch);
         }
         true
     }
@@ -629,9 +631,10 @@ impl State {
     }
 
     /// [`Self::flush_tabs_blocking`] for the tabs in `ids` only. Other tabs, their queued actions
-    /// and their save results are left alone.
+    /// and their save results are left alone, even when they show the same note: applying their
+    /// results here could run their queued closes and move the caller's tab.
     ///
-    /// Workers already running for these tabs get [`FLUSH_WAIT`] to land first. One that is
+    /// Workers already running for these notes get [`FLUSH_WAIT`] to land first. One that is
     /// still running is left running and tracked: writing over it would race it, so the buffer
     /// goes to a recovery copy instead.
     pub(crate) fn flush_ids_blocking(&mut self, ids: &[u64]) -> Vec<String> {
@@ -657,7 +660,7 @@ impl State {
             let settled = !self.saver().running_any(&paths);
             let messages = self
                 .saver()
-                .take_where(|message| paths.contains(&message.path));
+                .take_where(|message| ids.contains(&message.tab_id));
             for message in messages {
                 apply_save_message(self, message, 0.0, None);
             }

@@ -31,6 +31,11 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 # The same segmentation nucleo indexes by, so its grapheme indices become byte ranges.
 unicode-segmentation = "1.13"
 
+# Private recovery copies: owner checks and no-follow folder handles. Already in the build through
+# `core-vault`.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
+
 [dev-dependencies]
 # Sync tests drive a scripted GitHub through `HttpClient`; both crates are already in the build
 # through `core-github`, so this adds no download.

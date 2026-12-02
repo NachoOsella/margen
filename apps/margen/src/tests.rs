@@ -4411,11 +4411,7 @@ fn an_unwritable_directory_keeps_the_buffer_open_and_reported() {
     let writable = std::fs::write(dir.join("probe"), "").is_ok();
     let mut tx = Tx::default();
     state.close_tab(0, 0, &mut tx);
-    let private = std::env::temp_dir().join(format!(
-        "margen-drafts-{}-{}",
-        std::process::id(),
-        VAULT_COUNTER.fetch_add(1, Ordering::SeqCst)
-    ));
+    let private = private_drafts();
     let copy = save::save_draft_copy(&dir, "A.md", "A edited\n", std::slice::from_ref(&private));
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
     if writable {
@@ -4442,7 +4438,7 @@ fn a_threaded_save_delivers_the_parsed_note_for_the_index() {
         content: "Two [[Other]]\n".to_owned(),
         expected: "One\n".to_owned(),
     };
-    saver.start(dir, job);
+    saver.start(dir, job, 0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut messages = Vec::new();
     while messages.is_empty() && std::time::Instant::now() < deadline {
@@ -5521,6 +5517,7 @@ fn a_late_save_note_after_external_delete_or_edit_reconciles_from_disk() {
     // Two saves were queued before an external delete/modify refresh landed.
     let gone_request = state.allocate_save_request();
     let changed_request = state.allocate_save_request();
+    let epoch = state.disk_epoch();
     let stale_gone = core_index::Note::build(gone.clone(), "Stale saved gone\n");
     let stale_changed = core_index::Note::build(changed.clone(), "Stale saved changed\n");
 
@@ -5533,11 +5530,15 @@ fn a_late_save_note_after_external_delete_or_edit_reconciles_from_disk() {
     // The save workers deliver their parsed records after the refresh was already installed.
     state.install_built_note(save::BuiltNote {
         request: gone_request,
+        index_epoch: epoch,
+        replaced: "Initial\n".to_owned(),
         root: root.clone(),
         note: stale_gone,
     });
     state.install_built_note(save::BuiltNote {
         request: changed_request,
+        index_epoch: epoch,
+        replaced: "Initial\n".to_owned(),
         root,
         note: stale_changed,
     });
@@ -5691,6 +5692,18 @@ fn private_dir(name: &str) -> PathBuf {
     ))
 }
 
+/// A private recovery folder below a fresh base of this test's own.
+fn private_drafts() -> save::DraftDir {
+    let base = private_dir("drafts");
+    std::fs::create_dir_all(&base).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    save::DraftDir::new(base, "drafts")
+}
+
 fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -5783,7 +5796,7 @@ fn closing_waits_for_a_running_worker_then_keeps_a_recovery_copy() {
     edit_tab(&mut state, a, "A edited\n");
     state.tab_with_id_mut(a).unwrap().editor.in_flight = 63;
     state.saver().track(63, "A.md");
-    let drafts = private_dir("drafts");
+    let drafts = private_drafts();
     state.draft_dirs = vec![drafts.clone()];
     // The vault refuses a conflict copy beside the note, so the copy goes to the private dir.
     std::fs::create_dir(dir.join("A (conflict 1).md")).unwrap();
@@ -5800,29 +5813,30 @@ fn closing_waits_for_a_running_worker_then_keeps_a_recovery_copy() {
         "A.md\n",
         "nothing raced the running worker"
     );
-    let copies = files_in(&drafts);
+    let copies = files_in(&drafts.path());
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "A edited\n");
     assert!(state.saver().busy("A.md"), "the worker stays tracked");
 
     // A second close request does not leave a second copy of the same text.
     assert!(state.drafts_secured());
-    assert_eq!(files_in(&drafts).len(), 1);
-    let _ = std::fs::remove_dir_all(drafts);
+    assert_eq!(files_in(&drafts.path()).len(), 1);
+    let _ = std::fs::remove_dir_all(drafts.base);
 }
 
 #[cfg(unix)]
 #[test]
 fn recovery_copies_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let root = private_dir("private");
-    let dir = root.join("nested/drafts");
-    let copy = save::write_private_copy(&dir, "Folder/Note.md", "draft").unwrap();
+    let root = private_drafts().base;
+    let drafts = save::DraftDir::new(&root, "nested/drafts");
+    let dir = drafts.path();
+    let copy = save::write_private_copy(&drafts, "Folder/Note.md", "draft").unwrap();
     let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode(&dir) & 0o777, 0o700);
     assert_eq!(mode(std::path::Path::new(&copy)) & 0o777, 0o600);
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), "draft");
-    let second = save::write_private_copy(&dir, "Folder/Note.md", "again").unwrap();
+    let second = save::write_private_copy(&drafts, "Folder/Note.md", "again").unwrap();
     assert_ne!(copy, second, "a copy never replaces another");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -5831,18 +5845,18 @@ fn recovery_copies_are_private() {
 fn recovery_copies_never_go_to_the_shared_temp_dir() {
     let root = PathBuf::from("/vault");
     let dirs = save::default_draft_dirs(&root);
-    assert_eq!(dirs.last(), Some(&root.join(".app/local/drafts")));
+    assert_eq!(
+        dirs.last(),
+        Some(&save::DraftDir::new(&root, ".app/local/drafts"))
+    );
     assert!(
         !dirs
             .iter()
-            .any(|dir| *dir == std::env::temp_dir().join("margen-drafts"))
+            .any(|dir| dir.path() == std::env::temp_dir().join("margen-drafts"))
     );
     let state = State::open(vec![temp_vault("x").0], true);
     assert!(
-        state
-            .draft_dirs()
-            .iter()
-            .all(|dir| dir.starts_with(&state.root)),
+        state.draft_dirs().iter().all(|dir| dir.base == state.root),
         "tests keep copies inside their own vault"
     );
 }
@@ -5853,17 +5867,17 @@ fn an_unwritable_note_falls_back_to_a_private_recovery_copy() {
     let (dir, mut state) = multi_vault(&["A.md"]);
     let a = state.panes[0].tabs[0].id;
     edit_tab(&mut state, a, "A edited\n");
-    let drafts = private_dir("drafts");
+    let drafts = private_drafts();
     state.draft_dirs = vec![drafts.clone()];
     let Some(secured) = with_read_only(&dir, || state.drafts_secured()) else {
         return; // running as a user the mode does not restrict
     };
     assert!(secured);
     assert_eq!(std::fs::read_to_string(dir.join("A.md")).unwrap(), "A.md\n");
-    let copies = files_in(&drafts);
+    let copies = files_in(&drafts.path());
     assert_eq!(copies.len(), 1);
     assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), "A edited\n");
-    let _ = std::fs::remove_dir_all(drafts);
+    let _ = std::fs::remove_dir_all(drafts.base);
 }
 
 #[cfg(unix)]
@@ -5873,7 +5887,7 @@ fn quit_is_refused_when_a_draft_can_be_neither_saved_nor_kept() {
     let a = state.panes[0].tabs[0].id;
     edit_tab(&mut state, a, "A edited\n");
     // The only recovery dir is inside the read-only vault.
-    state.draft_dirs = vec![dir.join(".app/local/drafts")];
+    state.draft_dirs = vec![save::DraftDir::new(&dir, ".app/local/drafts")];
     let Some(secured) = with_read_only(&dir, || state.drafts_secured()) else {
         return;
     };
@@ -5901,8 +5915,11 @@ fn quit_is_refused_when_a_draft_can_be_neither_saved_nor_kept() {
 fn an_older_save_parse_never_replaces_a_newer_index_entry() {
     let (_dir, mut state) = multi_vault(&["A.md"]);
     let root = state.root.clone();
+    let epoch = state.disk_epoch();
     let built = |request: u64, source: &str| save::BuiltNote {
         request,
+        index_epoch: epoch,
+        replaced: String::new(),
         root: root.clone(),
         note: core_index::Note::build(core_vault::VaultPath::new("A.md").unwrap(), source),
     };
@@ -5922,6 +5939,8 @@ fn an_older_save_parse_never_replaces_a_newer_index_entry() {
     // A record written into another vault is not this vault's note.
     let other = save::BuiltNote {
         request: 9,
+        index_epoch: epoch,
+        replaced: String::new(),
         root: PathBuf::from("/elsewhere"),
         note: core_index::Note::build(path.clone(), "foreign\n"),
     };
@@ -5993,4 +6012,156 @@ fn closing_applies_an_answer_that_arrived_before_the_poll() {
         files_in(&dir.join(".app/local/drafts")).is_empty(),
         "a saved buffer needs no recovery copy"
     );
+}
+
+#[test]
+fn loading_a_note_never_runs_another_panes_queued_close_on_the_same_note() {
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    std::fs::write(dir.join("Other.md"), "Other\n").unwrap();
+    let mut tx = Tx::default();
+    // Pane 0 shows A.md; pane 1 shows A.md too, with a queued close waiting on its save.
+    state.split_right(0, &mut tx);
+    state.sync_editors();
+    assert_eq!(state.panes.len(), 2);
+    let left = state.panes[0].tabs[0].id;
+    let right = state.panes[1].tabs[0].id;
+    edit_tab(&mut state, right, "A from the right\n");
+    state.tab_with_id_mut(right).unwrap().editor.in_flight = 70;
+    state.saver().track(70, "A.md");
+    state.close_tab(1, 0, &mut tx);
+    assert!(state.tab_with_id(right).unwrap().editor.pending.is_some());
+    // The right pane's save already answered, but the poll has not applied it yet.
+    std::fs::write(dir.join("A.md"), "A from the right\n").unwrap();
+    let epoch = state.tab_with_id(right).unwrap().editor.epoch;
+    state.saver().deliver(SaveMessage {
+        tab_id: right,
+        request: 70,
+        epoch,
+        path: "A.md".to_owned(),
+        result: SaveResult::Saved {
+            content: "A from the right\n".to_owned(),
+        },
+    });
+
+    // The left pane opens another note.
+    state.active_pane = 0;
+    state.open_path("Other.md", false, &mut tx);
+
+    assert_eq!(
+        state.tab_with_id(left).unwrap().note.as_ref().unwrap().path,
+        "Other.md",
+        "the load landed in its own tab"
+    );
+    assert_eq!(state.panes.len(), 2, "the other pane was not closed here");
+    assert!(state.tab_with_id(right).unwrap().editor.pending.is_some());
+    // Its answer is applied by the next poll, which then runs its queued close.
+    editor_view::poll(&mut state, 1.0, &mut tx);
+    assert!(state.tab_with_id(right).is_none());
+    assert_eq!(
+        state.tab_with_id(left).unwrap().note.as_ref().unwrap().path,
+        "Other.md"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_vault_reload_keeps_the_old_vault_when_a_draft_cannot_be_kept() {
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    let a = state.panes[0].tabs[0].id;
+    edit_tab(&mut state, a, "A edited\n");
+    state.draft_dirs = vec![save::DraftDir::new(&dir, ".app/local/drafts")];
+    let (other, _) = temp_vault("Elsewhere\n");
+    let loaded = vault::load_vault(&[other]);
+    let Some(()) = with_read_only(&dir, || state.apply_vault(loaded)) else {
+        return;
+    };
+    assert_eq!(
+        state.root,
+        dir.canonicalize().unwrap(),
+        "the old vault stays"
+    );
+    let tab = state.tab_with_id(a).expect("the tab stays open");
+    assert_eq!(tab.editor.body(), "A edited\n");
+    assert!(
+        state
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("A.md"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_copies_refuse_shared_or_linked_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    // A world-writable base such as /tmp.
+    let shared = private_dir("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    assert!(
+        save::write_private_copy(&save::DraftDir::new(&shared, "drafts"), "A.md", "x").is_err()
+    );
+    assert!(!shared.join("drafts").exists());
+    assert!(
+        save::write_private_copy(
+            &save::DraftDir::new(std::env::temp_dir(), "margen/drafts"),
+            "A.md",
+            "x"
+        )
+        .is_err(),
+        "the system temp folder is never used"
+    );
+
+    // A group-writable folder inside a private base.
+    let base = private_drafts().base;
+    std::fs::create_dir(base.join("group")).unwrap();
+    std::fs::set_permissions(base.join("group"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(
+        save::write_private_copy(&save::DraftDir::new(&base, "group/drafts"), "A.md", "x").is_err()
+    );
+
+    // A link inside the base that points somewhere else is never followed.
+    let outside = private_drafts().base;
+    std::os::unix::fs::symlink(&outside, base.join("linked")).unwrap();
+    assert!(
+        save::write_private_copy(&save::DraftDir::new(&base, "linked/drafts"), "A.md", "x")
+            .is_err()
+    );
+    assert!(files_in(&outside).is_empty());
+
+    // A planted file name never receives the copy: names are created exclusively.
+    let fine = save::DraftDir::new(&base, "fine");
+    let copy = save::write_private_copy(&fine, "A.md", "x").unwrap();
+    assert!(copy.starts_with(fine.path().to_str().unwrap()));
+    let _ = std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700));
+    for dir in [shared, base, outside] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_refresh_newer_than_a_save_is_not_overwritten_by_its_parse() {
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    let path = core_vault::VaultPath::new("A.md").unwrap();
+    let root = state.root.clone();
+    // A save from "A.md\n" to "mine\n" starts, then an external edit and a refresh land.
+    let epoch = state.disk_epoch();
+    std::fs::write(dir.join("A.md"), "external\n").unwrap();
+    state.refresh_after_sync();
+    assert_eq!(state.index().note(&path).unwrap().source(), "external\n");
+    assert_ne!(state.disk_epoch(), epoch);
+
+    let built = |request: u64, replaced: &str, source: &str| save::BuiltNote {
+        request,
+        index_epoch: epoch,
+        replaced: replaced.to_owned(),
+        root: root.clone(),
+        note: core_index::Note::build(path.clone(), source),
+    };
+    assert!(!state.install_built_note(built(1, "A.md\n", "mine\n")));
+    assert_eq!(state.index().note(&path).unwrap().source(), "external\n");
+
+    // A refresh that read the bytes the save replaced (or wrote) does not make it stale.
+    assert!(state.install_built_note(built(2, "external\n", "mine again\n")));
+    assert_eq!(state.index().note(&path).unwrap().source(), "mine again\n");
 }

@@ -103,22 +103,48 @@ pub fn save_conflict_copy(root: &Path, path: &str, content: &str) -> Result<Stri
     Err("no free conflict name".to_owned())
 }
 
-/// Where draft copies go when the vault refuses them: a per-user state directory first
-/// (`$XDG_STATE_HOME` or `~/.local/state`), then the vault's own `.app/local`. Never a shared
-/// directory such as `/tmp`.
-pub fn default_draft_dirs(root: &Path) -> Vec<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let mut dirs = Vec::new();
-    if let Some(state) = absolute("XDG_STATE_HOME") {
-        dirs.push(state.join("margen/drafts"));
-    } else if let Some(home) = absolute("HOME") {
-        dirs.push(home.join(".local/state/margen/drafts"));
+/// A folder for recovery copies: `relative` below `base`. `base` must exist and belong to the
+/// current user; every folder from there down is created or opened without following a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftDir {
+    pub base: PathBuf,
+    pub relative: PathBuf,
+}
+
+impl DraftDir {
+    pub fn new(base: impl Into<PathBuf>, relative: impl Into<PathBuf>) -> Self {
+        Self {
+            base: base.into(),
+            relative: relative.into(),
+        }
     }
-    dirs.push(root.join(".app/local/drafts"));
+
+    pub fn path(&self) -> PathBuf {
+        self.base.join(&self.relative)
+    }
+}
+
+/// Where draft copies go when the vault refuses them: the per-user state folder first
+/// (`$XDG_STATE_HOME` or `~/.local/state`), then the vault's own `.app/local`. A base that is
+/// shared (`/tmp`, anything writable by others or owned by someone else) is refused when the
+/// copy is written. Off Unix the private state folder cannot be verified and is skipped; the
+/// vault copy has the same access as the note itself.
+pub fn default_draft_dirs(root: &Path) -> Vec<DraftDir> {
+    let mut dirs = Vec::new();
+    #[cfg(unix)]
+    {
+        let absolute = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        if let Some(state) = absolute("XDG_STATE_HOME") {
+            dirs.push(DraftDir::new(state, "margen/drafts"));
+        } else if let Some(home) = absolute("HOME") {
+            dirs.push(DraftDir::new(home, ".local/state/margen/drafts"));
+        }
+    }
+    dirs.push(DraftDir::new(root, ".app/local/drafts"));
     dirs
 }
 
@@ -129,7 +155,7 @@ pub fn save_draft_copy(
     root: &Path,
     path: &str,
     content: &str,
-    dirs: &[PathBuf],
+    dirs: &[DraftDir],
 ) -> Result<String, String> {
     let mut errors = match save_conflict_copy(root, path, content) {
         Ok(copy) => return Ok(copy),
@@ -144,68 +170,164 @@ pub fn save_draft_copy(
     Err(errors.join("; "))
 }
 
-/// Writes `content` to a new file in `dir`, which only the current user can read: the directory
-/// is 0700 and the file 0600 and created exclusively under a unique name.
-pub(crate) fn write_private_copy(dir: &Path, path: &str, content: &str) -> Result<String, String> {
-    use std::io::Write;
-    create_private_dir(dir)?;
+/// Writes `content` to a new file in `dir` that only the current user can read: the folder is
+/// 0700 and the file 0600, created exclusively under a unique name. Both the file and its folder
+/// entry are synced before this returns, so the copy survives a crash.
+pub(crate) fn write_private_copy(
+    dir: &DraftDir,
+    path: &str,
+    content: &str,
+) -> Result<String, String> {
+    let folder =
+        private::Folder::open(dir).map_err(|error| format!("{}: {error}", dir.path().display()))?;
     let stem = fit(&path.replace(['/', '\\'], "_"), 120).to_owned();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     for attempt in 1..=999 {
-        let file = dir.join(format!(
-            "{stem}-{}-{nanos}-{attempt}.md",
-            std::process::id()
-        ));
-        match open_private(&file) {
-            Ok(mut handle) => {
-                handle
-                    .write_all(content.as_bytes())
-                    .and_then(|()| handle.sync_all())
-                    .map_err(|error| format!("{}: {error}", file.display()))?;
+        let name = format!("{stem}-{}-{nanos}-{attempt}.md", std::process::id());
+        let file = dir.path().join(&name);
+        let describe = |error: std::io::Error| format!("{}: {error}", file.display());
+        match folder.write_new(&name, content.as_bytes()) {
+            Ok(()) => {
+                folder.sync().map_err(describe)?;
                 return Ok(file.display().to_string());
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("{}: {error}", file.display())),
+            Err(error) => return Err(describe(error)),
         }
     }
     Err("no free draft name".to_owned())
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let describe = |error: std::io::Error| format!("{}: {error}", dir.display());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(describe)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(describe)
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod private {
+    use std::fs::File;
+    use std::io::{self, Write};
+    use std::os::fd::OwnedFd;
+    use std::path::Component;
+
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat};
+
+    use super::DraftDir;
+
+    const FOLDER: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    /// A recovery folder held open, so no component can be swapped for a link after the check.
+    pub(super) struct Folder {
+        fd: OwnedFd,
+    }
+
+    impl Folder {
+        pub(super) fn open(dir: &DraftDir) -> io::Result<Self> {
+            // The base is resolved once (macOS keeps home folders behind `/var` links, for
+            // example); everything below it is opened without following links.
+            let base = dir.base.canonicalize()?;
+            let mut fd = openat(CWD, &base, FOLDER, Mode::empty())?;
+            check_private(&fd)?;
+            for component in dir.relative.components() {
+                let Component::Normal(name) = component else {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                };
+                match mkdirat(&fd, name, Mode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+                fd = openat(&fd, name, FOLDER, Mode::empty()).map_err(|errno| {
+                    if errno == rustix::io::Errno::LOOP || errno == rustix::io::Errno::NOTDIR {
+                        io::Error::other("not a plain folder")
+                    } else {
+                        errno.into()
+                    }
+                })?;
+                check_private(&fd)?;
+            }
+            fchmod(&fd, Mode::from_bits_truncate(0o700))?;
+            Ok(Self { fd })
+        }
+
+        pub(super) fn write_new(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+            let fd = openat(
+                &self.fd,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )?;
+            let mut file = File::from(fd);
+            file.write_all(contents)?;
+            file.sync_all()
+        }
+
+        pub(super) fn sync(&self) -> io::Result<()> {
+            Ok(fsync(&self.fd)?)
+        }
+    }
+
+    /// Owned by the current user and writable by no one else, so nobody else can rename or
+    /// replace what is inside.
+    fn check_private(fd: &OwnedFd) -> io::Result<()> {
+        let stat = fstat(fd)?;
+        if stat.st_uid != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::other("the folder belongs to another user"));
+        }
+        if stat.st_mode as u32 & 0o1022 != 0 {
+            return Err(io::Error::other("the folder is shared with other users"));
+        }
+        Ok(())
+    }
 }
 
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))
-}
+/// Without no-follow folder handles: each component is checked before use, which narrows but
+/// does not close a swap race, and access control is the folder's own (the vault's, for the
+/// only folder offered here).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod private {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::{Component, PathBuf};
 
-#[cfg(unix)]
-fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(file)
-}
+    use super::DraftDir;
 
-#[cfg(not(unix))]
-fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file)
+    pub(super) struct Folder {
+        path: PathBuf,
+    }
+
+    impl Folder {
+        pub(super) fn open(dir: &DraftDir) -> io::Result<Self> {
+            let mut path = dir.base.canonicalize()?;
+            for component in dir.relative.components() {
+                let Component::Normal(name) = component else {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                };
+                path.push(name);
+                match fs::create_dir(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                if !fs::symlink_metadata(&path)?.is_dir() {
+                    return Err(io::Error::other("not a plain folder"));
+                }
+            }
+            Ok(Self { path })
+        }
+
+        pub(super) fn write_new(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path.join(name))?;
+            file.write_all(contents)?;
+            file.sync_all()
+        }
+
+        pub(super) fn sync(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 }
 
 /// An index record a save worker parsed, tagged with what wrote it so the UI can tell a stale
@@ -213,6 +335,10 @@ fn open_private(file: &Path) -> std::io::Result<std::fs::File> {
 pub struct BuiltNote {
     /// The save request; requests are numbered in the order they start.
     pub request: u64,
+    /// The index rebuild the window had installed when the save started.
+    pub index_epoch: u64,
+    /// The bytes the save replaced.
+    pub replaced: String,
     /// The vault the note was written to.
     pub root: PathBuf,
     pub note: core_index::Note,
@@ -247,7 +373,9 @@ impl Saver {
         }
     }
 
-    pub fn start(&self, root: PathBuf, job: SaveJob) {
+    /// Starts `job` on a worker. `index_epoch` names the index rebuild installed now, so a
+    /// rebuild that lands before the parsed note is delivered can tell which one is newer.
+    pub fn start(&self, root: PathBuf, job: SaveJob, index_epoch: u64) {
         self.inner
             .lock()
             .unwrap()
@@ -264,6 +392,8 @@ impl Saver {
             {
                 saver.deliver_note(BuiltNote {
                     request,
+                    index_epoch,
+                    replaced: job.expected.clone(),
                     root,
                     note: core_index::Note::build(vault_path, content),
                 });

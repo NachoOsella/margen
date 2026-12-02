@@ -306,7 +306,10 @@ pub struct State {
     /// The newest save request whose parsed note is in the index, per note path.
     indexed_saves: HashMap<String, u64>,
     /// Where recovery copies go when a draft can be written neither in place nor beside it.
-    draft_dirs: Vec<PathBuf>,
+    draft_dirs: Vec<save::DraftDir>,
+    /// Bumped whenever the index takes bytes read from disk (a vault load or refresh, an
+    /// external change, a note load), so a save parse started before it can tell.
+    disk_epoch: u64,
     loader: Loader,
     saver: save::Saver,
     scratch: rune::TextEdit,
@@ -374,6 +377,7 @@ impl State {
             refresh_load_watermark: 0,
             indexed_saves: HashMap::new(),
             draft_dirs: Vec::new(),
+            disk_epoch: 0,
             loader,
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -441,6 +445,7 @@ impl State {
             refresh_load_watermark: 0,
             indexed_saves: HashMap::new(),
             draft_dirs: Vec::new(),
+            disk_epoch: 0,
             loader: Loader::default(),
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
@@ -456,7 +461,11 @@ impl State {
         self.sync
     }
 
-    pub(crate) fn draft_dirs(&self) -> &[PathBuf] {
+    pub(crate) fn disk_epoch(&self) -> u64 {
+        self.disk_epoch
+    }
+
+    pub(crate) fn draft_dirs(&self) -> &[save::DraftDir] {
         &self.draft_dirs
     }
 
@@ -576,8 +585,10 @@ impl State {
     }
 
     /// Installs a record the save worker already parsed, so the UI thread does no parsing. A
-    /// record for another vault, or one older than a record already installed for the note, is
-    /// stale: the workers can finish in any order.
+    /// record is stale, and dropped, when it is for another vault, older than a record already
+    /// installed for the note (workers finish in any order), or when the index read the note from
+    /// disk after the save started and found bytes other than the ones the save replaced: those
+    /// are newer than this save.
     pub(crate) fn install_built_note(&mut self, built: save::BuiltNote) -> bool {
         if built.root != self.root {
             return false;
@@ -586,6 +597,14 @@ impl State {
         let installed = self.indexed_saves.get(&path).copied().unwrap_or(0);
         if built.request < installed {
             return false;
+        }
+        if built.index_epoch != self.disk_epoch {
+            let indexed = self.index.note(&built.note.path).map(|note| note.source());
+            let current =
+                indexed == Some(built.replaced.as_str()) || indexed == Some(built.note.source());
+            if !current {
+                return false;
+            }
         }
         self.indexed_saves.insert(path, built.request);
         if built.request <= self.refresh_save_watermark {
@@ -1559,8 +1578,8 @@ impl State {
 
     fn apply_note_result(
         &mut self,
-        pane: usize,
-        tab_index: usize,
+        mut pane: usize,
+        mut tab_index: usize,
         result: Result<LoadedNote, String>,
         tx: Option<&mut Tx>,
     ) -> Result<(), String> {
@@ -1578,7 +1597,6 @@ impl State {
             }
         };
         let path = note.path.clone();
-        let tab_active = self.panes[pane].active == tab_index;
         let old_path = self.panes[pane].tabs[tab_index]
             .note
             .as_ref()
@@ -1589,6 +1607,11 @@ impl State {
             // flushed: other tabs keep their queued closes and navigations.
             let id = self.panes[pane].tabs[tab_index].id;
             self.flush_ids_blocking(&[id]);
+            // The flush must not move tabs, but the indices are re-read by id all the same.
+            let Some((now_pane, now_index)) = self.tab_position(id) else {
+                return Err("the tab was closed".to_owned());
+            };
+            (pane, tab_index) = (now_pane, now_index);
             let unresolved = self.panes[pane].tabs[tab_index].editor.dirty
                 || self.panes[pane].tabs[tab_index].editor.conflict;
             if unresolved {
@@ -1599,6 +1622,7 @@ impl State {
                 return Err("the open note has unsaved changes".to_owned());
             }
         }
+        let tab_active = self.panes[pane].active == tab_index;
         let pending = self.panes[pane].tabs[tab_index].pending.take();
         let (push_history, history_step, heading, restore_scroll, target) =
             pending.map_or((true, None, None, None, None), |pending| {
@@ -1619,6 +1643,7 @@ impl State {
                 .note(&vault_path)
                 .is_some_and(|indexed| indexed.source() != note.source)
         {
+            self.disk_epoch += 1;
             if load_request != 0 && load_request <= self.refresh_load_watermark {
                 self.edit_index(vault::IndexEdit::Refresh(vault_path));
             } else {
@@ -1851,13 +1876,20 @@ impl State {
     fn apply_vault(&mut self, loaded: Result<vault::LoadedVault, String>) {
         match loaded {
             Ok(vault) => {
-                // A vault reload replaces every tab, so its drafts go to disk first.
-                self.flush_tabs_blocking();
+                // A vault reload replaces every tab, so its drafts go to disk first. A draft that
+                // is neither saved nor kept keeps the current vault and its tabs open.
+                let lost = self.flush_tabs_blocking();
+                if let Some(path) = lost.first() {
+                    self.notice =
+                        Some(crate::i18n::fill(crate::i18n::Msg::VaultKeptForDraft, path));
+                    self.loading = false;
+                    return;
+                }
                 self.clear_pending_index_edits();
                 self.root = vault.root;
                 // Tests never write into the real per-user state directory.
                 self.draft_dirs = if cfg!(test) {
-                    vec![self.root.join(".app/local/drafts")]
+                    vec![save::DraftDir::new(&self.root, ".app/local/drafts")]
                 } else {
                     save::default_draft_dirs(&self.root)
                 };
@@ -1982,6 +2014,7 @@ impl State {
 
     /// Install an index revision and re-run the search pane against it.
     pub(crate) fn install_index(&mut self, index: Index) {
+        self.disk_epoch += 1;
         self.index = Arc::new(index);
         self.index_epoch += 1;
         self.index_revision += 1;
@@ -2688,6 +2721,14 @@ fn main() {
             rune::CloseResponse::Close
         } else {
             rune::CloseResponse::Defer
+        }
+    })
+    // macOS Dock Quit, Cmd-Q, logout and shutdown ask here first; the same guard as closing.
+    .on_quit_request(|state: &mut State, _: &mut Tx| {
+        if state.may_close() && state.drafts_secured() {
+            rune::QuitResponse::Quit
+        } else {
+            rune::QuitResponse::Defer
         }
     })
     .on_close(|state: &mut State, _: &mut Tx| {

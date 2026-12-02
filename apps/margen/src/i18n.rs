@@ -276,6 +276,8 @@ catalog! {
         "{} tiene cambios sin guardar y sigue abierto.";
     DraftNotKept => "Could not save {} or keep a recovery copy. The window stays open so your text is not lost.",
         "No se pudo guardar {} ni guardar una copia de recuperación. La ventana sigue abierta para no perder tu texto.";
+    VaultKeptForDraft => "Could not save {} or keep a recovery copy, so the vault was not reloaded.",
+        "No se pudo guardar {} ni guardar una copia de recuperación, así que la bóveda no se recargó.";
 
     SearchMatchGone => "The match is no longer in {}.",
         "La coincidencia ya no está en {}.";
