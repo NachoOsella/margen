@@ -56,10 +56,24 @@ const MOVE_EPSILON: f32 = 1.0e-3;
 pub struct GraphNode {
     pub path: String,
     pub title: String,
+    /// Vault-relative folder that holds the note. Empty at the vault root.
+    pub folder: String,
+    /// Tags without the leading `#`, as the index stores them.
+    pub tags: Vec<String>,
     /// Indices of linked notes, ascending.
     pub neighbors: Vec<u32>,
     /// Lowercased title and path, for the "Search files" filter.
     search: String,
+}
+
+/// What the graph shows: the whole vault or one note's neighbourhood.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphScope {
+    /// Every note.
+    #[default]
+    Global,
+    /// The current note and the notes one or two links away from it.
+    Local { depth: u8 },
 }
 
 /// The global graph: every indexed note, plus one edge per linked pair.
@@ -76,6 +90,8 @@ impl GraphData {
             .map(|note| GraphNode {
                 path: note.path.as_str().to_owned(),
                 title: note.title.clone(),
+                folder: note.path.parent().unwrap_or_default().to_owned(),
+                tags: note.tags.clone(),
                 neighbors: Vec::new(),
                 search: format!("{} {}", note.title, note.path.as_str()).to_lowercase(),
             })
@@ -266,7 +282,8 @@ pub struct GraphState {
     to: Vec<[f32; 2]>,
     settle: f32,
     pub camera: Camera,
-    /// The note the graph was opened from: its dot takes the accent colour.
+    /// The note the graph was opened from: its dot takes the accent colour, and a local scope
+    /// spans its links. Change it through [`Self::set_current`], which rebuilds that span.
     pub current: Option<String>,
     pub hovered: Option<usize>,
     hovered_tab: Option<u64>,
@@ -274,6 +291,25 @@ pub struct GraphState {
     pub filter: TextEdit,
     /// Whether notes without links are shown.
     pub show_orphans: bool,
+    /// Whether the graph shows the whole vault or the current note's neighbourhood. Change it
+    /// through [`Self::set_scope`] or [`Self::toggle_local`], which rebuild the cached set.
+    pub scope: GraphScope,
+    /// Only notes in this folder, its subfolders included. `None` shows every folder. Change it
+    /// through [`Self::set_folder_filter`], which normalizes the value.
+    pub folder_filter: Option<String>,
+    /// Only notes carrying this tag, nested tags included. `None` shows every tag. Change it
+    /// through [`Self::set_tag_filter`], which normalizes the value.
+    pub tag_filter: Option<String>,
+    /// Colour dots by the folder they live in instead of one dot colour.
+    pub color_by_folder: bool,
+    /// Node slots a local scope shows, cached until the scope, the current note or the topology
+    /// changes. `None` in the global scope.
+    local_visible: Option<BTreeSet<usize>>,
+    /// The paths of [`Self::local_visible`]. The view hands [`Self::is_visible`] a node, not a
+    /// slot, so the check uses paths and stays independent of the node order.
+    local_paths: Option<BTreeSet<String>>,
+    /// Folder-to-group mapping for [`Self::node_group_index`], rebuilt with the topology.
+    folder_groups: BTreeMap<String, usize>,
     /// Pane size in points, reported by the canvas layout.
     pub view_size: [f32; 2],
     pane_sizes: BTreeMap<usize, [f32; 2]>,
@@ -305,6 +341,13 @@ impl Default for GraphState {
             hovered_tab: None,
             filter: TextEdit::new(""),
             show_orphans: true,
+            scope: GraphScope::Global,
+            folder_filter: None,
+            tag_filter: None,
+            color_by_folder: false,
+            local_visible: None,
+            local_paths: None,
+            folder_groups: BTreeMap::new(),
             view_size: DEFAULT_VIEW,
             pane_sizes: BTreeMap::new(),
             fit_pending: true,
@@ -330,20 +373,161 @@ impl GraphState {
         self.engine.set_waker(waker);
     }
 
+    /// Show the whole vault, or the current note's neighbourhood up to two links out. A depth
+    /// outside `1..=2` is clamped.
+    pub fn set_scope(&mut self, scope: GraphScope) {
+        self.scope = match scope {
+            GraphScope::Local { depth } => GraphScope::Local {
+                depth: depth.clamp(1, 2),
+            },
+            GraphScope::Global => GraphScope::Global,
+        };
+        self.reset_hover();
+        self.recompute_local();
+    }
+
+    /// Switch between the global graph and the current note's one-hop neighbourhood.
+    pub fn toggle_local(&mut self) {
+        let scope = match self.scope {
+            GraphScope::Global => GraphScope::Local { depth: 1 },
+            GraphScope::Local { .. } => GraphScope::Global,
+        };
+        self.set_scope(scope);
+    }
+
+    /// The note the local graph is built around. Changing it rebuilds the neighbourhood.
+    pub fn set_current(&mut self, path: Option<String>) {
+        self.current = path;
+        self.recompute_local();
+    }
+
+    /// How many links out the local graph reaches, from one to two, and show it.
+    pub fn set_local_depth(&mut self, depth: u8) {
+        self.set_scope(GraphScope::Local { depth });
+    }
+
+    /// Show only `folder` and its subfolders, or every folder with `None`.
+    pub fn set_folder_filter(&mut self, folder: Option<String>) {
+        self.folder_filter = normalized_folder(folder.as_deref());
+        self.reset_hover();
+    }
+
+    /// Show only notes with `tag` or a nested tag, or every note with `None`.
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.tag_filter = normalized_tag(tag.as_deref());
+        self.reset_hover();
+    }
+
+    /// Switch between one dot colour and a colour per folder.
+    pub fn toggle_color_by_folder(&mut self) {
+        self.color_by_folder = !self.color_by_folder;
+    }
+
+    /// The folders the graph holds, sorted and unique, without the vault root.
+    pub fn available_folders(&self) -> Vec<String> {
+        self.folder_groups.keys().cloned().collect()
+    }
+
+    /// The tags the graph holds, sorted and unique, without the leading `#`. Tags that differ
+    /// only in case are one entry, spelled as the first note that carries them spells it.
+    pub fn available_tags(&self) -> Vec<String> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let mut tags: BTreeMap<String, &str> = BTreeMap::new();
+        for node in &data.nodes {
+            for tag in &node.tags {
+                tags.entry(tag.to_lowercase()).or_insert(tag.as_str());
+            }
+        }
+        tags.into_values().map(str::to_owned).collect()
+    }
+
+    /// The colour group of a note's folder: one index per folder. The vault root is not a
+    /// folder, so it takes the index after the last one and never collides with a folder.
+    pub fn node_group_index(&self, node: &GraphNode) -> usize {
+        self.folder_groups
+            .get(&node.folder)
+            .copied()
+            .unwrap_or(self.folder_groups.len())
+    }
+
+    /// Rebuild the neighbourhood a local scope shows: the current note, then `depth` hops over
+    /// its links. A global scope has no local set, and a current note missing from the topology
+    /// leaves it empty.
+    fn recompute_local(&mut self) {
+        let GraphScope::Local { depth } = self.scope else {
+            self.local_visible = None;
+            self.local_paths = None;
+            return;
+        };
+        let mut visible = BTreeSet::new();
+        if let Some(data) = &self.data
+            && let Some(start) = self
+                .current
+                .as_deref()
+                .and_then(|path| data.nodes.iter().position(|node| node.path == path))
+        {
+            visible.insert(start);
+            let mut frontier = vec![start];
+            for _ in 0..depth.clamp(1, 2) {
+                let mut next = Vec::new();
+                for slot in frontier {
+                    for neighbor in &data.nodes[slot].neighbors {
+                        let neighbor = *neighbor as usize;
+                        if neighbor < data.nodes.len() && visible.insert(neighbor) {
+                            next.push(neighbor);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                frontier = next;
+            }
+        }
+        let paths = match &self.data {
+            Some(data) => visible
+                .iter()
+                .filter_map(|slot| data.nodes.get(*slot))
+                .map(|node| node.path.clone())
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        self.local_paths = Some(paths);
+        self.local_visible = Some(visible);
+    }
+
     /// Seed topology already built by the vault loader. Layout runs only for a visible graph.
     pub fn seed(&mut self, revision: u64, data: GraphData, new_vault: bool) {
         self.invalidate(revision);
-        self.data = Some(Arc::new(data));
         if new_vault {
             self.current = None;
             self.filter = TextEdit::new("");
             self.camera = Camera::default();
         }
+        self.set_data(Arc::new(data));
+    }
+
+    /// Replace the topology and rebuild every cache that depends on it.
+    fn set_data(&mut self, data: Arc<GraphData>) {
+        self.folder_groups = folder_groups(&data);
+        self.data = Some(data);
+        self.recompute_local();
+    }
+
+    /// Take a topology a layout task built and lay it out.
+    fn apply_topology(&mut self, data: Arc<GraphData>) {
+        self.set_data(data);
+        self.start_layout(false);
     }
 
     fn invalidate(&mut self, revision: u64) {
         self.index_revision = Some(revision);
         self.data = None;
+        self.folder_groups.clear();
+        self.local_visible = None;
+        self.local_paths = None;
         self.positions.clear();
         self.from.clear();
         self.to.clear();
@@ -368,7 +552,7 @@ impl GraphState {
             {
                 return true;
             }
-            self.data = Some(Arc::new(GraphData::from_index(index)));
+            self.set_data(Arc::new(GraphData::from_index(index)));
             self.start_layout(sync);
             return true;
         }
@@ -434,8 +618,7 @@ impl GraphState {
         for message in self.engine.take() {
             let (generation, positions, done) = match message {
                 LayoutMessage::Topology(data) => {
-                    self.data = Some(data);
-                    self.start_layout(false);
+                    self.apply_topology(data);
                     changed = true;
                     continue;
                 }
@@ -832,7 +1015,24 @@ impl GraphState {
         self.hovered_tab = None;
     }
 
+    /// Whether the filters and the scope show `node`. `filter` is already normalized by
+    /// [`normalized_filter`].
     pub fn is_visible(&self, node: &GraphNode, filter: &str) -> bool {
+        if let Some(local) = &self.local_paths
+            && !local.contains(&node.path)
+        {
+            return false;
+        }
+        if let Some(folder) = &self.folder_filter
+            && !folder_holds(&node.folder, folder)
+        {
+            return false;
+        }
+        if let Some(tag) = &self.tag_filter
+            && !node.tags.iter().any(|known| tag_holds(known, tag))
+        {
+            return false;
+        }
         if !self.show_orphans && node.neighbors.is_empty() {
             return false;
         }
@@ -842,14 +1042,23 @@ impl GraphState {
         true
     }
 
-    /// Visible node indices in path order.
+    /// Visible node indices in path order. A local scope only visits its neighbourhood.
     pub fn visible_nodes(&self) -> Vec<usize> {
         let Some(data) = &self.data else {
             return Vec::new();
         };
         let filter = normalized_filter(&self.filter.text);
-        (0..data.nodes.len())
-            .filter(|index| self.is_visible(&data.nodes[*index], &filter))
+        let candidates: Vec<usize> = match &self.local_visible {
+            Some(local) => local.iter().copied().collect(),
+            None => (0..data.nodes.len()).collect(),
+        };
+        candidates
+            .into_iter()
+            .filter(|index| {
+                data.nodes
+                    .get(*index)
+                    .is_some_and(|node| self.is_visible(node, &filter))
+            })
             .collect()
     }
 
@@ -928,6 +1137,48 @@ pub(super) fn normalized_filter(text: &str) -> String {
     text.trim().to_lowercase()
 }
 
+/// A folder filter as written: trimmed, without surrounding slashes, or `None` when empty.
+fn normalized_folder(folder: Option<&str>) -> Option<String> {
+    let folder = folder?.trim().trim_matches('/');
+    (!folder.is_empty()).then(|| folder.to_owned())
+}
+
+/// A tag filter as written: trimmed, without its `#`, or `None` when empty.
+fn normalized_tag(tag: Option<&str>) -> Option<String> {
+    let tag = tag?.trim().trim_start_matches('#').trim_matches('/');
+    (!tag.is_empty()).then(|| tag.to_owned())
+}
+
+/// Whether `folder`, a note's parent folder, is `wanted` or inside it.
+fn folder_holds(folder: &str, wanted: &str) -> bool {
+    folder == wanted
+        || folder
+            .strip_prefix(wanted)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `tag`, without `#`, is `wanted` or nested under it, ignoring case.
+fn tag_holds(tag: &str, wanted: &str) -> bool {
+    let tag = tag.trim_start_matches('#');
+    tag.len() >= wanted.len()
+        && tag.is_char_boundary(wanted.len())
+        && tag[..wanted.len()].eq_ignore_ascii_case(wanted)
+        && tag[wanted.len()..].chars().next().is_none_or(|c| c == '/')
+}
+
+/// The distinct non-empty folders, each with the index its colour group uses.
+fn folder_groups(data: &GraphData) -> BTreeMap<String, usize> {
+    let mut groups = BTreeMap::new();
+    for node in &data.nodes {
+        if node.folder.is_empty() {
+            continue;
+        }
+        let next = groups.len();
+        groups.entry(node.folder.clone()).or_insert(next);
+    }
+    groups
+}
+
 /// Radius of a note's dot in screen points: three for a note without links, growing with the
 /// square root of its link count up to ten.
 pub fn node_radius(data: &GraphData, index: usize) -> f32 {
@@ -984,11 +1235,21 @@ pub fn node_color(
         None => {
             if is_current {
                 theme.accent
+            } else if graph.color_by_folder {
+                folder_color(graph.node_group_index(node))
             } else {
                 theme.graph_node
             }
         }
     }
+}
+
+/// A stable colour per folder group. Golden-angle hues keep neighbouring folders apart, and the
+/// lightness stays readable on a light and a dark palette.
+fn folder_color(group: usize) -> Color {
+    const GOLDEN_ANGLE: f32 = 137.50776;
+    let hue = (group as f32 * GOLDEN_ANGLE) % 360.0;
+    rune::color::oklch(0.72, 0.13, hue)
 }
 
 /// Colour of an edge, dimmed unless it touches the hovered node.
@@ -1031,7 +1292,7 @@ pub fn open_in(state: &mut State, pane: usize) {
             .note
             .as_ref()
             .map(|note| note.path.clone());
-        state.graph.current = from;
+        state.graph.set_current(from);
         let id = state.allocate_tab_id();
         let mut tab = state.new_tab(id);
         tab.graph = true;
@@ -1285,6 +1546,8 @@ mod tests {
         let node = |links: usize| GraphNode {
             path: format!("{links}.md"),
             title: links.to_string(),
+            folder: String::new(),
+            tags: Vec::new(),
             neighbors: (0..links as u32).collect(),
             search: String::new(),
         };
@@ -1305,6 +1568,8 @@ mod tests {
                 .map(|index| GraphNode {
                     path: format!("{index}.md"),
                     title: String::new(),
+                    folder: String::new(),
+                    tags: Vec::new(),
                     neighbors: Vec::new(),
                     search: String::new(),
                 })
@@ -1325,12 +1590,16 @@ mod tests {
                 GraphNode {
                     path: "Near.md".to_owned(),
                     title: "Near".to_owned(),
+                    folder: String::new(),
+                    tags: Vec::new(),
                     neighbors: vec![1],
                     search: "near near.md".to_owned(),
                 },
                 GraphNode {
                     path: "Far.md".to_owned(),
                     title: "Far".to_owned(),
+                    folder: String::new(),
+                    tags: Vec::new(),
                     neighbors: vec![0],
                     search: "far far.md".to_owned(),
                 },
@@ -1361,6 +1630,8 @@ mod tests {
             nodes: vec![GraphNode {
                 path: "Corner.md".to_owned(),
                 title: "Corner".to_owned(),
+                folder: String::new(),
+                tags: Vec::new(),
                 neighbors: Vec::new(),
                 search: "corner corner.md".to_owned(),
             }],
@@ -1644,6 +1915,8 @@ mod tests {
             GraphNode {
                 path: String::new(),
                 title: String::new(),
+                folder: String::new(),
+                tags: Vec::new(),
                 neighbors: Vec::new(),
                 search: String::new(),
             };
@@ -1697,5 +1970,175 @@ mod tests {
             graph.camera.scale
         );
         assert!(!shape.ops.is_empty());
+    }
+
+    /// A chain of four notes, `Root - A/One - A/B/Two - C/Three`, with the folders each lives in.
+    fn chain() -> GraphData {
+        let node = |path: &str, folder: &str, neighbors: Vec<u32>| GraphNode {
+            path: path.to_owned(),
+            title: path.to_owned(),
+            folder: folder.to_owned(),
+            tags: Vec::new(),
+            neighbors,
+            search: String::new(),
+        };
+        GraphData {
+            nodes: vec![
+                node("Root.md", "", vec![1]),
+                node("A/One.md", "A", vec![0, 2]),
+                node("A/B/Two.md", "A/B", vec![1, 3]),
+                node("C/Three.md", "C", vec![2]),
+            ],
+            edges: vec![[0, 1], [1, 2], [2, 3]],
+        }
+    }
+
+    fn graph_of(data: GraphData) -> GraphState {
+        let mut graph = GraphState::default();
+        graph.set_data(Arc::new(data));
+        graph
+    }
+
+    fn local_graph(depth: u8, current: &str) -> GraphState {
+        let mut graph = graph_of(chain());
+        graph.set_current(Some(current.to_owned()));
+        graph.set_scope(GraphScope::Local { depth });
+        graph
+    }
+
+    #[test]
+    fn a_local_scope_shows_one_or_two_links_around_the_current_note() {
+        assert_eq!(local_graph(1, "A/One.md").visible_nodes(), vec![0, 1, 2]);
+        assert_eq!(
+            local_graph(2, "A/One.md").visible_nodes(),
+            vec![0, 1, 2, 3],
+            "two hops reach the far end of the chain"
+        );
+        assert!(
+            local_graph(1, "Missing.md").visible_nodes().is_empty(),
+            "a note that is not in the topology shows nothing"
+        );
+    }
+
+    #[test]
+    fn a_local_depth_is_clamped_to_one_or_two_hops() {
+        let mut graph = local_graph(1, "Root.md");
+        assert_eq!(graph.scope, GraphScope::Local { depth: 1 });
+        graph.set_local_depth(0);
+        assert_eq!(graph.scope, GraphScope::Local { depth: 1 });
+        assert_eq!(graph.visible_nodes(), vec![0, 1]);
+        graph.set_local_depth(9);
+        assert_eq!(graph.scope, GraphScope::Local { depth: 2 });
+        assert_eq!(graph.visible_nodes(), vec![0, 1, 2]);
+        graph.set_scope(GraphScope::Local { depth: 0 });
+        assert_eq!(graph.scope, GraphScope::Local { depth: 1 });
+    }
+
+    #[test]
+    fn toggling_local_goes_global_and_back_to_one_hop() {
+        let mut graph = graph_of(chain());
+        graph.set_current(Some("A/B/Two.md".to_owned()));
+        assert_eq!(graph.scope, GraphScope::Global);
+        assert_eq!(graph.visible_nodes(), vec![0, 1, 2, 3]);
+        graph.toggle_local();
+        assert_eq!(graph.scope, GraphScope::Local { depth: 1 });
+        assert_eq!(graph.visible_nodes(), vec![1, 2, 3]);
+        graph.toggle_local();
+        assert_eq!(graph.scope, GraphScope::Global);
+        assert_eq!(graph.visible_nodes(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn changing_the_current_note_rebuilds_the_local_neighbourhood() {
+        let mut graph = local_graph(1, "A/One.md");
+        assert_eq!(graph.visible_nodes(), vec![0, 1, 2]);
+        graph.set_current(Some("C/Three.md".to_owned()));
+        assert_eq!(graph.visible_nodes(), vec![2, 3]);
+    }
+
+    #[test]
+    fn seeding_a_new_topology_keeps_the_local_scope_in_sync() {
+        let mut graph = GraphState::default();
+        graph.set_current(Some("A/One.md".to_owned()));
+        graph.set_scope(GraphScope::Local { depth: 1 });
+        assert!(
+            graph.visible_nodes().is_empty(),
+            "the neighbourhood needs a topology"
+        );
+        graph.seed(1, chain(), false);
+        assert_eq!(graph.visible_nodes(), vec![0, 1, 2]);
+        graph.seed(2, chain(), true);
+        assert!(
+            graph.visible_nodes().is_empty(),
+            "a new vault clears the note the local graph was built around"
+        );
+    }
+
+    #[test]
+    fn the_folder_filter_keeps_a_folder_and_its_subfolders() {
+        let mut graph = graph_of(chain());
+        graph.set_folder_filter(Some("A/".to_owned()));
+        assert_eq!(graph.folder_filter.as_deref(), Some("A"));
+        assert_eq!(graph.visible_nodes(), vec![1, 2]);
+        graph.set_folder_filter(Some("A/B".to_owned()));
+        assert_eq!(graph.visible_nodes(), vec![2]);
+        graph.set_folder_filter(Some("  ".to_owned()));
+        assert_eq!(graph.folder_filter, None);
+        assert_eq!(graph.visible_count(), 4);
+        assert_eq!(graph.available_folders(), ["A", "A/B", "C"]);
+    }
+
+    #[test]
+    fn the_tag_filter_keeps_notes_with_the_tag_or_a_nested_one() {
+        let data = GraphData::from_index(&index(&[
+            ("Cells.md", "#bio/cells\n"),
+            ("Other.md", "#chem\n"),
+            ("Plants.md", "#Bio\n"),
+        ]));
+        let mut graph = graph_of(data);
+        assert_eq!(graph.available_tags(), ["Bio", "bio/cells", "chem"]);
+        graph.set_tag_filter(Some("#bio".to_owned()));
+        assert_eq!(graph.tag_filter.as_deref(), Some("bio"));
+        assert_eq!(graph.visible_nodes(), vec![0, 2], "nested tags match too");
+        graph.set_tag_filter(Some("#cells".to_owned()));
+        assert!(
+            graph.visible_nodes().is_empty(),
+            "a tag must start the match"
+        );
+        graph.set_tag_filter(None);
+        assert_eq!(graph.visible_count(), 3);
+    }
+
+    #[test]
+    fn folder_groups_are_distinct_and_the_root_gets_its_own() {
+        let graph = graph_of(chain());
+        let data = graph.data.as_ref().expect("data");
+        let groups: Vec<usize> = data
+            .nodes
+            .iter()
+            .map(|node| graph.node_group_index(node))
+            .collect();
+        assert_eq!(groups, vec![3, 0, 1, 2], "one index per folder, root last");
+        assert_eq!(graph.available_folders(), ["A", "A/B", "C"]);
+    }
+
+    #[test]
+    fn coloring_by_folder_keeps_the_current_note_and_hover_distinct() {
+        let theme = Theme::obsidian_dark();
+        let mut graph = graph_of(chain());
+        let data = graph.data.clone().expect("data");
+        let plain = node_color(&theme, &graph, &data, 1, None);
+        assert_eq!(plain, theme.graph_node);
+        graph.toggle_color_by_folder();
+        let one = node_color(&theme, &graph, &data, 1, None);
+        let two = node_color(&theme, &graph, &data, 2, None);
+        assert_ne!(one, theme.graph_node, "a folder has its own colour");
+        assert_ne!(one, two, "two folders differ");
+        assert_eq!(
+            node_color(&theme, &graph, &data, 1, Some("A/One.md")),
+            theme.accent
+        );
+        graph.hovered = Some(3);
+        assert_eq!(node_color(&theme, &graph, &data, 3, None), theme.accent);
     }
 }

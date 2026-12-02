@@ -107,12 +107,17 @@
 //! the coming days. All three take the instant or date they work from as an argument, so they are
 //! exact in tests, and all three count a review written twice once.
 //!
+//! [`build_exam_calendar`] lays a month out as an ISO week grid, marks today, and puts each day's
+//! forecast workload and the exams dated on it in place, so the study screen can show countdowns
+//! without doing date arithmetic of its own. [`shift_month`] moves the grid one month at a time.
+//!
 //! # Clock
 //!
 //! Nothing in this crate calls `OffsetDateTime::now_utc()` or `now_local()`. The caller captures
 //! the timestamp of a review once, writes it to the log and passes it here, so tests and replay
 //! are exact.
 
+mod calendar;
 mod exam;
 mod forecast;
 mod log;
@@ -123,6 +128,7 @@ mod rating;
 mod record;
 mod scheduler;
 
+pub use calendar::{CalendarDay, CalendarExam, CalendarMonth, build_exam_calendar, shift_month};
 pub use exam::{EXAMS_PATH, Exam, Subject, format_date, parse_date};
 pub use forecast::{FORECAST_DAYS, ForecastDay};
 pub use log::{Conflict, LineProblem, ReviewLog};

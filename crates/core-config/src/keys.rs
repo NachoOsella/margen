@@ -36,6 +36,8 @@ pub mod commands {
     pub const OPEN_DAILY_NOTE: &str = "daily-notes:open-today";
     /// Toggle between editing and reading view.
     pub const TOGGLE_READING_VIEW: &str = "markdown:toggle-preview";
+    /// Show or hide the left sidebar.
+    pub const TOGGLE_LEFT_SIDEBAR: &str = "app:toggle-left-sidebar";
     /// Show or hide the right sidebar.
     pub const TOGGLE_RIGHT_SIDEBAR: &str = "app:toggle-right-sidebar";
     /// Search the vault.
@@ -534,6 +536,17 @@ pub struct Keybindings {
     bindings: BTreeMap<String, Vec<KeySequence>>,
 }
 
+/// A named set of hotkeys a new vault can start from.
+///
+/// [`Keybindings::for_preset`] builds the whole map, so a caller picks one and edits from there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeyPreset {
+    /// Obsidian's shortcuts, the default map.
+    Obsidian,
+    /// VS Code's ergonomic shortcuts.
+    VsCode,
+}
+
 impl Keybindings {
     /// An empty map.
     pub fn new() -> Self {
@@ -549,6 +562,21 @@ impl Keybindings {
                 .map(|hotkey| KeySequence::parse(hotkey).expect("the default hotkeys are valid"))
                 .collect();
             bindings.bindings.insert((*command).to_owned(), sequences);
+        }
+        bindings
+    }
+
+    /// The hotkeys of `preset`. Both presets are conflict-free on every platform.
+    pub fn for_preset(preset: HotkeyPreset) -> Self {
+        let mut bindings = Self::defaults();
+        if preset == HotkeyPreset::VsCode {
+            for (command, hotkeys) in VS_CODE_HOTKEYS {
+                let sequences = hotkeys
+                    .iter()
+                    .map(|hotkey| KeySequence::parse(hotkey).expect("the preset hotkeys are valid"))
+                    .collect();
+                bindings.bindings.insert((*command).to_owned(), sequences);
+            }
         }
         bindings
     }
@@ -775,3 +803,104 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::FIND, &["Mod+F"]),
     (commands::REPLACE, &["Mod+H"]),
 ];
+
+/// The VS Code preset. Every command the default map binds is overridden, so no key of the
+/// Obsidian map survives that VS Code uses for something else.
+const VS_CODE_HOTKEYS: &[(&str, &[&str])] = &[
+    (commands::COMMAND_PALETTE, &["Mod+Shift+P"]),
+    (commands::QUICK_SWITCHER, &["Mod+P"]),
+    (commands::SEARCH, &["Mod+Shift+F"]),
+    (commands::SPLIT_RIGHT, &["Mod+\\"]),
+    (commands::TOGGLE_LEFT_SIDEBAR, &["Mod+B"]),
+    (commands::TOGGLE_RIGHT_SIDEBAR, &["Mod+Alt+B"]),
+    (commands::SETTINGS, &["Mod+,"]),
+    (commands::NEW_NOTE, &["Mod+N"]),
+    (commands::CLOSE_TAB, &["Mod+W"]),
+    (commands::NEW_TAB, &["Mod+T"]),
+    (commands::NEXT_TAB, &["Ctrl+Tab"]),
+    (commands::PREVIOUS_TAB, &["Ctrl+Shift+Tab"]),
+    (commands::FIND, &["Mod+F"]),
+    (commands::REPLACE, &["Mod+H"]),
+    (commands::TOGGLE_READING_VIEW, &["Mod+Shift+V"]),
+    (commands::OPEN_GRAPH, &["Mod+Shift+G"]),
+    (commands::BACK, &["Alt+ArrowLeft"]),
+    (commands::FORWARD, &["Alt+ArrowRight"]),
+    (commands::RENAME, &["F2"]),
+    (commands::OPEN_DAILY_NOTE, &["Mod+Shift+D"]),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sequence(hotkey: &str) -> KeySequence {
+        KeySequence::parse(hotkey).expect("valid hotkey")
+    }
+
+    #[test]
+    fn the_obsidian_preset_is_the_default_map() {
+        assert_eq!(
+            Keybindings::for_preset(HotkeyPreset::Obsidian),
+            Keybindings::defaults()
+        );
+    }
+
+    #[test]
+    fn the_vs_code_preset_has_no_conflicts_on_any_platform() {
+        let bindings = Keybindings::for_preset(HotkeyPreset::VsCode);
+        for platform in [Platform::MacOs, Platform::Other] {
+            assert_eq!(bindings.conflicts(platform), Vec::new(), "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn the_vs_code_preset_binds_the_ergonomic_keys() {
+        let bindings = Keybindings::for_preset(HotkeyPreset::VsCode);
+        for (command, hotkey) in [
+            (commands::COMMAND_PALETTE, "Mod+Shift+P"),
+            (commands::QUICK_SWITCHER, "Mod+P"),
+            (commands::SEARCH, "Mod+Shift+F"),
+            (commands::SPLIT_RIGHT, "Mod+\\"),
+            (commands::TOGGLE_LEFT_SIDEBAR, "Mod+B"),
+            (commands::TOGGLE_RIGHT_SIDEBAR, "Mod+Alt+B"),
+            (commands::SETTINGS, "Mod+,"),
+            (commands::NEW_NOTE, "Mod+N"),
+            (commands::CLOSE_TAB, "Mod+W"),
+            (commands::NEW_TAB, "Mod+T"),
+            (commands::NEXT_TAB, "Ctrl+Tab"),
+            (commands::PREVIOUS_TAB, "Ctrl+Shift+Tab"),
+            (commands::FIND, "Mod+F"),
+            (commands::REPLACE, "Mod+H"),
+            (commands::TOGGLE_READING_VIEW, "Mod+Shift+V"),
+            (commands::OPEN_GRAPH, "Mod+Shift+G"),
+            (commands::BACK, "Alt+ArrowLeft"),
+            (commands::FORWARD, "Alt+ArrowRight"),
+            (commands::RENAME, "F2"),
+            (commands::OPEN_DAILY_NOTE, "Mod+Shift+D"),
+        ] {
+            assert_eq!(
+                bindings.bindings_for(command),
+                [sequence(hotkey)],
+                "{command}"
+            );
+        }
+        // `Mod` stays symbolic, so the same preset needs Command on macOS.
+        assert_eq!(
+            bindings.bindings_for(commands::SPLIT_RIGHT)[0].resolved(Platform::MacOs),
+            sequence("Cmd+\\")
+        );
+    }
+
+    #[test]
+    fn both_presets_keep_the_hotkey_map_complete() {
+        for preset in [HotkeyPreset::Obsidian, HotkeyPreset::VsCode] {
+            let bindings = Keybindings::for_preset(preset);
+            for (command, _) in DEFAULT_HOTKEYS {
+                assert!(
+                    !bindings.bindings_for(command).is_empty(),
+                    "{preset:?} leaves {command} unbound"
+                );
+            }
+        }
+    }
+}

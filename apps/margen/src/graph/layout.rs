@@ -644,6 +644,8 @@ mod tests {
         let node = |path: &str, neighbors: Vec<u32>| GraphNode {
             path: path.to_owned(),
             title: path.to_owned(),
+            folder: String::new(),
+            tags: Vec::new(),
             neighbors,
             search: String::new(),
         };
@@ -737,12 +739,16 @@ mod tests {
         let mut nodes = vec![GraphNode {
             path: "Hub.md".to_owned(),
             title: "Hub".to_owned(),
+            folder: String::new(),
+            tags: Vec::new(),
             neighbors: (1..=count as u32).collect(),
             search: String::new(),
         }];
         nodes.extend((1..=count).map(|index| GraphNode {
             path: format!("Leaf{index}.md"),
             title: String::new(),
+            folder: String::new(),
+            tags: Vec::new(),
             neighbors: vec![0],
             search: String::new(),
         }));

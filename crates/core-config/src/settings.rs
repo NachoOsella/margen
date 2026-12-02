@@ -48,6 +48,19 @@ pub enum ThemeMode {
     System,
 }
 
+/// How much of the interface animates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionPreference {
+    /// Every animation the shell has.
+    #[default]
+    Full,
+    /// Only transitions that explain where something went, such as a panel opening.
+    Reduced,
+    /// No animation: every change is instant.
+    Off,
+}
+
 /// Where a note created without a target folder goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -405,6 +418,8 @@ pub struct Appearance {
     pub ui_font_size: f32,
     /// Code text size in logical pixels.
     pub code_font_size: f32,
+    /// How much the interface animates.
+    pub motion: MotionPreference,
 }
 
 impl Default for Appearance {
@@ -417,6 +432,7 @@ impl Default for Appearance {
             code_font: String::new(),
             ui_font_size: 13.0,
             code_font_size: 13.0,
+            motion: MotionPreference::Full,
         }
     }
 }
@@ -503,6 +519,13 @@ impl Appearance {
                 "code_font_size",
                 defaults.code_font_size,
             ),
+            motion: reader::take(
+                warnings,
+                "appearance",
+                &mut table,
+                "motion",
+                defaults.motion,
+            ),
         };
         reader::unknown(warnings, "appearance", &table);
         appearance
@@ -587,5 +610,47 @@ impl Settings {
     /// user's comments is [`edit::set`](crate::edit::set).
     pub fn to_toml(&self) -> Result<String> {
         toml::to_string_pretty(self).map_err(|error| ConfigError::Serialize(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::warn::{Loaded, WarningKind};
+
+    fn settings(source: &str) -> Loaded<Settings> {
+        Settings::parse(source, Platform::Other).expect("valid TOML")
+    }
+
+    #[test]
+    fn motion_reads_every_preference() {
+        for (text, expected) in [
+            ("full", MotionPreference::Full),
+            ("reduced", MotionPreference::Reduced),
+            ("off", MotionPreference::Off),
+        ] {
+            let loaded = settings(&format!("[appearance]\nmotion = \"{text}\"\n"));
+            assert_eq!(loaded.value.appearance.motion, expected, "{text}");
+            assert!(!loaded.has_warnings(), "{:?}", loaded.warnings);
+        }
+    }
+
+    #[test]
+    fn a_missing_motion_key_is_full_and_warns_about_nothing() {
+        let loaded = settings("[appearance]\nmode = \"light\"\n");
+        assert_eq!(loaded.value.appearance.motion, MotionPreference::Full);
+        assert!(!loaded.has_warnings(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn an_unknown_motion_value_falls_back_to_full_with_a_warning() {
+        let loaded = settings("[appearance]\nmotion = \"sometimes\"\n");
+        assert_eq!(loaded.value.appearance.motion, MotionPreference::Full);
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|warning| warning.key == "appearance.motion")
+            .expect("the invalid value is reported");
+        assert_eq!(warning.kind, WarningKind::InvalidValue);
     }
 }

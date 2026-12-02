@@ -101,6 +101,17 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::FORWARD => Msg::NavigateForward,
         ids::SPLIT_RIGHT => Msg::SplitRight,
         ids::OPEN_GRAPH => Msg::OpenGraphView,
+        "app:toggle-zen-mode" => Msg::ToggleZenMode,
+        "app:help" => Msg::Help,
+        "bookmarks:toggle" => Msg::ToggleBookmarks,
+        "bookmarks:open" => Msg::OpenBookmarks,
+        "templates:insert" => Msg::InsertTemplate,
+        "trash:open" => Msg::OpenTrash,
+        ids::SYNC => Msg::OpenSyncPanel,
+        "study:flashcards-panel" => Msg::OpenFlashcardsPanel,
+        "markdown:source-mode" => Msg::ToggleSourceMode,
+        "graph:local" => Msg::OpenLocalGraph,
+        "vault:switch" => Msg::SwitchVault,
         "study:note" => Msg::StudyCommandNote,
         "study:quick" => Msg::StudyCommandQuick,
         "study:vault" => Msg::StudyCommandVault,
@@ -510,6 +521,7 @@ catalog! {
     RightOutline => "Outline", "Esquema";
     LinkedMentions => "Linked mentions", "Menciones enlazadas";
     UnlinkedMentions => "Unlinked mentions", "Menciones sin enlazar";
+    LinkMention => "Link", "Enlazar";
     NoBacklinks => "No backlinks found.", "No se encontraron enlaces entrantes.";
     NoUnlinkedMentions => "No unlinked mentions found.", "No se encontraron menciones sin enlazar.";
     MentionOne => "{} mention", "{} mención";
@@ -699,6 +711,66 @@ catalog! {
     PdfUnreadable => "Margen could not read this PDF.", "Margen no pudo leer este PDF.";
     PdfRefused => "This file is missing or outside the vault, so Margen does not open it.",
         "Este archivo falta o está fuera de la bóveda, así que Margen no lo abre.";
+
+    // Wave 1 commands
+    ToggleZenMode => "Toggle Zen mode", "Alternar el modo Zen";
+    ToggleBookmarks => "Toggle bookmarks", "Mostrar u ocultar marcadores";
+    OpenBookmarks => "Open bookmarks", "Abrir marcadores";
+    InsertTemplate => "Insert template", "Insertar plantilla";
+    OpenTrash => "Restore from trash", "Restaurar de la papelera";
+    OpenSyncPanel => "Open the sync panel", "Abrir el panel de sincronización";
+    OpenFlashcardsPanel => "Study: Open flashcards panel", "Estudio: Abrir panel de tarjetas";
+
+    // Source mode
+    SourceMode => "Source mode", "Modo fuente";
+    ToggleSourceMode => "Toggle source mode", "Alternar el modo fuente";
+    LivePreviewMode => "Live preview", "Vista previa en vivo";
+    ReadingModeShort => "Reading", "Lectura";
+
+    // Vault switcher
+    VaultSwitcherTitle => "Switch vault", "Cambiar de bóveda";
+    RecentVaults => "Recent vaults", "Bóvedas recientes";
+    OpenFolderPlaceholder => "Open a folder...", "Abrir una carpeta...";
+    OpenVault => "Open vault", "Abrir bóveda";
+    CurrentVault => "Current", "Actual";
+    VaultNotFound => "Vault not found", "Bóveda no encontrada";
+
+    // Graph filters
+    GraphGlobal => "Global", "Global";
+    GraphLocal => "Local", "Local";
+    GraphDepth => "Depth", "Profundidad";
+    GraphFolder => "Folder", "Carpeta";
+    GraphTag => "Tag", "Etiqueta";
+    GraphAll => "All", "Todas";
+    GraphColorByFolder => "Color by folder", "Color por carpeta";
+    OpenLocalGraph => "Open local graph", "Abrir grafo local";
+
+    // Settings: motion and hotkey presets
+    SettingsMotion => "Motion", "Movimiento";
+    SettingsMotionSummary => "How much the interface animates.", "Cuánto se anima la interfaz.";
+    MotionFull => "Full", "Completa";
+    MotionReduced => "Reduced", "Reducida";
+    MotionOff => "Off", "Sin animación";
+    HotkeyPresetLabel => "Shortcut preset", "Preajuste de atajos";
+    HotkeyPresetSummary => "Start from Obsidian or VS Code shortcuts.",
+        "Empieza con los atajos de Obsidian o VS Code.";
+    PresetObsidian => "Obsidian", "Obsidian";
+    PresetVsCode => "VS Code", "VS Code";
+
+    // Study calendar
+    StudyCalendar => "Calendar", "Calendario";
+    StudyList => "List", "Lista";
+    PrevMonth => "Previous month", "Mes anterior";
+    NextMonth => "Next month", "Mes siguiente";
+
+    // Sync status bar
+    SyncStatusSynced => "Synced", "Sincronizado";
+    SyncStatusSyncing => "Syncing", "Sincronizando";
+    SyncStatusPending => "{} pending", "{} pendientes";
+    SyncStatusConflict => "{} conflict", "{} conflicto";
+    SyncStatusConflicts => "{} conflicts", "{} conflictos";
+    SyncStatusOffline => "Offline", "Sin conexión";
+    SyncStatusError => "Sync error", "Error de sincronización";
 }
 
 #[cfg(test)]
@@ -724,6 +796,57 @@ mod tests {
             assert_eq!(en, es, "{key:?} placeholder count differs");
             assert!(en <= 1, "{key:?} has more than one placeholder");
         }
+    }
+
+    #[test]
+    fn the_wave_one_commands_have_a_name_in_both_languages() {
+        let commands = [
+            (
+                "app:toggle-zen-mode",
+                "Toggle Zen mode",
+                "Alternar el modo Zen",
+            ),
+            ("app:help", "Help", "Ayuda"),
+            (
+                "bookmarks:toggle",
+                "Toggle bookmarks",
+                "Mostrar u ocultar marcadores",
+            ),
+            ("bookmarks:open", "Open bookmarks", "Abrir marcadores"),
+            ("templates:insert", "Insert template", "Insertar plantilla"),
+            (
+                "trash:open",
+                "Restore from trash",
+                "Restaurar de la papelera",
+            ),
+            (
+                "sync:open",
+                "Open the sync panel",
+                "Abrir el panel de sincronización",
+            ),
+            (
+                "study:flashcards-panel",
+                "Study: Open flashcards panel",
+                "Estudio: Abrir panel de tarjetas",
+            ),
+            (
+                "markdown:source-mode",
+                "Toggle source mode",
+                "Alternar el modo fuente",
+            ),
+            ("graph:local", "Open local graph", "Abrir grafo local"),
+            ("vault:switch", "Switch vault", "Cambiar de bóveda"),
+        ];
+        set(Language::En);
+        for (id, en, _) in commands {
+            assert_eq!(command_name(id, "fallback"), en, "{id}");
+        }
+        set(Language::Es);
+        for (id, _, es) in commands {
+            assert_eq!(command_name(id, "fallback"), es, "{id}");
+        }
+        set(Language::En);
+        assert_eq!(command_name("unknown:command", "Fallback"), "Fallback");
     }
 
     #[test]

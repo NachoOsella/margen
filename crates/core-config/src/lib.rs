@@ -67,6 +67,7 @@
 //! code_font = ""
 //! ui_font_size = 13.0
 //! code_font_size = 13.0
+//! motion = "full"               # full | reduced | off
 //!
 //! [hotkeys]
 //! "switcher:open" = "Mod+O"                         # one hotkey
@@ -100,7 +101,9 @@
 //! root, wikilinks, Obsidian's dark palette and hotkeys such as `Mod+O` for the quick switcher.
 //! Study starts at 20 new cards a day with a 90% retention target, raised to 95% in the final week
 //! before an exam. `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are
-//! configurable from files as the PRD requires.
+//! configurable from files as the PRD requires. Every animation is on by default;
+//! [`MotionPreference`] can reduce or turn them off. [`Keybindings::for_preset`] starts a new vault
+//! from Obsidian's shortcuts, the default, or from [`HotkeyPreset::VsCode`].
 
 mod credentials;
 mod device;
@@ -117,10 +120,12 @@ pub use device::{DeviceSettings, Sidebar, Window};
 pub use edit::SettingValue;
 pub use error::{ConfigError, Result};
 pub use keys::commands;
-pub use keys::{Chord, ChordError, Conflict, Key, KeySequence, Keybindings, Modifiers, Platform};
+pub use keys::{
+    Chord, ChordError, Conflict, HotkeyPreset, Key, KeySequence, Keybindings, Modifiers, Platform,
+};
 pub use settings::{
-    Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, NewNoteLocation,
-    Settings, Study, ThemeMode, ViewMode,
+    Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, MotionPreference,
+    NewNoteLocation, Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{
     ColorError, DEFAULT_THEME, Rgba, Theme, ThemePreset, load_theme, load_theme_with_base,
