@@ -109,6 +109,7 @@ pub struct Loaded {
 ///
 /// The session schedules with the default FSRS retention and the caller's new-card limit.
 /// [`load_with_config`] is the same session driven by the vault's study settings.
+#[cfg(test)]
 pub fn load(
     root: &Path,
     scope: &Scope,
@@ -124,10 +125,6 @@ pub fn load(
 /// queue's new-card limit, [`Study::desired_retention`] sets the schedule and an exam's base
 /// retention, and [`Study::exam_retention`] raises it in the final week before the exam. `config`
 /// still carries the caller's filter.
-///
-/// The study worker switches to this entry point once the settings reach it; [`load`] keeps the
-/// default-settings path.
-#[allow(dead_code)]
 pub fn load_with_config(
     root: &Path,
     scope: &Scope,
@@ -880,6 +877,7 @@ pub struct Overview {
 ///
 /// The plans judge the exams against the default new-card limit; [`overview_with_config`] uses the
 /// vault's study settings instead.
+#[cfg(test)]
 pub fn overview(root: &Path, now: OffsetDateTime) -> Result<Overview, String> {
     overview_with_config(root, now, &Study::default())
 }

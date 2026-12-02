@@ -44,9 +44,9 @@ An older build wrote `cards.tsv` lines of three fields: note path, a hash of the
 
 ## Reviews and exams
 
-- **Daily session.** Show due cards and a configurable number of new ones, 20 by default. Reveal with Space and rate with `1` through `4`: Again, Hard, Good, Easy. FSRS schedules the next review. Users can open the source note and filter by subject, exam, or note.
+- **Daily session.** Show due cards and a configurable number of new ones (`[study] new_cards_per_day`, 20 by default). Reveal with Space and rate with `1` through `4`: Again, Hard, Good, Easy. FSRS schedules the next review using `[study] desired_retention` (0.90 by default). Users can open the source note and filter by subject, exam, or note.
 - **Quick review.** Review cards from the open note without changing their schedule.
-- **Exam.** Record a name, date, and scope defined by folders, tags, or notes. Calculate how many new cards to see per day, raise the retention target from 90% to 95% during the last week, and warn if the plan will miss the deadline. Show estimated workload and let users prioritize important notes.
+- **Exam.** Record a name, date, and scope defined by folders, tags, or notes. Calculate how many new cards to see per day, raise the retention target from `desired_retention` (90% by default) to `[study] exam_retention` (95% by default) during the last week, and warn if the plan will miss the deadline. Show estimated workload and let users prioritize important notes.
 - **Mock exam.** Run a timed test and show results by topic. Do not update FSRS.
 - **Progress.** P1 adds an activity calendar, review streak, retention by subject, estimated workload, and topics with the most failed reviews.
 
@@ -54,7 +54,7 @@ An older build wrote `cards.tsv` lines of three fields: note path, a hash of the
 
 - **Filters and the source note.** The planner (`Study: Open exams and progress`) has a subject field: comma-separated folders (`Bio/`), tags (`#exam`, nested tags included, body or frontmatter) and notes (`Cells.md`). Review starts today's session over the matching notes. Quick review takes every card in them. During a card, `o` or the note path closes the session and opens the note at the card's line.
 - **Quick review.** `Study: Quick review of this note` takes every card of the open note in note order. Ratings are counted in memory and never reach `reviews.jsonl`.
-- **Exams.** An exam has a name, a `YYYY-MM-DD` date and a subject. The planner lists each one with its countdown, the new cards per day the plan needs, the reviews due today, and a warning when the pace exceeds the daily limit of 20 or the date has passed. Reviewing an exam uses its pace as a floor for the new-card limit and the exam retention target in the final week. Prioritizing important notes is not implemented.
+- **Exams.** An exam has a name, a `YYYY-MM-DD` date and a subject. The planner lists each one with its countdown, the new cards per day the plan needs, the reviews due today, and a warning when the pace exceeds the configured `new_cards_per_day` limit (20 by default) or the date has passed. Reviewing an exam uses its pace as a floor for the new-card limit and `exam_retention` in the final week. Prioritizing important notes is not implemented.
 - **Mock exam.** Up to 30 cards from the exam's subject, in an order fixed for the day, with one minute per card. Again counts as wrong and any other rating as right. The summary shows the score by note and the unanswered cards when the time ran out. Nothing is written to the log.
 - **Progress.** The planner shows the day streak, reviews today, retention over the last 30 days (reviews after a card's first that were not Again), cards by state (new, learning, mature at an interval of 21 days or more), and the cards with the most Again ratings. The activity calendar and retention by subject are not implemented.
 

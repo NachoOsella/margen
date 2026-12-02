@@ -35,14 +35,11 @@ const CELL_SMALL: f32 = 11.5;
 const BLANK: &str = "[...]";
 
 /// The card's question, drawn heavier than the answer.
-// The study overlay is the only caller and wires these in with its own change.
-#[allow(dead_code)]
 pub fn render_front(theme: &Theme, state: &State, note: &str, front: &str, key_prefix: &str) -> El {
     render_markdown(theme, state, note, front, key_prefix, true)
 }
 
 /// The card's answer, drawn at the note's own weight.
-#[allow(dead_code)]
 pub fn render_back(theme: &Theme, state: &State, note: &str, back: &str, key_prefix: &str) -> El {
     render_markdown(theme, state, note, back, key_prefix, false)
 }
@@ -576,7 +573,7 @@ fn missing(theme: &Theme, key: &str, label: String) -> El {
         .radius(4.0)
         .border(1.0, theme.warning)
         .border_dash(4.0, 3.0)
-        .label(format!("Missing embed {label}"))
+        .label(i18n::fill(Msg::StudyEmbedMissing, &label))
         .child(icon(&icons::FILES, 16.0).color(theme.warning))
         .child(
             text(label)
@@ -590,10 +587,10 @@ fn missing(theme: &Theme, key: &str, label: String) -> El {
 fn file_card(theme: &Theme, key: &str, path: &str, kind: embeds::Kind) -> El {
     let label = match kind {
         embeds::Kind::Pdf => "PDF",
-        embeds::Kind::Audio => "Audio",
-        embeds::Kind::Video => "Video",
-        embeds::Kind::Note => "Note",
-        embeds::Kind::Image | embeds::Kind::Other => "File",
+        embeds::Kind::Audio => i18n::t(Msg::StudyEmbedAudio),
+        embeds::Kind::Video => i18n::t(Msg::StudyEmbedVideo),
+        embeds::Kind::Note => i18n::t(Msg::StudyEmbedNote),
+        embeds::Kind::Image | embeds::Kind::Other => i18n::t(Msg::StudyEmbedFile),
     };
     row()
         .key(key.to_owned())

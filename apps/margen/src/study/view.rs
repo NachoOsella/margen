@@ -10,7 +10,10 @@ use rune::{
     Align, Color, El, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
 };
 
-use super::{ExamRow, Mode, Overlay, Overview, Pending, Planner, RATINGS, Scope, Session, Summary};
+use super::{
+    ExamRow, Mode, Overlay, Overview, Pending, Planner, RATINGS, Scope, Session, Summary, rich,
+    strings,
+};
 use crate::State;
 use crate::i18n::{self, Msg};
 use crate::icons;
@@ -28,12 +31,6 @@ const CARD_PAD: f32 = 16.0;
 const RADIUS: f32 = 8.0;
 /// The header row of every screen.
 const HEADER_HEIGHT: f32 = 48.0;
-const RATING_NAMES: [Msg; 4] = [
-    Msg::StudyAgain,
-    Msg::StudyHard,
-    Msg::StudyGood,
-    Msg::StudyEasy,
-];
 
 /// Most of the failed cards the planner lists.
 const FAILED_SHOWN: usize = 5;
@@ -44,7 +41,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             theme,
             "study:loading",
             i18n::t(Msg::StudyLoading),
-            &scope_label(scope),
+            &strings::scope_label(scope),
         ),
         Some(Overlay::Empty {
             scope,
@@ -59,6 +56,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ),
         Some(Overlay::Card(session)) => card(
             theme,
+            state,
             session,
             state.study.current_pending(),
             state.study.save_error.as_deref(),
@@ -75,23 +73,6 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .center()
         .fill(theme.scrim())
         .child(content)
-}
-
-fn scope_label(scope: &Scope) -> String {
-    match scope {
-        Scope::Note(path) => path.clone(),
-        Scope::Vault => i18n::t(Msg::StudyWholeVault).to_owned(),
-        Scope::Subject(subject) => subject.to_string(),
-        Scope::Exam(exam) => exam.name.clone(),
-    }
-}
-
-fn mode_label(mode: Mode) -> &'static str {
-    i18n::t(match mode {
-        Mode::Review => Msg::StudyReview,
-        Mode::Quick => Msg::StudyQuickReview,
-        Mode::Mock => Msg::StudyMockExam,
-    })
 }
 
 // The modal shell.
@@ -237,7 +218,7 @@ fn notice(theme: &Theme, key: &str, title: &str, detail: &str) -> El {
 
 fn empty(theme: &Theme, scope: &Scope, later: usize, skipped: usize) -> El {
     let mut detail = if later > 0 {
-        i18n::fill(Msg::StudyNothingDue, &later.to_string())
+        strings::nothing_due(later)
     } else {
         i18n::t(match scope {
             Scope::Note(_) => Msg::StudyNoteHasNoCards,
@@ -248,7 +229,7 @@ fn empty(theme: &Theme, scope: &Scope, later: usize, skipped: usize) -> El {
     };
     if skipped > 0 {
         detail.push(' ');
-        detail.push_str(&i18n::fill(Msg::StudyNotesUnread, &skipped.to_string()));
+        detail.push_str(&strings::notes_skipped(skipped));
     }
     notice(theme, "study:empty", i18n::t(Msg::StudyNoCards), &detail)
 }
@@ -257,6 +238,7 @@ fn empty(theme: &Theme, scope: &Scope, later: usize, skipped: usize) -> El {
 
 fn card(
     theme: &Theme,
+    state: &State,
     session: &Session,
     pending: Option<&Pending>,
     save_error: Option<&str>,
@@ -273,18 +255,21 @@ fn card(
         .fill(theme.bg_secondary)
         .border(1.0, theme.border)
         .child(source_chip(theme, &current.note))
-        .child(front_body(theme, &current.front));
+        .child(front_body(theme, state, &current.note, &current.front));
     if session.revealed {
-        surface = surface
-            .child(reveal_rule(theme))
-            .child(back_body(theme, &current.back));
+        surface = surface.child(reveal_rule(theme)).child(back_body(
+            theme,
+            state,
+            &current.note,
+            &current.back,
+        ));
     }
     let mut content = col().w_full().px(PAD).py(16.0).gap(12.0).child(surface);
     if session.dropped > 0 {
         content = content.child(warning_banner(
             theme,
             None,
-            &i18n::fill(Msg::StudyCardsLeft, &session.dropped.to_string()),
+            &strings::cards_left(session.dropped),
         ));
     }
     modal(
@@ -313,7 +298,7 @@ fn card_header(theme: &Theme, session: &Session) -> El {
                 theme.accent_soft,
                 theme.accent,
                 theme.accent.alpha(0.30),
-                mode_label(session.mode),
+                strings::mode_name(session.mode),
             )
             .key("study:mode"),
         )
@@ -331,7 +316,7 @@ fn card_header(theme: &Theme, session: &Session) -> El {
             theme.tint,
             theme.text_muted,
             theme.border,
-            &format!("{shown} / {total}"),
+            &strings::progress(shown, total),
         )
         .key("study:progress"),
     );
@@ -350,8 +335,9 @@ fn card_header(theme: &Theme, session: &Session) -> El {
                 } else {
                     theme.border
                 },
-                &format!("{}:{:02}", seconds / 60, seconds % 60),
+                &strings::mock_timer(seconds),
             )
+            .label(strings::time_left(seconds))
             .key("study:timer"),
         );
     }
@@ -402,34 +388,29 @@ fn source_chip(theme: &Theme, note: &str) -> El {
         .child(spacer())
 }
 
-/// The question side of the card. The rich Markdown renderer takes over from here.
-fn front_body(theme: &Theme, front: &str) -> El {
-    text(front.to_owned())
-        .key("study:front")
-        .font(theme.note(500.0))
-        .color(theme.text_normal)
-        .w_full()
-        .wrap()
+/// The question side of the card, drawn with Markdown, code, images, LaTeX and cloze pills.
+fn front_body(theme: &Theme, state: &State, note: &str, front: &str) -> El {
+    rich::render_front(theme, state, note, front, "study:front")
 }
 
 /// The answer side, shown under the rule that separates it from the question.
-fn back_body(theme: &Theme, back: &str) -> El {
-    text(back.to_owned())
-        .key("study:back")
-        .font(theme.note(400.0))
-        .color(theme.text_normal)
-        .w_full()
-        .wrap()
+fn back_body(theme: &Theme, state: &State, note: &str, back: &str) -> El {
+    rich::render_back(theme, state, note, back, "study:back")
 }
 
-/// The rule between the question and the answer: an accent tick opening a hairline. It marks the
-/// seam the rich renderer later labels.
+/// The rule between the question and the answer: an accent tick, micro-label, and hairline.
 fn reveal_rule(theme: &Theme) -> El {
     row()
         .w_full()
         .items_center()
-        .gap(2.0)
-        .child(el().w(20.0).h(2.0).radius(1.0).fill(theme.accent))
+        .gap(8.0)
+        .child(el().w(16.0).h(2.0).radius(1.0).fill(theme.accent))
+        .child(
+            text(strings::answer_label())
+                .font(theme::ui_small(600.0))
+                .color(theme.text_faint)
+                .nowrap(),
+        )
         .child(el().h(1.0).grow(1.0).fill(theme.border))
 }
 
@@ -496,21 +477,21 @@ fn reveal_button(theme: &Theme) -> El {
                         .color(theme.accent)
                         .nowrap(),
                 )
-                .child(keycap(theme, "space")),
+                .child(keycap(theme, i18n::t(Msg::StudyKeySpace))),
         )
 }
 
 fn rating_row(theme: &Theme) -> El {
     let mut buttons = row().w_full().gap(8.0);
-    for (slot, rating) in RATINGS.into_iter().enumerate() {
-        buttons = buttons.child(rating_button(theme, slot, rating));
+    for rating in RATINGS {
+        buttons = buttons.child(rating_button(theme, rating));
     }
     buttons
 }
 
-fn rating_button(theme: &Theme, slot: usize, rating: Rating) -> El {
+fn rating_button(theme: &Theme, rating: Rating) -> El {
     let tone = rating_tone(theme, rating);
-    let name = i18n::t(RATING_NAMES[slot]);
+    let name = strings::rating_name(rating);
     row()
         .key(format!("study:rate:{}", rating.level()))
         .role("button")
@@ -625,7 +606,7 @@ fn summary_view(theme: &Theme, summary: &Summary, state: &State) -> El {
         content = content.child(warning_banner(
             theme,
             None,
-            &i18n::fill(Msg::StudyCardsLeft, &summary.dropped.to_string()),
+            &strings::cards_left(summary.dropped),
         ));
     }
     if let Some(error) = &state.study.save_error {
@@ -635,10 +616,11 @@ fn summary_view(theme: &Theme, summary: &Summary, state: &State) -> El {
             &i18n::fill(Msg::StudySomeNotSaved, error),
         ));
     }
+    let title = strings::mode_name(summary.mode);
     modal(
         theme,
-        mode_label(summary.mode),
-        plain_header(theme, Some(&icons::CHECK), mode_label(summary.mode)),
+        title,
+        plain_header(theme, Some(&icons::CHECK), title),
         scrolling(content),
         Some(footer_bar(
             theme,
@@ -660,9 +642,9 @@ fn summary_card(theme: &Theme, summary: &Summary) -> El {
     let headline = if summary.mode == Mode::Mock {
         let right: usize = summary.results.iter().map(|(_, right, _)| right).sum();
         let asked = summary.total() + summary.unanswered;
-        i18n::fill(Msg::StudyMockScore, &format!("{right} / {asked}"))
+        strings::mock_score(right, asked)
     } else {
-        i18n::fill(Msg::StudyReviewed, &summary.total().to_string())
+        strings::reviewed(summary.total())
     };
     let mut card = col()
         .w_full()
@@ -685,7 +667,7 @@ fn summary_card(theme: &Theme, summary: &Summary) -> El {
             card = card.child(bar_row(
                 theme,
                 note_label(theme, note),
-                format!("{right} / {asked}"),
+                strings::score(*right, *asked),
                 *right as f32 / (*asked).max(1) as f32,
                 theme.accent,
             ));
@@ -716,7 +698,7 @@ fn note_label(theme: &Theme, note: &str) -> El {
 }
 
 fn rating_label(theme: &Theme, slot: usize) -> El {
-    text(i18n::t(RATING_NAMES[slot]))
+    text(strings::rating_name(RATINGS[slot]))
         .font(theme::ui_small(600.0))
         .color(theme.text_muted)
         .w(64.0)
@@ -911,11 +893,7 @@ fn exams_card(theme: &Theme, planner: &Planner) -> El {
 fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
     let exam = &row_data.exam;
     let plan = &row_data.plan;
-    let when = match plan.status() {
-        PlanStatus::Past => i18n::t(Msg::StudyExamPast).to_owned(),
-        PlanStatus::Today => i18n::t(Msg::StudyExamToday).to_owned(),
-        PlanStatus::Ahead => i18n::fill(Msg::StudyDaysLeft, &plan.days_left().to_string()),
-    };
+    let when = strings::exam_countdown(plan);
     let (when_fill, when_tone) = match plan.status() {
         PlanStatus::Past => (theme.warning.alpha(0.16), theme.warning),
         PlanStatus::Today => (theme.accent_soft, theme.accent),
@@ -965,21 +943,19 @@ fn exam_row(theme: &Theme, row_data: &ExamRow) -> El {
                     theme.tint,
                     theme.text_muted,
                     theme.border,
-                    &i18n::fill(Msg::StudyNewPerDay, &plan.new_cards_per_day().to_string()),
+                    &strings::new_per_day(plan.new_cards_per_day()),
                 ))
                 .child(chip(
                     theme.tint,
                     theme.text_muted,
                     theme.border,
-                    &i18n::fill(Msg::StudyDueToday, &row_data.due_today.to_string()),
+                    &strings::due_today(row_data.due_today),
                 )),
         );
     if !plan.is_feasible() {
         let warning = match plan.status() {
             PlanStatus::Past => i18n::t(Msg::StudyExamPast).to_owned(),
-            PlanStatus::Today | PlanStatus::Ahead => {
-                i18n::fill(Msg::StudyBehind, &plan.new_cards.to_string())
-            }
+            PlanStatus::Today | PlanStatus::Ahead => strings::behind_plan(plan.new_cards),
         };
         info = info.child(warning_banner(
             theme,
@@ -1038,9 +1014,7 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
         Some(Err(error)) => card = card.child(warning_banner(theme, None, error)),
         Some(Ok(overview)) => {
             let progress = &overview.progress;
-            let retention = progress
-                .retention
-                .map_or_else(|| "-".to_owned(), |share| format!("{:.0}%", share * 100.0));
+            let retention = strings::retention(progress.retention);
             card = card.child(
                 row()
                     .w_full()
@@ -1067,10 +1041,7 @@ fn progress_card(theme: &Theme, overview: Option<&Result<Overview, String>>) -> 
                         theme,
                         "study:stat:states",
                         i18n::t(Msg::StudyCardStates),
-                        format!(
-                            "{} / {} / {}",
-                            progress.new, progress.learning, progress.mature
-                        ),
+                        strings::card_states(progress.new, progress.learning, progress.mature),
                     )),
             );
             if !progress.failed.is_empty() {
@@ -1220,7 +1191,7 @@ fn scope_chip(theme: &Theme, scope: &Scope) -> Option<El> {
             .fill(theme.tint)
             .border(1.0, theme.border)
             .child(
-                text(scope_label(scope))
+                text(strings::scope_label(scope))
                     .font(theme::ui_small(500.0))
                     .color(theme.text_faint)
                     .max_w(150.0)
@@ -1386,19 +1357,12 @@ pub fn unsaved_bar(theme: &Theme, state: &State) -> Option<El> {
     if count == 0 {
         return None;
     }
-    let count_text = count.to_string();
-    let label = if writing {
-        i18n::fill(Msg::StudySavingRatings, &count_text)
-    } else if state.study.close_when_saved.is_some() {
-        i18n::fill(Msg::StudyUnsavedClosing, &count_text)
-    } else {
-        i18n::fill(Msg::StudyUnsavedRatings, &count_text)
-    };
+    let label = strings::unsaved_banner(count, writing, state.study.close_when_saved.is_some());
     Some(
         row()
             .key("study:unsaved")
             .role("status")
-            .label(i18n::t(Msg::StudyUnsavedTitle))
+            .label(strings::unsaved_title(count))
             .pin(Some(12.0), None, None, Some(12.0))
             .px(14.0)
             .py(10.0)

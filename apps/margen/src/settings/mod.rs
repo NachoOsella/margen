@@ -37,15 +37,17 @@ pub enum Page {
     Editor,
     Files,
     Appearance,
+    Study,
     Hotkeys,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Page::General,
         Page::Editor,
         Page::Files,
         Page::Appearance,
+        Page::Study,
         Page::Hotkeys,
     ];
 
@@ -55,6 +57,7 @@ impl Page {
             Page::Editor => t(Msg::PageEditor),
             Page::Files => t(Msg::PageFiles),
             Page::Appearance => t(Msg::PageAppearance),
+            Page::Study => t(Msg::PageStudy),
             Page::Hotkeys => t(Msg::PageHotkeys),
         }
     }
@@ -65,6 +68,7 @@ impl Page {
             Self::Editor => Msg::SettingsEditorSummary,
             Self::Files => Msg::SettingsFilesSummary,
             Self::Appearance => Msg::SettingsAppearanceSummary,
+            Self::Study => Msg::StudyDailyNewCardsHelp,
             Self::Hotkeys => Msg::SettingsHotkeysSummary,
         })
     }
@@ -75,6 +79,7 @@ impl Page {
             Self::Editor => &icons::NEW_NOTE,
             Self::Files => &icons::FILES,
             Self::Appearance => &icons::PALETTE,
+            Self::Study => &icons::BOOK_OPEN,
             Self::Hotkeys => &icons::KEYBOARD,
         }
     }
@@ -86,6 +91,7 @@ impl Page {
             Page::Editor => "editor",
             Page::Files => "files",
             Page::Appearance => "appearance",
+            Page::Study => "study",
             Page::Hotkeys => "hotkeys",
         }
     }

@@ -1,52 +1,39 @@
 //! Study settings: the daily new-card limit and the FSRS retention targets.
-//!
-//! The page is ready to be mounted as a Study section of the settings modal; until the nav has
-//! that section nothing calls [`view`]. The labels are English until `i18n` carries them.
 
-use rune::{El, col, text};
+use rune::{El, col, el, text};
 
 use crate::State;
 use crate::settings::controls::{self, Slider};
-use crate::theme::{self, Theme};
+use crate::study::strings;
+use crate::theme::Theme;
 
 const NEW_CARDS_PER_DAY: [&str; 2] = ["study", "new_cards_per_day"];
 const DESIRED_RETENTION: [&str; 2] = ["study", "desired_retention"];
 const EXAM_RETENTION: [&str; 2] = ["study", "exam_retention"];
 
-const DAILY_NEW_CARDS: &str = "New cards per day";
-const DAILY_NEW_CARDS_HELP: &str = "New cards a review session introduces in one day.";
-const DESIRED_RETENTION_LABEL: &str = "Desired retention";
-const DESIRED_RETENTION_HELP: &str = "How much you aim to remember when a card comes due. A higher target means shorter intervals and more reviews.";
-const EXAM_RETENTION_LABEL: &str = "Final-week exam retention";
-const EXAM_RETENTION_HELP: &str =
-    "Target for the last week before an exam. It is never lower than the desired retention.";
-const INFO_TITLE: &str = "How Study schedules cards";
-const INFO_BODY: &str = "A session starts with the new cards still allowed today and then shows every card that is due. Desired retention is the share of reviews you want to remember when a card comes back. In the final week before an exam the target rises to the exam retention so the last reviews land closer to the exam day.";
-
-/// The Study settings section: three sliders and a card that explains how they interact.
-#[allow(dead_code)]
+/// The Study settings section: three sliders in a card and a note that explains them.
 pub fn view(theme: &Theme, state: &State) -> El {
     let study = &state.settings.config.study;
     let cards = study.new_cards_per_day as f32;
     let desired = percent(study.desired_retention);
     let exam = percent(study.exam_retention);
-    col()
-        .w_full()
+
+    let limits = controls::card(theme)
         .child(controls::setting_row(
             theme,
             "new-cards-per-day",
-            DAILY_NEW_CARDS,
-            DAILY_NEW_CARDS_HELP,
+            strings::daily_new_cards_label(),
+            strings::daily_new_cards_help(),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:new-cards-per-day",
-                    label: DAILY_NEW_CARDS,
+                    label: strings::daily_new_cards_label(),
                     value: cards,
                     min: 0.0,
                     max: 100.0,
                     step: 5.0,
-                    display: format!("{cards:.0} cards"),
+                    display: strings::cards(study.new_cards_per_day),
                     enabled: true,
                 },
                 |state, value| {
@@ -60,21 +47,22 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 },
             ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "desired-retention",
-            DESIRED_RETENTION_LABEL,
-            DESIRED_RETENTION_HELP,
+            strings::target_retention_label(),
+            strings::target_retention_help(),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:desired-retention",
-                    label: DESIRED_RETENTION_LABEL,
+                    label: strings::target_retention_label(),
                     value: desired,
                     min: 75.0,
                     max: 98.0,
                     step: 1.0,
-                    display: format!("{desired:.0}%"),
+                    display: strings::percent(f64::from(desired)),
                     enabled: true,
                 },
                 |state, value| {
@@ -90,21 +78,22 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 },
             ),
         ))
+        .child(separator(theme))
         .child(controls::setting_row(
             theme,
             "exam-retention",
-            EXAM_RETENTION_LABEL,
-            EXAM_RETENTION_HELP,
+            strings::exam_retention_label(),
+            strings::exam_retention_help(),
             controls::slider(
                 theme,
                 Slider {
                     key: "settings:slider:exam-retention",
-                    label: EXAM_RETENTION_LABEL,
+                    label: strings::exam_retention_label(),
                     value: exam,
                     min: 80.0,
                     max: 99.0,
                     step: 1.0,
-                    display: format!("{exam:.0}%"),
+                    display: strings::percent(f64::from(exam)),
                     enabled: true,
                 },
                 |state, value| {
@@ -119,8 +108,17 @@ pub fn view(theme: &Theme, state: &State) -> El {
                     });
                 },
             ),
-        ))
+        ));
+
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(limits)
         .child(info_card(theme))
+}
+
+fn separator(theme: &Theme) -> El {
+    el().w_full().h(1.0).fill(theme.border)
 }
 
 /// The stored retention as the whole percent the slider shows.
@@ -139,25 +137,21 @@ fn count(value: f32) -> usize {
 }
 
 fn info_card(theme: &Theme) -> El {
-    col()
+    controls::card(theme)
         .key("settings:study:info")
-        .w_full()
-        .my(12.0)
-        .px(12.0)
-        .py(10.0)
+        .px(14.0)
+        .py(12.0)
         .gap(4.0)
-        .radius(6.0)
-        .fill(theme.code_bg)
-        .border(1.0, theme.border)
+        .fill(theme.bg_secondary)
         .child(
-            text(INFO_TITLE)
-                .font(theme::settings_name())
+            text(strings::retention_note_title())
+                .font(theme.ui(600.0))
                 .color(theme.text_normal)
                 .w_full(),
         )
         .child(
-            text(INFO_BODY)
-                .font(theme::settings_description())
+            text(strings::retention_note())
+                .font(theme.ui_at(12.0, 400.0).lh(17.0))
                 .color(theme.text_muted)
                 .w_full()
                 .wrap(),
