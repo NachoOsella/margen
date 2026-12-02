@@ -180,6 +180,12 @@ impl Scheduler {
         }
     }
 
+    /// Projected whole-day intervals, in Again, Hard, Good, Easy order.
+    pub fn preview_intervals(&self, previous: Option<&CardState>, now: OffsetDateTime) -> [u32; 4] {
+        [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy]
+            .map(|rating| self.review(previous, rating, now).interval_days().max(1) as u32)
+    }
+
     /// Whole days until a card with `stability` decays to the desired retention.
     pub fn interval_days(&self, stability: f64) -> u32 {
         let days = (stability / FACTOR) * (self.desired_retention.powf(DECAY.recip()) - 1.0);

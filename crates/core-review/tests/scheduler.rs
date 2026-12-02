@@ -85,6 +85,34 @@ fn replays_a_scripted_sequence_like_fsrs_5_reference() {
 }
 
 #[test]
+fn previews_new_cards_and_shortens_projections_at_exam_retention() {
+    let now = datetime!(2025-01-01 09:00 UTC);
+    let daily = Scheduler::new();
+    let exam = daily.with_desired_retention(0.95);
+    assert_eq!(daily.preview_intervals(None, now), [1, 1, 3, 16]);
+    assert_eq!(exam.preview_intervals(None, now), [1, 1, 1, 7]);
+}
+
+#[test]
+fn previews_the_next_review_of_a_learned_card_including_a_lapse() {
+    let now = datetime!(2025-01-01 09:00 UTC);
+    let scheduler = Scheduler::new();
+    let first = scheduler.review(None, Rating::Good, now);
+    let learned = scheduler.review(Some(&first), Rating::Good, first.due);
+    let [again, hard, good, easy] = scheduler.preview_intervals(Some(&learned), learned.due);
+    assert!(u32::try_from(learned.interval_days()).unwrap() > again);
+    assert!(again < hard && hard < good && good < easy);
+    assert_eq!(
+        scheduler
+            .review(Some(&learned), Rating::Again, learned.due)
+            .interval_days(),
+        i64::from(again)
+    );
+    let exam = scheduler.with_desired_retention(0.95);
+    assert!(exam.preview_intervals(Some(&learned), learned.due)[2] < good);
+}
+
+#[test]
 fn a_first_rating_sets_the_initial_stability_and_difficulty() {
     let scheduler = Scheduler::new();
     let now = datetime!(2025-03-01 12:00 UTC);
