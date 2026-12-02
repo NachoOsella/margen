@@ -442,7 +442,190 @@ pub fn maturity(maturity: CardMaturity) -> &'static str {
 }
 
 pub fn skip_card() -> &'static str {
-    both("Skip (S)", "Posponer (S)")
+    both("Skip", "Posponer")
+}
+
+/// The hero line over the hub.
+pub fn today_title() -> &'static str {
+    both("Today's study", "Estudio de hoy")
+}
+
+/// The streak badge in the hub's hero strip.
+pub fn streak_badge(days: u32) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "Racha de {} {}",
+            number(days as usize),
+            if days == 1 { "día" } else { "días" }
+        ),
+        Lang::En => format!("{}-day streak", number(days as usize)),
+    }
+}
+
+/// The short labels of the four progress tiles.
+pub fn kpi_streak() -> &'static str {
+    both("Streak", "Racha")
+}
+
+pub fn kpi_today() -> &'static str {
+    both("Reviewed today", "Repasadas hoy")
+}
+
+pub fn kpi_retention() -> &'static str {
+    both("30-day retention", "Retención a 30 días")
+}
+
+pub fn kpi_maturity() -> &'static str {
+    both("Card maturity", "Madurez")
+}
+
+/// A day count under the streak tile.
+pub fn days_unit(days: u32) -> &'static str {
+    match (i18n::active(), days == 1) {
+        (Lang::Es, true) => "día",
+        (Lang::Es, false) => "días",
+        (Lang::En, true) => "day",
+        (Lang::En, false) => "days",
+    }
+}
+
+/// The share of the vault's cards that are mature, under the maturity tile.
+pub fn mature_share(share: f64) -> String {
+    match i18n::active() {
+        Lang::Es => format!("{} maduras", percent(share * 100.0)),
+        Lang::En => format!("{} mature", percent(share * 100.0)),
+    }
+}
+
+/// One entry of the maturity legend: the count and the state.
+pub fn maturity_count(count: usize, maturity: CardMaturity) -> String {
+    let one = count == 1;
+    let word = match (i18n::active(), maturity) {
+        (Lang::En, CardMaturity::New) => "new",
+        (Lang::En, CardMaturity::Learning) => "learning",
+        (Lang::En, CardMaturity::Mature) => "mature",
+        (Lang::Es, CardMaturity::New) => {
+            if one {
+                "nueva"
+            } else {
+                "nuevas"
+            }
+        }
+        (Lang::Es, CardMaturity::Learning) => "en aprendizaje",
+        (Lang::Es, CardMaturity::Mature) => {
+            if one {
+                "madura"
+            } else {
+                "maduras"
+            }
+        }
+    };
+    format!("{} {word}", number(count))
+}
+
+/// The days of the heatmap with at least one review.
+pub fn active_days(active: usize, total: usize) -> String {
+    format!("{} / {}", number(active), number(total))
+}
+
+pub fn active_days_label() -> &'static str {
+    both("Active days", "Días activos")
+}
+
+pub fn best_day_label() -> &'static str {
+    both("Best day", "Mejor día")
+}
+
+/// The weekday initials beside the heatmap rows, Monday first.
+pub fn weekday_initial(index: usize) -> &'static str {
+    const EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+    const ES: [&str; 7] = ["L", "M", "X", "J", "V", "S", "D"];
+    match i18n::active() {
+        Lang::Es => ES[index % 7],
+        Lang::En => EN[index % 7],
+    }
+}
+
+/// The pill an exam shows inside its final week, with the retention the sessions aim for.
+pub fn final_week(retention: f64) -> String {
+    match i18n::active() {
+        Lang::Es => format!("Última semana · {}", percent(retention * 100.0)),
+        Lang::En => format!("Final week · {}", percent(retention * 100.0)),
+    }
+}
+
+/// How much of an exam's scope has been studied at least once.
+pub fn coverage(reviewed: usize, scope: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} de {} tarjetas estudiadas",
+            number(reviewed),
+            number(scope)
+        ),
+        Lang::En => format!("{} of {} cards studied", number(reviewed), number(scope)),
+    }
+}
+
+/// The exam form's title, while adding and while editing.
+pub fn new_exam_title() -> &'static str {
+    both("New exam", "Nuevo examen")
+}
+
+pub fn editing_exam(name: &str) -> String {
+    match i18n::active() {
+        Lang::Es => format!("Editando «{name}»"),
+        Lang::En => format!("Editing \u{201c}{name}\u{201d}"),
+    }
+}
+
+/// An exam marker under the forecast: its name and date.
+pub fn exam_marker(name: &str, date: &str) -> String {
+    format!("{name} · {date}")
+}
+
+/// How many times a note's cards were rated Again.
+pub fn failures(count: usize) -> String {
+    match i18n::active() {
+        Lang::Es => format!(
+            "{} {}",
+            number(count),
+            if count == 1 { "fallo" } else { "fallos" }
+        ),
+        Lang::En => format!(
+            "{} {}",
+            number(count),
+            if count == 1 { "lapse" } else { "lapses" }
+        ),
+    }
+}
+
+/// The summary's line over the headline.
+pub fn session_complete() -> &'static str {
+    both("Session complete", "Sesión completada")
+}
+
+/// The share of a session one rating took.
+pub fn share(count: usize, total: usize) -> String {
+    let total = total.max(1) as f64;
+    format!(
+        "{} · {}",
+        number(count),
+        percent(count as f64 * 100.0 / total)
+    )
+}
+
+/// The retention targets in one line, for the study settings note.
+pub fn retention_summary(desired: f64, exam: f64) -> String {
+    let desired = percent(desired * 100.0);
+    let exam = percent(exam.max(0.0) * 100.0);
+    match i18n::active() {
+        Lang::Es => format!(
+            "Cada tarjeta vuelve cuando su recuerdo baja al {desired}; en la última semana antes de un examen, al {exam}."
+        ),
+        Lang::En => format!(
+            "Each card comes back when its recall drops to {desired}; in the final week before an exam, to {exam}."
+        ),
+    }
 }
 
 pub fn hub_title() -> &'static str {

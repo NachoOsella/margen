@@ -118,12 +118,12 @@ fn block(cx: &Ctx, block: &Block, key: &str, depth: u32) -> El {
         BlockKind::List(list) => list_view(cx, list, key, depth),
         BlockKind::Quote(inner) => quote_view(cx, inner, key, depth),
         BlockKind::Callout(callout) => callout_view(cx, callout, key, depth),
-        BlockKind::CodeBlock(code) => code_block(cx.theme, &code.text, key),
+        BlockKind::CodeBlock(code) => code_block(cx.theme, code.lang.as_deref(), &code.text, key),
         BlockKind::Table(table) => table_block(cx, table, key),
         BlockKind::ThematicBreak => rule(cx.theme, key),
         BlockKind::Html(html) => text(html.trim_end().to_owned())
             .key(key.to_owned())
-            .font(cx.theme.mono_at(13.0))
+            .font(cx.theme.code())
             .color(cx.theme.text_faint)
             .w_full()
             .wrap(),
@@ -262,7 +262,8 @@ fn quote_view(cx: &Ctx, inner: &[Block], key: &str, depth: u32) -> El {
         .w_full()
         .border_sides([0.0, 0.0, 0.0, 3.0], cx.theme.accent.alpha(0.7))
         .pl(16.0)
-        .py(4.0)
+        .pr(4.0)
+        .py(6.0)
         .gap(8.0)
         .children(blocks(cx, inner, key, depth + 1))
 }
@@ -283,25 +284,27 @@ fn callout_view(cx: &Ctx, callout: &Callout, key: &str, depth: u32) -> El {
         .w_full()
         .fill(tint.alpha(0.10))
         .border_sides([0.0, 0.0, 0.0, 3.0], tint)
-        .radius(6.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
         .child(
             row()
                 .key(format!("{key}:header"))
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .px(12.0)
-                .py(8.0)
+                .px(14.0)
+                .pt(10.0)
+                .pb(6.0)
                 .child(icon(glyph, 16.0).color(tint))
                 .child(el().grow(1.0).min_w(0.0).child(title)),
         )
         .child(
             col()
                 .w_full()
-                .px(12.0)
+                .px(14.0)
                 .pt(2.0)
-                .pb(10.0)
-                .gap(6.0)
+                .pb(12.0)
+                .gap(8.0)
                 .children(blocks(
                     cx,
                     &callout.blocks,
@@ -331,37 +334,66 @@ fn tone(value: &str) -> Color {
     rune::color::hex(value).expect("callout tones are valid sRGB hex")
 }
 
-fn code_block(theme: &Theme, source: &str, key: &str) -> El {
-    el().key(key.to_owned())
+/// A fenced block on the code surface, under a quiet header naming its language when the fence
+/// gave one. The code reads a point larger than in a note: a card is read at arm's length.
+fn code_block(theme: &Theme, lang: Option<&str>, source: &str, key: &str) -> El {
+    let mut block = col()
+        .key(key.to_owned())
         .w_full()
         .fill(theme.code_bg)
         .border(1.0, theme.border)
-        .radius(6.0)
-        .px(14.0)
-        .py(12.0)
-        .child(
+        .radius(8.0)
+        .clip_rounded(8.0);
+    if let Some(lang) = lang.filter(|lang| !lang.is_empty()) {
+        block = block.child(
+            row()
+                .key(format!("{key}:lang"))
+                .w_full()
+                .h(26.0)
+                .px(14.0)
+                .items_center()
+                .fill(
+                    theme
+                        .text_normal
+                        .alpha(if theme.dark { 0.03 } else { 0.025 }),
+                )
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.7))
+                .child(
+                    text(lang.to_owned())
+                        .font(theme.mono_at((theme.code_size - 2.0).max(9.0)))
+                        .color(theme.text_faint)
+                        .nowrap(),
+                ),
+        );
+    }
+    block.child(
+        el().w_full().px(14.0).py(12.0).child(
             text(source.trim_end_matches('\n').to_owned())
-                .font(theme.mono_at(14.0))
+                .font(theme.mono_at(theme.code_size + 1.0))
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
-        )
+        ),
+    )
 }
 
+/// A display formula, centered in its own frame with room above and below, as a printed
+/// equation sits.
 fn math_block(theme: &Theme, source: &str, key: &str) -> El {
     row()
         .key(key.to_owned())
         .w_full()
         .fill(theme.code_bg)
-        .border(1.0, theme.border)
-        .radius(6.0)
-        .px(14.0)
-        .py(12.0)
+        .border(1.0, theme.border.alpha(0.8))
+        .radius(8.0)
+        .px(18.0)
+        .py(16.0)
         .justify_center()
         .child(
             text(source.trim().to_owned())
-                .font(theme.mono_at(14.0))
-                .color(theme.text_muted)
+                .font(theme.mono_at(theme.code_size + 1.0))
+                .color(theme.text_normal)
+                .align(Align::Center)
                 .wrap(),
         )
 }
@@ -534,7 +566,8 @@ fn picture(cx: &Ctx, key: &str, path: &str, label: &str) -> El {
             .w_full()
             .h(110.0)
             .fill(theme.bg_secondary)
-            .radius(4.0)
+            .border(1.0, theme.border.alpha(0.6))
+            .radius(8.0)
             .center()
             .child(
                 text(file_name(path).to_owned())
@@ -553,7 +586,10 @@ fn picture(cx: &Ctx, key: &str, path: &str, label: &str) -> El {
             };
             el().key(key.to_owned())
                 .w(width.min(cap))
-                .radius(4.0)
+                .self_center()
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .border(1.0, theme.border.alpha(0.6))
                 .label(label.to_owned())
                 .pixels(image.pixels())
         }
@@ -569,15 +605,15 @@ fn missing(theme: &Theme, key: &str, label: String) -> El {
         .items_center()
         .gap(8.0)
         .px(12.0)
-        .py(8.0)
-        .radius(4.0)
+        .py(9.0)
+        .radius(8.0)
         .border(1.0, theme.warning)
         .border_dash(4.0, 3.0)
         .label(i18n::fill(Msg::StudyEmbedMissing, &label))
         .child(icon(&icons::FILES, 16.0).color(theme.warning))
         .child(
             text(label)
-                .font(theme.mono_at(13.0))
+                .font(theme.code())
                 .color(theme.text_muted)
                 .truncate(),
         )
@@ -600,7 +636,7 @@ fn file_card(theme: &Theme, key: &str, path: &str, kind: embeds::Kind) -> El {
         .px(12.0)
         .py(10.0)
         .fill(theme.bg_secondary)
-        .radius(6.0)
+        .radius(8.0)
         .border(1.0, theme.border)
         .label(format!("{label} {}", file_name(path)))
         .child(icon(&icons::FILES, 18.0).color(theme.text_muted))
@@ -616,7 +652,7 @@ fn file_card(theme: &Theme, key: &str, path: &str, kind: embeds::Kind) -> El {
                 )
                 .child(
                     text(label.to_owned())
-                        .font(theme.ui_at(11.5, 400.0))
+                        .font(theme.ui_at((theme.ui_size - 1.5).max(9.0), 400.0))
                         .color(theme.text_faint),
                 ),
         )
@@ -843,6 +879,8 @@ impl Flow {
             let start = self.len();
             self.text.push_str(found.shown);
             let range = start..self.len();
+            // The blank writes in the accent so the gap reads as a question; the answer keeps
+            // the body color at full contrast on the same pill, so the tested term pops.
             let color = if found.answer {
                 theme.text_normal
             } else {
@@ -855,8 +893,8 @@ impl Flow {
                 SpanBox::new()
                     .bg(theme.accent_soft)
                     .border(theme.accent, 1.0)
-                    .radius(4.0)
-                    .pad(4.0),
+                    .radius(5.0)
+                    .pad(5.0),
             ));
             rest = &rest[found.end..];
         }
@@ -1094,6 +1132,15 @@ mod tests {
             .find(|element| element.text.as_deref() == Some("fn main() {}"))
             .expect("the code text");
         assert_eq!(inner.text_style.expect("code style").size, 14.0);
+        assert!(
+            texts(&rt).iter().any(|text| text == "rust"),
+            "the fence's language names the block"
+        );
+        let bare = render("```\nplain\n```", false);
+        assert!(
+            bare.find("card:block-0:lang").is_none(),
+            "a fence without a language draws no header"
+        );
     }
 
     #[test]

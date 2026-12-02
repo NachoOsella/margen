@@ -1,9 +1,10 @@
 //! Study settings: the daily new-card limit and the FSRS retention targets.
 
-use rune::El;
+use rune::{El, col, icon, row, text};
 
 use crate::State;
 use crate::i18n::{Msg, t};
+use crate::icons;
 use crate::settings::controls::{self, Slider};
 use crate::study::strings;
 use crate::theme::Theme;
@@ -12,8 +13,67 @@ const NEW_CARDS_PER_DAY: [&str; 2] = ["study", "new_cards_per_day"];
 const DESIRED_RETENTION: [&str; 2] = ["study", "desired_retention"];
 const EXAM_RETENTION: [&str; 2] = ["study", "exam_retention"];
 
-/// Three retention rows on the page surface, each with a one-line explanation.
+/// Three retention rows on the page surface, each with a one-line explanation, over a note that
+/// says what the targets mean together.
 pub fn view(theme: &Theme, state: &State) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .child(targets(theme, state))
+        .child(retention_note(theme, state))
+}
+
+/// How the targets work together, with the current values filled in: a quiet tinted strip on
+/// the page surface, as the settings banners are.
+fn retention_note(theme: &Theme, state: &State) -> El {
+    let study = &state.settings.config.study;
+    let body = theme.ui_at((theme.ui_size - 1.0).max(9.0), 400.0);
+    row()
+        .key("settings:study:note")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .items_start()
+        .radius(8.0)
+        .fill(theme.accent.alpha(if theme.dark { 0.07 } else { 0.05 }))
+        .border_sides([0.0, 0.0, 0.0, 2.0], theme.accent.alpha(0.55))
+        .child(icon(&icons::CALLOUT_INFO, 14.0).color(theme.accent).mt(1.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(strings::retention_note_title())
+                        .font(theme.ui(600.0))
+                        .color(theme.text_normal)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text(strings::retention_summary(
+                        study.desired_retention,
+                        study.desired_retention.max(study.exam_retention),
+                    ))
+                    .key("settings:study:summary")
+                    .font(body.lh((body.size * 1.45).round()))
+                    .color(theme.text_normal)
+                    .w_full()
+                    .wrap(),
+                )
+                .child(
+                    text(strings::retention_note())
+                        .font(body.lh((body.size * 1.45).round()))
+                        .color(theme.text_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+}
+
+fn targets(theme: &Theme, state: &State) -> El {
     let study = &state.settings.config.study;
     let cards = study.new_cards_per_day as f32;
     let desired = percent(study.desired_retention);

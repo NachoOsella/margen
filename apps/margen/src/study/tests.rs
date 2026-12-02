@@ -890,6 +890,12 @@ fn the_planner_draws_the_activity_retention_and_forecast() {
     let (last, _) = rt.presented("study:forecast-day:29").expect("the last bar");
     assert!(first[0] < last[0], "time runs left to right");
     assert!(first[3] > 0.0 && last[3] > 0.0);
+    // The exam twenty days out falls inside the window, outside its final week.
+    assert!(
+        rt.find("study:forecast-exam:midterm").is_some(),
+        "the exam marks its day under the forecast"
+    );
+    assert!(rt.find("study:exam-final-week:midterm").is_none());
 }
 
 #[test]
