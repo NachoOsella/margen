@@ -146,28 +146,6 @@ pub fn icon_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) 
         .child(icon(glyph, theme::ICON_SIZE).color(theme.text_faint))
 }
 
-/// A 24-point icon action beside a row's control: a hairline box so the glyph reads as a
-/// button, not as a separator, brightening under the pointer.
-pub fn row_action(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .size(24.0, 24.0)
-        .radius(theme::CONTROL_RADIUS)
-        .center()
-        .fill(theme.control_bg)
-        .border(1.0, theme.border)
-        .hover_fill(theme.control_hover)
-        .hover_border(theme.text_faint)
-        .press_fill(theme.control_press)
-        .press_scale(0.92)
-        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(theme.accent)
-        .child(icon(glyph, 14.0).color(theme.text_muted))
-}
-
 /// A control that shows in the shell before its action exists: visible, announced as disabled,
 /// and out of the keyboard Tab order.
 pub fn placeholder_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {

@@ -1,9 +1,13 @@
-//! Settings controls: Obsidian's toggle, dropdown, slider and text field, and the row that pairs
-//! a setting's name and description with one of them.
+//! Settings controls: the shared toggle, dropdown, slider and text field, the open row that
+//! pairs a setting's name with one of them, and the hairline sections they sit in.
+//!
+//! A settings page is architectural, not boxed: an eyebrow names a group, its rows run edge to
+//! edge between full-bleed hairlines, and only a live artifact (a palette preview, a type
+//! specimen) gets an elevated surface.
 
 use rune::{
     Align, Color, Drag, El, Phase, ScrollSpec, Shadow, Side, TextEdit, Tx, col, el, icon, row,
-    text, text_input,
+    spacer, text, text_input,
 };
 
 use crate::State;
@@ -11,7 +15,10 @@ use crate::icons;
 use crate::theme::{self, Theme};
 use crate::widgets::{self, Tier};
 
-fn field_height(theme: &Theme) -> f32 {
+/// Handles a keystroke in a live field before its value is committed.
+type InputChange = Box<dyn Fn(&mut State, &mut Tx)>;
+
+pub fn field_height(theme: &Theme) -> f32 {
     theme::CONTROL_HEIGHT.max(theme.ui(400.0).line_height + 10.0)
 }
 
@@ -101,6 +108,29 @@ pub fn dropdown_trigger(
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_faint))
 }
 
+/// The list half of a font picker: a quiet chevron beside the family field.
+pub fn dropdown_chevron(theme: &Theme, key: &str, label: &str, expanded: bool) -> El {
+    el().key(key)
+        .role("combobox")
+        .label(label)
+        .expanded(expanded)
+        .controls(format!("{key}:menu"))
+        .focusable(true)
+        .press_on_return()
+        .size(field_height(theme), field_height(theme))
+        .center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(theme.input_bg)
+        .border(1.0, if expanded { theme.accent } else { theme.border })
+        .hover_fill(theme.control_hover)
+        .hover_border(theme.text_faint)
+        .press_fill(theme.control_press)
+        .press_scale(0.97)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .focus_border(theme.accent)
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_faint))
+}
+
 /// The open dropdown, anchored under its trigger. A press outside or Escape closes it.
 pub fn dropdown_menu(
     theme: &Theme,
@@ -124,7 +154,7 @@ pub fn dropdown_menu(
         .max_h(288.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .box_shadow(theme.menu_shadow())
@@ -168,8 +198,9 @@ pub fn dropdown_menu(
                 .focusable(true)
                 .press_on_return()
                 .w_full()
-                .h(28.0)
+                .min_h(28.0)
                 .px(10.0)
+                .py(4.0)
                 .gap(6.0)
                 .items_center()
                 .radius(theme::CONTROL_RADIUS)
@@ -190,6 +221,7 @@ pub fn dropdown_menu(
                         .font(theme.ui(400.0))
                         .color(theme.text_normal)
                         .grow(1.0)
+                        .min_w(0.0)
                         .truncate(),
                 )
                 .child(if *selected {
@@ -382,6 +414,58 @@ pub fn text_field(
     on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
     on_commit: impl Fn(&mut State) + 'static,
 ) -> El {
+    build_text_field(
+        theme,
+        key,
+        label,
+        edit,
+        placeholder,
+        enabled,
+        on_edit,
+        None,
+        on_commit,
+    )
+}
+
+/// A text field that also reports every keystroke, for a control whose preview follows the
+/// typing before the value is committed on Return or blur.
+#[allow(clippy::too_many_arguments)]
+pub fn live_text_field(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+    on_change: impl Fn(&mut State, &mut Tx) + 'static,
+    on_commit: impl Fn(&mut State) + 'static,
+) -> El {
+    build_text_field(
+        theme,
+        key,
+        label,
+        edit,
+        placeholder,
+        enabled,
+        on_edit,
+        Some(Box::new(on_change)),
+        on_commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_text_field(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    edit: &TextEdit,
+    placeholder: &str,
+    enabled: bool,
+    on_edit: impl Fn(&mut State) -> &mut TextEdit + 'static,
+    on_change: Option<InputChange>,
+    on_commit: impl Fn(&mut State) + 'static,
+) -> El {
     let on_commit = std::rc::Rc::new(on_commit);
     let commit_blur = std::rc::Rc::clone(&on_commit);
     let commit_submit = on_commit;
@@ -390,7 +474,7 @@ pub fn text_field(
         .label(label)
         .single_line()
         .h(field_height(theme))
-        .min_w(200.0)
+        .min_w(120.0)
         .px(9.0)
         .py(5.0)
         .radius(theme::CONTROL_RADIUS)
@@ -416,6 +500,9 @@ pub fn text_field(
             },
         )
         .on_edit(on_edit);
+    if let Some(on_change) = on_change {
+        field = field.on_input_change(move |state: &mut State, tx: &mut Tx| on_change(state, tx));
+    }
     if enabled {
         field = field
             .on_submit(move |state: &mut State, _: &mut Tx| commit_submit(state))
@@ -430,7 +517,8 @@ pub fn text_field(
     field
 }
 
-/// One setting: name and description on the left, control on the right.
+/// One setting: name and one-line description on the left, control on the right. Rows sit on
+/// the page's two content edges, so every left label and every right control lines up.
 pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, control: El) -> El {
     let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).items_start().child(
         text(name)
@@ -442,7 +530,7 @@ pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, cont
     if !description.is_empty() {
         labels = labels.child(
             text(description)
-                .font(theme.ui_at(12.0, 400.0).lh(17.0))
+                .font(theme.ui_at(12.0, 400.0).lh(16.0))
                 .color(theme.text_muted)
                 .w_full()
                 .wrap(),
@@ -451,28 +539,76 @@ pub fn setting_row(theme: &Theme, key: &str, name: &str, description: &str, cont
     row()
         .key(format!("settings:row:{key}"))
         .w_full()
-        .px(14.0)
+        .min_h(46.0)
         .py(theme::SETTINGS_ROW_PAD)
-        .gap(14.0)
+        .gap(18.0)
         .items_center()
         .child(labels)
         .child(control)
 }
 
-pub fn card(theme: &Theme) -> El {
+/// A quiet group: an eyebrow over hairline-separated rows, on the page surface.
+pub struct Section {
+    head: El,
+    body: El,
+    rows: usize,
+}
+
+/// Starts a section with its eyebrow.
+pub fn section(theme: &Theme, title: &str) -> Section {
+    let head = row().w_full().items_center().gap(10.0).pb(4.0).child(
+        text(title.to_owned())
+            .font(theme.ui_at(12.0, 600.0).lh(16.0))
+            .color(theme.text_muted),
+    );
+    Section {
+        head,
+        body: col().w_full().min_w(0.0),
+        rows: 0,
+    }
+}
+
+impl Section {
+    /// Puts a control on the eyebrow line, level with the title.
+    pub fn action(mut self, control: El) -> Self {
+        self.head = self.head.child(spacer()).child(control);
+        self
+    }
+
+    /// Adds a full-width row, with a hairline above every row after the first.
+    pub fn row(mut self, theme: &Theme, row: El) -> Self {
+        if self.rows > 0 {
+            self.body = self.body.child(divider(theme));
+        }
+        self.body = self.body.child(row);
+        self.rows += 1;
+        self
+    }
+
+    /// Adds content that is not a row: a tile grid, a specimen, a form.
+    pub fn block(mut self, el: El) -> Self {
+        self.body = self.body.child(el);
+        self
+    }
+
+    pub fn build(self) -> El {
+        col().w_full().min_w(0.0).child(self.head).child(self.body)
+    }
+}
+
+/// The full-bleed hairline between two rows.
+pub fn divider(theme: &Theme) -> El {
+    el().w_full().h(1.0).fill(theme.border).a11y_hidden()
+}
+
+/// An elevated surface, kept for a live artifact such as a palette preview or a type specimen.
+pub fn surface(theme: &Theme) -> El {
     col()
         .w_full()
         .min_w(0.0)
-        .radius(9.0)
+        .radius(10.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.border)
-}
-
-pub fn heading(theme: &Theme, label: &str) -> El {
-    text(label.to_owned())
-        .font(theme.ui_at(13.0, 600.0).lh(18.0))
-        .color(theme.text_normal)
-        .wrap()
 }
 
 /// A settings button: solid accent when `accent`, a restrained raised surface otherwise. Both
@@ -509,7 +645,7 @@ pub fn segments<const N: usize>(
         .role("radiogroup")
         .label(label)
         .items_center()
-        .padding(3.0)
+        .padding(2.0)
         .gap(2.0)
         .radius(8.0)
         .fill(theme.track);
@@ -525,7 +661,7 @@ pub fn segments<const N: usize>(
             .min_h(24.0)
             .px(10.0)
             .items_center()
-            .radius(5.0)
+            .radius(6.0)
             .fill(if active {
                 theme.raised
             } else {

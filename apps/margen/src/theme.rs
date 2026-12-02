@@ -538,11 +538,16 @@ pub const SETTINGS_WIDTH_FRACTION: f32 = 0.8;
 pub const SETTINGS_MAX_WIDTH: f32 = 1000.0;
 pub const SETTINGS_HEIGHT_FRACTION: f32 = 0.85;
 pub const SETTINGS_MAX_HEIGHT: f32 = 1000.0;
-pub const SETTINGS_NAV_WIDTH: f32 = 200.0;
-pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 36.0;
-pub const SETTINGS_NAV_PAD: f32 = 14.0;
-pub const SETTINGS_PAD: f32 = 28.0;
+/// The quiet navigation rail: wide enough for a family name, narrow enough to leave the page
+/// almost the whole modal.
+pub const SETTINGS_NAV_WIDTH: f32 = 232.0;
+/// The rail on a window too narrow for the full width.
+pub const SETTINGS_NAV_COMPACT_WIDTH: f32 = 208.0;
+pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 32.0;
+pub const SETTINGS_PAD: f32 = 32.0;
 pub const SETTINGS_ROW_PAD: f32 = 12.0;
+/// Between two sections on a settings page.
+pub const SETTINGS_SECTION_GAP: f32 = 26.0;
 pub const SETTINGS_RADIUS: f32 = 12.0;
 /// The Obsidian toggle: a 36 by 20 pill with a 16-point knob.
 pub const TOGGLE_WIDTH: f32 = 36.0;

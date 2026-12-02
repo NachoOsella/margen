@@ -310,20 +310,24 @@ catalog! {
     // Settings modal
     SettingsTitle => "Settings", "Ajustes";
     SettingsSections => "Settings sections", "Secciones de ajustes";
-    Options => "Options", "Opciones";
     CloseSettings => "Close settings", "Cerrar ajustes";
+    SearchSettings => "Search settings", "Buscar en ajustes";
+    ClearSearch => "Clear search", "Borrar búsqueda";
+    SearchResultOne => "{} setting", "{} ajuste";
+    SearchResultMany => "{} settings", "{} ajustes";
+    SearchNoMatches => "No settings match \"{}\"", "Ningún ajuste coincide con «{}»";
     PageGeneral => "General", "General";
     PageEditor => "Editor", "Editor";
     PageFiles => "Files and links", "Archivos y enlaces";
     PageAppearance => "Appearance", "Apariencia";
     PageHotkeys => "Hotkeys", "Atajos";
-    SettingsGeneralSummary => "Choose the interface language and how notes open.", "Elige el idioma de la interfaz y cómo se abren las notas.";
-    SettingsEditorSummary => "Adjust the size, spacing, and width of note text.", "Ajusta el tamaño, el interlineado y el ancho del texto de las notas.";
-    SettingsFilesSummary => "Choose where new files go and how links are written.", "Elige dónde se crean los archivos y cómo se escriben los enlaces.";
-    SettingsAppearanceSummary => "Choose a palette and fonts for Margen.", "Elige una paleta y las fuentes de Margen.";
-    SettingsHotkeysSummary => "Find the keyboard shortcuts for this vault.", "Busca los atajos de teclado de esta bóveda.";
-    SettingsStudySummary => "How reviews are scheduled and how many cards a day brings.",
-        "Cómo se programan los repasos y cuántas tarjetas llegan al día.";
+    SettingsGeneralSummary => "Language and how new tabs open.", "Idioma y cómo se abren las pestañas nuevas.";
+    SettingsEditorSummary => "How note text looks while you write.", "Cómo se ve el texto de las notas mientras escribes.";
+    SettingsFilesSummary => "Where new files go and how links are written.", "Dónde van los archivos nuevos y cómo se escriben los enlaces.";
+    SettingsAppearanceSummary => "Palette and typefaces.", "Paleta y tipografías.";
+    SettingsHotkeysSummary => "Every command and its keys.", "Cada comando y sus teclas.";
+    SettingsStudySummary => "Daily cards and retention targets.",
+        "Tarjetas diarias y objetivos de retención.";
     SettingsDefaults => "Defaults", "Preferencias";
     SettingsVault => "Vault", "Bóveda";
     SettingsNoteText => "Note text", "Texto de las notas";
@@ -337,47 +341,52 @@ catalog! {
     // Settings rows
     DefaultView => "Default view", "Vista predeterminada";
     DefaultViewRow => "Default view for new tabs", "Vista de pestañas nuevas";
-    DefaultViewHelp => "The view a note opens in.", "La vista en la que se abre una nota.";
+    DefaultViewHelp => "How a new tab opens.", "Cómo se abre una pestaña nueva.";
     VaultFolder => "Vault folder", "Carpeta de la bóveda";
-    VaultFolderHelp => "The notes this settings file belongs to.",
-        "Las notas a las que pertenece este archivo de ajustes.";
+    VaultFolderHelp => "Where this vault's notes live.",
+        "Dónde viven las notas de esta bóveda.";
     SettingsFile => "Settings file", "Archivo de ajustes";
-    SettingsFileHelp => "Vault settings travel with the notes.",
-        "Los ajustes de la bóveda viajan con las notas.";
+    SettingsFileHelp => "Saved with the notes, not with the app.",
+        "Se guarda con las notas, no con la aplicación.";
     Language => "Language", "Idioma";
-    LanguageHelp => "The language of the interface.", "El idioma de la interfaz.";
+    LanguageHelp => "The language of menus and labels.", "El idioma de los menús y las etiquetas.";
     LanguageAuto => "Automatic", "Automático";
     LanguageEnglish => "English", "English";
     LanguageSpanish => "Español", "Español";
     FontSize => "Font size", "Tamaño de fuente";
-    FontSizeHelp => "Font size in pixels for note text.", "Tamaño de fuente en píxeles para el texto de las notas.";
+    FontSizeHelp => "Size of note text.", "Tamaño del texto de las notas.";
     LineHeight => "Line height", "Altura de línea";
-    LineHeightHelp => "Line spacing as a multiple of the font size.",
-        "Interlineado como múltiplo del tamaño de fuente.";
+    LineHeightHelp => "Spacing as a multiple of the text size.",
+        "Interlineado como múltiplo del tamaño del texto.";
     ReadableLineLength => "Readable line length", "Longitud de línea legible";
-    ReadableLineLengthHelp => "Limit note lines to a readable width and center them.",
-        "Limita las líneas de las notas a un ancho legible y las centra.";
+    ReadableLineLengthHelp => "Keep lines at a comfortable width.",
+        "Mantén las líneas en un ancho cómodo.";
     LineWidth => "Line width", "Ancho de línea";
-    LineWidthHelp => "Widest a note line may get when readable line length is on.",
-        "Ancho máximo de una línea cuando la longitud de línea legible está activa.";
+    LineWidthHelp => "The widest a line may get.",
+        "El ancho máximo de una línea.";
     NewNoteLocation => "Default location for new notes", "Ubicación predeterminada de las notas nuevas";
-    NewNoteLocationHelp => "Where a note created without a folder goes.",
-        "Dónde va una nota creada sin carpeta.";
+    NewNoteLocationHelp => "Where a note without a folder goes.",
+        "Dónde va una nota sin carpeta.";
     NewNoteFolder => "Folder for new notes", "Carpeta para notas nuevas";
-    NewNoteFolderHelp => "Used when the location above is a folder you name.",
-        "Se usa cuando la ubicación anterior es una carpeta que tú indicas.";
+    NewNoteFolderHelp => "Used when the location is a named folder.",
+        "Se usa cuando la ubicación es una carpeta.";
     NewNoteFolderExample => "Example: Inbox", "Ejemplo: Bandeja";
     AttachmentFolder => "Default location for new attachments", "Ubicación predeterminada de los adjuntos nuevos";
-    AttachmentFolderHelp => "Where pasted images and files are saved. Empty means the vault folder.",
-        "Dónde se guardan las imágenes y archivos pegados. Vacío significa la carpeta de la bóveda.";
+    AttachmentFolderHelp => "Where pasted images and files are stored.",
+        "Dónde se guardan las imágenes y archivos pegados.";
     AttachmentFolderExample => "Example: Assets", "Ejemplo: Recursos";
     LinkFormat => "New link format", "Formato de enlaces nuevos";
-    LinkFormatHelp => "How the editor writes a link to another note.",
-        "Cómo escribe el editor un enlace a otra nota.";
+    LinkFormatHelp => "How a new link to a note is written.",
+        "Cómo se escribe un enlace nuevo a una nota.";
     ColorScheme => "Obsidian mode", "Modo de Obsidian";
-    ColorSchemeHelp => "Choose Dark, Light, or follow the system. Other themes use their own colors.",
-        "Elige oscuro, claro o según el sistema. Los demás temas usan sus propios colores.";
     InterfaceFontSize => "Interface font size", "Tamaño de fuente de la interfaz";
+    TypographyFonts => "Typefaces", "Tipografías";
+    TypographySizes => "Sizes", "Tamaños";
+    InterfaceFontHelp => "Menus, tabs and controls.", "Menús, pestañas y controles.";
+    NoteFontHelp => "Note text and headings.", "Texto de las notas y encabezados.";
+    CodeFontHelp => "Code and monospace text.", "Código y texto monoespaciado.";
+    FontResolvedAs => "Resolves to {}.", "Se resuelve como {}.";
+    LivePreview => "Live preview", "Vista previa en vivo";
     ThemeObsidianDark => "Obsidian Dark", "Obsidian oscuro";
     ThemeObsidianLight => "Obsidian Light", "Obsidian claro";
     Themes => "Themes", "Temas";
@@ -439,8 +448,6 @@ catalog! {
     SameAsInterface => "Same as interface", "Igual que la interfaz";
     SystemMonospace => "System monospace", "Monoespaciada del sistema";
     CustomFont => "Custom", "Personalizada";
-    CustomFontFor => "Custom font: {}", "Fuente personalizada: {}";
-    CustomFontPlaceholder => "Font family or list", "Familia o lista de fuentes";
     FontListTooLong => "The font list is too long.", "La lista de fuentes es demasiado larga.";
     TypeSpecimen => "Typography preview", "Vista previa de tipografía";
     SpecimenTitle => "A week in notes", "Una semana en notas";
@@ -460,7 +467,7 @@ catalog! {
     SchemeSystem => "System", "Sistema";
 
     // Hotkeys page
-    SearchHotkeys => "Search hotkeys", "Buscar atajos";
+    SearchHotkeys => "Filter commands", "Filtrar comandos";
     NoHotkeysFound => "No matching hotkeys.", "No se encontraron atajos.";
     HotkeyNavigation => "Navigation and search", "Navegación y búsqueda";
     HotkeyNotes => "Notes and editor", "Notas y editor";
@@ -473,8 +480,9 @@ catalog! {
     ClearHotkey => "Remove shortcut", "Quitar atajo";
     RestoreHotkey => "Restore default", "Restaurar predeterminado";
     RestoreAllHotkeys => "Restore all defaults", "Restaurar todos";
-    HotkeyRecording => "Press a shortcut, Escape to cancel.",
-        "Pulsa un atajo; Escape para cancelar.";
+    HotkeyRecording => "Press a shortcut · Esc cancels",
+        "Pulsa un atajo · Esc cancela";
+    HotkeyRecordCap => "Press keys", "Pulsa teclas";
     HotkeyCapturing => "Recording a shortcut for {}", "Grabando un atajo para {}";
     HotkeyCleared => "Shortcut removed.", "Atajo quitado.";
     HotkeySettings => "Settings: Open settings", "Ajustes: Abrir ajustes";
@@ -659,14 +667,15 @@ catalog! {
     PageStudy => "Study", "Estudio";
     StudySettingsTitle => "Study", "Estudio";
     StudyDailyNewCards => "New cards per day", "Tarjetas nuevas al día";
-    StudyDailyNewCardsHelp => "New cards a review session introduces in one day.",
-        "Tarjetas nuevas que una sesión de repaso introduce en un día.";
+    StudyDailyNewCardsHelp => "New cards a session introduces each day.",
+        "Tarjetas nuevas que introduce cada sesión al día.";
     StudyTargetRetention => "Desired retention", "Retención deseada";
-    StudyTargetRetentionHelp => "How much you aim to remember when a card comes due. A higher target means shorter intervals and more reviews.",
-        "Cuánto pretendes recordar cuando una tarjeta vuelve a aparecer. Un objetivo más alto acorta los intervalos y añade repasos.";
+    StudyTargetRetentionHelp => "How much you aim to remember when a card comes due.",
+        "Cuánto pretendes recordar cuando una tarjeta vuelve.";
     StudyExamRetention => "Final-week exam retention", "Retención del examen en la última semana";
-    StudyExamRetentionHelp => "Target for the last week before an exam. It is never lower than the desired retention.",
-        "Objetivo para la última semana antes de un examen. Nunca es menor que la retención deseada.";
+    StudyExamRetentionHelp => "Target for the week before an exam.",
+        "Objetivo para la semana antes de un examen.";
+    StudyTargets => "Review targets", "Objetivos de repaso";
     StudyRetentionNoteTitle => "How Study schedules cards", "Cómo programa las tarjetas el modo Estudio";
     StudyRetentionNote => "A session starts with the new cards still allowed today and then shows every card that is due. Desired retention is the share of reviews you want to remember when a card comes back. In the final week before an exam the target rises to the exam retention so the last reviews land closer to the exam day.",
         "Una sesión empieza con las tarjetas nuevas que aún caben hoy y después muestra todas las que tocan. La retención deseada es la proporción de repasos que quieres recordar cuando una tarjeta vuelve. En la última semana antes de un examen el objetivo sube a la retención del examen para que los últimos repasos caigan más cerca del día del examen.";

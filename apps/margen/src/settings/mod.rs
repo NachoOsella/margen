@@ -12,6 +12,7 @@ mod fonts;
 mod pages;
 mod palette;
 mod picker;
+mod search;
 pub mod study;
 pub(crate) mod themes;
 
@@ -30,6 +31,7 @@ use crate::i18n::{self, Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 use crate::vault::{LoadedSettings, block_on};
+use crate::widgets;
 use crate::{State, pane_viewport};
 
 /// The pages of the modal, in the order the nav lists them.
@@ -232,12 +234,19 @@ pub struct SettingsUi {
     pub open: bool,
     pub page: Page,
     pub config: Settings,
+    /// The global filter over every page, typed in the rail.
+    pub search: TextEdit,
+    /// Where focus lands once the page a search result names is painted.
+    pending_focus: Option<String>,
     pub hotkey_filter: TextEdit,
     pub attachment_folder: TextEdit,
     pub new_note_folder: TextEdit,
     fonts: [TextEdit; 3],
+    /// The family lists as the settings file has them, so a live preview is only written when
+    /// the typed value really changed.
+    fonts_saved: [String; 3],
     applied_font_slots: Option<(String, String)>,
-    studio: palette::Studio,
+    studio: palette::StudioDraft,
     themes: themes::Themes,
     pub(crate) open_menu: Option<Menu>,
     /// The command whose next chord the hotkeys page is recording, and which of its shortcuts
@@ -272,12 +281,15 @@ impl SettingsUi {
         Self {
             open: false,
             page: Page::General,
+            search: TextEdit::default(),
+            pending_focus: None,
             hotkey_filter: TextEdit::default(),
             attachment_folder: edit_of(&config.files.attachment_folder),
             new_note_folder: edit_of(&config.files.new_note_folder),
             fonts: Default::default(),
+            fonts_saved: Default::default(),
             applied_font_slots: None,
-            studio: palette::Studio::default(),
+            studio: palette::StudioDraft::default(),
             themes: themes::Themes::new(),
             config,
             open_menu: None,
@@ -299,6 +311,7 @@ impl SettingsUi {
         self.writable = loaded.writable;
         self.warnings = loaded.warnings;
         self.error = loaded.error;
+        self.search = TextEdit::default();
         self.attachment_folder = edit_of(&self.config.files.attachment_folder);
         self.new_note_folder = edit_of(&self.config.files.new_note_folder);
         self.fonts = [
@@ -306,7 +319,12 @@ impl SettingsUi {
             edit_of(&self.config.appearance.text_font),
             edit_of(&self.config.appearance.code_font),
         ];
-        self.studio = palette::Studio::default();
+        self.fonts_saved = [
+            self.config.appearance.ui_font.clone(),
+            self.config.appearance.text_font.clone(),
+            self.config.appearance.code_font.clone(),
+        ];
+        self.studio = palette::StudioDraft::default();
         self.themes = loaded.themes;
         self.saves = Arc::new(Mutex::new(Vec::new()));
         self.saver = root
@@ -338,6 +356,15 @@ impl SettingsUi {
 
     /// Takes the save results that arrived since the last frame. Returns whether anything
     /// changed that the shell should paint.
+    /// Moves focus to the control a search result named, once its page is in the tree.
+    pub(crate) fn set_pending_focus(&mut self, key: String) {
+        self.pending_focus = Some(key);
+    }
+
+    pub(crate) fn take_pending_focus(&mut self) -> Option<String> {
+        self.pending_focus.take()
+    }
+
     pub fn drain(&mut self) -> bool {
         let results = std::mem::take(&mut *self.saves.lock().unwrap());
         let mut changed = false;
@@ -616,20 +643,9 @@ impl State {
     }
 
     pub fn cancel_hotkey_capture(&mut self, tx: &mut Tx) {
-        if self.settings.hotkey_capture.take().is_some() {
-            tx.focus(
-                format!("settings:hotkey-rebind:{}", self.last_captured_command()),
-                true,
-            );
+        if let Some(capture) = self.settings.hotkey_capture.take() {
+            tx.focus(format!("settings:hotkey:{}:key:0", capture.command), true);
         }
-    }
-
-    fn last_captured_command(&self) -> String {
-        self.settings
-            .hotkey_capture
-            .as_ref()
-            .map(|capture| capture.command.clone())
-            .unwrap_or_default()
     }
 
     /// Records `chord` as the shortcut the capture is for. Returns false when no capture is
@@ -712,6 +728,8 @@ impl State {
         }
         self.settings.open = true;
         self.settings.open_menu = None;
+        self.settings.search = TextEdit::default();
+        self.settings.pending_focus = None;
         self.settings.previous_focus = tx
             .focused()
             .filter(|key| !key.is_empty())
@@ -726,6 +744,9 @@ impl State {
         }
         self.settings.open = false;
         self.settings.open_menu = None;
+        self.settings.search = TextEdit::default();
+        self.settings.pending_focus = None;
+        self.settings.pending_focus = None;
         self.settings.studio.close_picker();
         let target = self
             .settings
@@ -738,6 +759,9 @@ impl State {
     pub fn select_page(&mut self, page: Page, tx: &mut Tx) {
         self.settings.page = page;
         self.settings.open_menu = None;
+        self.settings.search = TextEdit::default();
+        self.settings.pending_focus = None;
+        self.settings.pending_focus = None;
         self.settings.studio.close_picker();
         let key = page.focus_key();
         tx.focus(key, true);
@@ -775,7 +799,7 @@ pub fn view(theme: &Theme, state: &State, system_dark: bool) -> El {
 }
 
 fn modal(theme: &Theme, state: &State, system_dark: bool) -> El {
-    let compact = state.window_width < 1100.0;
+    let compact = state.window_width < 1024.0;
     col()
         .key("settings:modal")
         .role("dialog")
@@ -805,20 +829,58 @@ fn modal(theme: &Theme, state: &State, system_dark: bool) -> El {
 }
 
 fn nav(theme: &Theme, state: &State, compact: bool) -> El {
+    let searching = !state.settings.search.text.trim().is_empty();
     let mut tabs = col()
         .key("settings:nav")
         .role("tablist")
         .label(t(Msg::SettingsSections))
         .focus_group()
         .w_full()
-        .gap(4.0);
+        .gap(2.0);
     for page in Page::ALL {
-        tabs = tabs.child(nav_item(theme, state, page));
+        tabs = tabs.child(nav_item(theme, state, page, searching));
+    }
+    let mut search = row()
+        .key("settings:search-row")
+        .w_full()
+        .px(12.0)
+        .pb(12.0)
+        .gap(4.0)
+        .items_center()
+        .child(
+            controls::text_field(
+                theme,
+                "settings:search",
+                t(Msg::SearchSettings),
+                &state.settings.search,
+                t(Msg::SearchSettings),
+                true,
+                |state| &mut state.settings.search,
+                |_| {},
+            )
+            .h(30.0)
+            .px(8.0)
+            .grow(1.0)
+            .min_w(0.0),
+        );
+    if !state.settings.search.text.is_empty() {
+        search = search.child(
+            widgets::icon_button(
+                theme,
+                "settings:search-clear",
+                t(Msg::ClearSearch),
+                &icons::CLOSE,
+            )
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.settings.search.replace_text("");
+                tx.focus("settings:search", true);
+            }),
+        );
     }
     col()
         .key("settings:nav-rail")
         .w(if compact {
-            184.0
+            theme::SETTINGS_NAV_COMPACT_WIDTH
         } else {
             theme::SETTINGS_NAV_WIDTH
         })
@@ -827,34 +889,14 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
         .fill(theme.bg_secondary)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
         .child(
-            row()
-                .gap(8.0)
-                .px(theme::SETTINGS_NAV_PAD)
-                .pt(19.0)
-                .pb(20.0)
-                .items_center()
-                .child(
-                    el().size(26.0, 26.0)
-                        .center()
-                        .radius(7.0)
-                        .fill(theme.accent_soft)
-                        .child(icon(&icons::SETTINGS, 14.0).color(theme.accent)),
-                )
-                .child(
-                    text(t(Msg::SettingsTitle))
-                        .font(theme.ui_at(15.0, 600.0))
-                        .color(theme.text_normal)
-                        .truncate(),
-                ),
+            col().w_full().px(12.0).pt(19.0).pb(10.0).child(
+                text(t(Msg::SettingsTitle))
+                    .font(theme.ui_at(13.0, 600.0).lh(18.0))
+                    .color(theme.text_muted),
+            ),
         )
-        .child(
-            text(t(Msg::Options))
-                .font(theme.ui_small(600.0).tracking(0.7))
-                .color(theme.text_muted)
-                .px(theme::SETTINGS_NAV_PAD)
-                .pb(7.0),
-        )
-        .child(tabs.px(9.0))
+        .child(search)
+        .child(tabs.px(10.0))
         .child(spacer())
         .child(nav_footer(theme, state))
         .on_key(|state: &mut State, event: &KeyEvent, tx: &mut Tx| {
@@ -871,8 +913,16 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
         })
 }
 
-fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
-    let selected = state.settings.page == page;
+fn nav_item(theme: &Theme, state: &State, page: Page, searching: bool) -> El {
+    // While the results panel is up no page is current, so none of them claims the pill.
+    let selected = !searching && state.settings.page == page;
+    let hover = if selected {
+        theme
+            .text_normal
+            .alpha(if theme.dark { 0.115 } else { 0.085 })
+    } else {
+        theme.item_hover
+    };
     row()
         .key(page.focus_key())
         .role("tab")
@@ -882,50 +932,32 @@ fn nav_item(theme: &Theme, state: &State, page: Page) -> El {
         .controls(format!("settings:page:{}", page.key()))
         .w_full()
         .h(theme::SETTINGS_NAV_ITEM_HEIGHT)
-        .px(7.0)
-        .gap(6.0)
+        .px(8.0)
+        .gap(8.0)
         .items_center()
         .radius(7.0)
         .fill(if selected {
-            theme
-                .bg_secondary
-                .mix(theme.accent, if theme.dark { 0.10 } else { 0.06 })
+            theme.tint
         } else {
             rune::Color::TRANSPARENT
         })
-        .hover_fill(if selected {
-            theme
-                .bg_secondary
-                .mix(theme.accent, if theme.dark { 0.13 } else { 0.09 })
-        } else {
-            theme.item_hover
-        })
+        .hover_fill(hover)
         .press_fill(theme.item_active)
         .press_scale(0.99)
         .focus_border(theme.accent)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.select_page(page, tx))
         .child(
-            el().size(3.0, 16.0)
-                .radius(2.0)
-                .fill(if selected {
-                    theme.accent
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .a11y_hidden(),
-        )
-        .child(
-            icon(page.icon(), 15.0)
+            icon(page.icon(), 14.0)
                 .color(if selected {
                     theme.accent
                 } else {
-                    theme.text_muted
+                    theme.text_faint
                 })
                 .a11y_hidden(),
         )
         .child(
             text(page.title())
-                .font(theme.ui(if selected { 600.0 } else { 500.0 }))
+                .font(theme.ui(500.0))
                 .color(if selected {
                     theme.text_normal
                 } else {
@@ -945,19 +977,19 @@ fn nav_footer(theme: &Theme, state: &State) -> El {
         .unwrap_or_else(|| t(Msg::SettingsVault));
     col()
         .w_full()
-        .gap(3.0)
-        .px(theme::SETTINGS_NAV_PAD)
-        .py(13.0)
+        .gap(2.0)
+        .px(16.0)
+        .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .child(
             row()
                 .gap(6.0)
                 .items_center()
                 .min_w(0.0)
-                .child(icon(&icons::FILES, 13.0).color(theme.text_muted))
+                .child(icon(&icons::FILES, 12.0).color(theme.text_faint))
                 .child(
                     text(name.to_owned())
-                        .font(theme.ui_small(600.0))
+                        .font(theme.ui_at(12.0, 500.0).lh(16.0))
                         .color(theme.text_normal)
                         .truncate()
                         .help(name),
@@ -965,7 +997,7 @@ fn nav_footer(theme: &Theme, state: &State) -> El {
         )
         .child(
             text(format!("Margen v{}", env!("CARGO_PKG_VERSION")))
-                .font(theme.ui_small(400.0))
+                .font(theme.ui_at(11.0, 400.0).lh(15.0))
                 .color(theme.text_muted)
                 .truncate(),
         )
@@ -1172,7 +1204,14 @@ mod tests {
             Some("settings:nav:general"),
             "the selected section takes focus"
         );
-        assert!(texts(&rt).iter().any(|text| text == "Options"));
+        assert!(
+            rt.find("settings:search").is_some(),
+            "the rail holds the global settings search"
+        );
+        assert!(
+            !texts(&rt).iter().any(|text| text == "Options"),
+            "the rail carries no redundant group label"
+        );
 
         press(&mut rt, Key::Escape);
         assert!(!rt.state.settings.open);
@@ -1199,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn the_modal_is_centered_at_obsidians_size_with_a_200_point_nav() {
+    fn the_modal_is_centered_at_obsidians_size_with_a_quiet_nav_rail() {
         let mut rt = shell();
         click(&mut rt, "settings");
         let (modal, _) = rt.presented("settings:modal").expect("the modal");
@@ -1211,7 +1250,7 @@ mod tests {
             "centered: {modal:?}"
         );
         let (nav, _) = rt.presented("settings:nav-rail").expect("the nav rail");
-        assert_eq!(nav[2], 200.0);
+        assert_eq!(nav[2], theme::SETTINGS_NAV_WIDTH);
         assert_eq!(nav[1], modal[1]);
         assert_eq!(nav[3], modal[3]);
         let (close, _) = rt.presented("settings:close").expect("the close button");
@@ -1304,7 +1343,10 @@ mod tests {
         let mut rt = shell();
         click(&mut rt, "settings");
         click(&mut rt, "settings:nav:appearance");
+        // The mode only applies to the Obsidian palettes, so it appears once one is selected.
+        click(&mut rt, "settings:preset:obsidian-dark");
         assert_eq!(rt.state.settings.config.appearance.mode, ThemeMode::Dark);
+        assert!(rt.find("settings:mode:dark").is_some());
         rt.update(|_, tx| tx.focus("settings:mode:dark", true));
         rt.frame(0.0);
         press(&mut rt, Key::Right);
@@ -1599,8 +1641,12 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(
-            rt.find("settings:hotkey-rebind:switcher:open").is_some(),
-            "every command offers to change its shortcut"
+            rt.find("settings:hotkey:switcher:open:key:0").is_some(),
+            "the shortcut cap is the change control"
+        );
+        assert!(
+            rt.find("settings:hotkey-rebind:switcher:open").is_none(),
+            "the row carries no separate change button"
         );
         assert!(
             rt.find("settings:hotkey-clear:switcher:open").is_none(),
@@ -1643,8 +1689,9 @@ mod tests {
             })
         });
 
-        // Escape cancels a recording without touching the binding.
-        click(&mut rt, "settings:hotkey:switcher:open:key:0");
+        // Clicking the row also records, and Escape cancels without touching the binding.
+        click(&mut rt, "settings:row:switcher:open");
+        assert!(rt.find("settings:hotkey-recording").is_some());
         press(&mut rt, Key::Escape);
         assert!(rt.find("settings:hotkey-recording").is_none());
         assert_eq!(
@@ -1667,7 +1714,7 @@ mod tests {
                 .bindings_for("switcher:open")
                 .is_empty()
         );
-        assert!(rt.find("settings:hotkey-rebind:switcher:open").is_some());
+        assert!(rt.find("settings:hotkey:switcher:open:key:0").is_some());
         click(&mut rt, "settings:hotkey-reset:switcher:open");
         assert_eq!(
             rt.state
@@ -1868,6 +1915,139 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn global_search_filters_every_page_and_jumps_to_the_row() {
+        let mut rt = shell();
+        click(&mut rt, "settings");
+        click(&mut rt, "settings:search");
+        for character in "font".chars() {
+            press(&mut rt, Key::Text(character.to_string()));
+        }
+        assert_eq!(rt.state.settings.search.text, "font");
+        assert!(
+            rt.find("settings:search:slider:font-size").is_some(),
+            "a note row from the Editor is listed"
+        );
+        assert!(
+            rt.find("settings:search:font:ui_font").is_some(),
+            "a typeface row from Appearance is listed"
+        );
+        assert!(
+            rt.find("settings:row:view-mode").is_none(),
+            "the results replace the open page"
+        );
+        assert!(
+            texts(&rt).iter().any(|text| text == "Search settings"),
+            "the header names the search"
+        );
+
+        click(&mut rt, "settings:search:font:ui_font");
+        assert_eq!(rt.state.settings.page, Page::Appearance);
+        assert_eq!(
+            rt.state.settings.studio.section,
+            palette::Section::Typography
+        );
+        assert!(rt.state.settings.search.text.is_empty());
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("settings:font:ui_font"),
+            "the jump lands on the control itself"
+        );
+        assert!(rt.find("settings:row:ui_font").is_some());
+
+        // Spanish searches fold accents and reach translated labels.
+        rt.state.settings.config.general.language = core_config::Language::Es;
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("settings:search", true));
+        rt.frame(0.0);
+        for character in "tipografia".chars() {
+            press(&mut rt, Key::Text(character.to_string()));
+        }
+        assert!(
+            rt.find("settings:search:font:text_font").is_some(),
+            "tipografia finds the Spanish Tipografias rows"
+        );
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("zzz".to_owned()));
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|text| text.contains("Ningún ajuste coincide")),
+            "a query with no rows says so"
+        );
+    }
+
+    #[test]
+    fn one_font_field_per_role_edits_lists_and_previews_typing() {
+        let mut rt = shell();
+        click(&mut rt, "settings");
+        click(&mut rt, "settings:nav:appearance");
+        click(&mut rt, "settings:typography");
+        for (role, field) in [
+            ("ui", "ui_font"),
+            ("text", "text_font"),
+            ("code", "code_font"),
+        ] {
+            assert!(
+                rt.find(&format!("settings:font:{field}")).is_some(),
+                "the {role} role has one family field"
+            );
+            assert!(
+                rt.find(&format!("settings:dropdown:{role}-font")).is_some(),
+                "the {role} field carries its family list"
+            );
+        }
+
+        // The list writes the field and the live styles together.
+        click(&mut rt, "settings:dropdown:code-font");
+        assert!(rt.find("settings:dropdown:code-font:menu").is_some());
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.settings.config.appearance.code_font,
+            "JetBrains Mono"
+        );
+        assert_eq!(
+            stack_head(rt.state.theme(true).code().family),
+            "JetBrains Mono"
+        );
+
+        // A Nerd Font alias types into the same field and resolves on Return.
+        click(&mut rt, "settings:font:code_font");
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("JetBrainsMono NF".to_owned()));
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.settings.config.appearance.code_font,
+            "JetBrainsMono NF"
+        );
+        assert!(
+            stack_members(rt.state.theme(true).code().family)
+                .iter()
+                .any(|family| family.contains("JetBrainsMono")),
+            "the alias reaches the installed Nerd Font family"
+        );
+
+        // Typing previews before Return, so the specimen follows the keystrokes.
+        click(&mut rt, "settings:font:text_font");
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("Georgia".to_owned()));
+        assert_eq!(
+            stack_head(rt.state.theme(true).note(400.0).family),
+            "Georgia",
+            "the live preview follows the typed family"
+        );
+        press(&mut rt, Key::Enter);
+        assert_eq!(
+            rt.state.settings.config.appearance.text_font, "Georgia",
+            "Return commits the typed family"
+        );
+        assert!(
+            rt.find("settings:font-specimen").is_some(),
+            "the specimen renders below the fields"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
-//! Theme selection and in-memory palette drafts.
+//! Theme selection, the palette studio and the live workspace previews they paint.
 
-use core_config::{Rgba, Theme as Palette};
-use rune::{El, TextEdit, Tx, col, el, icon, row, spacer, text};
+use core_config::{Rgba, Theme as Palette, ThemeMode};
+use rune::{Color, El, TextEdit, Tx, col, el, icon, row, spacer, text};
 
 use crate::State;
 use crate::i18n::{Msg, fill, t};
@@ -9,9 +9,11 @@ use crate::icons;
 use crate::theme::{self, Theme, convert};
 
 use super::SaveRequest;
-use super::controls::{self, button, card, heading, text_field};
+use super::controls::{self, button, surface, text_field};
 use super::picker::Picker;
 use super::themes::{CustomTheme, Draft, valid_id};
+
+const THEME_MODES: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -22,7 +24,7 @@ pub(super) enum Section {
 }
 
 #[derive(Default)]
-pub(super) struct Studio {
+pub(super) struct StudioDraft {
     pub section: Section,
     pub picker: Option<Picker>,
     pub hex: TextEdit,
@@ -31,7 +33,7 @@ pub(super) struct Studio {
     confirming_delete: bool,
 }
 
-impl Studio {
+impl StudioDraft {
     pub fn show_themes(&mut self) {
         self.section = Section::Themes;
         self.naming = None;
@@ -42,6 +44,13 @@ impl Studio {
     pub fn close_picker(&mut self) {
         self.picker = None;
     }
+}
+
+/// The studio page's header text and body, built once per frame.
+pub(super) struct Studio {
+    pub title: String,
+    pub subtitle: String,
+    pub body: El,
 }
 
 pub(super) fn tabs(theme: &Theme, state: &State) -> El {
@@ -83,50 +92,47 @@ pub(super) fn gallery(theme: &Theme, state: &State, system_dark: bool) -> El {
     let id = settings.active_theme_id(system_dark);
     let mode_base = settings.config.appearance.mode_theme_id(system_dark);
     let selected = settings.themes.get(id);
-    let presets = Palette::presets()
-        .iter()
-        .fold(row().w_full().gap(10.0), |row, preset| {
-            row.child(preset_card(
-                theme,
-                preset.id,
-                preset_name(preset.id, preset.name),
-                &Palette::builtin(preset.id).unwrap(),
-                id == preset.id,
-            ))
-        });
-    let mut custom_header = row()
-        .w_full()
-        .mt(10.0)
-        .gap(6.0)
-        .items_center()
-        .child(heading(theme, t(Msg::CustomThemes)))
-        .child(spacer())
-        .child(
-            button(
-                theme,
-                "settings:theme:create",
-                t(Msg::CreateTheme),
-                selected.is_none(),
-            )
-            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                begin_name(state, tx, system_dark, false)
-            }),
-        );
+    let obsidian = matches!(id, core_config::DEFAULT_THEME | "obsidian-light");
+
+    let mut built = controls::section(theme, t(Msg::BuiltInThemes));
+    if obsidian {
+        built = built.action(controls::segments(
+            theme,
+            t(Msg::ColorScheme),
+            [
+                ("settings:mode:dark", t(Msg::SchemeDark)),
+                ("settings:mode:light", t(Msg::SchemeLight)),
+                ("settings:mode:system", t(Msg::SchemeSystem)),
+            ],
+            THEME_MODES
+                .iter()
+                .position(|mode| *mode == settings.config.appearance.mode),
+            |state, index| state.set_color_mode(THEME_MODES[index]),
+        ));
+    }
+    let mut presets = row().w_full().gap(10.0).items_start();
+    for preset in Palette::presets() {
+        presets = presets.child(theme_tile(
+            theme,
+            preset.id,
+            preset_name(preset.id, preset.name),
+            &Palette::builtin(preset.id).unwrap(),
+            id == preset.id,
+        ));
+    }
+    let built = built.block(presets.pt(10.0)).build();
+
+    let mut actions = row().gap(4.0).items_center();
     if selected.is_some() {
-        custom_header = custom_header
+        actions = actions
             .child(
-                button(
-                    theme,
-                    "settings:theme:duplicate",
-                    t(Msg::DuplicateTheme),
-                    false,
-                )
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                    begin_name(state, tx, system_dark, true)
-                }),
+                widgets_ghost(theme, "settings:theme:duplicate", t(Msg::DuplicateTheme))
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        begin_name(state, tx, system_dark, true)
+                    }),
             )
             .child(
-                button(theme, "settings:theme:edit", t(Msg::EditPalette), true).on_press_tx(
+                widgets_ghost(theme, "settings:theme:edit", t(Msg::EditPalette)).on_press_tx(
                     |state: &mut State, tx: &mut Tx| {
                         state.settings.studio.section = Section::Studio;
                         tx.focus("settings:theme:back", true);
@@ -134,95 +140,57 @@ pub(super) fn gallery(theme: &Theme, state: &State, system_dark: bool) -> El {
                 ),
             );
     }
-    let mut view = col()
-        .w_full()
-        .gap(10.0)
-        .child(heading(theme, t(Msg::BuiltInThemes)))
-        .child(presets)
-        .child(custom_header);
+    actions = actions.child(
+        button(theme, "settings:theme:create", t(Msg::CreateTheme), true).on_press_tx(
+            move |state: &mut State, tx: &mut Tx| begin_name(state, tx, system_dark, false),
+        ),
+    );
+    let mut custom = controls::section(theme, t(Msg::CustomThemes)).action(actions);
     if settings.studio.naming.is_some() {
-        view = view.child(name_form(theme, state));
+        custom = custom.block(name_form(theme, state).pt(10.0));
     }
     if settings.themes.is_empty() {
-        view = view.child(
-            card(theme).padding(14.0).child(
-                text(t(Msg::ThemeEmpty))
-                    .font(theme.ui(400.0))
-                    .color(theme.text_muted)
-                    .wrap(),
-            ),
+        custom = custom.block(
+            text(t(Msg::ThemeEmpty))
+                .font(theme.ui(400.0))
+                .color(theme.text_muted)
+                .w_full()
+                .pt(10.0)
+                .wrap(),
         );
     } else {
         let themes: Vec<_> = settings.themes.iter().collect();
         for chunk in themes.chunks(3) {
-            let mut line = row().w_full().gap(10.0);
-            for (name, custom) in chunk {
-                line = line.child(preset_card(
+            let mut line = row().w_full().gap(10.0).items_start().pt(10.0);
+            for (name, custom_theme) in chunk {
+                line = line.child(theme_tile(
                     theme,
                     name,
                     name,
-                    custom.palette(mode_base),
+                    custom_theme.palette(mode_base),
                     id == name.as_str(),
                 ));
             }
             for _ in chunk.len()..3 {
                 line = line.child(el().w(0.0).grow(1.0).min_w(0.0));
             }
-            view = view.child(line);
+            custom = custom.block(line);
         }
     }
-    view
+    col()
+        .w_full()
+        .gap(theme::SETTINGS_SECTION_GAP)
+        .child(built)
+        .child(custom.build())
 }
 
-fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected: bool) -> El {
-    let bg = convert(palette.bg_primary);
-    let secondary = convert(palette.bg_secondary);
-    let border = convert(palette.border);
-    let accent = convert(palette.accent);
-    let ink = convert(palette.text_normal);
-    let link = convert(palette.link);
-    let preview = row()
-        .w_full()
-        .h(68.0)
-        .clip_rounded(6.0)
-        .radius(6.0)
-        .fill(bg)
-        .border(1.0, border)
-        .child(
-            col()
-                .w_frac(0.27)
-                .h_full()
-                .padding(7.0)
-                .gap(5.0)
-                .fill(secondary)
-                .border_sides([0.0, 1.0, 0.0, 0.0], border)
-                .child(el().w_full().h(9.0).radius(2.0).fill(accent.alpha(0.3)))
-                .child(el().w_frac(0.74).h(3.0).radius(2.0).fill(ink.alpha(0.35)))
-                .child(el().w_frac(0.56).h(3.0).radius(2.0).fill(ink.alpha(0.22))),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .padding(10.0)
-                .gap(6.0)
-                .child(el().w_frac(0.55).h(6.0).radius(3.0).fill(ink))
-                .child(el().w_frac(0.81).h(3.0).radius(2.0).fill(ink.alpha(0.36)))
-                .child(el().w_frac(0.64).h(3.0).radius(2.0).fill(ink.alpha(0.36)))
-                .child(el().w_frac(0.30).h(4.0).radius(2.0).fill(link)),
-        )
-        .a11y_hidden();
-    let mut swatches = row().w_full().gap(3.0).a11y_hidden();
-    for color in [bg, secondary, ink, accent, link] {
-        swatches = swatches.child(
-            el().h(6.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .radius(2.0)
-                .fill(color)
-                .border(1.0, border),
-        );
-    }
+/// A small ghost text button for a secondary theme action.
+fn widgets_ghost(theme: &Theme, key: &str, label: &str) -> El {
+    crate::widgets::button_at(theme, key, label, crate::widgets::Tier::Ghost, 28.0)
+}
+
+/// One palette: a real miniature of the workspace, then its name.
+fn theme_tile(theme: &Theme, id: &str, name: &str, palette: &Palette, selected: bool) -> El {
     let id = id.to_owned();
     col()
         .key(format!("settings:preset:{id}"))
@@ -235,26 +203,26 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
         .grow(1.0)
         .min_w(0.0)
         .padding(8.0)
-        .gap(7.0)
+        .gap(8.0)
         .radius(theme::SETTINGS_RADIUS)
         .fill(if selected {
             theme
-                .bg_primary
-                .mix(theme.accent, if theme.dark { 0.06 } else { 0.05 })
+                .bg_elevated
+                .mix(theme.accent, if theme.dark { 0.06 } else { 0.04 })
         } else {
             theme.bg_elevated
         })
         .hover_fill(if selected {
             theme
-                .bg_primary
-                .mix(theme.accent, if theme.dark { 0.09 } else { 0.07 })
+                .bg_elevated
+                .mix(theme.accent, if theme.dark { 0.09 } else { 0.06 })
         } else {
             theme
                 .bg_elevated
                 .mix(theme.text_normal, if theme.dark { 0.03 } else { 0.04 })
         })
         .border(
-            if selected { 2.0 } else { 1.0 },
+            if selected { 1.5 } else { 1.0 },
             if selected { theme.accent } else { theme.border },
         )
         .hover_border(if selected {
@@ -262,17 +230,15 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
         } else {
             theme.text_faint
         })
-        .press_scale(0.99)
+        .press_scale(0.995)
         .focus_border(theme.accent)
         .on_press(move |state: &mut State| state.select_theme(&id))
-        .child(preview)
-        .child(swatches)
+        .child(preview(palette, 76.0, false))
         .child(
             row()
-                .grow(1.0)
                 .w_full()
-                .pt(1.0)
-                .gap(5.0)
+                .h(32.0)
+                .gap(6.0)
                 .items_center()
                 .child(
                     text(name.to_owned())
@@ -280,7 +246,8 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
                         .color(theme.text_normal)
                         .grow(1.0)
                         .min_w(0.0)
-                        .wrap(),
+                        .wrap()
+                        .help(name),
                 )
                 .child(if selected {
                     el().size(16.0, 16.0)
@@ -295,6 +262,369 @@ fn preset_card(theme: &Theme, id: &str, name: &str, palette: &Palette, selected:
         )
 }
 
+/// A miniature of the workspace in a palette: ribbon, sidebar, tab, note, callout and code.
+/// The tall version shows enough of the page to read as the studio's live preview.
+fn preview(palette: &Palette, height: f32, full: bool) -> El {
+    let bg = convert(palette.bg_primary);
+    let secondary = convert(palette.bg_secondary);
+    let border = convert(palette.border);
+    let ink = convert(palette.text_normal);
+    let muted = convert(palette.text_muted);
+    let accent = convert(palette.accent);
+    let link = convert(palette.link);
+    let code = convert(palette.code_bg);
+    let active = convert(palette.item_active);
+    let tab = convert(palette.tab_active);
+    let hover = convert(palette.item_hover);
+
+    let line = |width: f32, height: f32, color: Color| {
+        el().w_frac(width)
+            .h(height)
+            .radius(height / 2.0)
+            .fill(color)
+    };
+    let mut sidebar = col()
+        .w_frac(if full { 0.25 } else { 0.27 })
+        .h_full()
+        .padding(if full { 8.0 } else { 6.0 })
+        .gap(if full { 7.0 } else { 5.0 })
+        .fill(secondary)
+        .border_sides([0.0, 1.0, 0.0, 0.0], border)
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
+                .child(line(0.5, 3.0, ink.alpha(0.55))),
+        );
+    for index in 0..if full { 5 } else { 3 } {
+        sidebar = sidebar.child(if index == 1 {
+            el().w_full().h(7.0).radius(2.0).fill(active)
+        } else if index == 2 {
+            line(0.66, 3.0, ink.alpha(0.38))
+        } else {
+            line(0.5, 3.0, muted.alpha(0.55))
+        });
+    }
+
+    let tabs = row()
+        .w_full()
+        .h(if full { 16.0 } else { 10.0 })
+        .gap(4.0)
+        .items_center()
+        .child(
+            el().w(if full { 46.0 } else { 30.0 })
+                .h(if full { 12.0 } else { 8.0 })
+                .radius(2.0)
+                .fill(tab)
+                .border(1.0, border),
+        )
+        .child(line(if full { 0.14 } else { 0.2 }, 4.0, muted.alpha(0.5)))
+        .child(spacer())
+        .child(line(0.06, 4.0, hover));
+    let title = row()
+        .w_full()
+        .gap(3.0)
+        .items_center()
+        .child(line(0.46, if full { 8.0 } else { 6.0 }, ink))
+        .child(
+            el().w(1.5)
+                .h(if full { 10.0 } else { 8.0 })
+                .radius(0.75)
+                .fill(accent),
+        );
+    let code_block = col()
+        .w_full()
+        .h(if full { 34.0 } else { 16.0 })
+        .padding(if full { 7.0 } else { 4.0 })
+        .gap(3.0)
+        .radius(3.0)
+        .fill(code)
+        .child(line(0.62, 2.5, ink.alpha(0.5)))
+        .child(line(0.4, 2.5, accent.alpha(0.85)));
+    let callout = row()
+        .w_full()
+        .gap(5.0)
+        .items_center()
+        .child(
+            el().w(2.0)
+                .h(if full { 18.0 } else { 10.0 })
+                .radius(1.0)
+                .fill(accent),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(line(0.72, 2.5, ink.alpha(0.45)))
+                .child(line(0.55, 2.5, ink.alpha(0.32))),
+        );
+    let mut note = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(if full { 7.0 } else { 5.0 })
+        .child(tabs)
+        .child(title);
+    if full {
+        note = note
+            .child(line(0.86, 2.5, ink.alpha(0.4)))
+            .child(line(0.78, 2.5, ink.alpha(0.4)))
+            .child(line(0.58, 2.5, ink.alpha(0.4)))
+            .child(callout)
+            .child(line(0.9, 2.5, ink.alpha(0.4)))
+            .child(line(0.52, 2.5, ink.alpha(0.4)))
+            .child(code_block)
+            .child(line(0.3, 2.5, link));
+    } else {
+        note = note
+            .child(line(0.84, 2.5, ink.alpha(0.4)))
+            .child(line(0.52, 2.5, ink.alpha(0.4)))
+            .child(line(0.34, 2.5, link))
+            .child(spacer())
+            .child(code_block);
+    }
+    let body = row().w_full().grow(1.0).min_h(0.0).child(sidebar).child(
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .padding(if full { 10.0 } else { 7.0 })
+            .child(note),
+    );
+    let mut window = col()
+        .w_full()
+        .h(height)
+        .clip_rounded(6.0)
+        .radius(6.0)
+        .fill(bg)
+        .border(1.0, border)
+        .a11y_hidden()
+        .child(body);
+    if full {
+        // The app's status bar, so the miniature reads as this workspace, not a generic panel.
+        window = window.child(
+            row()
+                .w_full()
+                .h(15.0)
+                .px(7.0)
+                .gap(6.0)
+                .items_center()
+                .fill(secondary)
+                .border_sides([1.0, 0.0, 0.0, 0.0], border)
+                .child(line(0.12, 2.5, muted.alpha(0.65)))
+                .child(spacer())
+                .child(line(0.05, 2.5, muted.alpha(0.5)))
+                .child(line(0.05, 2.5, muted.alpha(0.5)))
+                .child(line(0.08, 2.5, accent.alpha(0.7))),
+        );
+    }
+    window
+}
+
+pub(super) fn studio(theme: &Theme, state: &State, system_dark: bool) -> Option<Studio> {
+    let settings = &state.settings;
+    let id = settings.config.appearance.theme.clone();
+    let custom = settings.themes.get(&id)?;
+    let mode_base = settings.config.appearance.mode_theme_id(system_dark);
+    let active = custom.palette(mode_base);
+    let base = custom.base(mode_base);
+    let base_label = Palette::presets()
+        .iter()
+        .find(|preset| preset.id == base)
+        .map_or(base, |preset| preset_name(base, preset.name));
+    let body = studio_body(theme, state, active, custom, mode_base, system_dark);
+    Some(Studio {
+        title: id,
+        subtitle: fill(Msg::ThemeBasedOn, base_label),
+        body,
+    })
+}
+
+/// The studio's actions, kept on the page header line.
+pub(super) fn studio_actions(theme: &Theme, state: &State) -> El {
+    let settings = &state.settings;
+    let id = &settings.config.appearance.theme;
+    let Some(custom) = settings.themes.get(id) else {
+        return el();
+    };
+    let can_write = settings.writable && settings.saver.is_some();
+    let status = if custom.pending {
+        Msg::ThemeSaving
+    } else if custom.draft.is_some() {
+        Msg::ThemeUnsaved
+    } else {
+        Msg::ThemeSaved
+    };
+    row()
+        .gap(8.0)
+        .items_center()
+        .child(
+            back_button(theme).on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.settings.studio.show_themes();
+                tx.focus(
+                    format!("settings:preset:{}", state.settings.config.appearance.theme),
+                    true,
+                );
+            }),
+        )
+        .child(
+            text(t(status))
+                .font(theme.ui_at(11.5, 500.0).lh(16.0))
+                .color(theme.text_muted)
+                .nowrap(),
+        )
+        .child(
+            button(theme, "settings:theme:save", t(Msg::SaveTheme), true)
+                .disabled(!can_write || custom.pending || custom.draft.is_none())
+                .on_press(|state: &mut State| save(state)),
+        )
+}
+
+fn studio_body(
+    theme: &Theme,
+    state: &State,
+    active: &Palette,
+    custom: &CustomTheme,
+    mode_base: &'static str,
+    system_dark: bool,
+) -> El {
+    let wide = state.window_width >= 1200.0;
+    let can_write = state.settings.writable && state.settings.saver.is_some();
+    let preview_height = if wide { 300.0 } else { 190.0 };
+    let preview_col = col()
+        .w(if wide { 300.0 } else { 0.0 })
+        .grow(if wide { 0.0 } else { 1.0 })
+        .shrink()
+        .min_w(if wide { 300.0 } else { 0.0 })
+        .gap(10.0)
+        .child(
+            text(t(Msg::LivePreview))
+                .font(theme.ui_at(12.0, 600.0).lh(16.0))
+                .color(theme.text_muted),
+        )
+        .child(
+            surface(theme)
+                .key("settings:theme:preview")
+                .padding(10.0)
+                .child(preview(active, preview_height, true)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .pt(2.0)
+                .child(
+                    button(
+                        theme,
+                        "settings:theme:reset-all",
+                        t(Msg::ResetPalette),
+                        false,
+                    )
+                    .on_press(move |state: &mut State| {
+                        if let Some(custom) = state
+                            .settings
+                            .themes
+                            .get_mut(&state.settings.config.appearance.theme)
+                        {
+                            let draft = custom.edit(mode_base);
+                            draft.palette = Palette::builtin(&draft.base).unwrap_or_default();
+                        }
+                    }),
+                )
+                .child(spacer())
+                .child(delete_controls(theme, state, custom, can_write)),
+        );
+    let groups = [
+        [Msg::PaletteSurfaces, Msg::PaletteText],
+        [Msg::PaletteAccents, Msg::PaletteInteractive],
+    ];
+    let groups = groups.into_iter().fold(
+        col().grow(1.0).shrink().min_w(0.0).gap(20.0),
+        |column, groups| {
+            column.child(
+                groups
+                    .into_iter()
+                    .fold(col().w_full().min_w(0.0).gap(20.0), |inner, group| {
+                        inner.child(token_group(theme, active, group, system_dark))
+                    }),
+            )
+        },
+    );
+    if wide {
+        row()
+            .w_full()
+            .gap(28.0)
+            .items_start()
+            .child(preview_col)
+            .child(groups)
+    } else {
+        col().w_full().gap(22.0).child(preview_col).child(groups)
+    }
+}
+
+fn token_group(theme: &Theme, active: &Palette, group: Msg, system_dark: bool) -> El {
+    let mut section = controls::section(theme, t(group));
+    for token in Palette::tokens() {
+        let (next, label, contrast) = token_meta(token);
+        if next != group {
+            continue;
+        }
+        let color = active.token(token).unwrap();
+        let hex = color.to_hex();
+        let rating = contrast.then(|| contrast_pill(theme, color, active.bg_primary));
+        section = section.row(
+            theme,
+            row()
+                .key(token_key(token))
+                .role("button")
+                .label(format!("{} {hex}", t(label)))
+                .focusable(true)
+                .press_on_return()
+                .min_h(36.0)
+                .mx(-8.0)
+                .px(8.0)
+                .py(7.0)
+                .gap(9.0)
+                .items_center()
+                .radius(6.0)
+                .hover_fill(theme.item_hover)
+                .press_fill(theme.item_active)
+                .press_scale(0.997)
+                .focus_border(theme.accent)
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    Picker::open(
+                        state,
+                        tx,
+                        token,
+                        active_token_color(state, system_dark, token),
+                    )
+                })
+                .child(swatch(theme, color, 18.0))
+                .child(
+                    text(t(label))
+                        .font(theme.ui(500.0))
+                        .color(theme.text_normal)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(rating.unwrap_or_else(el))
+                .child(
+                    text(hex)
+                        .font(theme.mono_at(11.0))
+                        .color(theme.text_muted)
+                        .nowrap()
+                        .align(rune::Align::End),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(theme.text_faint)),
+        );
+    }
+    section.build()
+}
+
 /// The way back from the studio to the gallery: a chevron makes the ghost read as navigation.
 fn back_button(theme: &Theme) -> El {
     row()
@@ -304,16 +634,16 @@ fn back_button(theme: &Theme) -> El {
         .focusable(true)
         .press_on_return()
         .h(28.0)
-        .px(9.0)
+        .px(8.0)
         .gap(5.0)
         .items_center()
         .radius(theme::CONTROL_RADIUS)
-        .fill(rune::Color::TRANSPARENT)
+        .fill(Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.97)
         .focus_border(theme.accent)
-        .child(icon(&icons::ARROW_LEFT, 14.0).color(theme.text_muted))
+        .child(icon(&icons::ARROW_LEFT, 13.0).color(theme.text_muted))
         .child(
             text(t(Msg::Themes))
                 .font(theme.ui(500.0))
@@ -350,10 +680,9 @@ fn name_form(theme: &Theme, state: &State) -> El {
     } else {
         Msg::ThemeNameFormat
     };
-    card(theme)
-        .padding(12.0)
+    col()
+        .w_full()
         .gap(7.0)
-        .child(heading(theme, t(Msg::ThemeName)))
         .child(
             row()
                 .w_full()
@@ -386,7 +715,7 @@ fn name_form(theme: &Theme, state: &State) -> El {
         )
         .child(
             text(t(guidance))
-                .font(theme.ui_small(400.0))
+                .font(theme.ui_at(11.5, 400.0).lh(15.0))
                 .color(if name.is_empty() || valid {
                     theme.text_muted
                 } else {
@@ -413,173 +742,76 @@ fn finish_name(state: &mut State, tx: &mut Tx) {
     tx.focus("settings:theme:back", true);
 }
 
-pub(super) fn editor(theme: &Theme, state: &State, system_dark: bool) -> El {
+pub(super) fn active_token_color(state: &State, system_dark: bool, token: &str) -> Rgba {
     let settings = &state.settings;
-    let id = settings.config.appearance.theme.as_str();
-    let Some(custom) = settings.themes.get(id) else {
-        return gallery(theme, state, system_dark);
-    };
     let mode_base = settings.config.appearance.mode_theme_id(system_dark);
-    let active = custom.palette(mode_base);
-    let base = custom.base(mode_base);
-    let base_label = Palette::presets()
-        .iter()
-        .find(|p| p.id == base)
-        .map_or(base, |preset| preset_name(base, preset.name));
-    let can_write = settings.writable && settings.saver.is_some();
-    let status = if custom.pending {
-        Msg::ThemeSaving
-    } else if custom.draft.is_some() {
-        Msg::ThemeUnsaved
-    } else {
-        Msg::ThemeSaved
-    };
-    let view = col()
-        .w_full()
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    back_button(theme).on_press_tx(|state: &mut State, tx: &mut Tx| {
-                        state.settings.studio.show_themes();
-                        tx.focus(
-                            format!("settings:preset:{}", state.settings.config.appearance.theme),
-                            true,
-                        );
-                    }),
-                )
-                .child(spacer())
-                .child(
-                    text(t(status))
-                        .font(theme.ui_small(500.0))
-                        .color(theme.text_muted)
-                        .nowrap(),
-                )
-                .child(
-                    button(theme, "settings:theme:save", t(Msg::SaveTheme), true)
-                        .disabled(!can_write || custom.pending || custom.draft.is_none())
-                        .on_press(|state: &mut State| save(state)),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text(id.to_owned())
-                        .font(theme.ui_at(22.0, 600.0).lh(28.0))
-                        .color(theme.text_normal)
-                        .wrap(),
-                )
-                .child(
-                    text(fill(Msg::ThemeBasedOn, base_label))
-                        .font(theme.ui(400.0))
-                        .color(theme.text_muted)
-                        .wrap(),
-                ),
-        );
-    let groups = [
-        [Msg::PaletteSurfaces, Msg::PaletteText],
-        [Msg::PaletteAccents, Msg::PaletteInteractive],
-    ];
-    let columns = groups
-        .into_iter()
-        .fold(row().w_full().gap(10.0).items_start(), |row, groups| {
-            row.child(
-                groups
-                    .into_iter()
-                    .fold(col().w(0.0).grow(1.0).min_w(0.0).gap(10.0), |col, group| {
-                        col.child(token_group(theme, active, group, system_dark))
-                    }),
-            )
-        });
-    view.child(columns).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .pt(2.0)
-            .child(
-                button(
-                    theme,
-                    "settings:theme:reset-all",
-                    t(Msg::ResetPalette),
-                    false,
-                )
-                .on_press(move |state: &mut State| {
-                    if let Some(custom) = state
-                        .settings
-                        .themes
-                        .get_mut(&state.settings.config.appearance.theme)
-                    {
-                        let draft = custom.edit(mode_base);
-                        draft.palette = Palette::builtin(&draft.base).unwrap_or_default();
-                    }
-                }),
-            )
-            .child(spacer())
-            .child(delete_controls(theme, state, custom, can_write)),
-    )
+    settings
+        .themes
+        .get(&settings.config.appearance.theme)
+        .and_then(|custom| custom.palette(mode_base).token(token))
+        .unwrap_or(Rgba::rgb(0, 0, 0))
 }
 
-fn token_group(theme: &Theme, active: &Palette, group: Msg, system_dark: bool) -> El {
-    let mut block = card(theme)
-        .pb(4.0)
-        .child(heading(theme, t(group)).px(12.0).pt(10.0).pb(4.0));
-    for token in Palette::tokens() {
-        let (next, label, contrast) = token_meta(token);
-        if next != group {
-            continue;
-        }
-        let color = active.token(token).unwrap();
-        let hex = color.to_hex();
-        let rating = contrast.then(|| contrast_pill(theme, color, active.bg_primary));
-        block = block.child(
-            row()
-                .key(token_key(token))
-                .role("button")
-                .label(format!("{} {hex}", t(label)))
-                .focusable(true)
-                .press_on_return()
-                .w_full()
-                .min_h(34.0)
-                .px(10.0)
-                .gap(7.0)
-                .items_center()
-                .hover_fill(theme.item_hover)
-                .focus_border(theme.accent)
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                    Picker::open(
-                        state,
-                        tx,
-                        token,
-                        active_token_color(state, system_dark, token),
-                    )
-                })
-                .child(swatch(theme, color, 22.0))
-                .child(
-                    text(t(label))
-                        .font(theme.ui(500.0))
-                        .color(theme.text_normal)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(rating.unwrap_or_else(el))
-                .child(
-                    text(hex)
-                        .font(theme.mono_at(11.0))
-                        .color(theme.text_muted)
-                        .nowrap()
-                        .align(rune::Align::End),
-                )
-                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(theme.text_faint)),
-        );
+pub(super) fn token_key(token: &str) -> String {
+    format!("settings:token:{token}")
+}
+
+pub(super) fn token_meta(token: &str) -> (Msg, Msg, bool) {
+    use Msg::*;
+    match token {
+        "bg_primary" => (PaletteSurfaces, PalettePrimary, false),
+        "bg_secondary" => (PaletteSurfaces, PaletteSecondary, false),
+        "code_bg" => (PaletteSurfaces, PaletteCode, false),
+        "tab_active" => (PaletteSurfaces, PaletteTab, false),
+        "text_normal" => (PaletteText, PaletteNormal, true),
+        "text_muted" => (PaletteText, PaletteMuted, true),
+        "text_faint" => (PaletteText, PaletteFaint, true),
+        "accent" => (PaletteAccents, PaletteAccent, true),
+        "link" => (PaletteAccents, PaletteLink, true),
+        "border" => (PaletteInteractive, PaletteBorder, false),
+        "item_hover" => (PaletteInteractive, PaletteHover, false),
+        "item_active" => (PaletteInteractive, PaletteActive, false),
+        _ => unreachable!("unregistered palette token {token}"),
     }
-    block
+}
+
+/// A solid color dot. Round, so a swatch that matches the surface behind it reads as a color
+/// rather than as an empty checkbox.
+pub(super) fn swatch(theme: &Theme, color: Rgba, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .fill(convert(color))
+        .border(1.0, theme.text_muted.alpha(0.42))
+        .a11y_hidden()
+}
+
+pub(super) fn contrast_pill(theme: &Theme, foreground: Rgba, background: Rgba) -> El {
+    let ratio = foreground.contrast_ratio(background);
+    let passes = ratio >= 4.5;
+    let color = if passes {
+        theme.text_muted
+    } else {
+        theme.warning
+    };
+    let label = format!(
+        "{ratio:.2}:1 {}",
+        if passes { "AA" } else { t(Msg::BelowAa) }
+    );
+    row()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(if passes {
+            theme.tint
+        } else {
+            theme.warning.alpha(0.09)
+        })
+        .child(
+            text(label)
+                .font(theme.ui_small(600.0))
+                .color(color)
+                .nowrap(),
+        )
 }
 
 fn delete_controls(theme: &Theme, state: &State, custom: &CustomTheme, can_write: bool) -> El {
@@ -655,76 +887,4 @@ fn delete(state: &mut State) {
     } else {
         settings.remove_theme(&id);
     }
-}
-
-pub(super) fn active_token_color(state: &State, system_dark: bool, token: &str) -> Rgba {
-    let settings = &state.settings;
-    let mode_base = settings.config.appearance.mode_theme_id(system_dark);
-    settings
-        .themes
-        .get(&settings.config.appearance.theme)
-        .and_then(|custom| custom.palette(mode_base).token(token))
-        .unwrap_or(Rgba::rgb(0, 0, 0))
-}
-
-pub(super) fn token_key(token: &str) -> String {
-    format!("settings:token:{token}")
-}
-
-pub(super) fn token_meta(token: &str) -> (Msg, Msg, bool) {
-    use Msg::*;
-    match token {
-        "bg_primary" => (PaletteSurfaces, PalettePrimary, false),
-        "bg_secondary" => (PaletteSurfaces, PaletteSecondary, false),
-        "code_bg" => (PaletteSurfaces, PaletteCode, false),
-        "tab_active" => (PaletteSurfaces, PaletteTab, false),
-        "text_normal" => (PaletteText, PaletteNormal, true),
-        "text_muted" => (PaletteText, PaletteMuted, true),
-        "text_faint" => (PaletteText, PaletteFaint, true),
-        "accent" => (PaletteAccents, PaletteAccent, true),
-        "link" => (PaletteAccents, PaletteLink, true),
-        "border" => (PaletteInteractive, PaletteBorder, false),
-        "item_hover" => (PaletteInteractive, PaletteHover, false),
-        "item_active" => (PaletteInteractive, PaletteActive, false),
-        _ => unreachable!("unregistered palette token {token}"),
-    }
-}
-
-/// A solid color dot. Round, so a swatch that matches the surface behind it reads as a color
-/// rather than as an empty checkbox.
-pub(super) fn swatch(theme: &Theme, color: Rgba, size: f32) -> El {
-    el().size(size, size)
-        .radius(size / 2.0)
-        .fill(convert(color))
-        .border(1.0, theme.text_muted.alpha(0.42))
-        .a11y_hidden()
-}
-
-pub(super) fn contrast_pill(theme: &Theme, foreground: Rgba, background: Rgba) -> El {
-    let ratio = foreground.contrast_ratio(background);
-    let passes = ratio >= 4.5;
-    let color = if passes {
-        theme.text_muted
-    } else {
-        theme.warning
-    };
-    let label = format!(
-        "{ratio:.2}:1 {}",
-        if passes { "AA" } else { t(Msg::BelowAa) }
-    );
-    row()
-        .px(6.0)
-        .py(2.0)
-        .radius(4.0)
-        .fill(if passes {
-            theme.tint
-        } else {
-            theme.warning.alpha(0.09)
-        })
-        .child(
-            text(label)
-                .font(theme.ui_small(600.0))
-                .color(color)
-                .nowrap(),
-        )
 }

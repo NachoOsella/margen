@@ -16,7 +16,7 @@ use super::palette::{active_token_color, contrast_pill, swatch, token_key, token
 const HEX_KEY: &str = "settings:picker:hex";
 const SV_KEY: &str = "settings:picker:sv";
 const HUE_KEY: &str = "settings:picker:hue";
-const PLANE_SIZE: f32 = 224.0;
+const PLANE_SIZE: f32 = 232.0;
 const QUICK_COLORS: &[&str] = &[
     "#1e1e1e", "#faf7f0", "#a88bfa", "#d8a657", "#7daea3", "#a9b665", "#b86c65", "#7197bd",
 ];
@@ -89,35 +89,6 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
     let (_, label, contrast) = token_meta(token);
     let mode_base = state.settings.config.appearance.mode_theme_id(system_dark);
     let valid = parse_hex(state.settings.studio.hex.text.trim()).is_some();
-    let mut quick = row().key("settings:picker:swatches").w_full().gap(6.0);
-    for hex in QUICK_COLORS {
-        let color = Rgba::parse(hex).expect("quick swatches are valid hex");
-        quick = quick.child(
-            el().key(format!("settings:picker:swatch:{hex}"))
-                .role("button")
-                .label(*hex)
-                .focusable(true)
-                .press_on_return()
-                .checked(color == active)
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(25.0)
-                .radius(5.0)
-                .fill(convert(color))
-                .border(
-                    if color == active { 2.0 } else { 1.0 },
-                    if color == active {
-                        theme.text_normal
-                    } else {
-                        theme.modal_border
-                    },
-                )
-                .focus_border(theme.accent)
-                .hover_border(theme.text_normal)
-                .on_press(move |state: &mut State| set_color(state, mode_base, color, true)),
-        );
-    }
     let header = row()
         .gap(10.0)
         .items_center()
@@ -126,9 +97,10 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
             col()
                 .grow(1.0)
                 .min_w(0.0)
+                .gap(2.0)
                 .child(
                     text(t(Msg::ColorPicker))
-                        .font(theme.ui_small(600.0))
+                        .font(theme.ui_at(12.0, 600.0).lh(16.0))
                         .color(theme.text_muted),
                 )
                 .child(
@@ -141,7 +113,7 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
         .child(button(theme, "settings:picker:done", t(Msg::Done), true).on_press_tx(close));
     let compare = row()
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .items_center()
         .child(compare_chip(theme, Msg::ColorOriginal, picker.original))
         .child(compare_chip(theme, Msg::ColorCurrent, active));
@@ -152,13 +124,20 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
             active_token_color(state, system_dark, "bg_primary"),
         )
     });
-    let input = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
+    let mut details = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .items_start()
+        .child(compare);
+    if let Some(rating) = rating {
+        details = details.child(rating);
+    }
+    details = details
+        .child(super::controls::divider(theme).my(2.0))
         .child(
             text("HEX")
-                .font(theme.ui_small(600.0))
+                .font(theme.ui_at(11.0, 600.0).lh(15.0))
                 .color(theme.text_muted),
         )
         .child(
@@ -172,8 +151,7 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
                 |state| &mut state.settings.studio.hex,
                 |_| {},
             )
-            .grow(1.0)
-            .min_w(0.0)
+            .w_full()
             .border(
                 1.0,
                 if valid {
@@ -187,38 +165,66 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
                     set_color(state, mode_base, color, false);
                 }
             }),
-        );
-    let mut details = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .items_start()
-        .child(compare);
-    if let Some(rating) = rating {
-        details = details.child(rating);
-    }
-    let details = details
-        .child(el().w_full().h(1.0).fill(theme.border).my(3.0))
-        .child(input)
+        )
         .child(
             text(if valid { "" } else { t(Msg::InvalidHexColor) })
-                .font(theme.ui_small(400.0))
+                .font(theme.ui_at(11.5, 400.0).lh(15.0))
                 .color(theme.text_error)
                 .w_full()
-                .h(16.0)
+                .h(15.0)
                 .truncate(),
         )
-        .child(
-            text(t(Msg::SuggestedColors))
-                .font(theme.ui_small(600.0))
-                .color(theme.text_muted),
-        )
-        .child(quick)
         .child(spacer())
         .child(
             button(theme, "settings:picker:reset", t(Msg::ResetToken), false)
                 .on_press(move |state: &mut State| reset(state, mode_base, token)),
         );
+
+    let mut quick = col().w_full().gap(6.0);
+    for chunk in QUICK_COLORS.chunks(4) {
+        let mut line = row().w_full().gap(6.0);
+        for hex in chunk {
+            let color = Rgba::parse(hex).expect("quick swatches are valid hex");
+            line = line.child(
+                el().key(format!("settings:picker:swatch:{hex}"))
+                    .role("button")
+                    .label(*hex)
+                    .focusable(true)
+                    .press_on_return()
+                    .checked(color == active)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(24.0)
+                    .radius(5.0)
+                    .fill(convert(color))
+                    .border(
+                        if color == active { 2.0 } else { 1.0 },
+                        if color == active {
+                            theme.text_normal
+                        } else {
+                            theme.modal_border
+                        },
+                    )
+                    .focus_border(theme.accent)
+                    .hover_border(theme.text_normal)
+                    .on_press(move |state: &mut State| set_color(state, mode_base, color, true)),
+            );
+        }
+        quick = quick.child(line);
+    }
+    let left = col()
+        .w(PLANE_SIZE)
+        .gap(10.0)
+        .child(sv_plane(theme, picker.hsv, mode_base))
+        .child(hue_bar(theme, picker.hsv, mode_base))
+        .child(
+            text(t(Msg::SuggestedColors))
+                .font(theme.ui_at(11.0, 600.0).lh(15.0))
+                .color(theme.text_muted)
+                .pt(2.0),
+        )
+        .child(quick);
 
     Some(
         col()
@@ -235,27 +241,15 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
                     .label(t(Msg::ColorPicker))
                     .modal_tx(true, close)
                     .w_frac(0.94)
-                    .max_w(560.0)
-                    .padding(18.0)
-                    .gap(14.0)
-                    .radius(12.0)
+                    .max_w(580.0)
+                    .padding(20.0)
+                    .gap(16.0)
+                    .radius(14.0)
                     .fill(theme.bg_elevated)
                     .border(1.0, theme.modal_border)
                     .box_shadow(theme.modal_shadow())
                     .child(header)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(18.0)
-                            .child(
-                                col()
-                                    .w(PLANE_SIZE)
-                                    .gap(9.0)
-                                    .child(sv_plane(theme, picker.hsv, mode_base))
-                                    .child(hue_bar(theme, picker.hsv, mode_base)),
-                            )
-                            .child(details),
-                    ),
+                    .child(row().w_full().gap(20.0).child(left).child(details)),
             ),
     )
 }
@@ -269,14 +263,15 @@ fn parse_hex(value: &str) -> Option<Rgba> {
 
 fn compare_chip(theme: &Theme, label: Msg, color: Rgba) -> El {
     row()
-        .gap(6.0)
+        .gap(7.0)
         .items_center()
-        .child(swatch(theme, color, 25.0))
+        .child(swatch(theme, color, 26.0))
         .child(
             col()
+                .gap(1.0)
                 .child(
                     text(t(label))
-                        .font(theme.ui_small(500.0))
+                        .font(theme.ui_at(11.0, 500.0).lh(15.0))
                         .color(theme.text_muted),
                 )
                 .child(
@@ -405,8 +400,8 @@ fn sv_plane(theme: &Theme, hsv: Hsv, mode_base: &'static str) -> El {
         .w_full()
         .h(PLANE_SIZE)
         .cursor(Cursor::Crosshair)
-        .radius(7.0)
-        .clip_rounded(7.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
         .border(1.0, theme.modal_border)
         .focus_border(theme.accent)
         .linear_gradient(std::f32::consts::FRAC_PI_2, horizontal)

@@ -1,0 +1,443 @@
+//! The global settings search: one index over every page, matched without hunting through tabs.
+//!
+//! A row types into the rail's field, the content column lists the matching settings grouped by
+//! page, and picking one opens its page and puts the keyboard on the control itself.
+
+use rune::{El, Tx, col, el, icon, row, text};
+
+use crate::State;
+use crate::i18n::{self, Lang, Msg, t};
+use crate::icons;
+use crate::settings::Page;
+use crate::settings::pages;
+use crate::settings::palette::Section as PaletteSection;
+use crate::theme::Theme;
+
+/// One searchable setting.
+#[derive(Clone)]
+pub(super) struct Hit {
+    pub page: Page,
+    /// The group the row sits under, shown as its context line.
+    pub group: Msg,
+    pub label: String,
+    /// A unique row id, derived from the focus target.
+    pub id: String,
+    /// The control that takes focus after the jump.
+    pub focus: String,
+    /// Alternative words, in both languages: `colour`, `paleta`, `shortcut`, `atajo`.
+    pub keywords: &'static str,
+    /// The Appearance sub-page the row lives on, when it is not the gallery.
+    pub studio: Option<PaletteSection>,
+}
+
+/// The trimmed query the rail field holds.
+pub(super) fn query(state: &State) -> String {
+    state.settings.search.text.trim().to_lowercase()
+}
+
+fn entry(page: Page, group: Msg, label: Msg, focus: &'static str, keywords: &'static str) -> Hit {
+    Hit {
+        page,
+        group,
+        label: t(label).to_owned(),
+        id: focus.trim_start_matches("settings:").to_owned(),
+        focus: focus.to_owned(),
+        keywords,
+        studio: None,
+    }
+}
+
+fn typography(
+    page: Page,
+    group: Msg,
+    label: Msg,
+    focus: &'static str,
+    keywords: &'static str,
+) -> Hit {
+    Hit {
+        studio: Some(PaletteSection::Typography),
+        ..entry(page, group, label, focus, keywords)
+    }
+}
+
+fn themes(page: Page, group: Msg, label: Msg, focus: &'static str, keywords: &'static str) -> Hit {
+    Hit {
+        studio: Some(PaletteSection::Themes),
+        ..entry(page, group, label, focus, keywords)
+    }
+}
+
+/// Every setting the search can reach, in page order.
+pub(super) fn index(state: &State) -> Vec<Hit> {
+    let view_focus = match state.settings.config.editor.view_mode {
+        core_config::ViewMode::Source => "settings:view-mode:source",
+        core_config::ViewMode::Live => "settings:view-mode:live",
+        core_config::ViewMode::Reading => "settings:view-mode:reading",
+    };
+    let mut hits = vec![
+        entry(
+            Page::General,
+            Msg::SettingsDefaults,
+            Msg::DefaultViewRow,
+            view_focus,
+            "view, editor, vista, editor",
+        ),
+        entry(
+            Page::General,
+            Msg::SettingsDefaults,
+            Msg::Language,
+            "settings:dropdown:language",
+            "language, locale, idioma, lengua",
+        ),
+        entry(
+            Page::General,
+            Msg::SettingsVault,
+            Msg::VaultFolder,
+            "settings:nav:general",
+            "vault, folder, path, boveda, carpeta, ruta",
+        ),
+        entry(
+            Page::General,
+            Msg::SettingsVault,
+            Msg::SettingsFile,
+            "settings:nav:general",
+            "settings file, toml, archivo de ajustes",
+        ),
+        entry(
+            Page::Editor,
+            Msg::SettingsNoteText,
+            Msg::FontSize,
+            "settings:slider:font-size",
+            "size, text, tamano, texto",
+        ),
+        entry(
+            Page::Editor,
+            Msg::SettingsNoteText,
+            Msg::LineHeight,
+            "settings:slider:line-height",
+            "spacing, leading, interlineado, espacio",
+        ),
+        entry(
+            Page::Editor,
+            Msg::SettingsPageLayout,
+            Msg::ReadableLineLength,
+            "settings:toggle:readable-line-length",
+            "width, measure, ancho, lectura",
+        ),
+        entry(
+            Page::Editor,
+            Msg::SettingsPageLayout,
+            Msg::LineWidth,
+            "settings:toggle:readable-line-length",
+            "width, measure, ancho",
+        ),
+        entry(
+            Page::Files,
+            Msg::SettingsFolders,
+            Msg::NewNoteLocation,
+            "settings:dropdown:new-note-location",
+            "note, location, nota, ubicacion",
+        ),
+        entry(
+            Page::Files,
+            Msg::SettingsFolders,
+            Msg::NewNoteFolder,
+            "settings:dropdown:new-note-location",
+            "folder, carpeta",
+        ),
+        entry(
+            Page::Files,
+            Msg::SettingsFolders,
+            Msg::AttachmentFolder,
+            "settings:text:attachment-folder",
+            "attachment, image, adjunto, imagen",
+        ),
+        entry(
+            Page::Files,
+            Msg::SettingsLinks,
+            Msg::LinkFormat,
+            "settings:dropdown:link-format",
+            "link, wikilink, markdown, enlace",
+        ),
+        themes(
+            Page::Appearance,
+            Msg::BuiltInThemes,
+            Msg::ThemeObsidianDark,
+            "settings:preset:obsidian-dark",
+            "theme, palette, dark, tema, paleta, oscuro",
+        ),
+        themes(
+            Page::Appearance,
+            Msg::BuiltInThemes,
+            Msg::ThemeObsidianLight,
+            "settings:preset:obsidian-light",
+            "theme, palette, light, tema, paleta, claro",
+        ),
+        themes(
+            Page::Appearance,
+            Msg::BuiltInThemes,
+            Msg::ColorScheme,
+            "settings:themes",
+            "dark, light, system, mode, oscuro, claro, sistema, modo",
+        ),
+        themes(
+            Page::Appearance,
+            Msg::CustomThemes,
+            Msg::CreateTheme,
+            "settings:theme:create",
+            "theme, palette, custom, tema, paleta, personalizado",
+        ),
+        typography(
+            Page::Appearance,
+            Msg::TypographyFonts,
+            Msg::InterfaceFont,
+            "settings:font:ui_font",
+            "font, typeface, interface, fuente, tipografia, interfaz",
+        ),
+        typography(
+            Page::Appearance,
+            Msg::TypographyFonts,
+            Msg::NoteFont,
+            "settings:font:text_font",
+            "font, typeface, note, fuente, tipografia, nota",
+        ),
+        typography(
+            Page::Appearance,
+            Msg::TypographyFonts,
+            Msg::CodeFont,
+            "settings:font:code_font",
+            "font, mono, code, fuente, tipografia, codigo",
+        ),
+        typography(
+            Page::Appearance,
+            Msg::TypographySizes,
+            Msg::InterfaceFontSize,
+            "settings:slider:ui-font-size",
+            "size, font, tamano, fuente",
+        ),
+        typography(
+            Page::Appearance,
+            Msg::TypographySizes,
+            Msg::CodeFontSize,
+            "settings:slider:code-font-size",
+            "size, font, code, tamano, fuente, codigo",
+        ),
+        entry(
+            Page::Study,
+            Msg::StudyTargets,
+            Msg::StudyDailyNewCards,
+            "settings:slider:new-cards-per-day",
+            "study, cards, tarjetas, estudio",
+        ),
+        entry(
+            Page::Study,
+            Msg::StudyTargets,
+            Msg::StudyTargetRetention,
+            "settings:slider:desired-retention",
+            "retention, repaso, retencion",
+        ),
+        entry(
+            Page::Study,
+            Msg::StudyTargets,
+            Msg::StudyExamRetention,
+            "settings:slider:exam-retention",
+            "exam, retention, examen, retencion",
+        ),
+    ];
+    for (id, name) in pages::hotkey_commands(state) {
+        let label = name
+            .split_once(": ")
+            .map_or(name.as_str(), |(_, label)| label)
+            .to_owned();
+        let group = match id.split_once(':').map(|(prefix, _)| prefix) {
+            Some("switcher" | "command-palette" | "global-search" | "graph") => {
+                Msg::HotkeyNavigation
+            }
+            Some("file-explorer" | "daily-notes" | "markdown" | "editor") => Msg::HotkeyNotes,
+            Some("workspace" | "app" | "sync") => Msg::HotkeyWorkspace,
+            _ => Msg::HotkeyOther,
+        };
+        let focus = if state.settings.config.hotkeys.bindings_for(&id).is_empty() {
+            "settings:nav:hotkeys".to_owned()
+        } else {
+            format!("settings:hotkey:{id}:key:0")
+        };
+        hits.push(Hit {
+            page: Page::Hotkeys,
+            group,
+            label,
+            id: focus.trim_start_matches("settings:").to_owned(),
+            focus,
+            keywords: "hotkey, shortcut, keys, atajo, tecla",
+            studio: None,
+        });
+    }
+    // Two rows can share a control (the vault folder and its settings file): suffix the second.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for hit in &mut hits {
+        let count = seen.entry(hit.id.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            hit.id = format!("{}-{count}", hit.id);
+        }
+    }
+    hits
+}
+
+/// The hits whose label, group, page or keywords contain the query.
+pub(super) fn matches(state: &State, query: &str) -> Vec<Hit> {
+    let needle = fold(query);
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    index(state)
+        .into_iter()
+        .filter(|hit| {
+            fold(&hit.label).contains(&needle)
+                || fold(t(hit.group)).contains(&needle)
+                || fold(hit.page.title()).contains(&needle)
+                || fold(i18n::in_language(Lang::Es, hit.group)).contains(&needle)
+                || hit
+                    .keywords
+                    .split(',')
+                    .any(|keyword| fold(keyword.trim()).contains(&needle))
+        })
+        .collect()
+}
+
+/// Lowercase and without accents, so `tipografia` finds `Tipografía`.
+fn fold(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|character| {
+            let plain = match character {
+                'á' | 'à' | 'ä' | 'â' | 'ã' | 'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => 'a',
+                'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'e',
+                'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'i',
+                'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'o',
+                'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'u',
+                'ñ' | 'Ñ' => 'n',
+                'ç' | 'Ç' => 'c',
+                other => other,
+            };
+            plain.to_lowercase()
+        })
+        .collect()
+}
+
+/// The content header while a search runs: what is being searched and how much matched.
+pub(super) fn header(theme: &Theme, state: &State, count: usize) -> El {
+    let query = state.settings.search.text.trim().to_owned();
+    let summary = if count == 1 {
+        i18n::fill(Msg::SearchResultOne, &count.to_string())
+    } else {
+        i18n::fill(Msg::SearchResultMany, &count.to_string())
+    };
+    let summary = if count == 0 {
+        i18n::fill(Msg::SearchNoMatches, &query)
+    } else {
+        summary
+    };
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text(t(Msg::SearchSettings))
+                .key("settings:search-title")
+                .font(theme.ui_at(22.0, 600.0).lh(28.0))
+                .color(theme.text_normal)
+                .w_full()
+                .truncate(),
+        )
+        .child(
+            text(summary)
+                .font(theme.ui_at(12.5, 400.0).lh(17.0))
+                .color(theme.text_muted)
+                .w_full()
+                .truncate(),
+        )
+}
+
+/// The results: one row per setting, grouped under its page.
+pub(super) fn view(theme: &Theme, hits: &[Hit]) -> El {
+    let mut list = col().key("settings:search-results").w_full().min_w(0.0);
+    let mut current: Option<Page> = None;
+    for hit in hits {
+        if current != Some(hit.page) {
+            if current.is_some() {
+                list = list.child(el().h(18.0));
+            }
+            current = Some(hit.page);
+            list = list.child(
+                text(hit.page.title().to_owned())
+                    .font(theme.ui_at(12.0, 600.0).lh(16.0))
+                    .color(theme.text_muted)
+                    .w_full()
+                    .pb(2.0),
+            );
+        }
+        list = list.child(result_row(theme, hit));
+    }
+    list
+}
+
+fn result_row(theme: &Theme, hit: &Hit) -> El {
+    let key = format!("settings:search:{}", hit.id);
+    let opened = hit.clone();
+    let meta = format!(
+        "{} · {}",
+        hit.page.title(),
+        i18n::in_language(crate::i18n::active(), hit.group)
+    );
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{} — {meta}", hit.label))
+        .focusable(true)
+        .press_on_return()
+        .min_h(38.0)
+        .mx(-8.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(12.0)
+        .items_center()
+        .radius(6.0)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.995)
+        .focus_border(theme.accent)
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| open(state, tx, &opened))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .items_start()
+                .child(
+                    text(hit.label.clone())
+                        .font(theme.ui(500.0))
+                        .color(theme.text_normal)
+                        .w_full()
+                        .truncate(),
+                )
+                .child(
+                    text(meta)
+                        .font(theme.ui_at(11.5, 400.0).lh(15.0))
+                        .color(theme.text_muted)
+                        .w_full()
+                        .truncate(),
+                ),
+        )
+        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(theme.text_faint))
+}
+
+/// Opens the page a result belongs to and focuses its control.
+fn open(state: &mut State, tx: &mut Tx, hit: &Hit) {
+    if let Some(section) = hit.studio {
+        state.settings.studio.section = section;
+    }
+    state.select_page(hit.page, tx);
+    // The target is painted by the next commit, after the page switch: focus waits for it.
+    state.settings.set_pending_focus(hit.focus.clone());
+}

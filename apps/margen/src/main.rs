@@ -2476,6 +2476,10 @@ pub(crate) fn binding_chord(event: &KeyEvent) -> Option<Chord> {
 
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.settings.drain();
+    if let Some(key) = state.settings.take_pending_focus() {
+        tx.focus_when_shown(key, true);
+        changed = true;
+    }
     changed |= state.embeds.take_dirty();
     changed |= state.pdf.take_dirty();
     changed |= state.drain_study(tx.clock());
@@ -2720,6 +2724,16 @@ fn scene_settings_spanish(state: &mut State) {
     state.settings.open = true;
 }
 
+/// The global settings search with a query that reaches palette and type rows.
+fn scene_settings_search(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.open = true;
+    state.settings.search.replace_text("font");
+}
+
 fn scene_settings_editor(state: &mut State) {
     if !state.sync {
         return;
@@ -2745,6 +2759,12 @@ fn scene_settings_hotkeys(state: &mut State) {
     let _ = state.open_sync(PITCH_NOTE);
     state.settings.page = settings::Page::Hotkeys;
     state.settings.open = true;
+}
+
+/// The hotkeys page with a shortcut capture in progress.
+fn scene_settings_recording(state: &mut State) {
+    scene_settings_hotkeys(state);
+    state.begin_hotkey_capture("switcher:open", Some(0), &mut rune::Tx::default());
 }
 
 fn scene_edit(state: &mut State) {
@@ -2879,9 +2899,11 @@ fn main() {
             ("sync-signed-out", scene_sync_signed_out),
             ("sync-sign-in", scene_sync_sign_in),
             ("settings-light", scene_settings_light),
+            ("settings-search", scene_settings_search),
             ("settings-es", scene_settings_spanish),
             ("settings-editor", scene_settings_editor),
             ("settings-hotkeys", scene_settings_hotkeys),
+            ("settings-hotkeys-recording", scene_settings_recording),
             ("settings-study", scene_settings_study),
             ("settings-files", |state| {
                 settings::scene(state, settings::SettingsScene::Files)
