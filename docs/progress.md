@@ -20,6 +20,36 @@ Conventional Commits, one logical change per commit:
 
 ## Latest shutdown checkpoint
 
+Last code commit on `main`: `4dd0759` (ahead of `origin/main` `e6a490b`; nothing pushed to remote). Wave 3 core/plumbing (`ed3aeb2`, `0ae7e42`, `fd8fd5d`) + Step 3 seams/scene wiring (`cdc5cdd`) + Wave 4 UI/UX (`800bfa2`, `4720c75`, `4dd0759`) were integrated into `main`. All Wave 1–4 `t3-*` worktrees (29 total) plus 11 clean `Margen-wt/*` worktrees were removed and pruned (`708G` free); 3 pre-existing dirty `Margen-wt` worktrees were preserved. Note: user commit `e6a490b` on `origin/main` tracked 3 generated notes (`2026-12-02.md`, `Untitled.md`, `Untitled 1.md`) and `.trash/` inside `fixtures/sample-vault/`, causing the 32-note fixture contract tests in `core-index`, `core-study`, and `core-vault` to fail on `main` even with `git ls-files` isolation.
+
+### Integrated since `f328d30`
+
+| Area | What landed |
+| --- | --- |
+| Markdown highlight, math & mention linker (`ed3aeb2`, `800bfa2`) | `core-markdown` `highlight_code` (`TokenKind`, `CodeToken`) and `format_math` (Unicode LaTeX subset); `core-workspace` `link_mention_in_source` & `Workspace::link_unlinked_mention`; Reading view and Live Preview syntax highlighting + math formatting, `Mode::Source` toggle in view header & More menu, and 1-click inline `Link` / `Enlazar` action in Backlinks unlinked mentions. |
+| Vault switcher & footer (`cdc5cdd`, `800bfa2`) | Recent vaults list (`MAX_RECENT_VAULTS`, persisted in `device.toml`), folder path validation, dirty-buffer protection, active footer `vault-switcher` control (`.shrink()` safe), and pill-free modal (`vault-switcher:modal`). |
+| Sync scheduling, PAT auth & conflict UI (`0ae7e42`, `800bfa2`) | 30s auto-push debounce (`AUTO_PUSH_DEBOUNCE_SECS`), 60s focused ETag polling (`REMOTE_POLL_INTERVAL_SECS`) with retry backoff, PAT sign-in (`submit_github_pat`), guarded `.trash/` conflict resolution (`ConflictChoice`), quiet status bar indicator (`status-sync`), `Automatic sync` toggle, and inline conflict diff view. |
+| Motion, hotkey presets, graph filters & study calendar (`fd8fd5d`, `4720c75`, `4dd0759`) | `core-config` `MotionPreference` (`Full`/`Reduced`/`Off`, wired to `motion::root_with`/`popover_with`) and `HotkeyPreset` (`Obsidian`/`VsCode`), indexed in Settings search (`EN`/`ES`); `graph` local/global scope, depth, folder/tag filters and `Color by folder` with narrow split-pane responsive guard (`< 480px`); `core-review` `build_exam_calendar`/`shift_month` and Study Hub month calendar view + card math formatting (`study/rich.rs`). |
+
+### Verification at `4dd0759`
+
+- `cargo fmt --all --check`: **exit 0** (zero diffs).
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- `MARGEN_JOBS=3 margen-cargo test -p margen`: **602 passed, 0 failed, 2 ignored**.
+- `MARGEN_JOBS=3 margen-cargo test --workspace --no-fail-fast`: **1,721 passed, 4 failed, 10 ignored** across 71 suites (`MARGEN_JOBS=3`, exit `101`). The 4 failures are exclusively `core-index/tests/sample_vault.rs` (`quick_switch_without_a_query_lists_titles_alphabetically`, `indexes_every_note_in_the_vault`), `core-study/tests/sample_vault.rs` (`the_sample_vault_has_no_cards`), and `core-vault/tests/fixture_tree.rs` (`sample_vault_top_level_matches_the_reference_tree`) asserting the 32-note tree while `e6a490b` tracks 35 notes in `fixtures/sample-vault/`.
+- `MARGEN_JOBS=3 margen-cargo check -p core-vault -p core-markdown -p core-index -p core-config -p core-editor -p core-workspace -p core-github -p core-sync -p core-study -p core-review --target wasm32-unknown-unknown`: **exit 0** (only the pre-existing `build_part` dead-code warning at `crates/core-index/src/lib.rs:74`).
+- `MARGEN_JOBS=3 margen-cargo build -p margen`: **exit 0**.
+- Integrated dark & light PNG snapshots visually inspected: `right-panel`, `study-calendar`, `study-calendar-light`, `vault-switcher`, `sync-conflict`, `graph-local`, `graph-local-light`, `source-mode`, `kitchen-sink-light`, `settings-hotkeys`, `settings-appearance-light`.
+
+### Still unverified
+
+- Live native desktop window interaction (GPU surface, OS event loop, native file/clipboard dialogs).
+- End-to-end GitHub sync against a real private repository (PAT sign-in, 30s auto-push, 60s ETag poll, conflict resolution).
+- Phase 3 Margen Web browser runtime build, web storage, and GitHub Pages deploy workflow.
+- Remaining P2 backlog (`core-study` image occlusion, inline PDF viewer enhancements / annotations, live-editor drag-and-drop image paste).
+
+## Previous checkpoint (`8a4bc75`, historical)
+
 Last code commit on `main`: `8a4bc75` (ahead of `origin/main` `2fd2fde`; nothing pushed to remote). Waves 6 (Study, Workspace, Shell features) and 7 (dual Opus 5.5 UX/UI overhaul + ribbon active states) were rebased, verified, visually inspected via dark/light headless snapshots, and fast-forward merged into `main`. Note: `fixtures/sample-vault/` holds local user edits (`settings.toml` and `.trash/`) left intentionally untouched; test harnesses isolate from both.
 
 ### Integrated since `2fd2fde`
