@@ -25,6 +25,7 @@ fn main() {
             ("mobile-study", |s| scene("mobile-study", s)),
             ("mobile-study-card", |s| scene("mobile-study-card", s)),
             ("mobile-study-light", |s| scene("mobile-study-light", s)),
+            ("mobile-menu", |s| scene("mobile-menu", s)),
             ("desktop-note", |s| scene("desktop-note", s)),
         ],
         ..margen_web::spec()

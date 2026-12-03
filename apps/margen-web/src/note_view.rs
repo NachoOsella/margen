@@ -1,37 +1,52 @@
-use rune::{El, TextStyle, col, row, text_input};
+use rune::{El, TextStyle, col, el, icon, row, text, text_input};
 
 use crate::{
     WebAppState,
     engine::Action,
     explorer::note_result,
+    icons,
     render_md::markdown,
-    theme::{Theme, scroll},
+    theme::{RADIUS, RADIUS_LG, TNUM, Theme, column, scroll},
 };
 
 pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    let outer = col()
-        .w_full()
-        .max_w(760.0)
-        .grow(1.0)
-        .shrink()
-        .px(if narrow { 20.0 } else { 36.0 });
     let Some(path) = &s.note else {
-        return outer.child(t.title(s.t("Open a note", "Abre una nota")).pt(28.0));
+        return column(narrow).grow(1.0).center().gap(14.0).child(
+            col()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    el().size(48.0, 48.0)
+                        .center()
+                        .radius(RADIUS_LG)
+                        .fill(t.surface)
+                        .border(1.0, t.line)
+                        .child(icon(&icons::FILE, 22.0).color(t.faint)),
+                )
+                .child(
+                    text(s.t("Open a note", "Abre una nota"))
+                        .font(TextStyle::new(16.0, 600.0))
+                        .color(t.ink)
+                        .role("heading")
+                        .level(1),
+                )
+                .child(t.caption(s.t(
+                    "Choose one from Files or Search.",
+                    "Elige una en Archivos o Buscar.",
+                ))),
+        );
     };
     if let Some(draft) = &s.draft {
         let busy = s.local_action == Some(Action::Save);
-        let composer = text_input(&draft.edit, TextStyle::new(15.0, 400.0).mono())
+        let composer = text_input(&draft.edit, TextStyle::new(15.0, 400.0).mono().lh(24.0))
             .key("editor")
             .label(s.t("Markdown source", "Código Markdown"))
             .w_full()
-            .min_h(280.0)
-            .padding(12.0)
+            .padding(if narrow { 16.0 } else { 22.0 })
             .wrap_anywhere()
-            .fill(t.surface)
             .color(t.ink)
-            .caret(t.ink, t.selection)
-            .border(1.0, t.line)
-            .focus_ring(2.0, -2.0, t.accent);
+            .caret(t.accent, t.accent_soft)
+            .no_focus_ring();
         let composer = if busy {
             composer.disabled(true)
         } else {
@@ -42,47 +57,55 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
                     tx.instant();
                 })
         };
-        return outer
+        // The frame takes the rest of the pane so the editor never ends above an empty band.
+        return column(narrow)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .pt(if narrow { 12.0 } else { 20.0 })
+            .pb(if narrow { 12.0 } else { 24.0 })
             .child(
-                row()
+                col()
                     .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(t.caption(s.t("Markdown source", "Código Markdown")))
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(
-                                t.item("cancel-edit", s.t("Cancel", "Cancelar"))
-                                    .disabled(busy)
-                                    .on_press(|s: &mut WebAppState| s.cancel_edit()),
-                            )
-                            .child(
-                                t.primary("save", s.t("Save", "Guardar"))
-                                    .disabled(busy)
-                                    .on_press_tx(|s: &mut WebAppState, tx| s.save(tx)),
-                            ),
-                    ),
-            )
-            .child(scroll("editor-body").child(col().w_full().py(6.0).child(composer)));
+                    .grow(1.0)
+                    .shrink()
+                    .min_h(0.0)
+                    .radius(RADIUS)
+                    .fill(t.input)
+                    .border(1.0, t.line)
+                    .clip_rounded(RADIUS)
+                    .child(scroll("editor-body").child(composer)),
+            );
     }
     let source = s.vault.note(path).unwrap_or_default();
     let mut content = col()
         .w_full()
-        .gap(16.0)
-        .pb(28.0)
+        .gap(28.0)
+        .pt(if narrow { 20.0 } else { 36.0 })
+        .pb(56.0)
         .child(markdown(s, t, path, source, "note-md"));
     let backlinks = s.vault.index.backlinks(path);
     if !backlinks.is_empty() {
-        let mut footer = col().w_full().gap(4.0).child(t.line()).child(
-            t.caption(s.t("Backlinks", "Enlaces entrantes"))
-                .pt(10.0)
-                .role("heading")
-                .level(2),
+        let count = backlinks.len();
+        let footer = col().w_full().gap(10.0).pt(8.0).child(t.line()).child(
+            row()
+                .w_full()
+                .pt(14.0)
+                .pb(2.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::LINK, 14.0).color(t.faint))
+                .child(t.eyebrow(s.t("Backlinks", "Enlaces entrantes")))
+                .child(
+                    text(count.to_string())
+                        .font(TextStyle::new(12.0, 600.0).features(TNUM))
+                        .color(t.faint),
+                ),
         );
+        let mut list = col().w_full().gap(2.0).ml(-10.0).mr(-10.0);
         for link in backlinks {
-            footer = footer.child(note_result(
+            let range = link.highlight.clone();
+            list = list.child(note_result(
                 s,
                 t,
                 format!(
@@ -92,22 +115,87 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
                 link.source,
                 None,
                 link.context,
+                vec![range],
             ));
         }
-        content = content.child(footer);
+        content = content.child(footer.child(list));
     }
-    outer
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(6.0)
-                .child(t.caption(path.as_str()).truncate().w(0.0).grow(1.0))
-                .child(
-                    t.item("edit", s.t("Edit", "Editar"))
-                        .on_press_tx(|s: &mut WebAppState, tx| s.edit(tx)),
-                ),
-        )
+    column(narrow)
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .child(scroll("note-body").child(content))
+}
+
+/// The editing toolbar: Cancel, unsaved state with a live word count, and Save.
+pub(crate) fn edit_bar(s: &WebAppState, t: Theme, narrow: bool) -> El {
+    let Some(draft) = &s.draft else {
+        return el();
+    };
+    let busy = s.local_action == Some(Action::Save);
+    let changed = draft.edit.text != draft.base;
+    let words = draft.edit.text.split_whitespace().count();
+    let word_label = match (words, s.spanish) {
+        (1, false) => "1 word".to_owned(),
+        (1, true) => "1 palabra".to_owned(),
+        (n, false) => format!("{n} words"),
+        (n, true) => format!("{n} palabras"),
+    };
+    let status = row()
+        .w(0.0)
+        .grow(1.0)
+        .shrink()
+        .center()
+        .gap(7.0)
+        .child(
+            el().w(6.0)
+                .h(6.0)
+                .radius(3.0)
+                .fill(if changed { t.accent } else { t.line_strong }),
+        )
+        .child(
+            text(if busy {
+                s.t("Saving…", "Guardando…").to_owned()
+            } else if changed {
+                format!("{} · {word_label}", s.t("Unsaved", "Sin guardar"))
+            } else {
+                word_label
+            })
+            .font(TextStyle::new(12.0, 500.0).features(TNUM))
+            .color(t.muted)
+            .truncate()
+            .role("status"),
+        );
+    let bar = row()
+        .w_full()
+        .h(56.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            t.enabled(
+                t.ghost("cancel-edit", None, s.t("Cancel", "Cancelar"))
+                    .on_press(|s: &mut WebAppState| s.cancel_edit()),
+                !busy,
+            ),
+        )
+        .child(status)
+        .child(
+            t.enabled(
+                t.primary("save", Some(&icons::CHECK), s.t("Save", "Guardar"))
+                    .h(40.0)
+                    .px(16.0)
+                    .on_press_tx(|s: &mut WebAppState, tx| s.save(tx)),
+                !busy,
+            ),
+        );
+    let out = col()
+        .key("header")
+        .w_full()
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line);
+    if narrow {
+        out.child(bar.pl(8.0).pr(12.0))
+    } else {
+        out.child(column(false).child(bar))
+    }
 }

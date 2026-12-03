@@ -1,98 +1,155 @@
 use core_vault::{Node, VaultPath};
-use rune::{El, TextStyle, col, row, text, text_input};
+use rune::{Color, El, Span, TextStyle, col, el, icon, rich, row, text, text_input};
 
 use crate::{
-    WebAppState,
-    theme::{Theme, scroll},
+    WebAppState, icons,
+    theme::{RADIUS, RADIUS_SM, TNUM, Theme, column, scroll},
 };
+
+/// Indent of one tree level, in points.
+const INDENT: f32 = 16.0;
 
 pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
     let mut body = col()
         .w_full()
-        .px(if narrow { 20.0 } else { 12.0 })
-        .py(20.0)
-        .gap(3.0);
-    if narrow {
-        body = body.child(t.title(s.t("Files", "Archivos")).pb(12.0));
-    }
+        .px(if narrow { 12.0 } else { 8.0 })
+        .py(if narrow { 12.0 } else { 4.0 });
     if s.vault.index.is_empty() {
-        body = body.child(t.caption(s.t("No notes", "No hay notas")));
+        body = body.child(empty(
+            t,
+            &icons::FOLDER,
+            s.t("No notes yet", "Aún no hay notas"),
+        ));
     }
-    body = append_nodes(s, t, body, s.vault.tree.children(), 0);
-    scroll("files-body").child(body)
+    body = body.child(nodes(s, t, s.vault.tree.children(), narrow));
+    let out = scroll("files-body").child(body);
+    if narrow {
+        column(true)
+            .px(0.0)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .child(out)
+    } else {
+        out
+    }
 }
 
-fn append_nodes(s: &WebAppState, t: Theme, mut body: El, nodes: &[Node], depth: usize) -> El {
-    for node in nodes {
+fn nodes(s: &WebAppState, t: Theme, list: &[Node], narrow: bool) -> El {
+    let height = if narrow { 44.0 } else { 32.0 };
+    let mut out = col().w_full().gap(1.0);
+    for node in list {
         let path = &node.path;
         if path.as_str().starts_with('.') {
             continue;
         }
-        let indent = 10.0 + 12.0 * depth.min(8) as f32;
         if node.is_dir {
             let folded = s.collapsed.contains(path);
-            let selected_path = path.clone();
-            body = body.child(
-                row()
-                    .key(format!("folder:{path}"))
-                    .role("button")
-                    .label(path.file_name())
-                    .expanded(!folded)
-                    .h(48.0)
-                    .w_full()
-                    .pl(indent)
-                    .center_y()
-                    .gap(8.0)
-                    .hover_fill(t.selection)
-                    .focus_ring(2.0, -2.0, t.accent)
-                    .child(t.caption(if folded { "▸" } else { "▾" }))
-                    .child(
-                        text(path.file_name().to_owned())
-                            .font(TextStyle::new(14.0, 600.0))
-                            .color(t.ink)
-                            .truncate(),
-                    )
-                    .on_press(move |s: &mut WebAppState| {
-                        if !s.collapsed.remove(&selected_path) {
-                            s.collapsed.insert(selected_path.clone());
-                        }
-                    }),
+            let toggled = path.clone();
+            out = out.child(
+                t.tactile(
+                    row()
+                        .key(format!("folder:{path}"))
+                        .role("button")
+                        .label(path.file_name())
+                        .expanded(!folded)
+                        .h(height)
+                        .w_full()
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(RADIUS_SM)
+                        .child(
+                            icon(
+                                if folded {
+                                    &icons::CHEVRON_RIGHT
+                                } else {
+                                    &icons::CHEVRON_DOWN
+                                },
+                                14.0,
+                            )
+                            .color(t.faint),
+                        )
+                        .child(
+                            icon(
+                                if folded {
+                                    &icons::FOLDER
+                                } else {
+                                    &icons::FOLDER_OPEN
+                                },
+                                16.0,
+                            )
+                            .color(t.muted),
+                        )
+                        .child(
+                            text(path.file_name().to_owned())
+                                .font(TextStyle::new(14.0, 600.0))
+                                .color(t.ink)
+                                .w(0.0)
+                                .grow(1.0)
+                                .truncate(),
+                        )
+                        .on_press(move |s: &mut WebAppState| {
+                            if !s.collapsed.remove(&toggled) {
+                                s.collapsed.insert(toggled.clone());
+                            }
+                        }),
+                ),
             );
-            if !folded {
-                body = append_nodes(s, t, body, &node.children, depth + 1);
+            if !folded && !node.children.is_empty() {
+                // A hairline under the chevron ties a folder's notes to it.
+                out = out.child(
+                    row()
+                        .w_full()
+                        .child(el().w(15.0))
+                        .child(el().w(1.0).self_stretch().fill(t.line))
+                        .child(
+                            nodes(s, t, &node.children, narrow)
+                                .w(0.0)
+                                .grow(1.0)
+                                .pl(INDENT - 12.0),
+                        ),
+                );
             }
         } else if s.vault.note(path).is_some() {
             let selected = s.note.as_ref() == Some(path);
             let path = path.clone();
-            body = body.child(
-                row()
-                    .key(format!("file:{path}"))
-                    .role("button")
-                    .label(note_title(s, &path))
-                    .h(48.0)
-                    .w_full()
-                    .pl(indent + 12.0)
-                    .center_y()
-                    .fill(if selected {
-                        t.selection
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover_fill(t.selection)
-                    .focus_ring(2.0, -2.0, t.accent)
-                    .disabled(s.draft.is_some() && !selected)
-                    .child(
-                        text(note_title(s, &path).to_owned())
-                            .font(TextStyle::new(14.0, 400.0))
-                            .w_full()
-                            .truncate()
-                            .color(if selected { t.accent } else { t.ink }),
-                    )
-                    .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx)),
+            let title = note_title(s, &path).to_owned();
+            let row_el = row()
+                .key(format!("file:{path}"))
+                .role("button")
+                .label(title.clone())
+                .focus_selected(selected)
+                .h(height)
+                .w_full()
+                .px(8.0)
+                .gap(9.0)
+                .center_y()
+                .radius(RADIUS_SM)
+                .fill(if selected {
+                    t.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(icon(&icons::FILE, 16.0).color(if selected { t.accent } else { t.faint }))
+                .child(
+                    text(title)
+                        .font(TextStyle::new(14.0, if selected { 600.0 } else { 450.0 }))
+                        .w(0.0)
+                        .grow(1.0)
+                        .truncate()
+                        .color(if selected { t.accent } else { t.ink }),
+                );
+            out = out.child(
+                t.enabled(
+                    t.tactile(row_el)
+                        .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx)),
+                    s.draft.is_none() || selected,
+                ),
             );
         }
     }
-    body
+    out
 }
 
 pub(crate) fn note_title<'a>(s: &'a WebAppState, path: &'a VaultPath) -> &'a str {
@@ -106,21 +163,57 @@ pub(crate) fn note_title<'a>(s: &'a WebAppState, path: &'a VaultPath) -> &'a str
     )
 }
 
+fn empty(t: Theme, glyph: &'static rune::Icon, label: &str) -> El {
+    col()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .py(48.0)
+        .child(
+            el().size(44.0, 44.0)
+                .center()
+                .radius(RADIUS)
+                .fill(t.surface)
+                .border(1.0, t.line)
+                .child(icon(glyph, 20.0).color(t.faint)),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(14.0, 500.0))
+                .color(t.muted)
+                .role("status"),
+        )
+}
+
 pub(crate) fn search(s: &WebAppState, t: Theme, narrow: bool) -> El {
     let title = s.t("Search", "Buscar");
-    let mut results = col().w_full().py(12.0);
-    if !s.query.text.trim().is_empty() {
+    let mut results = col().w_full().pb(16.0);
+    let query = s.query.text.trim();
+    let mut count = None;
+    if query.is_empty() {
+        results = results.child(empty(
+            t,
+            &icons::SEARCH,
+            s.t("Search titles and text", "Busca títulos y texto"),
+        ));
+    } else {
         match s.vault.index.search(&s.query.text, 60) {
             Ok(hits) if hits.is_empty() => {
-                results = results.child(t.caption(s.t("No results", "No hay resultados")))
+                count = Some(0);
+                results = results.child(empty(
+                    t,
+                    &icons::SEARCH,
+                    s.t("No results", "No hay resultados"),
+                ));
             }
             Ok(hits) => {
+                count = Some(hits.len());
                 for hit in hits {
-                    let snippet = hit
+                    let (snippet, ranges) = hit
                         .snippets
                         .into_iter()
                         .next()
-                        .map_or_else(|| hit.path.as_str().to_owned(), |line| line.text);
+                        .map_or_else(Default::default, |line| (line.text, line.ranges));
                     results = results.child(note_result(
                         s,
                         t,
@@ -128,49 +221,91 @@ pub(crate) fn search(s: &WebAppState, t: Theme, narrow: bool) -> El {
                         hit.path,
                         Some(hit.title),
                         snippet,
+                        ranges,
                     ));
                 }
             }
             Err(_) => {
                 results = results.child(
                     t.caption(s.t("Invalid search query", "Búsqueda no válida"))
+                        .py(16.0)
                         .role("alert"),
                 )
             }
         }
     }
-    col()
+    let mut input_row = t.field_frame(
+        Some(&icons::SEARCH),
+        text_input(&s.query, TextStyle::new(15.0, 400.0))
+            .key("search")
+            .label(title)
+            .single_line()
+            .h(44.0)
+            .padding(10.0)
+            .placeholder(s.t("Search notes", "Buscar notas"), t.faint)
+            .color(t.ink)
+            .caret(t.accent, t.accent_soft)
+            .no_focus_ring()
+            .on_edit(|s: &mut WebAppState| &mut s.query)
+            .on_input_change(|_: &mut WebAppState, tx| {
+                tx.scroll_to_instant("search-results", 0.0, 0.0)
+            }),
+        44.0,
+    );
+    if !s.query.text.is_empty() {
+        input_row = input_row.child(
+            t.tactile(
+                el().key("search-clear")
+                    .role("button")
+                    .label(s.t("Clear search", "Borrar búsqueda"))
+                    .size(34.0, 34.0)
+                    .center()
+                    .radius(RADIUS_SM)
+                    .child(icon(&icons::CLOSE, 15.0).color(t.muted))
+                    .on_press_tx(|s: &mut WebAppState, tx| {
+                        s.query = rune::TextEdit::default();
+                        tx.focus("search", false);
+                    }),
+            ),
+        );
+    }
+    let mut head = col().w_full().gap(10.0).pb(6.0).child(input_row);
+    if let Some(count) = count {
+        let label = match (count, s.spanish) {
+            (1, false) => "1 match".to_owned(),
+            (1, true) => "1 resultado".to_owned(),
+            (n, false) => format!("{n} matches"),
+            (n, true) => format!("{n} resultados"),
+        };
+        head = head.child(
+            text(label)
+                .font(TextStyle::new(12.0, 500.0).features(TNUM))
+                .color(t.faint)
+                .px(4.0)
+                .role("status"),
+        );
+    }
+    let pane = col()
         .key("search-pane")
         .role("search")
-        .w_full()
-        .max_w(760.0)
         .grow(1.0)
         .shrink()
-        .px(if narrow { 20.0 } else { 36.0 })
-        .pt(24.0)
-        .gap(12.0)
-        .child(t.title(title))
-        .child(
-            text_input(&s.query, TextStyle::new(16.0, 400.0))
-                .key("search")
-                .label(title)
-                .single_line()
-                .w_full()
-                .h(48.0)
-                .padding(12.0)
-                .placeholder(s.t("Title or text", "Título o texto"), t.muted)
-                .color(t.ink)
-                .fill(t.surface)
-                .border(1.0, t.line)
-                .focus_ring(2.0, -2.0, t.accent)
-                .on_edit(|s: &mut WebAppState| &mut s.query)
-                .on_input_change(|_: &mut WebAppState, tx| {
-                    tx.scroll_to_instant("search-results", 0.0, 0.0)
-                }),
-        )
-        .child(scroll("search-results").child(results))
+        .min_h(0.0)
+        .child(head)
+        .child(scroll("search-results").child(results));
+    if narrow {
+        column(true)
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .pt(16.0)
+            .child(pane.w_full())
+    } else {
+        pane.w_full().px(12.0)
+    }
 }
 
+/// A note row with its folder and a line of context; `ranges` in `detail` are emphasised.
 pub(crate) fn note_result(
     s: &WebAppState,
     t: Theme,
@@ -178,27 +313,111 @@ pub(crate) fn note_result(
     path: VaultPath,
     title: Option<String>,
     detail: String,
+    ranges: Vec<std::ops::Range<usize>>,
 ) -> El {
     let title = title.unwrap_or_else(|| note_title(s, &path).to_owned());
-    col()
-        .key(key)
-        .role("button")
-        .label(title.clone())
-        .w_full()
-        .min_h(52.0)
-        .gap(4.0)
-        .py(9.0)
-        .px(4.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
-        .hover_fill(t.selection)
-        .focus_ring(2.0, -2.0, t.accent)
-        .disabled(s.draft.is_some() && s.note.as_ref() != Some(&path))
-        .child(
-            text(title)
-                .font(TextStyle::new(15.0, 600.0))
-                .color(t.accent)
-                .truncate(),
+    let folder = path
+        .as_str()
+        .rsplit_once('/')
+        .map(|(folder, _)| folder.replace('/', " / "));
+    let (detail, ranges) = clean_snippet(&detail, ranges);
+    let spans = ranges
+        .into_iter()
+        .map(|range| Span::new(range.start, range.end).color(t.ink).weight(600.0))
+        .collect();
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        text(title.clone())
+            .font(TextStyle::new(14.0, 600.0))
+            .color(t.ink)
+            .truncate()
+            .shrink(),
+    );
+    if let Some(folder) = folder {
+        heading = heading.child(
+            text(folder)
+                .font(TextStyle::new(12.0, 400.0))
+                .color(t.faint)
+                .truncate()
+                .shrink(),
+        );
+    }
+    let mut body = col().w(0.0).grow(1.0).gap(4.0).child(heading);
+    if !detail.is_empty() {
+        body = body.child(
+            rich(detail, spans)
+                .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                .color(t.muted)
+                .w_full()
+                .wrap()
+                .max_lines(2),
+        );
+    }
+    let open = path.clone();
+    t.enabled(
+        t.tactile(
+            row()
+                .key(key)
+                .role("button")
+                .label(title)
+                .w_full()
+                .min_h(52.0)
+                .px(10.0)
+                .py(10.0)
+                .gap(12.0)
+                .items_start()
+                .radius(RADIUS)
+                .press_scale(0.99)
+                .child(icon(&icons::FILE, 16.0).color(t.faint).mt(2.0))
+                .child(body),
         )
-        .child(t.caption(detail).truncate())
-        .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx))
+        .on_press_tx(move |s: &mut WebAppState, tx| s.open(open.clone(), tx)),
+        s.draft.is_none() || s.note.as_ref() == Some(&path),
+    )
+}
+
+/// Shows `[[Target|Alias]]` wikilinks in a context line as their visible names, keeping the
+/// highlighted ranges on the same words.
+pub(crate) fn clean_snippet(
+    source: &str,
+    ranges: Vec<std::ops::Range<usize>>,
+) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut out = String::with_capacity(source.len());
+    // Maps each source byte offset to its offset in `out`.
+    let mut map = vec![0usize; source.len() + 1];
+    let mut i = 0;
+    while i < source.len() {
+        let rest = &source[i..];
+        if let Some(inner) = rest.strip_prefix("[[")
+            && let Some(close) = inner.find("]]")
+        {
+            let link = &inner[..close];
+            let shown_start = link.find('|').map_or(0, |bar| bar + 1);
+            let shown = &link[shown_start..];
+            let shown = shown.rsplit_once('#').map_or(shown, |(target, heading)| {
+                if target.is_empty() { heading } else { target }
+            });
+            let shown = shown.rsplit('/').next().unwrap_or(shown);
+            let end = i + 2 + close + 2;
+            for offset in &mut map[i..end] {
+                *offset = out.len();
+            }
+            out.push_str(shown);
+            i = end;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        for offset in &mut map[i..i + ch.len_utf8()] {
+            *offset = out.len();
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    map[source.len()] = out.len();
+    let ranges = ranges
+        .into_iter()
+        .filter(|range| range.end <= source.len())
+        .map(|range| map[range.start]..map[range.end].max(map[range.start]))
+        .filter(|range| !range.is_empty())
+        .collect();
+    (out, ranges)
 }

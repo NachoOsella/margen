@@ -16,6 +16,11 @@ pub(crate) struct Vault {
     pub queue: SessionQueue,
     pub pending: usize,
     pub conflicts: Vec<String>,
+    /// `owner/name` and branch of the connected vault, empty before connecting.
+    pub repo: String,
+    pub branch: String,
+    pub last_synced: Option<i64>,
+    pub today: Option<Date>,
 }
 
 impl Vault {
@@ -38,6 +43,18 @@ impl Vault {
             queue,
             pending: store.dirty_paths().len() + store.deleted_paths().len(),
             conflicts: store.conflict_copies().to_vec(),
+            repo: store
+                .session
+                .as_ref()
+                .map(|s| s.repo_slug.clone())
+                .unwrap_or_default(),
+            branch: store
+                .session
+                .as_ref()
+                .map(|s| s.branch.clone())
+                .unwrap_or_default(),
+            last_synced: store.meta.last_synced_unix,
+            today: Some(today),
         }
     }
 

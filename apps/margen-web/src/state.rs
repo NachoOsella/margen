@@ -57,6 +57,7 @@ pub struct WebAppState {
     pub(crate) collapsed: BTreeSet<VaultPath>,
     pub(crate) study: Study,
     pub(crate) conflicts_open: bool,
+    pub(crate) menu_open: bool,
     #[cfg(target_arch = "wasm32")]
     pub(crate) handle: Option<rune::AppHandle<Self>>,
     #[cfg(target_arch = "wasm32")]
@@ -89,6 +90,7 @@ impl Default for WebAppState {
             collapsed: BTreeSet::new(),
             study: Study::Hub,
             conflicts_open: false,
+            menu_open: false,
             #[cfg(target_arch = "wasm32")]
             handle: None,
             #[cfg(target_arch = "wasm32")]
@@ -291,13 +293,15 @@ impl WebAppState {
         }
     }
 
-    pub(crate) fn start_review(&mut self, tx: &mut Tx) {
+    /// Starts a session over today's queue, or only `deck`'s cards when one is given.
+    pub(crate) fn start_review(&mut self, deck: Option<&str>, tx: &mut Tx) {
         let remaining: VecDeque<_> = self
             .vault
             .queue
             .due
             .iter()
             .chain(&self.vault.queue.new)
+            .filter(|card| deck.is_none_or(|deck| card.deck == deck))
             .cloned()
             .collect();
         if !remaining.is_empty() {
@@ -387,6 +391,13 @@ impl WebAppState {
 }
 
 pub fn on_key(state: &mut WebAppState, event: KeyEvent, tx: &mut Tx) -> bool {
+    if state.menu_open {
+        if event.key == Key::Escape {
+            state.menu_open = false;
+            return true;
+        }
+        return false;
+    }
     if !state.connected
         || state.pane != Pane::Study
         || state.conflicts_open

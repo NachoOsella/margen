@@ -4,6 +4,8 @@
 mod browser;
 mod engine;
 mod explorer;
+mod icons;
+mod menu;
 mod note_view;
 mod render_md;
 mod signin_view;
@@ -20,19 +22,20 @@ use signin_view::signin;
 use theme::Theme;
 
 pub fn app_view(state: &WebAppState, cx: &mut Cx<WebAppState>) -> El {
+    // Focus shows through hover-style fills; no view draws a coloured outline.
+    cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
     let theme = Theme::new(state.light);
     let [top, right, bottom, left] = cx.safe_area();
-    col()
+    let mut root = col()
         .key("margen-web")
         .w_full()
         .h_full()
         .pt(top)
         .pr(right)
-        .pb(bottom)
         .pl(left)
         .fill(theme.bg)
         .on_layout_tx(|s: &mut WebAppState, [_, _, width, _], tx| {
-            let narrow = width < 720.0;
+            let narrow = width < theme::BREAKPOINT;
             if narrow == s.narrow {
                 tx.live_only();
             } else {
@@ -41,10 +44,14 @@ pub fn app_view(state: &WebAppState, cx: &mut Cx<WebAppState>) -> El {
             }
         })
         .child(if state.connected {
-            workspace::view(state, theme, state.narrow)
+            workspace::view(state, theme, state.narrow, bottom)
         } else {
-            signin(state, theme)
-        })
+            signin(state, theme, bottom)
+        });
+    if state.connected && state.menu_open {
+        root = root.child(menu::view(state, theme, state.narrow, top));
+    }
+    root
 }
 
 fn key(state: &mut WebAppState, key: &KeyEvent, tx: &mut Tx) -> bool {
@@ -103,9 +110,10 @@ pub fn scene(name: &str, state: &mut WebAppState) {
         let mut tx = Tx::default();
         match name {
             "mobile-search" => state.query = TextEdit::new("Rust"),
+            "mobile-menu" => state.menu_open = true,
             "mobile-edit" => state.edit(&mut tx),
             "mobile-study-card" | "mobile-study-light" => {
-                state.start_review(&mut tx);
+                state.start_review(None, &mut tx);
                 state.reveal();
             }
             _ => {}

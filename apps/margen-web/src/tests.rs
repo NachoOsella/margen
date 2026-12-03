@@ -61,7 +61,11 @@ fn signin_validates_fields_and_switches_language_and_theme() {
     ));
     click(&mut rt, "theme");
     assert!(rt.state.light);
-    assert!(has_text(&rt, "Oscuro"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("theme") && el.label.as_deref() == Some("Oscuro"))
+    );
     click(&mut rt, "theme");
     assert!(!rt.state.light);
 }
@@ -100,6 +104,7 @@ fn pairing_masks_credentials_and_sign_out_wipes_the_cache() {
             .is_some()
     );
 
+    click(&mut rt, "menu");
     click(&mut rt, "sign-out");
     assert!(rt.find("signin").is_some());
     assert!(rt.state.token.text.is_empty());
@@ -230,6 +235,10 @@ fn using_a_conflict_copy_updates_the_original_and_closes_the_list() {
         state.vault = engine::Vault::from_store(&state.preview, demo_now().date())
     });
     rt.frame(0.0);
+    click(&mut rt, "menu");
+    assert!(rt.find(&format!("use:{COPY}")).is_some());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.menu_open);
     click(&mut rt, "conflicts");
     assert!(has_text(&rt, "Remote welcome"));
     click(&mut rt, &format!("use:{COPY}"));
@@ -279,4 +288,117 @@ fn study_review_is_persisted_before_advancing_and_supports_keyboard() {
     }
     assert!(has_text(&rt, "Session complete"));
     assert!(has_text(&rt, "2 cards reviewed"));
+}
+
+#[test]
+fn settings_menu_switches_appearance_and_language_and_closes_with_escape() {
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    assert!(rt.find("settings").is_none());
+    click(&mut rt, "menu");
+    assert!(rt.find("settings").is_some());
+    assert!(has_text(&rt, "demo/vault"));
+    click(&mut rt, "theme-light");
+    assert!(rt.state.light);
+    click(&mut rt, "theme-light");
+    assert!(rt.state.light, "choosing the active option keeps it");
+    click(&mut rt, "lang-es");
+    assert!(rt.state.spanish);
+    assert!(has_text(&rt, "Cerrar sesión"));
+    click(&mut rt, "theme-dark");
+    assert!(!rt.state.light);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("settings").is_none());
+    assert!(rt.state.connected, "Escape only closes the menu");
+}
+
+#[test]
+fn sign_out_waits_for_an_open_draft() {
+    let mut rt = runtime("mobile-edit", (390.0, 844.0));
+    assert!(rt.find("menu").is_none(), "editing hides the menu trigger");
+    rt.update(|state, _| state.menu_open = true);
+    rt.frame(0.0);
+    click(&mut rt, "sign-out");
+    assert!(rt.state.connected);
+    assert!(rt.state.draft.is_some());
+}
+
+#[test]
+fn deck_rows_start_a_review_for_that_deck_only() {
+    let mut rt = runtime("mobile-study", (390.0, 844.0));
+    let deck = rt
+        .state
+        .vault
+        .overview
+        .decks
+        .iter()
+        .find(|deck| deck.due + deck.new_count > 0 && deck.id.starts_with('#'))
+        .expect("a tag deck with cards")
+        .id
+        .clone();
+    click(&mut rt, &format!("deck:{deck}"));
+    let state::Study::Session { remaining, .. } = &rt.state.study else {
+        panic!("the deck started a session");
+    };
+    assert!(!remaining.is_empty());
+    assert!(remaining.iter().all(|card| card.deck == deck));
+    assert!(rt.find("reveal").is_some());
+}
+
+#[test]
+fn exams_show_a_countdown_instead_of_raw_dates() {
+    let rt = runtime("mobile-study", (390.0, 844.0));
+    assert!(has_text(&rt, "14 days left"));
+    assert!(has_text(&rt, "3 days overdue"));
+    assert!(!has_text(&rt, "2026-01-19"));
+}
+
+#[test]
+fn backlink_snippets_show_link_names_without_brackets() {
+    let rt = runtime("mobile-note", (390.0, 844.0));
+    assert!(has_text(&rt, "Rust is linked from Welcome and links back."));
+    assert!(!has_text(&rt, "[[Welcome]]"));
+    let (text, ranges) = crate::explorer::clean_snippet(
+        "See [[Notes/Rust|the guide]] and [[Cells#Nucleus]] now",
+        std::iter::once(4..28).collect(),
+    );
+    assert_eq!(text, "See the guide and Cells now");
+    assert_eq!(ranges, vec![4..13]);
+}
+
+#[test]
+fn search_clear_button_empties_the_query() {
+    let mut rt = runtime("mobile-search", (390.0, 844.0));
+    assert!(rt.find("result:Notes/Rust.md").is_some());
+    assert!(has_text(&rt, "2 matches"));
+    click(&mut rt, "search-clear");
+    assert!(rt.state.query.text.is_empty());
+    assert!(rt.find("result:Notes/Rust.md").is_none());
+}
+
+#[test]
+fn every_scene_renders_its_key_landmarks() {
+    for (name, size, key) in [
+        ("signin", (390.0, 844.0), "connect"),
+        ("signin-es", (390.0, 844.0), "connect"),
+        ("mobile-note", (390.0, 844.0), "note-body"),
+        ("mobile-note-light", (390.0, 844.0), "note-body"),
+        ("mobile-edit", (390.0, 844.0), "editor"),
+        ("mobile-files", (390.0, 844.0), "files-body"),
+        ("mobile-search", (390.0, 844.0), "search"),
+        ("mobile-study", (390.0, 844.0), "start-review"),
+        ("mobile-study-card", (390.0, 844.0), "rate-good"),
+        ("mobile-study-light", (390.0, 844.0), "rate-easy"),
+        ("mobile-menu", (390.0, 844.0), "settings"),
+        ("desktop-note", (1280.0, 800.0), "sidebar"),
+    ] {
+        let rt = runtime(name, size);
+        assert!(rt.find(key).is_some(), "{name} is missing {key}");
+    }
+}
+
+#[test]
+fn the_editor_fills_the_pane_down_to_the_bottom_edge() {
+    let rt = runtime("mobile-edit", (390.0, 844.0));
+    let [_, y, _, h] = rt.presented("editor-body").expect("editor frame").0;
+    assert!(y + h > 844.0 - 40.0, "editor ends at {}", y + h);
 }

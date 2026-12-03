@@ -1,260 +1,488 @@
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Span, TextStyle, Tx, col, el, icon, rich, row, text};
 
 use crate::{
     WebAppState,
-    engine::Action,
+    engine::{Action, Issue},
     explorer::{files, note_title, search},
-    note_view,
-    signin_view::{issue_view, preferences},
-    state::Pane,
+    icons, note_view,
+    signin_view::issue_view,
+    state::{Pane, Study},
     study_view,
-    theme::{Theme, scroll},
+    theme::{RADIUS, TNUM, Theme, column, scroll},
 };
 
-pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    let mut workspace = col().key("workspace").w_full().grow(1.0).shrink();
-    workspace = workspace.child(header(s, t, narrow)).child(t.line());
+pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool, bottom: f32) -> El {
+    let workspace = col()
+        .key("workspace")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0);
     if s.local_action == Some(Action::SignOut) {
-        return workspace.child(
+        return workspace.center().child(
             t.caption(s.t("Signing out…", "Cerrando sesión…"))
-                .padding(20.0)
                 .role("status"),
         );
     }
-    if let Some(issue) = s.issue {
-        workspace = workspace.child(issue_view(s, t, issue));
-    }
-    if !s.vault.conflicts.is_empty() {
-        let label = if s.conflicts_open {
-            s.t("Close conflicts", "Cerrar conflictos")
-        } else {
-            s.t("View conflicts", "Ver conflictos")
-        };
-        workspace = workspace
-            .child(
-                row().w_full().px(12.0).child(
-                    t.item("conflicts", label)
-                        .on_press(|s: &mut WebAppState| s.conflicts_open = !s.conflicts_open),
-                ),
-            )
-            .child(t.line());
-    }
-    if s.gpu_fallback {
-        workspace = workspace.child(
-            t.caption(s.t(
-                "Graphics acceleration unavailable. Using software rendering.",
-                "Aceleración gráfica no disponible. Se usa renderizado por software.",
-            ))
-            .padding(12.0)
-            .role("status"),
-        );
-    }
-
-    let main = if s.conflicts_open {
-        conflicts(s, t, narrow)
-    } else {
-        match s.pane {
-            Pane::Files if narrow => files(s, t, true),
-            Pane::Files | Pane::Note => note_view::view(s, t, narrow),
-            Pane::Search => search(s, t, narrow),
-            Pane::Study => study_view::view(s, t, narrow),
-        }
-    };
     if narrow {
-        workspace
-            .child(
-                col()
-                    .key("main")
-                    .role("main")
-                    .w_full()
-                    .items_center()
-                    .grow(1.0)
-                    .shrink()
-                    .child(main),
-            )
-            .child(t.line())
-            .child(navigation(s, t, true))
+        let main = col()
+            .key("main")
+            .role("main")
+            .w_full()
+            .items_center()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .children(notices(s, t, true))
+            .child(main_pane(s, t, true));
+        let workspace = workspace
+            .child(if s.draft.is_some() {
+                note_view::edit_bar(s, t, true)
+            } else {
+                mobile_header(s, t)
+            })
+            .child(main);
+        if s.draft.is_some() {
+            workspace.pb(bottom)
+        } else {
+            workspace.child(tab_bar(s, t, bottom))
+        }
     } else {
-        let sidebar = col()
-            .key("sidebar")
-            .w(268.0)
+        let main = col()
+            .key("main")
+            .role("main")
+            .w(0.0)
+            .grow(1.0)
+            .shrink()
             .h_full()
-            .min_w(268.0)
-            .fill(t.surface)
-            .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
-            .child(navigation(s, t, false))
-            .child(t.line())
-            .child(files(s, t, false));
-        workspace.child(
-            row().w_full().grow(1.0).shrink().child(sidebar).child(
-                col()
-                    .key("main")
-                    .role("main")
-                    .w(0.0)
-                    .grow(1.0)
-                    .shrink()
-                    .h_full()
-                    .items_center()
-                    .child(main),
-            ),
+            .items_center()
+            .child(desktop_header(s, t))
+            .children(notices(s, t, false))
+            .child(main_pane(s, t, false));
+        workspace.pb(bottom).child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .child(sidebar(s, t))
+                .child(main),
         )
     }
 }
 
-fn header(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    let active = if s.conflicts_open {
-        s.t("Conflicts", "Conflictos")
-    } else if matches!(s.pane, Pane::Note) || (!narrow && s.pane == Pane::Files) {
-        s.note
-            .as_ref()
-            .map_or(pane_name(s, s.pane), |path| note_title(s, path))
-    } else {
-        pane_name(s, s.pane)
-    };
-    let status = if s.syncing {
-        s.t("Syncing…", "Sincronizando…").to_owned()
-    } else if !s.vault.conflicts.is_empty() {
-        s.t("Conflict", "Conflicto").to_owned()
-    } else if s.vault.pending > 0 {
+fn main_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
+    if s.conflicts_open {
+        return conflicts(s, t, narrow);
+    }
+    match s.pane {
+        Pane::Files if narrow => files(s, t, true),
+        Pane::Search if narrow => search(s, t, true),
+        Pane::Study => study_view::view(s, t, narrow),
+        _ => note_view::view(s, t, narrow),
+    }
+}
+
+/// Banners for errors, conflicts and the graphics fallback, under the header.
+fn notices(s: &WebAppState, t: Theme, narrow: bool) -> Vec<El> {
+    let mut out = Vec::new();
+    let wrap = |e: El| column(narrow).pt(12.0).child(e);
+    if let Some(issue) = s.issue {
+        out.push(wrap(issue_view(s, t, issue)));
+    }
+    if !s.vault.conflicts.is_empty() {
+        let count = s.vault.conflicts.len();
+        let label = if count == 1 {
+            s.t("1 conflict copy", "1 copia en conflicto").to_owned()
+        } else {
+            format!("{count} {}", s.t("conflict copies", "copias en conflicto"))
+        };
+        let action = if s.conflicts_open {
+            s.t("Close", "Cerrar")
+        } else {
+            s.t("Review", "Revisar")
+        };
+        out.push(wrap(
+            row()
+                .key("conflicts")
+                .role("button")
+                .label(format!("{label} · {action}"))
+                .expanded(s.conflicts_open)
+                .w_full()
+                .h(48.0)
+                .px(14.0)
+                .gap(10.0)
+                .center_y()
+                .radius(RADIUS)
+                .fill(t.hard.surface)
+                .border(1.0, t.hard.border)
+                .cursor(rune::Cursor::Pointer)
+                .press_scale(0.99)
+                .no_focus_ring()
+                .child(icon(&icons::ALERT, 17.0).color(t.hard.ink))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(t.hard.ink)
+                        .w(0.0)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    text(action)
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(t.hard.ink),
+                )
+                .on_press(|s: &mut WebAppState| s.conflicts_open = !s.conflicts_open),
+        ));
+    }
+    if s.gpu_fallback {
+        out.push(wrap(
+            t.caption(s.t(
+                "Graphics acceleration unavailable. Using software rendering.",
+                "Aceleración gráfica no disponible. Se usa renderizado por software.",
+            ))
+            .role("status"),
+        ));
+    }
+    out
+}
+
+/// The label and dot colour of the vault's sync state.
+pub(crate) fn sync_status(s: &WebAppState, t: Theme) -> (String, Color) {
+    if s.syncing {
+        return (s.t("Syncing…", "Sincronizando…").to_owned(), t.accent);
+    }
+    if !s.vault.conflicts.is_empty() {
+        return (s.t("Conflict", "Conflicto").to_owned(), t.coral);
+    }
+    if s.vault.pending > 0 {
         let word = if s.vault.pending == 1 {
             s.t("pending", "pendiente")
         } else {
             s.t("pending", "pendientes")
         };
         let pending = format!("{} {word}", s.vault.pending);
-        if s.offline {
+        let label = if s.offline {
             format!("{} · {pending}", s.t("Offline", "Sin conexión"))
         } else {
             pending
-        }
-    } else if s.offline {
-        s.t("Offline", "Sin conexión").to_owned()
-    } else if matches!(
-        s.issue,
-        Some(
-            crate::engine::Issue::Denied | crate::engine::Issue::Sync | crate::engine::Issue::Cache
-        )
-    ) {
-        s.t("Sync unavailable", "Sincronización no disponible")
-            .to_owned()
-    } else {
-        s.t("Synced", "Sincronizado").to_owned()
-    };
-    let tone = if !s.vault.conflicts.is_empty() {
-        t.alert
-    } else if s.syncing || s.offline || s.vault.pending > 0 || s.issue.is_some() {
-        t.muted
-    } else {
-        t.green
-    };
-    let identity = col()
-        .w(0.0)
-        .grow(1.0)
-        .shrink()
-        .gap(4.0)
-        .py(8.0)
+        };
+        return (label, t.amber);
+    }
+    if s.offline {
+        return (s.t("Offline", "Sin conexión").to_owned(), t.amber);
+    }
+    if matches!(s.issue, Some(Issue::Denied | Issue::Sync | Issue::Cache)) {
+        return (
+            s.t("Sync unavailable", "Sincronización no disponible")
+                .to_owned(),
+            t.coral,
+        );
+    }
+    (s.t("Synced", "Sincronizado").to_owned(), t.green)
+}
+
+fn status_line(s: &WebAppState, t: Theme) -> El {
+    let (label, dot) = sync_status(s, t);
+    row()
+        .center_y()
+        .gap(6.0)
+        .child(el().w(6.0).h(6.0).radius(3.0).fill(dot))
         .child(
-            text(active.to_owned())
-                .font(TextStyle::new(16.0, 600.0))
-                .color(t.ink)
+            text(label)
+                .font(TextStyle::new(12.0, 500.0))
+                .color(t.muted)
                 .truncate()
-                .w_full(),
+                .role("status"),
         )
+}
+
+fn sync_button(s: &WebAppState, t: Theme) -> El {
+    t.enabled(
+        t.icon_button("sync", &icons::SYNC, s.t("Sync now", "Sincronizar ahora"))
+            .on_press_tx(|s: &mut WebAppState, tx| s.sync(tx)),
+        !s.syncing && s.local_action != Some(Action::SignOut),
+    )
+}
+
+fn menu_button(s: &WebAppState, t: Theme) -> El {
+    t.icon_button("menu", &icons::MORE, s.t("Settings", "Ajustes"))
+        .has_popup(rune::HasPopup::Dialog)
+        .expanded(s.menu_open)
+        .on_press(|s: &mut WebAppState| s.menu_open = !s.menu_open)
+}
+
+/// The context title: a pane name, or the open note with its folders.
+fn breadcrumb(s: &WebAppState, t: Theme, size: f32, narrow: bool) -> El {
+    let style = TextStyle::new(size, 650.0).tracking(-0.1);
+    let showing_note = !s.conflicts_open
+        && match s.pane {
+            Pane::Note => true,
+            Pane::Files | Pane::Search => !narrow,
+            Pane::Study => false,
+        };
+    let plain = |label: &str| {
+        text(label.to_owned())
+            .font(style)
+            .color(t.ink)
+            .truncate()
+            .role("heading")
+            .level(1)
+    };
+    if s.conflicts_open {
+        return plain(s.t("Conflicts", "Conflictos"));
+    }
+    if s.pane == Pane::Study && !narrow {
+        let mut value = s.t("Study", "Estudio").to_owned();
+        let start = value.len();
+        if matches!(s.study, Study::Session { .. }) {
+            value.push_str(" / ");
+            value.push_str(s.t("Review", "Repaso"));
+        }
+        let end = value.len();
+        return rich(value, vec![Span::new(start, end).color(t.faint)])
+            .font(style)
+            .color(t.ink)
+            .truncate()
+            .role("heading")
+            .level(1);
+    }
+    if !showing_note {
+        return plain(pane_name(s, s.pane));
+    }
+    let Some(path) = &s.note else {
+        return plain(s.t("Margen", "Margen"));
+    };
+    let mut value = String::new();
+    if let Some((folders, _)) = path.as_str().rsplit_once('/') {
+        for folder in folders.split('/') {
+            value.push_str(folder);
+            value.push_str(" / ");
+        }
+    }
+    let prefix = value.len();
+    value.push_str(note_title(s, path));
+    rich(
+        value,
+        vec![Span::new(0, prefix).color(t.faint).weight(500.0)],
+    )
+    .font(style)
+    .color(t.ink)
+    .truncate()
+    .role("heading")
+    .level(1)
+}
+
+fn mobile_header(s: &WebAppState, t: Theme) -> El {
+    let mut bar = row()
+        .key("header")
+        .w_full()
+        .h(56.0)
+        .pl(20.0)
+        .pr(6.0)
+        .center_y()
+        .gap(2.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .shrink()
+                .gap(3.0)
+                .child(breadcrumb(s, t, 17.0, true).w_full())
+                .child(status_line(s, t)),
+        )
+        .child(sync_button(s, t));
+    if s.pane == Pane::Note && s.note.is_some() && !s.conflicts_open {
+        bar = bar.child(
+            t.icon_button("edit", &icons::PENCIL, s.t("Edit", "Editar"))
+                .on_press_tx(|s: &mut WebAppState, tx| s.edit(tx)),
+        );
+    }
+    bar.child(menu_button(s, t))
+}
+
+fn desktop_header(s: &WebAppState, t: Theme) -> El {
+    if s.draft.is_some() {
+        return note_view::edit_bar(s, t, false);
+    }
+    let mut bar = row()
+        .w_full()
+        .h(56.0)
+        .center_y()
+        .gap(8.0)
+        .child(breadcrumb(s, t, 15.0, false).w(0.0).grow(1.0).shrink());
+    if s.pane != Pane::Study && s.note.is_some() && !s.conflicts_open {
+        bar = bar.child(
+            t.ghost("edit", Some(&icons::PENCIL), s.t("Edit", "Editar"))
+                .on_press_tx(|s: &mut WebAppState, tx| s.edit(tx)),
+        );
+    }
+    col()
+        .key("header")
+        .w_full()
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(column(false).child(bar))
+}
+
+fn tab_bar(s: &WebAppState, t: Theme, bottom: f32) -> El {
+    let mut tabs = row().w_full().h(58.0);
+    for (key, pane, glyph) in [
+        ("nav-files", Pane::Files, &icons::FOLDER),
+        ("nav-note", Pane::Note, &icons::FILE),
+        ("nav-search", Pane::Search, &icons::SEARCH),
+        ("nav-study", Pane::Study, &icons::STUDY),
+    ] {
+        let active = !s.conflicts_open && s.pane == pane;
+        let ink = if active { t.accent } else { t.faint };
+        let mut label = row().gap(4.0).center_y().child(
+            text(pane_name(s, pane))
+                .font(TextStyle::new(11.0, if active { 650.0 } else { 550.0 }))
+                .color(if active { t.accent } else { t.muted }),
+        );
+        let due = s.vault.queue.len();
+        if pane == Pane::Study && due > 0 {
+            label = label.child(
+                text(due.to_string())
+                    .font(TextStyle::new(11.0, 650.0).features(TNUM))
+                    .color(t.accent),
+            );
+        }
+        let indicator = el()
+            .w(28.0)
+            .h(2.0)
+            .corners([0.0, 0.0, 2.0, 2.0])
+            .fill(if active { t.accent } else { Color::TRANSPARENT });
+        tabs = tabs.child(
+            col()
+                .key(key)
+                .role("tab")
+                .label(pane_name(s, pane))
+                .focus_selected(active)
+                .w(0.0)
+                .grow(1.0)
+                .h_full()
+                .items_center()
+                .cursor(rune::Cursor::Pointer)
+                .press_scale(0.96)
+                .press_fill(t.press)
+                .focus_fill(t.hover)
+                .no_focus_ring()
+                .child(indicator)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .center()
+                        .gap(4.0)
+                        .child(icon(glyph, 20.0).color(ink))
+                        .child(label),
+                )
+                .on_press_tx(move |s: &mut WebAppState, tx| select_pane(s, pane, tx)),
+        );
+    }
+    col()
+        .key("navigation")
+        .role("tablist")
+        .w_full()
+        .pb(bottom)
+        .fill(t.sidebar)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+        .child(tabs)
+}
+
+fn select_pane(s: &mut WebAppState, pane: Pane, tx: &mut Tx) {
+    s.pane = pane;
+    s.conflicts_open = false;
+    if pane == Pane::Search {
+        tx.focus_when_shown("search", false);
+    }
+}
+
+fn sidebar(s: &WebAppState, t: Theme) -> El {
+    let repo = if s.vault.repo.is_empty() {
+        s.t("Vault", "Bóveda").to_owned()
+    } else {
+        format!("{} · {}", s.vault.repo, s.vault.branch)
+    };
+    let head = row()
+        .w_full()
+        .h(64.0)
+        .pl(16.0)
+        .pr(6.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            el().size(30.0, 30.0)
+                .center()
+                .radius(8.0)
+                .fill(t.accent_soft)
+                .child(icon(&icons::BRAND, 17.0).color(t.accent)),
+        )
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .shrink()
+                .gap(2.0)
+                .child(
+                    text("Margen")
+                        .font(TextStyle::new(15.0, 700.0).tracking(-0.2))
+                        .color(t.ink),
+                )
+                .child(
+                    text(repo)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(t.faint)
+                        .truncate()
+                        .w_full(),
+                ),
+        )
+        .child(sync_button(s, t).size(36.0, 36.0))
+        .child(menu_button(s, t).size(36.0, 36.0).mr(4.0));
+    let mut switcher = t.segmented().key("navigation").role("tablist");
+    for (key, pane, glyph) in [
+        ("nav-files", Pane::Files, &icons::FOLDER),
+        ("nav-search", Pane::Search, &icons::SEARCH),
+        ("nav-study", Pane::Study, &icons::STUDY),
+    ] {
+        let active =
+            !s.conflicts_open && (s.pane == pane || (pane == Pane::Files && s.pane == Pane::Note));
+        switcher = switcher.child(
+            t.segment(key, Some(glyph), pane_name(s, pane), active)
+                .role("tab")
+                .focus_selected(active)
+                .on_press_tx(move |s: &mut WebAppState, tx| select_pane(s, pane, tx)),
+        );
+    }
+    let content = if s.pane == Pane::Search {
+        search(s, t, false)
+    } else {
+        files(s, t, false)
+    };
+    col()
+        .key("sidebar")
+        .w(272.0)
+        .min_w(272.0)
+        .h_full()
+        .fill(t.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
+        .child(head)
+        .child(col().w_full().px(12.0).pb(10.0).child(switcher))
+        .child(content)
         .child(
             row()
                 .w_full()
+                .h(40.0)
+                .px(16.0)
                 .center_y()
-                .gap(6.0)
-                .child(el().w(6.0).h(6.0).radius(3.0).fill(tone))
-                .child(
-                    text(status)
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(t.muted)
-                        .truncate()
-                        .role("status")
-                        .w(0.0)
-                        .grow(1.0),
-                ),
-        );
-    let controls = row()
-        .center_y()
-        .child(
-            t.item("sync", s.t("Sync", "Sincronizar"))
-                .disabled(s.syncing || s.local_action == Some(Action::SignOut))
-                .on_press_tx(|s: &mut WebAppState, tx| s.sync(tx)),
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
+                .child(status_line(s, t)),
         )
-        .child(preferences(s, t))
-        .child(
-            t.item("sign-out", s.t("Sign out", "Cerrar sesión"))
-                .disabled(s.draft.is_some() || s.local_action.is_some())
-                .on_press_tx(|s: &mut WebAppState, tx| s.sign_out(tx)),
-        );
-    if narrow {
-        // Keep the title usable with long note names and the controls usable with translations.
-        col()
-            .w_full()
-            .px(12.0)
-            .child(row().w_full().child(identity))
-            .child(controls.w_full())
-    } else {
-        row()
-            .w_full()
-            .px(20.0)
-            .center_y()
-            .gap(16.0)
-            .child(identity)
-            .child(controls)
-    }
 }
 
-fn navigation(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    let mut out = row()
-        .key("navigation")
-        .role("navigation")
-        .w_full()
-        .fill(t.surface);
-    for (key, pane) in [
-        ("nav-files", Pane::Files),
-        ("nav-note", Pane::Note),
-        ("nav-search", Pane::Search),
-        ("nav-study", Pane::Study),
-    ] {
-        if !narrow && pane == Pane::Note {
-            continue;
-        }
-        let is_active = !s.conflicts_open
-            && (s.pane == pane || (!narrow && s.pane == Pane::Note && pane == Pane::Files));
-        let button = t
-            .item(key, pane_name(s, pane))
-            .w(0.0)
-            .grow(1.0)
-            .px(2.0)
-            .focus_selected(is_active)
-            .on_press_tx(move |s: &mut WebAppState, tx| {
-                s.pane = pane;
-                s.conflicts_open = false;
-                if pane == Pane::Search {
-                    tx.focus_when_shown("search", false);
-                }
-            });
-        out = out.child(if is_active {
-            button.border_sides(
-                [
-                    if narrow { 2.0 } else { 0.0 },
-                    0.0,
-                    if narrow { 0.0 } else { 2.0 },
-                    0.0,
-                ],
-                t.accent,
-            )
-        } else {
-            button
-        });
-    }
-    out
-}
-
-fn pane_name(s: &WebAppState, pane: Pane) -> &str {
+pub(crate) fn pane_name(s: &WebAppState, pane: Pane) -> &str {
     match pane {
         Pane::Files => s.t("Files", "Archivos"),
         Pane::Note => s.t("Note", "Nota"),
@@ -264,15 +492,12 @@ fn pane_name(s: &WebAppState, pane: Pane) -> &str {
 }
 
 fn conflicts(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    let mut body = col()
-        .w_full()
-        .gap(14.0)
-        .py(24.0)
-        .child(t.title(s.t("Conflict copies", "Copias en conflicto")));
+    let mut body = col().w_full().gap(20.0).py(24.0).child(t.caption(s.t(
+        "Sync kept both versions. Choose which one stays.",
+        "La sincronización conservó ambas versiones. Elige cuál se queda.",
+    )));
+    let busy = s.local_action.is_some() || s.draft.is_some();
     for path in &s.vault.conflicts {
-        let keep = path.clone();
-        let use_copy = path.clone();
-        let busy = s.local_action.is_some() || s.draft.is_some();
         let source = s
             .vault
             .files
@@ -280,52 +505,83 @@ fn conflicts(s: &WebAppState, t: Theme, narrow: bool) -> El {
             .and_then(|bytes| std::str::from_utf8(bytes).ok());
         let mut copy = col()
             .w_full()
-            .gap(10.0)
-            .child(t.line())
-            .child(t.caption(path).role("heading").level(2));
+            .radius(RADIUS)
+            .fill(t.surface)
+            .border(1.0, t.line)
+            .clip_rounded(RADIUS)
+            .child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .center_y()
+                    .fill(t.code_head)
+                    .child(icon(&icons::FILE, 16.0).color(t.muted))
+                    .child(
+                        text(path.clone())
+                            .font(TextStyle::new(13.0, 600.0))
+                            .color(t.ink)
+                            .w(0.0)
+                            .grow(1.0)
+                            .truncate()
+                            .role("heading")
+                            .level(2),
+                    ),
+            );
         if let Some(source) = source {
-            copy = copy.child(
+            copy = copy.child(t.line()).child(
                 text(source.to_owned())
-                    .font(TextStyle::new(14.0, 400.0).mono())
+                    .font(TextStyle::new(13.0, 400.0).mono().lh(20.0))
                     .color(t.ink)
                     .wrap_anywhere()
                     .w_full()
-                    .padding(10.0)
-                    .fill(t.surface),
+                    .padding(14.0),
             );
         }
         body = body.child(
-            copy.child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .child(
-                        t.item(
-                            format!("keep:{path}"),
-                            s.t("Keep current", "Conservar actual"),
-                        )
-                        .disabled(busy)
-                        .on_press_tx(
-                            move |s: &mut WebAppState, tx: &mut Tx| {
-                                s.resolve(keep.clone(), false, tx)
-                            },
-                        ),
-                    )
-                    .child(
-                        t.item(format!("use:{path}"), s.t("Use copy", "Usar copia"))
-                            .disabled(busy)
-                            .on_press_tx(move |s: &mut WebAppState, tx: &mut Tx| {
-                                s.resolve(use_copy.clone(), true, tx)
-                            }),
-                    ),
-            ),
+            copy.child(t.line())
+                .child(resolve_actions(s, t, path, busy).padding(10.0)),
         );
     }
-    col()
-        .w_full()
-        .max_w(760.0)
+    column(narrow)
         .grow(1.0)
         .shrink()
-        .px(if narrow { 20.0 } else { 36.0 })
+        .min_h(0.0)
         .child(scroll("conflict-body").child(body))
+}
+
+/// "Keep current" and "Use copy" for one conflict copy.
+pub(crate) fn resolve_actions(s: &WebAppState, t: Theme, path: &str, busy: bool) -> El {
+    let keep = path.to_owned();
+    let use_copy = path.to_owned();
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(
+            t.enabled(
+                t.button(
+                    &format!("keep:{path}"),
+                    None,
+                    s.t("Keep current", "Conservar actual"),
+                )
+                .w(0.0)
+                .grow(1.0)
+                .on_press_tx(move |s: &mut WebAppState, tx: &mut Tx| {
+                    s.resolve(keep.clone(), false, tx)
+                }),
+                !busy,
+            ),
+        )
+        .child(
+            t.enabled(
+                t.button(&format!("use:{path}"), None, s.t("Use copy", "Usar copia"))
+                    .w(0.0)
+                    .grow(1.0)
+                    .on_press_tx(move |s: &mut WebAppState, tx: &mut Tx| {
+                        s.resolve(use_copy.clone(), true, tx)
+                    }),
+                !busy,
+            ),
+        )
 }

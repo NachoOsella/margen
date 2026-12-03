@@ -1,30 +1,57 @@
-use rune::{El, TextEdit, TextStyle, col, el, row, text, text_input};
+use rune::{El, Icon, TextEdit, TextStyle, col, el, icon, row, text, text_input};
 
 use crate::{
     WebAppState,
     engine::Issue,
-    theme::{Theme, scroll},
+    icons,
+    theme::{RADIUS, RADIUS_LG, Theme, scroll},
 };
 
-pub(crate) fn signin(s: &WebAppState, t: Theme) -> El {
+pub(crate) fn signin(s: &WebAppState, t: Theme, bottom: f32) -> El {
     let brand = col()
         .w_full()
-        .gap(9.0)
-        .child(el().w(28.0).h(2.0).fill(t.accent))
-        .child(t.title("Margen Web"))
-        .child(t.caption(s.t(
-            "Connect your private GitHub vault.",
-            "Conecta tu bóveda privada de GitHub.",
-        )));
-    let mut form = col()
+        .items_center()
+        .gap(10.0)
+        .child(
+            el().size(52.0, 52.0)
+                .center()
+                .radius(RADIUS_LG)
+                .fill(t.accent_soft)
+                .border(1.0, t.accent.alpha(0.28))
+                .child(icon(&icons::BRAND, 26.0).color(t.accent)),
+        )
+        .child(
+            text("Margen")
+                .font(TextStyle::new(28.0, 700.0).tracking(-0.6))
+                .color(t.ink)
+                .pt(6.0)
+                .role("heading")
+                .level(1),
+        )
+        .child(
+            text(s.t(
+                "Read, edit and study your private GitHub vault.",
+                "Lee, edita y estudia tu bóveda privada de GitHub.",
+            ))
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .color(t.muted)
+            .wrap()
+            .align(rune::Align::Center)
+            .w_full(),
+        );
+    let mut card = col()
+        .key("signin-card")
         .w_full()
-        .max_w(430.0)
-        .gap(18.0)
-        .px(24.0)
-        .pb(36.0)
+        .max_w(400.0)
+        .padding(24.0)
+        .gap(20.0)
+        .radius(RADIUS_LG + 4.0)
+        .fill(t.elevated)
+        .border(1.0, t.line)
+        .box_shadow(t.elevation(12.0, 36.0))
         .child(brand);
     if s.gpu_fallback {
-        form = form.child(
+        card = card.child(
             t.caption(s.t(
                 "Graphics acceleration unavailable. Using software rendering.",
                 "Aceleración gráfica no disponible. Se usa renderizado por software.",
@@ -33,23 +60,34 @@ pub(crate) fn signin(s: &WebAppState, t: Theme) -> El {
         );
     }
     if s.connecting {
-        form = form.child(
-            t.caption(s.t("Connecting…", "Conectando…"))
-                .role("status")
-                .key("connecting"),
+        card = card.child(
+            col()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .py(24.0)
+                .child(icon(&icons::SYNC, 22.0).color(t.accent))
+                .child(
+                    text(s.t("Connecting…", "Conectando…"))
+                        .font(TextStyle::new(14.0, 500.0))
+                        .color(t.muted)
+                        .role("status")
+                        .key("connecting"),
+                ),
         );
     } else {
         if let Some(issue) = s.issue {
-            form = form.child(issue_view(s, t, issue));
+            card = card.child(issue_view(s, t, issue));
         }
-        form = form
+        card = card
             .child(
                 col()
                     .w_full()
-                    .gap(12.0)
+                    .gap(14.0)
                     .child(field(
                         t,
                         "repo",
+                        &icons::REPO,
                         s.t("Repository", "Repositorio"),
                         "owner/name",
                         &s.repo,
@@ -58,37 +96,64 @@ pub(crate) fn signin(s: &WebAppState, t: Theme) -> El {
                     .child(field(
                         t,
                         "branch",
+                        &icons::BRANCH,
                         s.t("Branch", "Rama"),
                         "main",
                         &s.branch,
                         |s| &mut s.branch,
                     ))
-                    .child(field(t, "token", "Token", "", &s.token, |s| &mut s.token)),
+                    .child(field(
+                        t,
+                        "token",
+                        &icons::KEY,
+                        "Token",
+                        "github_pat_…",
+                        &s.token,
+                        |s| &mut s.token,
+                    )),
             )
             .child(
-                t.primary("connect", s.t("Connect", "Conectar"))
+                t.primary("connect", None, s.t("Connect", "Conectar"))
                     .w_full()
                     .on_press_tx(|s: &mut WebAppState, tx| s.connect(tx)),
             )
+            .child(t.line())
             .child(
-                t.item(
-                    "create-token",
-                    s.t("Create fine-grained token", "Crear token de grano fino"),
-                )
-                .role("link")
-                .w_full()
-                .on_press_tx(|_: &mut WebAppState, tx| {
-                    let url = "https://github.com/settings/personal-access-tokens/new";
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = tx;
-                        let _ = rune::web::open_url(url);
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let _ = tx.open_url(url);
-                    }
-                }),
+                col()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        t.ghost(
+                            "create-token",
+                            Some(&icons::EXTERNAL),
+                            s.t("Create fine-grained token", "Crear token de grano fino"),
+                        )
+                        .role("link")
+                        .w_full()
+                        .on_press_tx(|_: &mut WebAppState, tx| {
+                            let url = "https://github.com/settings/personal-access-tokens/new";
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let _ = tx;
+                                let _ = rune::web::open_url(url);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                let _ = tx.open_url(url);
+                            }
+                        }),
+                    )
+                    .child(
+                        text(s.t(
+                            "Or scan the pairing code from Margen on your desktop.",
+                            "O escanea el código de vinculación de Margen en tu escritorio.",
+                        ))
+                        .font(TextStyle::new(12.0, 400.0).lh(17.0))
+                        .color(t.faint)
+                        .wrap()
+                        .align(rune::Align::Center)
+                        .w_full(),
+                    ),
             );
     }
     col()
@@ -96,19 +161,34 @@ pub(crate) fn signin(s: &WebAppState, t: Theme) -> El {
         .w_full()
         .grow(1.0)
         .shrink()
+        .min_h(0.0)
+        .pb(bottom)
         .child(
             row()
                 .w_full()
+                .h(56.0)
+                .px(8.0)
                 .justify_end()
-                .px(12.0)
+                .center_y()
                 .child(preferences(s, t)),
         )
-        .child(scroll("signin-body").child(col().w_full().items_center().pt(48.0).child(form)))
+        .child(
+            scroll("signin-body").child(
+                col()
+                    .w_full()
+                    .items_center()
+                    .px(16.0)
+                    .pt(if s.narrow { 12.0 } else { 56.0 })
+                    .pb(32.0)
+                    .child(card),
+            ),
+        )
 }
 
 fn field(
     t: Theme,
     key: &str,
+    glyph: &'static Icon,
     label: &str,
     placeholder: &str,
     edit: &TextEdit,
@@ -116,44 +196,62 @@ fn field(
 ) -> El {
     col()
         .w_full()
-        .gap(5.0)
-        .child(text(label).font(TextStyle::new(13.0, 600.0)).color(t.ink))
+        .gap(7.0)
+        .child(text(label).font(TextStyle::new(13.0, 600.0)).color(t.muted))
         .child(
-            text_input(edit, TextStyle::new(16.0, 400.0))
-                .key(key)
-                .label(label)
-                .placeholder(placeholder, t.muted)
-                .single_line()
-                .w_full()
-                .h(48.0)
-                .padding(12.0)
-                .color(t.ink)
-                .fill(t.surface)
-                .border(1.0, t.line)
-                .radius(4.0)
-                .focus_ring(2.0, -2.0, t.accent)
-                .on_edit(accessor)
-                .on_submit(|s: &mut WebAppState, tx| s.connect(tx)),
+            t.field_frame(
+                Some(glyph),
+                text_input(edit, TextStyle::new(15.0, 400.0))
+                    .key(key)
+                    .label(label)
+                    .placeholder(placeholder, t.faint)
+                    .single_line()
+                    .h(46.0)
+                    .padding(10.0)
+                    .color(t.ink)
+                    .caret(t.accent, t.accent_soft)
+                    .no_focus_ring()
+                    .on_edit(accessor)
+                    .on_submit(|s: &mut WebAppState, tx| s.connect(tx)),
+                48.0,
+            ),
         )
 }
 
+/// Icon-only appearance and language toggles for the sign-in screen.
 pub(crate) fn preferences(s: &WebAppState, t: Theme) -> El {
-    let theme = if s.light {
-        s.t("Dark", "Oscuro")
+    let (glyph, theme) = if s.light {
+        (&icons::MOON, s.t("Dark", "Oscuro"))
     } else {
-        s.t("Light", "Claro")
+        (&icons::SUN, s.t("Light", "Claro"))
     };
-    let language = s.t("ES", "EN");
     row()
         .center_y()
+        .gap(2.0)
         .child(
-            t.item("theme", theme)
+            t.icon_button("theme", glyph, theme)
                 .on_press(|s: &mut WebAppState| s.toggle_theme()),
         )
         .child(
-            t.item("language", language)
-                .label(s.t("Cambiar a español", "Switch to English"))
-                .on_press(|s: &mut WebAppState| s.toggle_language()),
+            t.tactile(
+                row()
+                    .key("language")
+                    .role("button")
+                    .label(s.t("Cambiar a español", "Switch to English"))
+                    .h(44.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(RADIUS)
+                    .press_scale(0.96)
+                    .child(icon(&icons::GLOBE, 18.0).color(t.muted))
+                    .child(
+                        text(s.t("ES", "EN"))
+                            .font(TextStyle::new(13.0, 650.0))
+                            .color(t.muted),
+                    ),
+            )
+            .on_press(|s: &mut WebAppState| s.toggle_language()),
         )
 }
 
@@ -198,19 +296,5 @@ pub(crate) fn issue_view(s: &WebAppState, t: Theme, issue: Issue) -> El {
             "La nota cambió durante la edición. Copia tu borrador antes de volver a abrirla.",
         ),
     };
-    col()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .border_sides([0.0, 0.0, 0.0, 2.0], t.alert)
-        .fill(t.surface)
-        .child(
-            text(message)
-                .font(TextStyle::new(13.0, 400.0))
-                .color(t.alert)
-                .w_full()
-                .wrap()
-                .key("error")
-                .role("alert"),
-        )
+    t.banner(message)
 }
