@@ -3,9 +3,15 @@
 //!
 //! Interactive elements show hover and press with fills and never draw a coloured focus ring;
 //! keyboard focus reuses the neutral hover fill.
+//!
+//! Those fills land on the frame the pointer acts on instead of easing in and out. Rune keeps a
+//! touch's last position as hover once the finger lifts, so springs on the hover track drew about
+//! half a second of frames nobody saw after every tap on a shared control, and the next tap waited
+//! behind them. The pressed scale keeps its instant drop and pop, which costs one frame either way.
 
 use rune::{
-    Color, Cursor, El, HelpLook, Icon, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text,
+    Anim, Color, Cursor, El, HelpLook, Icon, ScrollSpec, Shadow, TextStyle, col, el, icon, row,
+    text,
 };
 
 use crate::WebAppState;
@@ -235,6 +241,8 @@ impl Theme {
             .hover_fill(self.hover)
             .press_fill(self.press)
             .focus_fill(self.hover)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .no_focus_ring()
     }
 
@@ -331,6 +339,8 @@ impl Theme {
             .press_fill(self.accent_press)
             .focus_fill(self.accent_hover)
             .press_scale(0.98)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT)
             .cursor(Cursor::Pointer)
             .no_focus_ring();
         if let Some(glyph) = glyph {
@@ -372,7 +382,9 @@ impl Theme {
             .radius(RADIUS - 3.0)
             .cursor(Cursor::Pointer)
             .no_focus_ring()
-            .press_scale(0.98);
+            .press_scale(0.98)
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .press_motion(Anim::INSTANT, Anim::INSTANT);
         out = if active {
             out.fill(self.elevated)
                 .border(1.0, self.line)
