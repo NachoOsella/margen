@@ -2,7 +2,7 @@ const KEY = 'margen-web-next:reader-preferences';
 export const DARK_QUERY = '(prefers-color-scheme: dark)';
 
 export type Preferences = {
-  theme: 'system' | 'light' | 'dark';
+  theme: 'system' | 'light' | 'dark' | 'gruvbox-material-dark-hard';
   font: 'jetbrains-mono' | 'system-sans' | 'system-serif';
   textSize: 'regular' | 'large' | 'extra-large';
   lineSpacing: 'regular' | 'relaxed';
@@ -29,8 +29,9 @@ export function applyTheme(theme: Preferences['theme'], prefersDark: boolean): v
 export function readPreferences(): Preferences {
   try {
     const saved = JSON.parse(window.localStorage.getItem(KEY) ?? 'null') as Partial<Preferences> | null;
+    const theme = saved?.theme;
     return {
-      theme: saved?.theme === 'light' || saved?.theme === 'dark' ? saved.theme : DEFAULT_PREFERENCES.theme,
+      theme: theme === 'light' || theme === 'dark' || theme === 'gruvbox-material-dark-hard' ? theme : DEFAULT_PREFERENCES.theme,
       font: saved?.font === 'system-sans' || saved?.font === 'system-serif' ? saved.font : DEFAULT_PREFERENCES.font,
       textSize: saved?.textSize === 'large' || saved?.textSize === 'extra-large' ? saved.textSize : DEFAULT_PREFERENCES.textSize,
       lineSpacing: saved?.lineSpacing === 'relaxed' ? saved.lineSpacing : DEFAULT_PREFERENCES.lineSpacing,

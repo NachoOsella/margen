@@ -13,7 +13,7 @@ test('reader settings survive a reload and fall back for missing or invalid valu
   assert.deepEqual(readPreferences(), DEFAULT_PREFERENCES);
   assert.equal(readPreferences().font, 'jetbrains-mono');
   const chosen = {
-    theme: 'dark', font: 'system-serif', textSize: 'extra-large', lineSpacing: 'relaxed', showBacklinks: false, showStatistics: false,
+    theme: 'gruvbox-material-dark-hard', font: 'system-serif', textSize: 'extra-large', lineSpacing: 'relaxed', showBacklinks: false, showStatistics: false,
   } as const;
   savePreferences(chosen);
   assert.deepEqual(readPreferences(), chosen);

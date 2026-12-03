@@ -14,7 +14,7 @@
   font-display: swap;
 }
 
-/* Palette: the desktop app's built-in Obsidian light and dark themes (crates/core-config/src/theme.rs). */
+/* Palettes follow the desktop presets in crates/core-config/src/theme.rs. */
 :root {
   color-scheme: light;
   --bg-primary: #ffffff;
@@ -99,7 +99,8 @@
   --icon-quote: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"%3E%3Cpath d="M3 6h3v3l-2 3H2l2-3H3Z"/%3E%3Cpath d="M9 6h3v3l-2 3H8l2-3H9Z"/%3E%3C/svg%3E');
 }
 
-:root[data-theme='dark'] {
+:root[data-theme='dark'],
+:root[data-theme='gruvbox-material-dark-hard'] {
   color-scheme: dark;
   --bg-primary: #1e1e1e;
   --bg-secondary: #262626;
@@ -124,6 +125,29 @@
   --shadow-sheet: 0 -1px 0 var(--border), 0 -12px 40px rgba(0, 0, 0, 0.45);
   --skeleton: #2c2c2c;
   --scroll-shadow: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme='gruvbox-material-dark-hard'] {
+  --bg-primary: #1d2021;
+  --bg-secondary: #181a1b;
+  --bg-elevated: #282828;
+  --code-bg: #282828;
+  --border: #3c3836;
+  --border-strong: #504945;
+  --text-normal: #d4be98;
+  --text-muted: #bdae93;
+  --text-faint: #a89984;
+  --accent: #d8a657;
+  --accent-ink: #e4bb76;
+  --link: #7daea3;
+  --item-active: #3c3836;
+  --item-hover: #282828;
+  --item-press: #45403d;
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --selection: color-mix(in srgb, var(--accent) 30%, transparent);
+  --tint: color-mix(in srgb, var(--text-normal) 5%, transparent);
+  --mark: color-mix(in srgb, var(--accent) 22%, transparent);
+  --skeleton: #282828;
 }
 
 *,
@@ -683,9 +707,9 @@ button.crumb:active,
 }
 
 .properties a {
-  color: var(--accent);
+  color: var(--link, var(--accent));
   text-decoration-line: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
   text-underline-offset: 0.2em;
 }
 
@@ -785,9 +809,9 @@ button.crumb:active,
 }
 
 .prose a {
-  color: var(--accent);
+  color: var(--link, var(--accent));
   text-decoration-line: underline;
-  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
   text-decoration-thickness: 1px;
   text-underline-offset: 0.2em;
   transition: text-decoration-color var(--m-out) var(--ease);

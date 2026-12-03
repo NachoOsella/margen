@@ -24,6 +24,7 @@ export function Settings({ dialogRef, preferences, onChange }: {
           <option value="system">System</option>
           <option value="light">Light</option>
           <option value="dark">Dark</option>
+          <option value="gruvbox-material-dark-hard">Gruvbox</option>
         </select>
       </label>
       <label className="settings-row">

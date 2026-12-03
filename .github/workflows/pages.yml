@@ -85,7 +85,8 @@ jobs:
         working-directory: dist/web
         run: |
           set -euo pipefail
-          for file in index.html favicon.svg .nojekyll assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm; do
+          for file in index.html favicon.svg manifest.webmanifest icon-192.png icon-512.png .nojekyll \
+            assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm; do
             if [[ ! -s "$file" ]]; then
               echo "missing or empty: $file" >&2
               exit 1
