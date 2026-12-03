@@ -1,11 +1,11 @@
-use rune::{El, TextStyle, col, el, icon, row, text, text_input};
+use rune::{El, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::{
     WebAppState,
     engine::Action,
     explorer::note_result,
     icons,
-    render_md::markdown,
+    render_md::markdown_reader,
     theme::{RADIUS, RADIUS_LG, TNUM, Theme, column, scroll},
 };
 
@@ -78,12 +78,22 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
             );
     }
     let source = s.vault.note(path).unwrap_or_default();
+    let body = markdown_reader(s, t, path, source, "note-md");
     let mut content = col()
+        .key(format!("note-content:{}", path.as_str()))
         .w_full()
         .gap(28.0)
         .pt(if narrow { 20.0 } else { 36.0 })
         .pb(56.0)
-        .child(markdown(s, t, path, source, "note-md"));
+        .child(body);
+    if s.has_heading_reveal(path) {
+        let target_path = path.clone();
+        content = content.on_layout_tx(move |s: &mut WebAppState, _, tx: &mut Tx| {
+            if let Some(target) = s.take_heading_reveal(&target_path) {
+                tx.scroll_into_view_in("note-body", target);
+            }
+        });
+    }
     let backlinks = s.vault.index.backlinks(path);
     if !backlinks.is_empty() {
         let count = backlinks.len();

@@ -1,4 +1,8 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, VecDeque},
+    rc::Rc,
+};
 
 use core_github::{PairingPayload, Repo, Token};
 use core_review::Rating;
@@ -6,7 +10,25 @@ use core_vault::VaultPath;
 use core_web::WebCardPrompt;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::engine::{Action, Command, Issue, SyncStatus, Vault, WebEvent};
+use crate::{
+    engine::{Action, Command, Issue, SyncStatus, Vault, WebEvent},
+    explorer::FileRows,
+    render_md::ReaderDocument,
+};
+
+/// A heading a link asked to show once the target note's view is mounted.
+pub(crate) struct HeadingReveal {
+    path: VaultPath,
+    key: String,
+}
+
+/// The parsed note the reader last rendered, kept across commits until the vault's content
+/// revision changes.
+pub(crate) struct NoteMarkdown {
+    path: VaultPath,
+    revision: u64,
+    document: Rc<ReaderDocument>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Pane {
@@ -59,6 +81,9 @@ pub struct WebAppState {
     pub(crate) study: Study,
     pub(crate) conflicts_open: bool,
     pub(crate) menu_open: bool,
+    pub(crate) pending_reveal: Option<HeadingReveal>,
+    pub(crate) markdown: RefCell<Option<NoteMarkdown>>,
+    pub(crate) file_rows: RefCell<Option<FileRows>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) handle: Option<rune::AppHandle<Self>>,
     #[cfg(target_arch = "wasm32")]
@@ -93,6 +118,9 @@ impl Default for WebAppState {
             study: Study::Hub,
             conflicts_open: false,
             menu_open: false,
+            pending_reveal: None,
+            markdown: RefCell::new(None),
+            file_rows: RefCell::new(None),
             #[cfg(target_arch = "wasm32")]
             handle: None,
             #[cfg(target_arch = "wasm32")]
@@ -256,16 +284,62 @@ impl WebAppState {
     }
 
     pub(crate) fn open(&mut self, path: VaultPath, tx: &mut Tx) {
+        self.open_at(path, None, tx);
+    }
+
+    pub(crate) fn open_at(&mut self, path: VaultPath, heading: Option<&str>, tx: &mut Tx) {
         // Navigation never silently drops a draft, including when a recent sync changed the note.
-        if self.draft.is_some() && self.note.as_ref() != Some(&path) {
+        let current = self.note.as_ref() == Some(&path);
+        if self.draft.is_some() && !current {
             return;
         }
-        if self.vault.note(&path).is_some() {
-            self.note = Some(path);
-            self.pane = Pane::Note;
-            self.conflicts_open = false;
-            tx.scroll_to_instant("note-body", 0.0, 0.0);
+        let Some(source) = self.vault.note(&path) else {
+            return;
+        };
+        let target =
+            heading.map(|heading| self.note_markdown(&path, source).heading_target(heading));
+        let same_reader = current && self.pane == Pane::Note && !self.conflicts_open;
+        self.note = Some(path.clone());
+        self.pane = Pane::Note;
+        self.conflicts_open = false;
+        self.pending_reveal = None;
+        match target {
+            Some(key) if same_reader => tx.scroll_into_view_in("note-body", key),
+            // Wait for layout to know the new reader's virtual rows.
+            Some(key) => self.pending_reveal = Some(HeadingReveal { path, key }),
+            None => tx.scroll_to_instant("note-body", 0.0, 0.0),
         }
+    }
+
+    pub(crate) fn has_heading_reveal(&self, path: &VaultPath) -> bool {
+        self.pending_reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.path == *path)
+    }
+
+    pub(crate) fn take_heading_reveal(&mut self, path: &VaultPath) -> Option<String> {
+        if !self.has_heading_reveal(path) {
+            return None;
+        }
+        self.pending_reveal.take().map(|reveal| reveal.key)
+    }
+
+    /// The parsed note, sharing the last parse while the note's source is unchanged.
+    pub(crate) fn note_markdown(&self, path: &VaultPath, source: &str) -> Rc<ReaderDocument> {
+        let mut slot = self.markdown.borrow_mut();
+        if let Some(cache) = slot.as_ref()
+            && cache.path == *path
+            && cache.revision == self.vault.revision
+        {
+            return Rc::clone(&cache.document);
+        }
+        let document = Rc::new(ReaderDocument::new(source));
+        *slot = Some(NoteMarkdown {
+            path: path.clone(),
+            revision: self.vault.revision,
+            document: Rc::clone(&document),
+        });
+        document
     }
 
     pub(crate) fn edit(&mut self, tx: &mut Tx) {

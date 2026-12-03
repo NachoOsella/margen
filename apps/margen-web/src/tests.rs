@@ -232,7 +232,8 @@ fn using_a_conflict_copy_updates_the_original_and_closes_the_list() {
     ready(rt.state.preview.save_note(&path, "# Remote welcome\n")).unwrap();
     rt.state.preview.meta.conflict_copies.push(COPY.to_owned());
     rt.update(|state, _| {
-        state.vault = engine::Vault::from_store(&state.preview, demo_now().date())
+        state.vault = engine::Vault::from_store(&state.preview, demo_now().date());
+        state.sync_status = engine::SyncStatus::from_store(&state.preview);
     });
     rt.frame(0.0);
     click(&mut rt, "menu");
@@ -493,4 +494,142 @@ fn controls_draw_no_accent_outline_and_tooltips_wait_for_the_pointer() {
             "{name}: accent outlines on {outlined:?}"
         );
     }
+}
+
+#[test]
+fn file_keyboard_navigation_opens_an_unmounted_row() {
+    let mut rt = runtime("mobile-files", (390.0, 844.0));
+    for i in 1..=160 {
+        let path = VaultPath::new(&format!("Wide/File {i:03}.md")).unwrap();
+        ready(rt.state.preview.save_note(&path, "# Test\n")).unwrap();
+    }
+    rt.state.vault = crate::engine::Vault::from_store(&rt.state.preview, demo_now().date());
+    rt.update(|_, tx| {
+        tx.scroll_into_view_in("files-body", "folder:Wide");
+        tx.focus_when_shown("folder:Wide", true);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_text(&rt, "File 160"));
+
+    // Fold and reopen the folder. End then Up must cross the mounted window.
+    click(&mut rt, "folder:Wide");
+    assert!(!has_text(&rt, "File 001"));
+    click(&mut rt, "folder:Wide");
+    assert!(has_text(&rt, "File 001"));
+    rt.update(|_, tx| tx.focus("folder:Wide", true));
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::End);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    press(&mut rt, Key::Up);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| assert_eq!(tx.focused(), Some("file:Wide/File 160.md")));
+    press(&mut rt, Key::Enter);
+    rt.key_up(KeyEvent::from(Key::Enter));
+    rt.frame(0.0);
+    assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Wide/File 160.md");
+}
+
+fn long_note(sections: usize) -> String {
+    let mut long = String::from(
+        "# Long Note\n\nA synthetic long Markdown note for Margen Web reading latency.\n",
+    );
+    for i in 1..=sections {
+        long.push_str(&format!(
+            "\n## Section {i}\n\nLorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectetur purus sit amet fermentum. Donec ullamcorper nulla non metus auctor fringilla. Maecenas sed diam eget risus varius blandit sit amet non magna.\n\n- point {i}.1\n- point {i}.2 with `inline code`\n- point {i}.3 with a [reference](https://example.com/{i})\n\n```rust\nfn section_{i}(value: u32) -> u32 {{\n    value.wrapping_mul({i}).wrapping_add(7)\n}}\n```\n\n| key | value |\n| --- | ---: |\n| alpha | {i} |\n| beta | {} |\n",
+            i * 2
+        ));
+    }
+    long
+}
+
+#[test]
+fn long_notes_window_their_blocks_and_reveal_headings() {
+    let mut rt = runtime("mobile-files", (390.0, 844.0));
+    let path = VaultPath::new("Notes/Long.md").unwrap();
+    ready(rt.state.preview.save_note(&path, &long_note(240))).unwrap();
+    rt.state.vault = crate::engine::Vault::from_store(&rt.state.preview, demo_now().date());
+
+    rt.update(|s, tx| s.open(path.clone(), tx));
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Section 1"));
+    assert!(!has_text(&rt, "Section 200"), "only the window mounts");
+    assert!(
+        rt.elements().len() < 1000,
+        "a long note does not mount every block: {}",
+        rt.elements().len()
+    );
+
+    rt.update(|_, tx| tx.scroll_into_view_in("note-body", "note-md-heading-section-200"));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(has_text(&rt, "Section 200"), "reveal mounts the far row");
+    let (rect, _) = rt
+        .presented("note-md-heading-section-200")
+        .expect("the revealed heading is presented");
+    assert!(
+        rect[1] >= 0.0 && rect[1] < 844.0,
+        "heading is in view: {rect:?}"
+    );
+    assert!(!has_text(&rt, "Section 240"), "the tail stays unmounted");
+
+    // A changed source must not keep the old parse or the old virtual row keys.
+    let changed = long_note(240).replace("## Section 1\n", "## Section One\n");
+    ready(rt.state.preview.save_note(&path, &changed)).unwrap();
+    rt.state.vault = crate::engine::Vault::from_store(&rt.state.preview, demo_now().date());
+    rt.update(|_, tx| tx.scroll_to_instant("note-body", 0.0, 0.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Section One")),
+        "the new heading mounted"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Section 1")),
+        "the old heading is gone"
+    );
+}
+
+#[test]
+fn heading_links_from_another_note_reveal_a_windowed_row() {
+    let mut rt = runtime("mobile-files", (390.0, 844.0));
+    let long = VaultPath::new("Notes/Long.md").unwrap();
+    let source = long_note(240).replace("\n## Section 200\n", "\n> ## Section 200\n");
+    ready(rt.state.preview.save_note(&long, &source)).unwrap();
+    let linker = VaultPath::new("Notes/Linker.md").unwrap();
+    ready(
+        rt.state
+            .preview
+            .save_note(&linker, "[[Notes/Long#Section 200]]\n"),
+    )
+    .unwrap();
+    rt.state.vault = crate::engine::Vault::from_store(&rt.state.preview, demo_now().date());
+
+    rt.update(|s, tx| s.open(linker, tx));
+    rt.frame(0.0);
+    let link = rt
+        .elements()
+        .into_iter()
+        .find_map(|element| {
+            element
+                .key
+                .filter(|key| key.starts_with("note-md-") && key.ends_with("-link-0"))
+        })
+        .expect("wikilink");
+    click(&mut rt, &link);
+    assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Notes/Long.md");
+    assert!(has_text(&rt, "Section 200"));
+    let (rect, _) = rt
+        .presented("note-md-heading-section-200")
+        .expect("the linked heading is presented");
+    assert!(
+        rect[1] >= 0.0 && rect[1] < 844.0,
+        "heading is in view: {rect:?}"
+    );
+    assert!(has_text(&rt, "Backlinks"));
 }

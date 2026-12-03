@@ -1,15 +1,98 @@
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
+
 use core_vault::{Node, VaultPath};
-use rune::{Color, El, Span, TextStyle, col, el, icon, rich, row, text, text_input};
+use rune::{
+    Color, El, GrowthSpec, Key, Span, TextStyle, col, el, icon, rich, row, text, text_input,
+};
 
 use crate::{
     WebAppState, icons,
     theme::{RADIUS, RADIUS_SM, TNUM, Theme, column, scroll},
 };
 
-/// Indent of one tree level, in points.
-const INDENT: f32 = 16.0;
+const INDENT: f32 = 20.0;
+const WINDOW_MIN_ROWS: usize = 128;
+const FILES_SCROLL: &str = "files-body";
+
+pub(crate) struct FileRows {
+    revision: u64,
+    collapsed: BTreeSet<VaultPath>,
+    rows: Rc<[FileRow]>,
+    version: u64,
+}
+
+struct FileRow {
+    path: VaultPath,
+    key: String,
+    depth: usize,
+    is_dir: bool,
+}
+
+impl FileRows {
+    fn get(s: &WebAppState) -> (Rc<[FileRow]>, u64) {
+        let mut slot = s.file_rows.borrow_mut();
+        if let Some(cache) = slot.as_ref()
+            && cache.revision == s.vault.revision
+            && cache.collapsed == s.collapsed
+        {
+            return (Rc::clone(&cache.rows), cache.version);
+        }
+
+        let mut rows = Vec::new();
+        collect_rows(s, s.vault.tree.children(), 0, &mut rows);
+        let rows = Rc::from(rows);
+        let version = slot.as_ref().map_or(0, |cache| cache.version + 1);
+        *slot = Some(Self {
+            revision: s.vault.revision,
+            collapsed: s.collapsed.clone(),
+            rows: Rc::clone(&rows),
+            version,
+        });
+        (rows, version)
+    }
+}
+
+fn collect_rows(s: &WebAppState, nodes: &[Node], depth: usize, rows: &mut Vec<FileRow>) {
+    for node in nodes {
+        let path = &node.path;
+        if path.as_str().starts_with('.') || (!node.is_dir && s.vault.note(path).is_none()) {
+            continue;
+        }
+        rows.push(FileRow {
+            key: format!("{}:{path}", if node.is_dir { "folder" } else { "file" }),
+            path: path.clone(),
+            depth,
+            is_dir: node.is_dir,
+        });
+        if node.is_dir && !s.collapsed.contains(path) {
+            collect_rows(s, &node.children, depth + 1, rows);
+        }
+    }
+}
 
 pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
+    let (rows, version) = FileRows::get(s);
+    let height = if narrow { 44.0 } else { 32.0 };
+    let list = if rows.len() >= WINDOW_MIN_ROWS {
+        let keys = Rc::clone(&rows);
+        col()
+            .key("file-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                rows.len(),
+                height + 1.0,
+                move |_: &WebAppState, i| Cow::Owned(keys[i].key.clone()),
+                move |s: &WebAppState, i| file_row(s, Theme::new(s.light), &rows, i, height),
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(0.5, 0.25)
+    } else {
+        rows.iter().enumerate().fold(col().w_full(), |out, (i, _)| {
+            out.child(file_row(s, t, &rows, i, height))
+        })
+    };
+
     let mut body = col()
         .w_full()
         .px(if narrow { 12.0 } else { 8.0 })
@@ -21,8 +104,7 @@ pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
             s.t("No notes yet", "Aún no hay notas"),
         ));
     }
-    body = body.child(nodes(s, t, s.vault.tree.children(), narrow));
-    let out = scroll("files-body").child(body);
+    let out = scroll(FILES_SCROLL).child(body.child(list.on_key(navigate_files)));
     if narrow {
         column(true)
             .px(0.0)
@@ -35,123 +117,139 @@ pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
     }
 }
 
-fn nodes(s: &WebAppState, t: Theme, list: &[Node], narrow: bool) -> El {
-    let height = if narrow { 44.0 } else { 32.0 };
-    let mut out = col().w_full().gap(1.0);
-    for node in list {
-        let path = &node.path;
-        if path.as_str().starts_with('.') {
-            continue;
-        }
-        if node.is_dir {
-            let folded = s.collapsed.contains(path);
-            let toggled = path.clone();
-            out = out.child(
-                t.tactile(
-                    row()
-                        .key(format!("folder:{path}"))
-                        .role("button")
-                        .label(path.file_name())
-                        .expanded(!folded)
-                        .h(height)
-                        .w_full()
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(RADIUS_SM)
-                        .child(
-                            icon(
-                                if folded {
-                                    &icons::CHEVRON_RIGHT
-                                } else {
-                                    &icons::CHEVRON_DOWN
-                                },
-                                14.0,
-                            )
-                            .color(t.faint),
-                        )
-                        .child(
-                            icon(
-                                if folded {
-                                    &icons::FOLDER
-                                } else {
-                                    &icons::FOLDER_OPEN
-                                },
-                                16.0,
-                            )
-                            .color(t.muted),
-                        )
-                        .child(
-                            text(path.file_name().to_owned())
-                                .font(TextStyle::new(14.0, 600.0))
-                                .color(t.ink)
-                                .w(0.0)
-                                .grow(1.0)
-                                .truncate()
-                                .help_when_truncated(path.as_str().to_owned()),
-                        )
-                        .on_press(move |s: &mut WebAppState| {
-                            if !s.collapsed.remove(&toggled) {
-                                s.collapsed.insert(toggled.clone());
-                            }
-                        }),
-                ),
-            );
-            if !folded && !node.children.is_empty() {
-                // A hairline under the chevron ties a folder's notes to it.
-                out = out.child(
-                    row()
-                        .w_full()
-                        .child(el().w(15.0))
-                        .child(el().w(1.0).self_stretch().fill(t.line))
-                        .child(
-                            nodes(s, t, &node.children, narrow)
-                                .w(0.0)
-                                .grow(1.0)
-                                .pl(INDENT - 12.0),
-                        ),
-                );
-            }
-        } else if s.vault.note(path).is_some() {
-            let selected = s.note.as_ref() == Some(path);
-            let path = path.clone();
-            let title = note_title(s, &path).to_owned();
-            let row_el = row()
-                .key(format!("file:{path}"))
-                .role("button")
-                .label(title.clone())
-                .focus_selected(selected)
-                .h(height)
-                .w_full()
-                .px(8.0)
-                .gap(9.0)
-                .center_y()
-                .radius(RADIUS_SM)
-                .fill(if selected {
-                    t.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                })
-                .child(icon(&icons::FILE, 16.0).color(if selected { t.accent } else { t.faint }))
+fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) -> El {
+    let file = &rows[i];
+    let path = &file.path;
+    let selected = !file.is_dir && s.note.as_ref() == Some(path);
+    let mut item = row()
+        .key(file.key.clone())
+        .role("button")
+        .focusable(file.is_dir || s.draft.is_none() || selected)
+        .press_on_return()
+        .position_in_set(i + 1, rows.len())
+        .focus_selected(selected)
+        .h(height + 1.0)
+        .w_full()
+        .pl(8.0 + INDENT * file.depth as f32)
+        .pr(8.0)
+        .center_y()
+        .radius(RADIUS_SM)
+        .fill(if selected {
+            t.accent_soft
+        } else {
+            Color::TRANSPARENT
+        });
+    for depth in 0..file.depth {
+        item = item.child(
+            el().w(1.0)
+                .h(height + 1.0)
+                .fill(t.line)
+                .absolute(15.0 + INDENT * depth as f32, 0.0),
+        );
+    }
+    if file.is_dir {
+        let folded = s.collapsed.contains(path);
+        let toggled = path.clone();
+        t.tactile(
+            item.label(path.file_name())
+                .expanded(!folded)
+                .gap(6.0)
                 .child(
-                    text(title)
-                        .font(TextStyle::new(14.0, if selected { 600.0 } else { 450.0 }))
+                    icon(
+                        if folded {
+                            &icons::CHEVRON_RIGHT
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                    )
+                    .color(t.faint),
+                )
+                .child(
+                    icon(
+                        if folded {
+                            &icons::FOLDER
+                        } else {
+                            &icons::FOLDER_OPEN
+                        },
+                        16.0,
+                    )
+                    .color(t.muted),
+                )
+                .child(
+                    text(path.file_name().to_owned())
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(t.ink)
                         .w(0.0)
                         .grow(1.0)
                         .truncate()
-                        .help_when_truncated(path.as_str().to_owned())
-                        .color(if selected { t.accent } else { t.ink }),
-                );
-            out = out.child(
-                t.enabled(
-                    t.tactile(row_el)
-                        .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx)),
-                    s.draft.is_none() || selected,
-                ),
-            );
-        }
+                        .help_when_truncated(path.as_str().to_owned()),
+                )
+                .on_press(move |s: &mut WebAppState| {
+                    if !s.collapsed.remove(&toggled) {
+                        s.collapsed.insert(toggled.clone());
+                    }
+                }),
+        )
+    } else {
+        let title = note_title(s, path).to_owned();
+        let path = path.clone();
+        t.enabled(
+            t.tactile(
+                item.label(title.clone())
+                    .gap(9.0)
+                    .child(icon(&icons::FILE, 16.0).color(if selected {
+                        t.accent
+                    } else {
+                        t.faint
+                    }))
+                    .child(
+                        text(title)
+                            .font(TextStyle::new(14.0, if selected { 600.0 } else { 450.0 }))
+                            .w(0.0)
+                            .grow(1.0)
+                            .truncate()
+                            .help_when_truncated(path.as_str().to_owned())
+                            .color(if selected { t.accent } else { t.ink }),
+                    ),
+            )
+            .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx)),
+            s.draft.is_none() || selected,
+        )
     }
-    out
+}
+
+fn navigate_files(s: &mut WebAppState, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if event.mods.alt
+        || event.mods.ctrl
+        || event.mods.cmd
+        || event.mods.logo
+        || !matches!(event.key, Key::Up | Key::Down | Key::Home | Key::End)
+    {
+        return false;
+    }
+    let (rows, _) = FileRows::get(s);
+    let Some(i) = tx
+        .focused()
+        .and_then(|key| rows.iter().position(|row| row.key == key))
+    else {
+        return false;
+    };
+    let available =
+        |row: &&FileRow| row.is_dir || s.draft.is_none() || s.note.as_ref() == Some(&row.path);
+    let target = match event.key {
+        Key::Up => rows[..i].iter().rev().find(available),
+        Key::Down => rows[i + 1..].iter().find(available),
+        Key::Home => rows.iter().find(available),
+        Key::End => rows.iter().rev().find(available),
+        _ => unreachable!(),
+    };
+    if let Some(target) = target {
+        tx.instant();
+        tx.scroll_into_view_in(FILES_SCROLL, target.key.clone());
+        tx.focus_when_shown(target.key.clone(), true);
+    }
+    true
 }
 
 pub(crate) fn note_title<'a>(s: &'a WebAppState, path: &'a VaultPath) -> &'a str {

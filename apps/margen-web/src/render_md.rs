@@ -1,23 +1,94 @@
+use std::{borrow::Cow, rc::Rc};
+
 use core_markdown::{Block, BlockKind, Inline, TaskState, TokenKind, format_math, highlight_code};
 use core_vault::VaultPath;
-use rune::{Align, El, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{
+    Align, El, GrowthSpec, Link, LinkPaint, Span, TextStyle, Tx, col, el, icon, rich, row, text,
+};
 
 use crate::{
     WebAppState, icons,
     theme::{RADIUS, Theme},
 };
 
-pub(crate) fn markdown(
+// Keep ordinary notes fully mounted for accessibility and keyboard traversal.
+const WINDOW_MIN_BLOCKS: usize = 400;
+
+pub(crate) struct ReaderDocument {
+    blocks: Vec<Block>,
+    estimated_row_height: Option<f32>,
+}
+
+impl ReaderDocument {
+    pub(crate) fn new(source: &str) -> Self {
+        let blocks = core_markdown::parse(source).blocks;
+        let estimated_row_height = (blocks.len() >= WINDOW_MIN_BLOCKS).then(|| {
+            let height = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, block)| block_gap(i, block) + block_height(block))
+                .sum::<f32>();
+            (height / blocks.len() as f32).max(24.0)
+        });
+        Self {
+            blocks,
+            estimated_row_height,
+        }
+    }
+
+    pub(crate) fn heading_target(&self, heading: &str) -> String {
+        let slug = core_markdown::slugify(heading);
+        let key = format!("note-md-heading-{slug}");
+        if self.estimated_row_height.is_some()
+            && let Some(row) = self.blocks.iter().find(|block| has_heading(block, &slug))
+        {
+            let row_key = reader_row_key("note-md", row);
+            if row_key != key {
+                return format!("{row_key}/{key}");
+            }
+        }
+        key
+    }
+}
+
+fn has_heading(block: &Block, slug: &str) -> bool {
+    let contains = |blocks: &[Block]| blocks.iter().any(|child| has_heading(child, slug));
+    match &block.kind {
+        BlockKind::Heading(heading) => heading.id == slug,
+        BlockKind::Quote(blocks) => contains(blocks),
+        BlockKind::Callout(callout) => contains(&callout.blocks),
+        BlockKind::List(list) => list.items.iter().any(|item| contains(&item.blocks)),
+        BlockKind::FootnoteDefinition(note) => contains(&note.blocks),
+        _ => false,
+    }
+}
+
+/// The reading view. A long note windows its top-level blocks, so a commit measures only the
+/// blocks near the viewport; the parse is shared across commits until the source changes.
+pub(crate) fn markdown_reader(
     state: &WebAppState,
     t: Theme,
     path: &VaultPath,
     source: &str,
     key: &str,
 ) -> El {
-    markdown_sized(state, t, path, source, key, 16.0)
+    let document = state.note_markdown(path, source);
+    let markdown = Markdown {
+        state,
+        t,
+        path,
+        key,
+        size: 16.0,
+    };
+    match document.estimated_row_height {
+        Some(estimate) => markdown.windowed(document, estimate),
+        None => rune::memo(key, (path, state.vault.revision, t.light), || {
+            markdown.blocks(&document.blocks)
+        }),
+    }
 }
 
-/// [`markdown`] with body text at `size` points, as a flashcard's larger type.
+/// Markdown body text at `size` points, as a flashcard's larger type.
 pub(crate) fn markdown_sized(
     state: &WebAppState,
     t: Theme,
@@ -50,15 +121,51 @@ impl Markdown<'_> {
             .iter()
             .enumerate()
             .fold(col().w_full(), |body, (i, block)| {
-                // Headings take extra room above so sections read as groups.
-                let gap = match &block.kind {
-                    _ if i == 0 => 0.0,
-                    BlockKind::Heading(h) if h.level <= 2 => 30.0,
-                    BlockKind::Heading(_) => 22.0,
-                    _ => 16.0,
-                };
-                body.child(self.block(block).mt(gap))
+                body.child(self.block(block).mt(block_gap(i, block)))
             })
+    }
+
+    /// Top-level blocks as virtual rows inside the note's scroll viewport.
+    ///
+    /// Each row carries its own top padding instead of a margin: only mounted rows take part in
+    /// layout, and their measured height must include the gap. Heading rows use the heading's key
+    /// so a `#heading` link can reveal one that is outside the mounted window. The region and its
+    /// article rows keep the accessibility tree's set size and each block's place in it.
+    fn windowed(&self, document: Rc<ReaderDocument>, estimate: f32) -> El {
+        let count = document.blocks.len();
+        let path = self.path.clone();
+        let key = self.key.to_owned();
+        let version = (self.state.vault.revision, self.path.as_str());
+        let keys = Rc::clone(&document);
+        let key_name = key.clone();
+        col()
+            .key(key.clone())
+            .w_full()
+            .role("region")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                count,
+                estimate,
+                move |_: &WebAppState, i| Cow::Owned(reader_row_key(&key_name, &keys.blocks[i])),
+                move |s: &WebAppState, i| {
+                    let block = &document.blocks[i];
+                    let markdown = Markdown {
+                        state: s,
+                        t: Theme::new(s.light),
+                        path: &path,
+                        key: &key,
+                        size: 16.0,
+                    };
+                    col()
+                        .w_full()
+                        .role("article")
+                        .position_in_set(i + 1, count)
+                        .pt(block_gap(i, block))
+                        .child(markdown.block(block))
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(0.5, 0.25)
     }
 
     fn block(&self, block: &Block) -> El {
@@ -317,13 +424,7 @@ impl Markdown<'_> {
             }
             element = element.on_link(move |state: &mut WebAppState, id, tx: &mut Tx| {
                 if let Some((_, path, heading)) = targets.iter().find(|(key, _, _)| key == id) {
-                    state.open(path.clone(), tx);
-                    if let Some(heading) = heading {
-                        tx.scroll_into_view_in(
-                            "note-body",
-                            format!("note-md-heading-{}", core_markdown::slugify(heading)),
-                        );
-                    }
+                    state.open_at(path.clone(), heading.as_deref(), tx);
                 }
             });
         }
@@ -413,4 +514,97 @@ struct Flow {
     spans: Vec<Span>,
     strikes: Vec<(usize, usize, Option<rune::Color>)>,
     links: Vec<(std::ops::Range<usize>, VaultPath, Option<String>)>,
+}
+
+/// The space above a top-level block; headings take extra room so sections read as groups.
+fn block_gap(i: usize, block: &Block) -> f32 {
+    match &block.kind {
+        _ if i == 0 => 0.0,
+        BlockKind::Heading(h) if h.level <= 2 => 30.0,
+        BlockKind::Heading(_) => 22.0,
+        _ => 16.0,
+    }
+}
+
+/// A virtual row's key: a heading's anchor, so `[[note#heading]]` can reveal an unmounted row.
+fn reader_row_key(key: &str, block: &Block) -> String {
+    match &block.kind {
+        BlockKind::Heading(h) => format!("{key}-heading-{}", h.id),
+        _ => format!("{key}-{}", block.span.start),
+    }
+}
+
+/// Rough row heights for the rows a scroll has not measured yet. They only steer the scroll
+/// extent; mounted rows replace them with their measured height.
+fn block_height(block: &Block) -> f32 {
+    match &block.kind {
+        BlockKind::Heading(h) => {
+            let level = usize::from(h.level.clamp(1, 6) - 1);
+            [30.0, 23.0, 19.0, 17.0, 16.0, 14.0][level] * 1.28
+        }
+        BlockKind::Paragraph(inlines) => {
+            let lines = (inline_len(inlines) as f32 / 62.0).ceil().max(1.0);
+            lines * 25.6
+        }
+        BlockKind::Quote(blocks) => {
+            24.0 + blocks.iter().map(block_height).sum::<f32>() + blocks.len() as f32 * 16.0
+        }
+        BlockKind::Callout(callout) => {
+            48.0 + callout.blocks.iter().map(block_height).sum::<f32>()
+                + callout.blocks.len() as f32 * 16.0
+        }
+        BlockKind::CodeBlock(code) => {
+            let head = if code.lang.as_deref().is_some_and(|lang| !lang.is_empty()) {
+                34.0
+            } else {
+                0.0
+            };
+            code.text.lines().count().max(1) as f32 * 21.0 + 32.0 + head
+        }
+        BlockKind::List(list) => {
+            list.items
+                .iter()
+                .map(|item| item.blocks.iter().map(block_height).sum::<f32>() + 8.0)
+                .sum::<f32>()
+                + 16.0
+        }
+        BlockKind::Table(table) => (table.rows.len() + 1) as f32 * 40.0,
+        BlockKind::ThematicBreak => 2.0,
+        BlockKind::Html(raw) => raw.lines().count().max(1) as f32 * 24.0,
+        BlockKind::FootnoteDefinition(note) => {
+            20.0 + note.blocks.iter().map(block_height).sum::<f32>()
+        }
+    }
+}
+
+fn inline_len(inlines: &[Inline]) -> usize {
+    inlines
+        .iter()
+        .map(|inline| match inline {
+            Inline::Text(text) | Inline::Code(text) | Inline::Html(text) => text.chars().count(),
+            Inline::LineBreak | Inline::SoftBreak => 1,
+            Inline::Emphasis(nested) | Inline::Strong(nested) | Inline::Strike(nested) => {
+                inline_len(nested)
+            }
+            Inline::Link { children, .. } => inline_len(children),
+            Inline::WikiLink {
+                target,
+                heading,
+                alias,
+                ..
+            } => alias
+                .as_deref()
+                .unwrap_or(if target.is_empty() {
+                    heading.as_deref().unwrap_or_default()
+                } else {
+                    target
+                })
+                .chars()
+                .count(),
+            Inline::Image { alt, .. } => alt.chars().count(),
+            Inline::Math { text, .. } => text.chars().count(),
+            Inline::Tag { name } => name.chars().count() + 1,
+            Inline::FootnoteReference { label } => label.chars().count() + 2,
+        })
+        .sum()
 }

@@ -209,9 +209,11 @@ impl<H: HttpClient + ?Sized> HttpClient for HttpRef<'_, H> {
 /// The cached vault of the browser session, with the sync engine over it.
 ///
 /// `files` and the derived views (`tree`, `index`, `vault_cards`, `review_records`, `exams`)
-/// are always rebuilt from each other, so the cache and `files` are the source of truth.
-/// `meta` persists the sync state and the pending local work, and `bases` holds the last synced
-/// bytes of each path for three-way merges.
+/// are kept in step: vault-wide operations rebuild them, and saving or deleting one path
+/// refreshes only that path, so the cost of a normal edit does not grow with the vault. `files`
+/// is public for reads; code that replaces it wholesale must go through a load method, which
+/// rebuilds the views. `meta` persists the sync state and the pending local work, and `bases`
+/// holds the last synced bytes of each path for three-way merges.
 pub struct WebVaultStore<C: CacheBackend> {
     /// The cache everything persists through.
     pub cache: C,
@@ -596,11 +598,13 @@ impl<C: CacheBackend> WebVaultStore<C> {
         };
         let annotated;
         let markdown = if cards.iter().any(|card| card.id.is_none()) {
+            // Reserve every id the vault shows, including the ids of the cards this note had
+            // before the edit. Reserving them keeps a freed id from moving to a different card,
+            // which would hand it that card's review history.
             let mut used = self
                 .vault_cards
                 .all()
                 .iter()
-                .filter(|card| &card.note != path)
                 .filter_map(|card| card.id.clone())
                 .collect();
             annotated = insert_missing_ids(markdown, path, &mut used).source;
@@ -626,13 +630,16 @@ impl<C: CacheBackend> WebVaultStore<C> {
             }
             self.content_revision += 1;
         } else {
-            self.rebuild_derived();
+            self.refresh_unparsed_path(path);
         }
         self.save_meta().await?;
         Ok(())
     }
 
     /// Deletes a note locally and queues the remote deletion for the next push.
+    ///
+    /// The derived views follow the deleted note alone, like a save: the rest of the index, the
+    /// other cards and the study logs are left as they are.
     pub async fn delete_note(&mut self, path: &VaultPath) -> Result<(), WebStoreError> {
         let raw = path.as_str().to_owned();
         if self.files.remove(&raw).is_some() {
@@ -643,7 +650,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         }
         self.meta.dirty_paths.remove(&raw);
         self.meta.deleted_paths.insert(raw);
-        self.rebuild_derived();
+        self.refresh_unparsed_path(path);
         self.save_meta().await?;
         Ok(())
     }
@@ -772,21 +779,44 @@ impl<C: CacheBackend> WebVaultStore<C> {
             .collect();
         self.index = Index::from_sources(sources);
         self.vault_cards = VaultCards::build(&self.files);
+        self.reload_reviews();
+        self.reload_exams();
+    }
 
-        let review_log = self
-            .files
-            .get(REVIEWS_PATH)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default();
-        let (log, _) = ReviewLog::parse(&review_log);
+    /// Refreshes the views of a path the note index does not parse: a deleted note (of any
+    /// kind) or a file that is not Markdown. Only the index record and cards of `path` change,
+    /// plus the study logs when it is one of them; the tree follows `files`.
+    fn refresh_unparsed_path(&mut self, path: &VaultPath) {
+        let raw = path.as_str();
+        self.index.remove(path);
+        self.vault_cards.replace_note(path, Vec::new());
+        if raw == REVIEWS_PATH {
+            self.reload_reviews();
+        }
+        if raw == EXAMS_PATH {
+            self.reload_exams();
+        }
+        self.rebuild_tree();
+        self.content_revision += 1;
+    }
+
+    /// Re-parses the review log from `files`.
+    fn reload_reviews(&mut self) {
+        let (log, _) = ReviewLog::parse(&self.cached_text(REVIEWS_PATH));
         self.review_records = log.records().cloned().collect();
+    }
 
-        let exams_text = self
-            .files
-            .get(EXAMS_PATH)
+    /// Re-parses the exam definitions from `files`.
+    fn reload_exams(&mut self) {
+        self.exams = Exam::parse_all(&self.cached_text(EXAMS_PATH));
+    }
+
+    /// The cached bytes of `path` as text, or an empty string when it is absent.
+    fn cached_text(&self, path: &str) -> String {
+        self.files
+            .get(path)
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default();
-        self.exams = Exam::parse_all(&exams_text);
+            .unwrap_or_default()
     }
 
     /// Writes an id into every note whose cards lack one, so study history stays stable. The
