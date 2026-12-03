@@ -4,7 +4,25 @@
 //! it, and the sync loop pulls the remote tree, merges both sides without losing bytes, and
 //! pushes local edits in one guarded batch. Every path in this module is a [`VaultPath`];
 //! invalid names from the remote tree are skipped rather than mapped into the cache.
+//!
+//! # Cache records
+//!
+//! The browser cache holds the sync bookkeeping in three records instead of rewriting the whole
+//! [`WebSyncMeta`] on every save:
+//!
+//! - `sync:state` holds the [`SyncState`] JSON, the last synced blob
+//!   of each path. It changes only when a path is recorded or forgotten.
+//! - `sync:bases` holds the JSON map of the stored merge-base blobs under
+//!   [`BASE_META_PREFIX`](crate::cache::BASE_META_PREFIX). It changes only when a base moves.
+//! - `sync:pending` holds the queued edits, conflicts, refs and last sync time, the part a
+//!   normal save or a `304` poll owns. Writing it costs the queued paths, not the vault.
+//!
+//! [`SYNC_META_KEY`] keeps the previous combined format. It is read when the pending record is
+//! absent, and the first load migrates it by writing the three records (state, then bases, then
+//! pending) before dropping the old one from memory; the combined record itself is left in place
+//! for a build that predates the split. A pending record is the signal that the split is live.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -19,10 +37,11 @@ use core_index::Index;
 use core_review::{EXAMS_PATH, Exam, REVIEWS_PATH, Rating, Record, ReviewLog};
 use core_study::{Card, insert_missing_ids};
 use core_sync::{
-    MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS, MergeResult, SYNCIGNORE_PATH, SyncIgnore, SyncTarget,
-    blob_sha, commit_message, conflict_copy_path, is_study_log, merge_jsonl, merge3,
+    MAX_SYNC_BYTES, MERGEABLE_EXTENSIONS, MergeResult, SYNCIGNORE_PATH, SyncIgnore, SyncState,
+    SyncTarget, blob_sha, commit_message, conflict_copy_path, is_study_log, merge_jsonl, merge3,
 };
 use core_vault::{Entry, VaultPath, VaultTree};
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::cache::{
@@ -37,6 +56,21 @@ const SEED_PATH: &str = ".app/local/.keep";
 pub const WEB_DEVICE: &str = "web";
 /// How many times a push is rebuilt after the branch moved underneath it.
 const MAX_PUSH_ATTEMPTS: usize = 3;
+/// Meta record with the queued local work, refs and last sync time.
+const PENDING_META_KEY: &str = "sync:pending";
+/// Meta record with the sync state JSON, the last synced blob of each path.
+const STATE_META_KEY: &str = "sync:state";
+/// Meta record with the stored merge-base index (path to the git blob SHA).
+const BASES_META_KEY: &str = "sync:bases";
+/// Notes parsed between yields to the browser while the derived views warm up.
+const DERIVED_CHUNK: usize = 32;
+/// Notes parsed before the restored vault publishes its first frame.
+///
+/// The file list comes from the tree, but the explorer shows its empty state while the note
+/// index is empty. Indexing this many notes first (a few milliseconds) lets the list paint with
+/// the cached files; the rest of the index follows in chunks, and the final snapshot replaces
+/// the partial one. Search may return a subset until that snapshot arrives.
+const PREVIEW_NOTES: usize = 32;
 
 /// Something the web store could not do.
 #[derive(Debug)]
@@ -115,6 +149,56 @@ pub struct SyncReport {
     pub offline_queued: bool,
 }
 
+/// The part of [`WebSyncMeta`] a normal save or a `304` poll rewrites, under `sync:pending`.
+///
+/// The sync state and the base index are the vault-sized parts; they stay in their own records so
+/// queueing one note does not serialize every path. Every field defaults, so a record written by
+/// a newer build stays readable.
+#[derive(Default, Deserialize, Serialize)]
+struct PendingMeta {
+    #[serde(default)]
+    dirty_paths: BTreeSet<String>,
+    #[serde(default)]
+    deleted_paths: BTreeSet<String>,
+    #[serde(default)]
+    conflict_copies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_synced_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_tree: Option<String>,
+}
+
+impl PendingMeta {
+    fn of(meta: &WebSyncMeta) -> Self {
+        Self {
+            dirty_paths: meta.dirty_paths.clone(),
+            deleted_paths: meta.deleted_paths.clone(),
+            conflict_copies: meta.conflict_copies.clone(),
+            last_synced_unix: meta.last_synced_unix,
+            etag: meta.etag.clone(),
+            last_commit: meta.last_commit.clone(),
+            last_tree: meta.last_tree.clone(),
+        }
+    }
+
+    fn into_meta(self) -> WebSyncMeta {
+        WebSyncMeta {
+            dirty_paths: self.dirty_paths,
+            deleted_paths: self.deleted_paths,
+            conflict_copies: self.conflict_copies,
+            last_synced_unix: self.last_synced_unix,
+            etag: self.etag,
+            last_commit: self.last_commit,
+            last_tree: self.last_tree,
+            ..WebSyncMeta::default()
+        }
+    }
+}
+
 /// The flashcards of the vault, with every card carrying a stable id.
 ///
 /// The ids are written into the notes (`^c-...` blocks) by
@@ -141,7 +225,7 @@ impl VaultCards {
             let Ok(source) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            let extracted = core_study::extract(source, &path);
+            let extracted = cards_of(source, &path);
             for card in &extracted {
                 if let Some(id) = &card.id {
                     used.insert(id.clone());
@@ -149,7 +233,7 @@ impl VaultCards {
             }
             let extracted = if extracted.iter().any(|card| card.id.is_none()) {
                 let with_ids = insert_missing_ids(source, &path, &mut used).source;
-                core_study::extract(&with_ids, &path)
+                cards_of(&with_ids, &path)
             } else {
                 extracted
             };
@@ -215,6 +299,57 @@ impl VaultCards {
     }
 }
 
+/// The cards of `source`, without parsing notes that cannot hold any.
+///
+/// `core_study` draws cards only from notes tagged `flashcards` (or `flashcards/...`), yet it
+/// parses the whole Markdown before checking the tags. A note whose bytes never mention the tag
+/// has no cards, so the store skips that parse: warm starts and remote pulls pay it only for the
+/// notes that can produce cards.
+fn cards_of(source: &str, path: &VaultPath) -> Vec<Card> {
+    if !source
+        .as_bytes()
+        .windows(10)
+        .any(|window| window.eq_ignore_ascii_case(b"flashcards"))
+    {
+        return Vec::new();
+    }
+    core_study::extract(source, path)
+}
+
+/// Yields one macrotask to the browser, so a warm start that parses thousands of notes paints
+/// between chunks instead of holding one long task.
+#[cfg(target_arch = "wasm32")]
+async fn yield_to_browser() {
+    browser_yield::yield_once().await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn yield_to_browser() {}
+
+#[cfg(target_arch = "wasm32")]
+mod browser_yield {
+    use wasm_bindgen::prelude::*;
+
+    // A MessageChannel task, not a timer: nested setTimeout calls are clamped and would add
+    // milliseconds to every chunk of a large vault.
+    #[wasm_bindgen(inline_js = r#"
+export function margen_yield_to_browser() {
+    return new Promise((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(0);
+    });
+}
+"#)]
+    extern "C" {
+        fn margen_yield_to_browser() -> js_sys::Promise;
+    }
+
+    pub(super) async fn yield_once() {
+        let _ = wasm_bindgen_futures::JsFuture::from(margen_yield_to_browser()).await;
+    }
+}
+
 /// A small adapter so the store can lend its `&H` transport to [`GithubClient`], which owns its
 /// transport. Mirrors the trait's own pattern: nothing here is `Send`.
 struct HttpRef<'a, H: ?Sized>(&'a H);
@@ -271,7 +406,15 @@ pub struct WebVaultStore<C: CacheBackend> {
     content_revision: u64,
     /// Bumped whenever `review_records` changes, so the study cache knows when it is behind.
     records_revision: u64,
-    sync_needs_rebuild: bool,
+    /// Paths written or removed since the derived views last followed them.
+    ///
+    /// A remote pull marks the paths it touched instead of rebuilding the vault: the views then
+    /// re-read exactly those paths. Annotation and normal saves clear it as they update a path.
+    pending_paths: BTreeSet<String>,
+    /// Whether `meta.sync_state` differs from the persisted state record.
+    state_dirty: bool,
+    /// Whether `meta.bases` differs from the persisted base index.
+    bases_dirty: bool,
 }
 
 impl<C: CacheBackend> WebVaultStore<C> {
@@ -291,7 +434,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
             study: RefCell::new(crate::study::StudyHistory::default()),
             content_revision: 0,
             records_revision: 0,
-            sync_needs_rebuild: false,
+            pending_paths: BTreeSet::new(),
+            state_dirty: false,
+            bases_dirty: false,
         }
     }
 
@@ -348,6 +493,21 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// Returns `Ok(true)` when a usable session was cached. A session that names another
     /// repository or branch invalidates the recorded blobs, exactly like the desktop.
     pub async fn load_from_cache(&mut self) -> Result<bool, WebStoreError> {
+        let connected = self.load_cached_vault().await?;
+        self.build_derived_views().await?;
+        Ok(connected)
+    }
+
+    /// Restores the session, the sync bookkeeping and the cached files, without parsing a note.
+    ///
+    /// The explorer tree follows the files, so a caller can publish a vault and paint the note
+    /// list before [`build_derived_views`](Self::build_derived_views) parses the index, the
+    /// cards and the study logs. Reading the vault-sized merge bases is left to that second
+    /// step as well: nothing shown on the first frame needs them.
+    ///
+    /// A cache written before the sync meta was split into state, bases and pending records is
+    /// migrated here, once.
+    pub async fn load_cached_vault(&mut self) -> Result<bool, WebStoreError> {
         let session = match self.cache.get_meta(SESSION_META_KEY).await {
             Ok(Some(bytes)) => serde_json::from_slice::<WebSession>(&bytes)
                 .ok()
@@ -357,21 +517,18 @@ impl<C: CacheBackend> WebVaultStore<C> {
         };
         self.session = session.clone();
 
-        self.meta = match self.cache.get_meta(SYNC_META_KEY).await {
-            Ok(Some(bytes)) => WebSyncMeta::from_json(&bytes),
-            Ok(None) => WebSyncMeta::default(),
-            Err(error) => return Err(WebStoreError::Cache(error)),
-        };
-
+        let (mut meta, mut split_needed) = self.read_sync_meta().await?;
         if let Some(session) = &self.session {
             let target = SyncTarget::new(session.repo_slug.clone(), session.branch.clone());
-            if self.meta.sync_state.target() != Some(&target) {
-                self.meta.sync_state.retarget(target);
-                self.meta.etag = None;
-                self.meta.last_commit = None;
-                self.meta.last_tree = None;
+            if meta.sync_state.target() != Some(&target) {
+                meta.sync_state.retarget(target);
+                meta.etag = None;
+                meta.last_commit = None;
+                meta.last_tree = None;
+                split_needed = true;
             }
         }
+        self.meta = meta;
 
         let mut files = self
             .cache
@@ -387,10 +544,221 @@ impl<C: CacheBackend> WebVaultStore<C> {
         self.bases.clear();
         self.meta.bases.clear();
 
-        self.rebuild_derived_annotated().await?;
-        self.sync_needs_rebuild = false;
-        self.save_meta().await?;
+        // The tree only needs names and sizes, so the list can be published before the notes
+        // are parsed. The revision tells the views that the files it derives from changed.
+        self.rebuild_tree();
+        let (index, cards) = self.preview_views();
+        self.index = Arc::new(index);
+        self.vault_cards = cards;
+        self.content_revision += 1;
+        self.pending_paths.clear();
+
+        if split_needed {
+            self.save_split_meta().await?;
+        }
         Ok(self.session.is_some())
+    }
+
+    /// Reads the sync bookkeeping, preferring the split records and falling back to the previous
+    /// combined record.
+    ///
+    /// Returns the meta and whether the split records still have to be written. A missing
+    /// pending record means the cache predates the split (or was never written); a missing
+    /// state or bases record under an existing pending record means an interrupted write, so
+    /// those two are taken from the legacy record when it has them.
+    async fn read_sync_meta(&mut self) -> Result<(WebSyncMeta, bool), WebStoreError> {
+        let keys = [
+            PENDING_META_KEY.to_owned(),
+            STATE_META_KEY.to_owned(),
+            BASES_META_KEY.to_owned(),
+        ];
+        let mut records = self
+            .cache
+            .read_meta(&keys)
+            .await
+            .map_err(WebStoreError::Cache)?;
+        let Some(pending) = records.remove(PENDING_META_KEY) else {
+            let legacy = match self
+                .cache
+                .get_meta(SYNC_META_KEY)
+                .await
+                .map_err(WebStoreError::Cache)?
+            {
+                Some(bytes) => WebSyncMeta::from_json(&bytes),
+                None => WebSyncMeta::default(),
+            };
+            return Ok((legacy, true));
+        };
+        let pending = serde_json::from_slice::<PendingMeta>(&pending).unwrap_or_default();
+        let mut meta = pending.into_meta();
+        let mut split_needed = false;
+
+        let state = records
+            .remove(STATE_META_KEY)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| SyncState::from_json(&text).ok());
+        match state {
+            Some(state) => meta.sync_state = state,
+            None => split_needed = true,
+        }
+        let bases = records
+            .remove(BASES_META_KEY)
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok());
+        match bases {
+            Some(bases) => meta.bases = bases,
+            None => split_needed = true,
+        }
+
+        if split_needed {
+            // A partially written split: the legacy record may still hold the missing part.
+            if let Some(bytes) = self
+                .cache
+                .get_meta(SYNC_META_KEY)
+                .await
+                .map_err(WebStoreError::Cache)?
+            {
+                let legacy = WebSyncMeta::from_json(&bytes);
+                if meta.sync_state.target().is_none() {
+                    meta.sync_state = legacy.sync_state;
+                }
+                if meta.bases.is_empty() {
+                    meta.bases = legacy.bases;
+                }
+            }
+        }
+        Ok((meta, split_needed))
+    }
+
+    /// The first notes of the cached vault, indexed for the frame that publishes the file list.
+    ///
+    /// This is a prefix, not a partial rebuild: [`build_derived_views`](Self::build_derived_views)
+    /// replaces it with the complete index and cards. Cards without an id are left out here (as
+    /// the full build does until it annotates them), so nothing publishes an id twice.
+    fn preview_views(&self) -> (Index, VaultCards) {
+        let mut index = Index::new();
+        let mut notes = Vec::new();
+        for (raw, bytes) in self.files.iter() {
+            let Ok(path) = VaultPath::new(raw) else {
+                continue;
+            };
+            if !path.is_markdown() {
+                continue;
+            }
+            let source = String::from_utf8_lossy(bytes);
+            let cards = match std::str::from_utf8(bytes) {
+                Ok(text) => cards_of(text, &path),
+                // A note that is not UTF-8 is still indexed as text, as a rebuild does, but no
+                // card id is ever written into its bytes.
+                Err(_) => Vec::new(),
+            };
+            index.upsert(path.clone(), &source);
+            notes.push((path, cards));
+            if index.len() >= PREVIEW_NOTES {
+                break;
+            }
+        }
+        (index, VaultCards::from_note_cards(notes))
+    }
+
+    /// Parses the cached notes into the index, the cards and the study logs, in bounded chunks.
+    ///
+    /// Each chunk yields a macrotask back to the browser, so a large vault warms up across many
+    /// frames instead of one multi-second task. Every note is parsed once for the index and once
+    /// for its cards only when it is tagged for flashcards; notes whose cards lack an id are
+    /// annotated in a second pass after every existing id is reserved, exactly like a cold
+    /// rebuild, and only the annotated notes are queued for the next push.
+    pub async fn build_derived_views(&mut self) -> Result<(), WebStoreError> {
+        let paths: Vec<VaultPath> = self
+            .files
+            .keys()
+            .filter_map(|raw| VaultPath::new(raw).ok())
+            .filter(VaultPath::is_markdown)
+            .collect();
+        let mut index = Index::new();
+        let mut notes: Vec<(VaultPath, Vec<Card>)> = Vec::with_capacity(paths.len());
+        let mut used: HashSet<String> = HashSet::new();
+        let mut deferred: Vec<VaultPath> = Vec::new();
+        let mut parsed = 0usize;
+
+        for path in paths {
+            let Some(bytes) = self.files.get(path.as_str()) else {
+                continue;
+            };
+            let text = std::str::from_utf8(bytes);
+            let cards = text
+                .map(|source| cards_of(source, &path))
+                .unwrap_or_default();
+            let mut missing = false;
+            for card in &cards {
+                match &card.id {
+                    Some(id) => {
+                        used.insert(id.clone());
+                    }
+                    None => missing = true,
+                }
+            }
+            if missing {
+                deferred.push(path);
+                continue;
+            }
+            // A note that is not UTF-8 is indexed as text, as a rebuild does, but no card id
+            // is ever written into its bytes.
+            let source: Cow<str> = String::from_utf8_lossy(bytes);
+            index.upsert(path.clone(), &source);
+            notes.push((path, cards));
+            parsed += 1;
+            if parsed.is_multiple_of(DERIVED_CHUNK) {
+                yield_to_browser().await;
+            }
+        }
+
+        let mut annotated = false;
+        for path in deferred {
+            let Some(source) = self
+                .files
+                .get(path.as_str())
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let update = insert_missing_ids(&source, &path, &mut used);
+            let source = if update.source != source {
+                self.cache
+                    .put_file(path.as_str(), update.source.as_bytes())
+                    .await
+                    .map_err(WebStoreError::Cache)?;
+                self.files_mut()
+                    .insert(path.as_str().to_owned(), update.source.as_bytes().to_vec());
+                self.meta.dirty_paths.insert(path.as_str().to_owned());
+                annotated = true;
+                update.source
+            } else {
+                source
+            };
+            let cards = cards_of(&source, &path);
+            index.upsert(path.clone(), &source);
+            notes.push((path, cards));
+            parsed += 1;
+            if parsed.is_multiple_of(DERIVED_CHUNK) {
+                yield_to_browser().await;
+            }
+        }
+
+        self.index = Arc::new(index);
+        self.vault_cards = VaultCards::from_note_cards(notes);
+        if annotated {
+            // The ids added to the notes changed their sizes, and the tree follows the bytes.
+            self.rebuild_tree();
+        }
+        self.reload_reviews();
+        self.reload_exams();
+        self.content_revision += 1;
+        self.pending_paths.clear();
+        if annotated || self.state_dirty || self.bases_dirty {
+            self.save_meta().await?;
+        }
+        Ok(())
     }
 
     /// Connects a repository and branch, validates the credential, and runs the first sync.
@@ -431,6 +799,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         let target = SyncTarget::new(repo.slug(), branch);
         if self.meta.sync_state.target() != Some(&target) {
             self.meta.sync_state.retarget(target);
+            self.state_dirty = true;
             self.meta.etag = None;
             self.meta.last_commit = None;
             self.meta.last_tree = None;
@@ -458,10 +827,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
         if result.is_err() {
             // An ETag received before a failed pull does not describe the local snapshot.
             self.meta.etag = None;
-            if self.sync_needs_rebuild {
+            if !self.pending_paths.is_empty() {
                 // Publish accepted files even if a later fetch fails. Retry ID normalization
                 // on the next sync before pushing the remaining work.
-                self.rebuild_derived();
+                self.apply_pending_views().await?;
             }
         }
         result
@@ -485,6 +854,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         let target = SyncTarget::new(repo.slug(), branch.clone());
         if self.meta.sync_state.target() != Some(&target) {
             self.meta.sync_state.retarget(target);
+            self.state_dirty = true;
             self.meta.etag = None;
             self.meta.last_commit = None;
             self.meta.last_tree = None;
@@ -533,7 +903,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                     git_ref
                 }
                 None => {
-                    if !self.sync_needs_rebuild
+                    if self.pending_paths.is_empty()
                         && self.meta.dirty_paths.is_empty()
                         && self.meta.deleted_paths.is_empty()
                     {
@@ -571,10 +941,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
             }
 
             // 4. Only a pull (or a previously interrupted pull) can introduce unprocessed
-            // notes here. The local edit path already updates cards and the note index.
-            if self.sync_needs_rebuild {
-                self.rebuild_derived_annotated().await?;
-                self.sync_needs_rebuild = false;
+            // notes here. The local edit path already updates cards and the note index, and a
+            // pull marks just the paths it touched, so a remote edit never reparses the vault.
+            if !self.pending_paths.is_empty() {
+                self.apply_pending_views().await?;
             }
 
             // 5. Push local work in one guarded batch.
@@ -629,7 +999,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
     ) -> Result<(), WebStoreError> {
         let raw = path.as_str();
         let mut cards = if path.is_markdown() {
-            core_study::extract(markdown, path)
+            cards_of(markdown, path)
         } else {
             Vec::new()
         };
@@ -645,7 +1015,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 .filter_map(|card| card.id.clone())
                 .collect();
             annotated = insert_missing_ids(markdown, path, &mut used).source;
-            cards = core_study::extract(&annotated, path);
+            cards = cards_of(&annotated, path);
             &annotated
         } else {
             markdown
@@ -768,7 +1138,8 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 .put_file(&original, &bytes)
                 .await
                 .map_err(WebStoreError::Cache)?;
-            self.meta.dirty_paths.insert(original);
+            self.meta.dirty_paths.insert(original.clone());
+            self.pending_paths.insert(original);
         }
         if self.files_mut().remove(copy_path).is_some() {
             self.cache
@@ -782,10 +1153,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 self.meta.deleted_paths.insert(copy_path.to_owned());
             }
             self.meta.sync_state.remove(&copy);
+            self.state_dirty = true;
             self.drop_base(&copy).await?;
+            self.pending_paths.insert(copy_path.to_owned());
         }
-        self.rebuild_derived_annotated().await?;
-        self.sync_needs_rebuild = false;
+        self.apply_pending_views().await?;
         self.save_meta().await?;
         Ok(())
     }
@@ -799,7 +1171,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
         self.files = Arc::new(BTreeMap::new());
         self.bases.clear();
         self.rebuild_derived();
-        self.sync_needs_rebuild = false;
+        self.pending_paths.clear();
+        self.state_dirty = false;
+        self.bases_dirty = false;
         Ok(())
     }
 
@@ -822,17 +1196,6 @@ impl<C: CacheBackend> WebVaultStore<C> {
             })
             .collect();
         self.tree = Arc::new(VaultTree::build(&entries));
-    }
-
-    /// Rebuilds the explorer tree, index, cards, review records and exams from `files`, writing a
-    /// generated id into every note whose cards lack one.
-    ///
-    /// The cards are extracted once and the notes that need an id are annotated from that same
-    /// pass, so a cold start parses each note for its cards once instead of twice.
-    async fn rebuild_derived_annotated(&mut self) -> Result<(), WebStoreError> {
-        let cards = self.annotated_cards().await?;
-        self.rebuild_derived_with(cards);
-        Ok(())
     }
 
     /// Rebuilds the explorer tree, index, cards, review records and exams from `files`.
@@ -901,64 +1264,137 @@ impl<C: CacheBackend> WebVaultStore<C> {
     }
 
     /// Writes an id into every note whose cards lack one, so study history stays stable, and
-    /// returns the vault's cards from the same parse. The annotated notes are queued for the next
-    /// push like any other edit.
-    async fn annotated_cards(&mut self) -> Result<VaultCards, WebStoreError> {
-        // Every id the vault already shows is reserved first, so a note annotated later cannot
-        // take an id another note owns.
-        let mut used: HashSet<String> = HashSet::new();
-        let mut notes: Vec<(VaultPath, Vec<Card>)> = Vec::new();
-        let mut unannotated: Vec<usize> = Vec::new();
-        for (raw, bytes) in self.files.iter() {
+    /// brings the paths a pull or a conflict resolution touched in step with the derived views.
+    ///
+    /// A touched note is parsed once for the index and once for its cards (only when it can hold
+    /// flashcards). A note whose cards still lack an id is annotated and queued, with every id
+    /// the vault already shows reserved. Study logs re-parse only themselves. This is the
+    /// incremental counterpart of [`rebuild_derived`](Self::rebuild_derived): a remote edit
+    /// costs its notes, not the vault.
+    async fn apply_pending_views(&mut self) -> Result<(), WebStoreError> {
+        if self.pending_paths.is_empty() {
+            return Ok(());
+        }
+        let paths: Vec<String> = std::mem::take(&mut self.pending_paths)
+            .into_iter()
+            .collect();
+        let mut used: Option<HashSet<String>> = None;
+        let mut reviews = false;
+        let mut exams = false;
+        let mut changed = false;
+        let mut applied = 0usize;
+        for raw in &paths {
             let Ok(path) = VaultPath::new(raw) else {
                 continue;
             };
-            if !path.is_markdown() {
-                continue;
+            changed = true;
+            applied += 1;
+            if applied.is_multiple_of(DERIVED_CHUNK) {
+                yield_to_browser().await;
             }
-            let Ok(source) = std::str::from_utf8(bytes) else {
+            reviews |= raw == REVIEWS_PATH;
+            exams |= raw == EXAMS_PATH;
+            let bytes = self.files.get(raw).cloned().filter(|_| path.is_markdown());
+            let Some(bytes) = bytes else {
+                self.index_mut().remove(&path);
+                self.vault_cards.replace_note(&path, Vec::new());
                 continue;
             };
-            let cards = core_study::extract(source, &path);
-            let mut missing = false;
-            for card in &cards {
-                if let Some(id) = &card.id {
-                    used.insert(id.clone());
-                } else {
-                    missing = true;
+            let Some(valid) = std::str::from_utf8(&bytes).ok() else {
+                let text = String::from_utf8_lossy(&bytes);
+                self.index_mut().upsert(path.clone(), &text);
+                self.vault_cards.replace_note(&path, Vec::new());
+                continue;
+            };
+            let mut source = valid.to_owned();
+            let mut cards = cards_of(&source, &path);
+            if cards.iter().any(|card| card.id.is_none()) {
+                let used = used.get_or_insert_with(|| {
+                    self.vault_cards
+                        .all()
+                        .iter()
+                        .filter_map(|card| card.id.clone())
+                        .collect()
+                });
+                let update = insert_missing_ids(&source, &path, used);
+                if update.source != source {
+                    source = update.source;
+                    self.cache
+                        .put_file(raw, source.as_bytes())
+                        .await
+                        .map_err(WebStoreError::Cache)?;
+                    self.files_mut()
+                        .insert(raw.clone(), source.as_bytes().to_vec());
+                    self.meta.dirty_paths.insert(raw.clone());
                 }
+                cards = cards_of(&source, &path);
             }
-            if missing {
-                unannotated.push(notes.len());
-            }
-            notes.push((path, cards));
+            self.index_mut().upsert(path.clone(), &source);
+            cards.retain(|card| card.id.is_some());
+            self.vault_cards.replace_note(&path, cards);
         }
-
-        for position in unannotated {
-            let note = notes[position].0.clone();
-            let Some(source) = self
-                .files
-                .get(note.as_str())
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            else {
-                continue;
-            };
-            let update = insert_missing_ids(source, &note, &mut used);
-            if update.source == source {
-                continue;
-            }
-            self.write_file(&note, update.source.as_bytes()).await?;
-            self.meta.dirty_paths.insert(note.as_str().to_owned());
-            notes[position].1 = core_study::extract(&update.source, &note);
+        if changed {
+            self.rebuild_tree();
+            self.content_revision += 1;
         }
-
-        Ok(VaultCards::from_note_cards(notes))
+        if reviews {
+            self.reload_reviews();
+        }
+        if exams {
+            self.reload_exams();
+        }
+        Ok(())
     }
 
-    /// Persists the sync meta record.
+    /// Persists the sync meta records that changed since the last write.
+    ///
+    /// A save or a poll touches only the pending record, which holds the queued paths and refs;
+    /// the vault-sized state and base index are written only when a pull or a push moved them.
     async fn save_meta(&mut self) -> Result<(), WebStoreError> {
+        if self.state_dirty {
+            self.save_state_meta().await?;
+            self.state_dirty = false;
+        }
+        if self.bases_dirty {
+            self.save_bases_meta().await?;
+            self.bases_dirty = false;
+        }
+        self.save_pending_meta().await
+    }
+
+    /// Persists every split record, for a migration or a retarget.
+    async fn save_split_meta(&mut self) -> Result<(), WebStoreError> {
+        self.save_state_meta().await?;
+        self.save_bases_meta().await?;
+        self.save_pending_meta().await?;
+        self.state_dirty = false;
+        self.bases_dirty = false;
+        Ok(())
+    }
+
+    async fn save_pending_meta(&self) -> Result<(), WebStoreError> {
+        let bytes =
+            serde_json::to_vec(&PendingMeta::of(&self.meta)).map_err(WebStoreError::codec)?;
         self.cache
-            .put_meta(SYNC_META_KEY, &self.meta.to_json())
+            .put_meta(PENDING_META_KEY, &bytes)
+            .await
+            .map_err(WebStoreError::Cache)
+    }
+
+    async fn save_state_meta(&self) -> Result<(), WebStoreError> {
+        let json = self.meta.sync_state.to_json().map_err(|error| {
+            WebStoreError::Sync(format!("the sync state does not serialize: {error}"))
+        })?;
+        self.cache
+            .put_meta(STATE_META_KEY, json.as_bytes())
+            .await
+            .map_err(WebStoreError::Cache)
+    }
+
+    async fn save_bases_meta(&self) -> Result<(), WebStoreError> {
+        let bytes = serde_json::to_vec(&self.meta.bases).map_err(WebStoreError::codec)?;
+        self.cache
+            .put_meta(BASES_META_KEY, &bytes)
             .await
             .map_err(WebStoreError::Cache)
     }
@@ -972,6 +1408,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         sha: &str,
     ) -> Result<(), WebStoreError> {
         self.meta.sync_state.set_blob(path, sha);
+        self.state_dirty = true;
         self.meta.dirty_paths.remove(path.as_str());
         self.meta.deleted_paths.remove(path.as_str());
         self.store_base(path, bytes).await
@@ -981,7 +1418,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
     ///
     /// The base lives in the cache only. A merge reads it back on demand, so a full sync does
     /// not keep a second copy of every file it just pulled.
-    async fn store_base(&self, path: &VaultPath, bytes: &[u8]) -> Result<(), WebStoreError> {
+    async fn store_base(&mut self, path: &VaultPath, bytes: &[u8]) -> Result<(), WebStoreError> {
+        // The index of bases is written as a split record (empty, since a base is read from the
+        // cache on demand), so every cache that synced carries the same record set.
+        self.bases_dirty = true;
         self.cache
             .put_meta(&base_meta_key(path.as_str()), bytes)
             .await
@@ -992,6 +1432,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
     async fn drop_base(&mut self, path: &VaultPath) -> Result<(), WebStoreError> {
         self.bases.remove(path.as_str());
         self.meta.bases.remove(path.as_str());
+        self.bases_dirty = true;
         self.cache
             .delete_meta(&base_meta_key(path.as_str()))
             .await
@@ -1007,7 +1448,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         if self.files.get(path.as_str()).map(Vec::as_slice) != Some(bytes) {
             self.files_mut()
                 .insert(path.as_str().to_owned(), bytes.to_vec());
-            self.sync_needs_rebuild = true;
+            self.pending_paths.insert(path.as_str().to_owned());
         }
         Ok(())
     }
@@ -1245,8 +1686,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
                             .await
                             .map_err(WebStoreError::Cache)?;
                         self.files_mut().remove(path.as_str());
-                        self.sync_needs_rebuild = true;
+                        self.pending_paths.insert(path.as_str().to_owned());
                         self.meta.sync_state.remove(&path);
+                        self.state_dirty = true;
                         self.drop_base(&path).await?;
                     }
                 }
@@ -1268,6 +1710,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         for path in stale_deletions {
             self.meta.deleted_paths.remove(path.as_str());
             if self.meta.sync_state.remove(&path).is_some() {
+                self.state_dirty = true;
                 self.drop_base(&path).await?;
             }
         }
@@ -1339,9 +1782,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 continue;
             };
             self.meta.sync_state.set_blob(&path, write.sha.clone());
+            self.state_dirty = true;
             self.meta.dirty_paths.remove(&write.path);
             self.meta.deleted_paths.remove(&write.path);
             if let Some(bytes) = self.files.get(&write.path) {
+                self.bases_dirty = true;
                 self.cache
                     .put_meta(&base_meta_key(&write.path), bytes)
                     .await
@@ -1354,6 +1799,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 continue;
             };
             self.meta.sync_state.remove(&vault_path);
+            self.state_dirty = true;
             self.meta.dirty_paths.remove(path);
             self.meta.deleted_paths.remove(path);
             self.drop_base(&vault_path).await?;

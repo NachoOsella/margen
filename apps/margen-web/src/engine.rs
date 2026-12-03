@@ -75,6 +75,9 @@ impl Vault {
 pub(crate) enum Command {
     #[cfg(any(target_arch = "wasm32", test))]
     Boot(Result<Option<PairingPayload>, ()>),
+    /// Parses the cached notes once the first frame of a restored vault is on screen.
+    #[cfg(any(target_arch = "wasm32", test))]
+    FinishWarmStart,
     Connect(PairingPayload),
     Sync,
     Save {
@@ -145,7 +148,15 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
     let (action, result) = match command {
         #[cfg(any(target_arch = "wasm32", test))]
         Command::Boot(pair) => {
-            let restored = store.load_from_cache().await;
+            // A restored vault shows its files before the notes are parsed: the browser queues
+            // FinishWarmStart as soon as this event publishes the list. A pairing (or a rejected
+            // fragment) needs the complete views before it can sync, so it keeps the full load.
+            let fast = matches!(&pair, Ok(None));
+            let restored = if fast {
+                store.load_cached_vault().await
+            } else {
+                store.load_from_cache().await
+            };
             if restored.is_err() {
                 // A partial cache read must not expose a partially restored vault.
                 *store = WebVaultStore::new(std::mem::take(&mut store.cache));
@@ -164,6 +175,11 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
             };
             (Action::Session, result)
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        Command::FinishWarmStart => (
+            Action::Session,
+            store.build_derived_views().await.map_err(issue),
+        ),
         Command::Connect(pair) => {
             let result = if store.load_from_cache().await.is_ok() {
                 connect(store, pair, http, now).await
@@ -374,5 +390,72 @@ mod tests {
             snapshot,
         ));
         assert_eq!(event.vault.unwrap().today, Some(tomorrow.date()));
+    }
+
+    #[test]
+    fn a_cached_boot_publishes_the_files_before_the_index() {
+        let now = crate::demo_now();
+        let cache = MemoryCache::new();
+        const NOTES: usize = 40;
+        for number in 0..NOTES {
+            let path = format!("Note {number:02}.md");
+            let source = format!("# Note {number:02}\n\nBody {number:02}.\n");
+            ready(cache.put_file(&path, source.as_bytes())).unwrap();
+        }
+        let session = WebSession::new(
+            &Repo::parse("demo/vault").unwrap(),
+            "main".to_owned(),
+            &Token::new("fixture"),
+            None,
+        );
+        let session_json = format!(
+            "{{\"repo_slug\":\"{}\",\"branch\":\"{}\",\"token\":\"{}\"}}",
+            session.repo_slug, session.branch, session.token
+        );
+        ready(cache.put_meta("session", session_json.as_bytes())).unwrap();
+        let mut store = WebVaultStore::new(cache);
+
+        let event = ready(execute(
+            &mut store,
+            Command::Boot(Ok(None)),
+            &NotModified,
+            now,
+            None,
+        ));
+        assert!(event.connected, "the cached session is restored");
+        let early = event.vault.expect("the first frame publishes the files");
+        assert_eq!(
+            early.note(&VaultPath::new("Note 00.md").unwrap()),
+            Some("# Note 00\n\nBody 00.\n")
+        );
+        assert_eq!(early.files.len(), NOTES, "every cached file is restored");
+        assert_eq!(
+            early.tree.children().len(),
+            NOTES,
+            "the tree follows the files"
+        );
+        assert!(
+            !early.index.is_empty() && early.index.len() < NOTES,
+            "the first frame carries a prefix of the index, not the whole vault"
+        );
+
+        let event = ready(execute(
+            &mut store,
+            Command::FinishWarmStart,
+            &NotModified,
+            now,
+            None,
+        ));
+        assert!(event.result.is_ok());
+        let ready_vault = event
+            .vault
+            .expect("the derived views publish a second snapshot");
+        assert_eq!(ready_vault.index.len(), NOTES, "the full index arrived");
+        assert_eq!(ready_vault.revision, store.content_revision());
+        assert_eq!(
+            ready_vault.files.as_ref(),
+            store.files.as_ref(),
+            "both snapshots share the cached files"
+        );
     }
 }

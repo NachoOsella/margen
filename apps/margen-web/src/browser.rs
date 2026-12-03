@@ -62,6 +62,11 @@ async fn drain(handle: AppHandle<WebAppState>) {
         }
         let snapshot = WEB_ENGINE.with_borrow(|e| e.snapshot);
         let event = execute(&mut store, command, &FetchHttp, now_utc(), snapshot).await;
+        if restored && event.connected && event.result.is_ok() {
+            // The list is published with the cached files; the index and the cards follow in
+            // chunks that yield between frames.
+            WEB_ENGINE.with_borrow_mut(|e| e.commands.push_front(Command::FinishWarmStart));
+        }
         if let Some(vault) = &event.vault {
             WEB_ENGINE
                 .with_borrow_mut(|e| e.snapshot = vault.today.map(|date| (date, vault.revision)));

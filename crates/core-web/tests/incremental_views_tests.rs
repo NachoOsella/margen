@@ -560,3 +560,51 @@ fn a_newer_review_appends_one_line_and_rewrites_nothing() {
     );
     assert_same_views(&store, &reloaded(&store.files));
 }
+
+#[test]
+fn the_cached_files_are_listable_before_the_views_are_built() {
+    let files = fixture();
+    let cache = MemoryCache::new();
+    pollster::block_on(async {
+        for (raw, bytes) in &files {
+            cache.put_file(raw, bytes).await.unwrap();
+        }
+    });
+
+    let mut split = WebVaultStore::new(cache);
+    let connected = pollster::block_on(split.load_cached_vault()).unwrap();
+    assert!(!connected, "the synthetic vault has no session");
+    assert_eq!(
+        split.files.len(),
+        files.len(),
+        "every cached file is restored"
+    );
+    assert!(
+        !split.tree.children().is_empty(),
+        "the explorer can paint the list before any note is parsed"
+    );
+    assert!(
+        !split.index.is_empty(),
+        "the first frame carries the prefix that keeps the list out of its empty state"
+    );
+    assert!(
+        split.index.len() <= split.files.len(),
+        "the prefix never holds more notes than the vault"
+    );
+
+    pollster::block_on(split.build_derived_views()).unwrap();
+
+    assert!(!split.index.is_empty(), "the index is built");
+    assert!(!split.vault_cards.is_empty(), "the cards are extracted");
+    assert_eq!(
+        split.vault_cards.ids().len(),
+        split.vault_cards.len(),
+        "every card got an id"
+    );
+    assert_eq!(
+        split.index.notes().count(),
+        files.iter().filter(|(raw, _)| raw.ends_with(".md")).count(),
+        "every Markdown file is indexed"
+    );
+    assert_same_views(&split, &reloaded(&split.files));
+}
