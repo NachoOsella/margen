@@ -2,6 +2,30 @@
 
 In Phase 3, GitHub Actions (`.github/workflows/pages.yml` running `./scripts/web-build.sh`) compiles the Rune web app (`apps/margen-web`) to WebAssembly and publishes the static bundle to GitHub Pages. The app reads and writes notes and progress directly in the user's private repository through GitHub's REST API via browser `fetch` (`core-github` `FetchHttp`). Pages hosts only the static assets, not user notes. IndexedDB (`margen-web-v1`, implemented in `core-web::IndexedDbCache`) caches vault state and files locally to start warm and queue offline edits and card reviews.
 
+## Mobile reader experiment
+
+`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the current Rune web app. Its light and dark palettes, file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection.
+
+The prototype reads the synthetic vault in `fixtures/sample-vault`. It does not connect to GitHub or open private notes. The desktop app, Rust workspace, and production Pages deployment still use their existing builds.
+
+Use Node.js 22.12 or newer, the repository's Rust toolchain with the wasm target, and the `wasm-bindgen` CLI pinned in [`index-wasm/Cargo.toml`](../apps/margen-web-next/index-wasm/Cargo.toml). The generated Wasm and bindings are not tracked.
+
+```sh
+npm --prefix apps/margen-web-next ci
+npm --prefix apps/margen-web-next run build:index
+npm --prefix apps/margen-web-next run dev
+npm --prefix apps/margen-web-next run build
+npm --prefix apps/margen-web-next run preview
+```
+
+The production build is static and uses relative asset URLs, so it can be served at a project subpath. Test the production builds on the same phone with the same Markdown. Measure time until the first readable note and check for dropped frames during touch scroll. Keep the HTTP cache state, graphics backend, and network conditions in the report. Use `fixtures/sample-vault/index/active-projects.md` to check horizontal table scroll without moving the page sideways, and `fixtures/sample-vault/System & Maintenance/Markdown kitchen sink.md` to check anchor links and content selection.
+
+In a local Chromium baseline run at 412 × 839 CSS pixels with 4× CPU throttling and the HTTP cache disabled, the median time to read `active-projects.md` was 0.34 s for the prototype and 3.10 s for Rune (three runs each). React opened the note directly; Rune loaded the cached vault and opened the note from Files. A 50 kB synthetic expansion took 0.47 s and 3.15 s respectively. The 95th-percentile animation-frame gap during the tested swipe was about 17 ms for both builds. These are workflow timings on an emulated viewport, not measurements on a phone or a comparison between equivalent feature sets.
+
+Find opens the quick switcher or full-text search. Backlinks appear below the note. These features use desktop `core-index` through a Rune-free Wasm adapter in a worker. The worker and its note requests start on demand, not on the reader's startup path.
+
+Proposed follow-up: move reader Markdown parsing into a Rune-free worker and evaluate the same approach for FSRS. Reopening a private note from IndexedDB, editing, and sync are outside this experiment. Do not replace the deployed app with this build before those workflows have a migration path.
+
 ## Architecture and initial scope
 
 - `crates/core-web` provides the Rune-free browser engine: platform clock helpers (`js_sys::Date` on `wasm32` rather than panicking `SystemTime`), the `!Send` `CacheBackend` trait with an IndexedDB backend and in-memory test backend, ETag `304`-aware sync with `core_sync` three-way note merges (`merge3`) and lossless `.app/study/*.jsonl` merges (`merge_jsonl`), conflict copies, and FSRS review scheduling (`core-study` + `core-review`).

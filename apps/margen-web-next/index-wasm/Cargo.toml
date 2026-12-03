@@ -1,0 +1,28 @@
+[package]
+name = "margen-web-next-index"
+description = "The vault index for the React reader: core-index behind a wasm-bindgen API for a Web Worker."
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Built on its own, outside the root workspace, so the React app owns it and the native and core
+# builds are unchanged.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+core-index = { path = "../../../crates/core-index" }
+core-vault = { path = "../../../crates/core-vault" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Must match the wasm-bindgen CLI exactly; the root Cargo.lock pins the same version.
+wasm-bindgen = "=0.2.130"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

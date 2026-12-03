@@ -2,7 +2,7 @@
 
 Margen is a desktop app built with Rust and Rune for writing Markdown notes, syncing them to a private GitHub repository, and reviewing them with flashcards. Notes live in a regular folder. You can open them in Obsidian or any text editor without importing or converting them.
 
-The desktop app is designed to work offline. Margen Web will run the same app in WebAssembly so you can read, search, and review notes on your phone. GitHub Pages will host the app, not your notes.
+The desktop app is designed to work offline. Margen Web uses Rune and WebAssembly to read, search, and review notes on your phone. GitHub Pages hosts the app, not your notes. A separate [React mobile reader experiment](docs/web.md#mobile-reader-experiment) uses only a synthetic vault.
 
 ## Status
 
