@@ -6,18 +6,23 @@
 
 use core_index::Index;
 use core_vault::{LocalFs, Storage, VaultError, VaultPath};
-use rune::{Align, El, Side, Tx, col, el, row, text};
+use rune::{Align, El, ScrollSpec, Side, Tx, col, el, row, text};
 
 use crate::theme::{self, Theme};
 use crate::vault::block_on;
 use crate::widgets::Tier;
 use crate::{OpenKind, State};
 
-/// How many non-empty lines of the target the preview shows.
-const PREVIEW_LINES: usize = 5;
-/// Longest preview line, in characters; longer lines are cut with an ellipsis.
-const PREVIEW_LINE_CHARS: usize = 120;
-const PREVIEW_WIDTH: f32 = 340.0;
+/// Widest the preview card gets, in points.
+const PREVIEW_WIDTH: f32 = 400.0;
+/// Tallest the preview body gets before it scrolls, in points.
+const PREVIEW_MAX_HEIGHT: f32 = 420.0;
+/// Points between the card and the link it belongs to.
+const PREVIEW_GAP: f32 = 6.0;
+/// How long a preview outlives the pointer leaving its link, so the pointer can reach the card.
+const PREVIEW_GRACE: f64 = 0.18;
+const PREVIEW_RADIUS: f32 = 10.0;
+const PREVIEW_PAD_X: f32 = 16.0;
 
 /// Whether the heading part of a link names a heading of the note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,52 +88,24 @@ pub fn creation_path(target: &str) -> Result<VaultPath, VaultError> {
     }
 }
 
-/// The first lines of a note, without its frontmatter, for the hover preview.
-pub fn first_lines(source: &str) -> Vec<String> {
-    let body = strip_frontmatter(source);
-    body.lines()
-        .map(|line| line.trim_start_matches('#').trim())
-        .filter(|line| !line.is_empty())
-        .take(PREVIEW_LINES)
-        .map(|line| {
-            if line.chars().count() > PREVIEW_LINE_CHARS {
-                let cut: String = line.chars().take(PREVIEW_LINE_CHARS).collect();
-                format!("{cut}...")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect()
-}
-
-fn strip_frontmatter(source: &str) -> &str {
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let Some(rest) = source
-        .strip_prefix("---\n")
-        .or_else(|| source.strip_prefix("---\r\n"))
-    else {
-        return source;
-    };
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        offset += line.len();
-        if line.trim_end() == "---" {
-            return &rest[offset..];
-        }
-    }
-    source
-}
-
-/// The popover under a hovered or focused link.
+/// The popover under a hovered or focused link: the target note rendered as Markdown, in a
+/// card the pointer can enter and scroll.
 pub struct Preview {
     pub id: String,
     /// The link's first drawn line box, `[x, y, w, h]` in window points.
     pub rect: [f32; 4],
     pub title: String,
-    /// `None` for a link to a note that does not exist.
-    pub lines: Option<Vec<String>>,
+    /// The target note, or `None` for a link to a note that does not exist.
+    pub note: Option<PreviewNote>,
     /// The link names a heading the note does not have.
     pub heading_missing: bool,
+}
+
+/// The parsed target of a preview, kept so hovering does not parse it again per frame.
+pub struct PreviewNote {
+    pub path: String,
+    pub source: String,
+    pub document: core_markdown::Document,
 }
 
 /// Wikilink UI state, kept on [`State`].
@@ -137,6 +114,19 @@ pub struct Links {
     pub preview: Option<Preview>,
     /// The target, as written, the user was offered to create.
     pub create: Option<String>,
+    /// When the pointer left a link and the preview should close, unless the pointer reaches
+    /// the card first. Crossing the gap between link and card is one frame of no hover.
+    dismiss_at: Option<f64>,
+    /// Whether the pointer is over the preview card itself.
+    over_preview: bool,
+}
+
+impl Links {
+    fn close(&mut self) {
+        self.preview = None;
+        self.dismiss_at = None;
+        self.over_preview = false;
+    }
 }
 
 /// The pieces of a link id: kind, pane, target and heading.
@@ -165,28 +155,81 @@ impl State {
                 id: id.to_owned(),
                 rect,
                 title: target.to_owned(),
-                lines: None,
+                note: None,
                 heading_missing: false,
             }),
             Resolution::Note { path, anchor } => {
                 let note = self.index.note(&VaultPath::new(&path).ok()?)?;
+                let source = note.source().to_owned();
                 Some(Preview {
                     id: id.to_owned(),
                     rect,
                     title: note.title.clone(),
-                    lines: Some(first_lines(note.source())),
+                    note: Some(PreviewNote {
+                        document: core_markdown::parse(&source),
+                        path,
+                        source,
+                    }),
                     heading_missing: anchor == Anchor::Missing,
                 })
             }
         }
     }
 
-    /// The pointer entered or left a link of `pane`'s note.
-    pub fn link_hover(&mut self, id: Option<&str>, rect: Option<[f32; 4]>, tx: &Tx) {
-        self.wikilinks.preview = match (id, rect) {
-            (Some(id), Some(rect)) if !tx.pressing() => self.preview_for(id, rect),
-            _ => None,
+    /// The pointer entered or left a link of `pane`'s note. Leaving schedules the close so the
+    /// pointer has time to travel the gap into the card.
+    pub fn link_hover(&mut self, id: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx) {
+        let now = tx.clock();
+        match (id, rect) {
+            (Some(id), Some(rect)) if !tx.pressing() => {
+                self.wikilinks.preview = self.preview_for(id, rect);
+                self.wikilinks.dismiss_at = None;
+                self.wikilinks.over_preview = false;
+            }
+            _ => {
+                if self.wikilinks.preview.is_none() {
+                    return;
+                }
+                if tx.pressing() {
+                    self.wikilinks.close();
+                } else {
+                    let due = *self.wikilinks.dismiss_at.get_or_insert(now + PREVIEW_GRACE);
+                    tx.wake_at(due);
+                }
+            }
+        }
+    }
+
+    /// The pointer entered or left the preview card. Entering keeps the preview open across
+    /// the gap from its link; leaving schedules the same grace before it closes.
+    pub fn preview_hover(&mut self, over: bool, now: f64, tx: &mut Tx) {
+        self.wikilinks.over_preview = over;
+        if over {
+            self.wikilinks.dismiss_at = None;
+            return;
+        }
+        if self.wikilinks.preview.is_none() {
+            return;
+        }
+        let due = *self.wikilinks.dismiss_at.get_or_insert(now + PREVIEW_GRACE);
+        tx.wake_at(due);
+    }
+
+    /// Closes a preview the pointer left once its grace has run out.
+    pub fn poll_preview(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(due) = self.wikilinks.dismiss_at else {
+            return false;
         };
+        if self.wikilinks.over_preview || self.wikilinks.preview.is_none() {
+            self.wikilinks.dismiss_at = None;
+            return false;
+        }
+        if now < due {
+            tx.wake_at(due);
+            return false;
+        }
+        self.wikilinks.close();
+        true
     }
 
     /// Reports a link heading the note does not have and lands at the top of the note.
@@ -211,7 +254,7 @@ impl State {
         heading: Option<&str>,
         tx: &mut Tx,
     ) {
-        self.wikilinks.preview = None;
+        self.wikilinks.close();
         if pane >= self.panes.len() {
             return;
         }
@@ -283,7 +326,7 @@ pub fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == rune::Key::Escape && state.wikilinks.preview.is_some() {
-        state.wikilinks.preview = None;
+        state.wikilinks.close();
         return true;
     }
     let mods = event.mods;
@@ -301,6 +344,7 @@ pub fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // the link's rect when Rune reports one, else to the top of the pane's note.
     if let Some(rect) = tx.link_rect() {
         state.wikilinks.preview = state.preview_for(&id, rect);
+        state.wikilinks.dismiss_at = None;
         return true;
     }
     let Some((_, pane, _, _)) = parse_id(&id) else {
@@ -311,6 +355,7 @@ pub fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         move |state: &mut State, rect, _| {
             if let Some([x, y, w, _]) = rect {
                 state.wikilinks.preview = state.preview_for(&id, [x, y, w, 24.0]);
+                state.wikilinks.dismiss_at = None;
             }
         },
     );
@@ -321,7 +366,7 @@ pub fn on_key(state: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 pub fn overlay(theme: &Theme, state: &State) -> Option<El> {
     let mut layer = None::<El>;
     if let Some(preview) = &state.wikilinks.preview {
-        layer = Some(preview_view(theme, preview));
+        layer = Some(preview_view(theme, state, preview));
     }
     if let Some(target) = &state.wikilinks.create {
         layer = Some(create_view(theme, target));
@@ -329,18 +374,18 @@ pub fn overlay(theme: &Theme, state: &State) -> Option<El> {
     layer
 }
 
-fn preview_view(theme: &Theme, preview: &Preview) -> El {
+fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
     let [x, y, w, h] = preview.rect;
-    let mut body = col().w(PREVIEW_WIDTH).px(12.0).py(10.0).gap(4.0).child(
-        text(preview.title.clone())
-            .font(theme.ui(600.0))
-            .color(theme.text_normal)
-            .w_full()
-            .truncate(),
-    );
-    match &preview.lines {
+    let mut content = col()
+        .key("wikilink-preview-content")
+        .w_full()
+        .px(PREVIEW_PAD_X)
+        .pt(12.0)
+        .pb(14.0)
+        .gap(10.0);
+    match &preview.note {
         None => {
-            body = body.child(
+            content = content.child(
                 text("Note not found. Click the link to create it.")
                     .font(theme.ui(400.0))
                     .color(theme.text_muted)
@@ -348,9 +393,9 @@ fn preview_view(theme: &Theme, preview: &Preview) -> El {
                     .wrap(),
             );
         }
-        Some(lines) => {
+        Some(note) => {
             if preview.heading_missing {
-                body = body.child(
+                content = content.child(
                     text("Heading not found; the link opens the top of the note.")
                         .font(theme.ui(400.0))
                         .color(theme.warning)
@@ -358,34 +403,63 @@ fn preview_view(theme: &Theme, preview: &Preview) -> El {
                         .wrap(),
                 );
             }
-            if lines.is_empty() {
-                body = body.child(
-                    text("Empty note")
-                        .font(theme.ui(400.0))
-                        .color(theme.text_faint),
-                );
-            }
-            for line in lines {
-                body = body.child(
-                    text(line.clone())
-                        .font(theme.ui(400.0))
-                        .color(theme.text_muted)
-                        .w_full()
-                        .wrap(),
-                );
-            }
+            content = content.child(crate::reading::preview_body(
+                theme,
+                state,
+                &note.path,
+                &note.source,
+                &note.document,
+            ));
         }
     }
-    let card = body
+    let body_key = format!("wikilink-preview-body:{}", preview.id);
+    let body = col()
+        .key(body_key.clone())
+        .w_full()
+        .min_h(0.0)
+        .max_h(PREVIEW_MAX_HEIGHT)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(18.0)
+        .child(content);
+    let header = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(PREVIEW_PAD_X)
+        .pt(12.0)
+        .pb(10.0)
+        .child(
+            text(preview.title.clone())
+                .font(theme.ui(600.0))
+                .color(theme.text_normal)
+                .w_full()
+                .truncate(),
+        );
+    let card = col()
         .key("wikilink-preview")
         .role("tooltip")
         .label(format!("Preview of {}", preview.title))
+        .w(PREVIEW_WIDTH)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
-        .radius(8.0)
+        .radius(PREVIEW_RADIUS)
+        .clip_rounded(PREVIEW_RADIUS)
         .box_shadow(theme.menu_shadow())
-        .hover_passes_below()
-        .anchored_fit("wikilink-preview-anchor", Side::Bottom, Align::Start, 6.0);
+        // The header is not a viewport, so a wheel there turns the body instead of the note.
+        .wheel_scrolls(body_key)
+        .on_hover_change(|state: &mut State, over: bool, tx: &mut Tx| {
+            let now = tx.clock();
+            state.preview_hover(over, now, tx);
+        })
+        .child(header)
+        .child(el().w_full().h(1.0).fill(theme.border))
+        .child(body)
+        .anchored_fit(
+            "wikilink-preview-anchor",
+            Side::Bottom,
+            Align::Start,
+            PREVIEW_GAP,
+        );
     el().key("wikilink-preview-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(
@@ -554,10 +628,15 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_skips_frontmatter_and_blank_lines() {
-        let lines = first_lines("---\ntags: [a]\n---\n\n# Title\n\nFirst line.\n\nSecond.\n");
-        assert_eq!(lines, ["Title", "First line.", "Second."]);
-        assert_eq!(first_lines("---\nunclosed\n"), ["---", "unclosed"]);
+    fn the_preview_parses_frontmatter_out_of_the_body() {
+        let document =
+            core_markdown::parse("---\ntags: [a]\n---\n\n# Title\n\nFirst line.\n\nSecond.\n");
+        assert_eq!(document.properties.len(), 1);
+        let text = core_markdown::inlines_text(match &document.blocks[2].kind {
+            core_markdown::BlockKind::Paragraph(inlines) => inlines,
+            other => panic!("a paragraph follows the heading, got {other:?}"),
+        });
+        assert_eq!(text, "Second.");
     }
 }
 
@@ -581,6 +660,14 @@ pub fn scene(state: &mut State) {
     state.expanded.clear();
 }
 
+/// `--scene wikilinks-preview`: the demo note with a resolved link's preview open, for
+/// inspecting the card without moving the pointer.
+pub fn preview_scene(state: &mut State) {
+    scene(state);
+    let id = "vault:0:0:Local LLMs make note-taking private again";
+    state.wikilinks.preview = state.preview_for(id, [360.0, 132.0, 260.0, 22.0]);
+}
+
 #[cfg(test)]
 mod ui_tests {
     use super::*;
@@ -591,6 +678,7 @@ mod ui_tests {
         scene(&mut state);
         let mut rt = Runtime::new(state, crate::view, (1200.0, 700.0), Env::new(true, 1.0));
         rt.on_key = Some(crate::on_key);
+        rt.poll = Some(crate::poll);
         rt.frame(0.0);
         rt
     }
@@ -612,13 +700,22 @@ mod ui_tests {
         rt.frame(0.0);
         assert!(rt.find("wikilink-preview").is_some());
         let preview = rt.state.wikilinks.preview.as_ref().unwrap();
+        let note = preview.note.as_ref().expect("the target note");
+        let prose = note
+            .document
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                core_markdown::BlockKind::Paragraph(inlines) => {
+                    Some(core_markdown::inlines_text(inlines))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
-            preview
-                .lines
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|line| line.starts_with("For three years"))
+            prose.contains("For three years"),
+            "the preview parses the target note's Markdown"
         );
         rt.key(KeyEvent {
             key: Key::Escape,
@@ -626,6 +723,137 @@ mod ui_tests {
         });
         rt.frame(0.0);
         assert!(rt.find("wikilink-preview").is_none());
+    }
+
+    #[test]
+    fn the_preview_holds_while_the_pointer_is_over_it_and_closes_after_it_leaves() {
+        let mut rt = demo();
+        let (x, y) = rt
+            .find(&link("Local LLMs make note-taking private again", None, 0))
+            .expect("link");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        let card = rt.presented("wikilink-preview").expect("preview card").0;
+        rt.pointer_move(card[0] + card[2] / 2.0, card[1] + 18.0);
+        rt.frame(0.0);
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.wikilinks.preview.is_some(),
+            "the card outlives the pointer leaving its link"
+        );
+        rt.pointer_move(20.0, 20.0);
+        rt.frame(0.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.state.wikilinks.preview.is_none(),
+            "the card closes once its grace runs out"
+        );
+        assert!(rt.find("wikilink-preview").is_none());
+    }
+
+    #[test]
+    fn the_wheel_over_the_preview_scrolls_the_note_inside_it() {
+        let mut rt = demo();
+        let id = link("Local LLMs make note-taking private again", None, 0);
+        let (x, y) = rt.find(&id).expect("link");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        let card = rt.presented("wikilink-preview").expect("preview card").0;
+        let body = rt
+            .presented(&format!("wikilink-preview-body:{id}"))
+            .expect("preview body")
+            .0;
+        let content = rt
+            .presented("wikilink-preview-content")
+            .expect("preview content")
+            .0;
+        assert!(
+            body[3] <= PREVIEW_MAX_HEIGHT + 0.5,
+            "the preview body is bounded: {body:?}"
+        );
+        assert!(
+            content[3] > body[3],
+            "a long note overflows the preview body"
+        );
+        let note = crate::pane_key(0, "note-content");
+        let before = rt.presented(&note).expect("note content").0;
+        let (cx, cy) = (card[0] + card[2] / 2.0, body[1] + body[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        rt.wheel(cx, cy, -160.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let after = rt
+            .presented("wikilink-preview-content")
+            .expect("preview content")
+            .0;
+        assert!(
+            after[1] < content[1] - 40.0,
+            "the wheel scrolls the preview: {} -> {}",
+            content[1],
+            after[1]
+        );
+        assert_eq!(
+            rt.presented(&note).expect("note content").0[1],
+            before[1],
+            "the note behind the preview stays put"
+        );
+        // A wheel over the header, which is not a viewport, still scrolls the preview body.
+        rt.wheel(cx, card[1] + 12.0, -120.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let header_wheel = rt
+            .presented("wikilink-preview-content")
+            .expect("preview content")
+            .0;
+        assert!(
+            header_wheel[1] < after[1] - 20.0,
+            "the wheel over the header scrolls the preview too: {} -> {}",
+            after[1],
+            header_wheel[1]
+        );
+        assert_eq!(
+            rt.presented(&note).expect("note content").0[1],
+            before[1],
+            "the note behind the header stays put"
+        );
+    }
+
+    #[test]
+    fn the_preview_draws_the_callout_blocks_of_the_target_note() {
+        let mut rt = demo();
+        let id = link("Affordances tell users what is possible", None, 0);
+        rt.update(|state, _| {
+            state.wikilinks.preview = state.preview_for(&id, [300.0, 200.0, 220.0, 20.0]);
+        });
+        rt.frame(0.0);
+        let start = rt
+            .state
+            .wikilinks
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.note.as_ref())
+            .and_then(|note| {
+                note.document
+                    .blocks
+                    .iter()
+                    .find_map(|block| match &block.kind {
+                        core_markdown::BlockKind::Callout(_) => Some(block.span.start),
+                        _ => None,
+                    })
+            })
+            .expect("the note has a callout");
+        let key = format!("pane:{}:callout-{start}", crate::reading::PREVIEW_PANE);
+        assert!(
+            rt.find(&key).is_some(),
+            "the preview renders the callout card, not its source"
+        );
     }
 
     #[test]

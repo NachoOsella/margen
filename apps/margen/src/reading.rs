@@ -24,11 +24,20 @@ pub(crate) fn new_links() -> LinkSeq {
     Rc::new(Cell::new(0))
 }
 
+/// The pane namespace the hover preview draws in: no real pane uses it, so a preview's keys
+/// never collide with the note under it.
+pub(crate) const PREVIEW_PANE: usize = usize::MAX - 1;
+/// How many blocks the hover preview draws. A preview scrolls, but past this it stops paying
+/// to lay out a very long note nobody will read in a flyout.
+const PREVIEW_BLOCKS: usize = 60;
+
 /// Deepest nesting the reveal path walks. Notes nest quotes without a limit, and a search match
 /// below the cap lands on the nearest element above it instead of recursing further.
 const MAX_TARGET_DEPTH: u32 = 64;
 /// Keep room for text in a narrow pane even when Markdown containers nest deeply.
 const MAX_INDENT_DEPTH: u32 = 4;
+/// The corner radius of a callout card, shared by its body and its header band.
+const CALLOUT_RADIUS: f32 = 10.0;
 
 thread_local! {
     static SCOPE: Cell<Scope> = const { Cell::new(Scope::ROOT) };
@@ -40,6 +49,9 @@ struct Scope {
     namespace: u32,
     depth: u32,
     indent: u32,
+    /// The hover preview draws links as text that cannot be followed: a preview never changes
+    /// the pane under it, nor opens a preview of its own.
+    preview: bool,
 }
 
 impl Scope {
@@ -47,6 +59,7 @@ impl Scope {
         namespace: 0,
         depth: 0,
         indent: 0,
+        preview: false,
     };
 
     fn nested(self, indent: bool) -> Self {
@@ -73,7 +86,20 @@ impl ScopeGuard {
         SCOPE.with(|scope| {
             scope.set(Scope {
                 namespace,
+                preview: previous.preview,
                 ..Scope::ROOT
+            })
+        });
+        Self(previous)
+    }
+
+    /// Draw the hover preview: reading-view typography with inert links.
+    fn preview() -> Self {
+        let previous = scope();
+        SCOPE.with(|scope| {
+            scope.set(Scope {
+                preview: true,
+                ..previous
             })
         });
         Self(previous)
@@ -124,6 +150,45 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
                     block,
                     &lines,
                     &format!("pane:{pane}:block-{index}"),
+                    &links,
+                )),
+        );
+    }
+    content
+}
+
+/// The body of the hover preview: the note's blocks with reading-view typography, without its
+/// properties or its title, and with links that draw but never navigate.
+pub(crate) fn preview_body(
+    theme: &Theme,
+    state: &State,
+    path: &str,
+    source: &str,
+    document: &Document,
+) -> El {
+    let _preview = ScopeGuard::preview();
+    let links = new_links();
+    let lines = Lines::new(source);
+    let mut content = col().w_full().gap(10.0);
+    if document.blocks.is_empty() {
+        return content.child(
+            text("Empty note")
+                .font(theme.ui(400.0))
+                .color(theme.text_faint),
+        );
+    }
+    for (index, block) in document.blocks.iter().take(PREVIEW_BLOCKS).enumerate() {
+        content = content.child(
+            el().key(source_key(PREVIEW_PANE, &lines, &block.span, 0))
+                .w_full()
+                .child(block_view(
+                    theme,
+                    state,
+                    PREVIEW_PANE,
+                    path,
+                    block,
+                    &lines,
+                    &format!("preview:block-{index}"),
                     &links,
                 )),
         );
@@ -585,15 +650,17 @@ fn callout_view(
         .key(format!("pane:{pane}:callout-header-{start}"))
         .w_full()
         .items_center()
-        .gap(8.0)
+        .gap(10.0)
         .px(14.0)
-        .py(10.0);
+        .py(10.0)
+        .fill(tint.alpha(if theme.dark { 0.06 } else { 0.05 }))
+        .corners([CALLOUT_RADIUS, CALLOUT_RADIUS, 0.0, 0.0]);
     if callout.folded.is_some() {
         header = header
             .role("button")
             .label(title.clone())
             .focusable(true)
-            .hover_fill(tint.alpha(0.06))
+            .hover_fill(tint.alpha(if theme.dark { 0.11 } else { 0.09 }))
             .on_press(move |s: &mut State| s.toggle_callout(fold_key.clone()));
     }
     let title_view = flow(theme, state, path, pane, &callout.title, 13.0, links).into_el(
@@ -602,7 +669,13 @@ fn callout_view(
         theme.text_normal,
     );
     header = header
-        .child(icon(glyph, 16.0).color(tint))
+        .child(
+            el().size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .fill(tint.alpha(if theme.dark { 0.15 } else { 0.12 }))
+                .child(icon(glyph, 15.0).color(tint)),
+        )
         .child(el().grow(1.0).min_w(0.0).child(title_view));
     if callout.folded.is_some() {
         header = header.child(
@@ -621,13 +694,13 @@ fn callout_view(
     let mut container = col()
         .key(&key)
         .w_full()
-        .fill(tint.alpha(if theme.dark { 0.10 } else { 0.08 }))
-        .border(1.0, tint.alpha(0.22))
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .fill(tint.alpha(if theme.dark { 0.055 } else { 0.045 }))
+        .border(1.0, tint.alpha(0.18))
+        .radius(CALLOUT_RADIUS)
+        .clip_rounded(CALLOUT_RADIUS)
         .child(header);
     if !folded {
-        container = container.child(col().w_full().px(14.0).pt(0.0).pb(12.0).gap(6.0).child(
+        container = container.child(col().w_full().px(16.0).pt(8.0).pb(13.0).gap(6.0).child(
             blocks_view(
                 theme,
                 state,
@@ -1585,7 +1658,7 @@ impl Flow {
         if !boxes.is_empty() {
             element = element.span_boxes(boxes);
         }
-        if !links.is_empty() {
+        if !links.is_empty() && !scope().preview {
             for (range, id) in links {
                 let kind = id.split(':').next().unwrap_or("");
                 let payload = id.splitn(4, ':').nth(3).unwrap_or("");

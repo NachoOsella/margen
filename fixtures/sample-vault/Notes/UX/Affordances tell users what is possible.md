@@ -11,6 +11,9 @@ Note apps break this constantly:
 Each of those is survivable alone. Together they teach the user to slow down and read every tooltip, which is the opposite of what a writing tool should ask for.
 
 > [!note] Rule of thumb
-> If an element needs a tooltip to explain what it does, the affordance is doing less work than the label.
+> If an element needs a tooltip to explain what it does, the  affordance is doing less work than the label.
 
 See [[Hierarchy is a promise about what matters]] and [[Research replaces guessing with witnesses]].
+
+
+Esto es un test de edit
