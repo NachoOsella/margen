@@ -163,9 +163,10 @@ fn synthetic(source: &str) -> State {
     synthetic_at("Synthetic.md", source)
 }
 
-/// The tests build their own index; a live window shares it with the search task instead.
+/// The tests build their own index. `Arc::make_mut` copies the snapshot when a worker already
+/// took one, so a test never depends on being the only holder.
 fn index_mut(state: &mut State) -> &mut Index {
-    Arc::get_mut(&mut state.index).expect("the test holds the only reference")
+    Arc::make_mut(&mut state.index)
 }
 
 fn synthetic_at(path: &str, source: &str) -> State {
@@ -6169,6 +6170,59 @@ fn recovery_copies_refuse_shared_or_linked_folders() {
     for dir in [shared, base, outside] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn a_refresh_hands_the_worker_the_index_it_read_so_the_next_command_keeps_it() {
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    // A note written while no watcher is running, so only the refresh sees it.
+    std::fs::write(dir.join("C.md"), "C\n").unwrap();
+    state.refresh_after_sync();
+    let c = VaultPath::new("C.md").unwrap();
+    assert!(state.index.contains(&c));
+
+    // Creating a note runs on the worker, which answers with its own index. Without the
+    // adoption that index is the older one, without C.md.
+    state.new_note(&mut Tx::default());
+    let created = VaultPath::new("Untitled.md").unwrap();
+    poll_until(&mut state, |state| state.index.contains(&created));
+    assert!(
+        state.index.contains(&created),
+        "the worker answered with the created note"
+    );
+    assert!(
+        state.index.contains(&c),
+        "the worker kept the index the refresh read"
+    );
+}
+
+#[test]
+fn an_adopted_index_rereads_a_same_size_edit_the_listing_cannot_clear() {
+    use core_vault::{LocalFs, Storage};
+
+    let (dir, mut state) = multi_vault(&["A.md"]);
+    let a = VaultPath::new("A.md").expect("a vault path");
+    let storage = LocalFs::open(&dir).expect("the temporary vault");
+    // The listing the window's index was read from.
+    let listed = vault::block_on(storage.list()).expect("the vault lists");
+    assert_eq!(state.index.note(&a).unwrap().source(), "A.md\n");
+
+    // An external edit that keeps the byte count and moves the modification time, so only the
+    // stamp shows it. The window still holds its older snapshot, which is what it adopts.
+    std::fs::write(dir.join("A.md"), "B.md\n").expect("the external edit");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("A.md"))
+        .expect("the edited note opens")
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000))
+        .expect("the edit time is set");
+    state.notes.adopt(Arc::clone(&state.index), listed);
+
+    // The next command answers with the worker's index; it must carry the edit, not the seed.
+    state.new_note(&mut Tx::default());
+    let created = VaultPath::new("Untitled.md").expect("a vault path");
+    poll_until(&mut state, |state| state.index.contains(&created));
+    assert_eq!(state.index.note(&a).unwrap().source(), "B.md\n");
 }
 
 #[test]

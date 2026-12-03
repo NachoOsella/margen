@@ -1,7 +1,15 @@
 //! The left sidebar: view tabs, explorer actions, the vault tree and the vault footer.
 
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
 use core_vault::{Node, SortOrder, VaultTree};
-use rune::{Color, Current, El, Icon, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{
+    Color, Current, El, Family, GrowthSpec, Icon, ScrollSpec, TextStyle, Tx, col, el, icon, row,
+    spacer, text,
+};
 
 use crate::State;
 use crate::commands::Command;
@@ -267,14 +275,30 @@ fn toolbar(theme: &Theme, state: &State) -> El {
 }
 
 /// The vault tree inside its own scroll viewport.
+///
+/// Only the rows around the viewport are built: a vault with thousands of notes is a flat list
+/// of keys, not thousands of elements the runtime has to lay out on every commit.
 fn explorer(theme: &Theme, state: &State) -> El {
-    let mut tree = col()
+    let (rows, version) = visible_rows(state);
+    let rows = Rc::new(rows);
+    let count = rows.len();
+    let key_rows = rows.clone();
+    let build_rows = rows;
+    let style = Rc::new(RowStyle::from_theme(theme));
+    let tree = col()
         .key("file-tree")
         .role("tree")
         .label(t(Msg::VaultFiles))
         .focus_group()
-        .w_full();
-    append_nodes(&mut tree, theme, state, state.tree.children(), 0);
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            theme::TREE_ROW_HEIGHT,
+            move |_: &State, index| Cow::Owned(format!("tree:{}", key_rows[index].path)),
+            move |state: &State, index| entry_row(&style, state, &build_rows[index]),
+        )
+        .virtual_rows_version(version);
     col()
         .grow(1.0)
         .min_h(0.0)
@@ -282,6 +306,91 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .px(4.0)
         .scroll(ScrollSpec::default())
         .child(tree)
+}
+
+/// One visible row of the tree: a file or folder with its nesting depth.
+struct ExplorerRow {
+    path: String,
+    is_dir: bool,
+    is_markdown: bool,
+    depth: usize,
+}
+
+/// The rows the open folders make visible, and a hash of their keys so a reorder or a renamed
+/// row rekeys the virtual list. Collapsing one folder and opening another keeps the same count,
+/// so the count alone would leave the old keys in place.
+fn visible_rows(state: &State) -> (Vec<ExplorerRow>, u64) {
+    let mut rows = Vec::new();
+    let mut hasher = DefaultHasher::new();
+    collect_rows(&mut rows, &mut hasher, state.tree.children(), state, 0);
+    (rows, hasher.finish())
+}
+
+fn collect_rows(
+    rows: &mut Vec<ExplorerRow>,
+    hasher: &mut DefaultHasher,
+    nodes: &[Node],
+    state: &State,
+    depth: usize,
+) {
+    for node in nodes {
+        let path = node.path.as_str();
+        path.hash(hasher);
+        node.is_dir.hash(hasher);
+        depth.hash(hasher);
+        rows.push(ExplorerRow {
+            path: path.to_owned(),
+            is_dir: node.is_dir,
+            is_markdown: node.path.is_markdown(),
+            depth,
+        });
+        if node.is_dir && state.expanded.contains(path) {
+            collect_rows(rows, hasher, &node.children, state, depth + 1);
+        }
+    }
+}
+
+/// The theme values a tree row paints with, copied out so a virtual row's build closure can own
+/// them instead of borrowing the whole theme.
+struct RowStyle {
+    ui_family: Family,
+    ui_size: f32,
+    text_normal: Color,
+    text_muted: Color,
+    text_faint: Color,
+    item_active: Color,
+    item_hover: Color,
+    border: Color,
+    accent: Color,
+    tint: Color,
+    dark: bool,
+}
+
+impl RowStyle {
+    fn from_theme(theme: &Theme) -> Self {
+        Self {
+            ui_family: theme.ui_family,
+            ui_size: theme.ui_size,
+            text_normal: theme.text_normal,
+            text_muted: theme.text_muted,
+            text_faint: theme.text_faint,
+            item_active: theme.item_active,
+            item_hover: theme.item_hover,
+            border: theme.border,
+            accent: theme.accent,
+            tint: theme.tint,
+            dark: theme.dark,
+        }
+    }
+
+    fn ui(&self, weight: f32) -> TextStyle {
+        self.ui_at(self.ui_size, weight)
+            .lh(self.ui_size * theme::UI_LINE / theme::UI_SIZE)
+    }
+
+    fn ui_at(&self, size: f32, weight: f32) -> TextStyle {
+        TextStyle::new(size, weight).family(self.ui_family)
+    }
 }
 
 fn footer(theme: &Theme, state: &State) -> El {
@@ -358,20 +467,11 @@ fn footer(theme: &Theme, state: &State) -> El {
 /// Room before the first chevron, so it never touches the row's rounded edge.
 const TREE_PAD: f32 = 4.0;
 
-fn append_nodes(parent: &mut El, theme: &Theme, state: &State, nodes: &[Node], depth: usize) {
-    for node in nodes {
-        parent.push_child(entry_row(theme, state, node, depth));
-        if node.is_dir && state.expanded.contains(node.path.as_str()) {
-            append_nodes(parent, theme, state, &node.children, depth + 1);
-        }
-    }
-}
-
-fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
+fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
     let path = node.path.as_str().to_owned();
     let selected = state.active_path() == Some(path.as_str());
     let open = node.is_dir && state.expanded.contains(&path);
-    let indent = depth as f32 * theme::TREE_INDENT;
+    let indent = node.depth as f32 * theme::TREE_INDENT;
 
     let mut content = row().h_full().grow(1.0).min_w(0.0).items_center().gap(2.0);
     content = content.child(if node.is_dir {
@@ -383,17 +483,17 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
             },
             theme::TREE_ICON,
         )
-        .color(theme.text_faint)
+        .color(style.text_faint)
     } else {
         el().w(theme::TREE_ICON).h(theme::TREE_ICON)
     });
     content = content.child(
         text(display_name(&path, node.is_dir))
-            .font(theme.ui(if selected { 500.0 } else { 400.0 }))
+            .font(style.ui(if selected { 500.0 } else { 400.0 }))
             .color(if selected {
-                theme.text_normal
+                style.text_normal
             } else {
-                theme.text_muted
+                style.text_muted
             })
             .grow(1.0)
             .truncate()
@@ -405,12 +505,12 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
                 .px(4.0)
                 .h(14.0)
                 .center()
-                .fill(theme.tint)
+                .fill(style.tint)
                 .mr(4.0)
                 .child(
                     text(badge)
-                        .font(theme.ui_at(9.0, 600.0).lh(12.0).tracking(0.3))
-                        .color(theme.text_faint)
+                        .font(style.ui_at(9.0, 600.0).lh(12.0).tracking(0.3))
+                        .color(style.text_faint)
                         .nowrap(),
                 ),
         );
@@ -421,20 +521,20 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         .role("treeitem")
         .label(display_name(&path, node.is_dir))
         .focusable(true)
-        .level(depth as u32 + 1)
+        .level(node.depth as u32 + 1)
         .w_full()
         .h(theme::TREE_ROW_HEIGHT)
         .pl(TREE_PAD)
         .radius(theme::TREE_ROW_RADIUS)
         .fill(if selected {
-            theme.item_active
+            style.item_active
         } else {
             Color::TRANSPARENT
         })
         .hover_fill(if selected {
-            theme.item_active
+            style.item_active
         } else {
-            theme.item_hover
+            style.item_hover
         })
         .items_center();
 
@@ -451,7 +551,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
         row = row.expanded(open).on_press(move |s: &mut State| {
             s.toggle_folder(&toggle);
         });
-    } else if node.path.is_markdown() || crate::pdf::is_pdf(&path) {
+    } else if node.is_markdown || crate::pdf::is_pdf(&path) {
         let target = path.clone();
         row = row.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
             let new_tab = tx.mods().cmd || tx.mods().ctrl;
@@ -469,11 +569,11 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
                 .w(2.0)
                 .h(theme::TREE_ROW_HEIGHT - 10.0)
                 .radius(1.0)
-                .fill(theme.accent)
+                .fill(style.accent)
                 .a11y_hidden(),
         );
     }
-    for level in 0..depth {
+    for level in 0..node.depth {
         row = row.child(
             el().absolute(
                 TREE_PAD + (theme::TREE_ICON - 1.0) / 2.0 + level as f32 * theme::TREE_INDENT,
@@ -481,7 +581,7 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
             )
             .w(1.0)
             .h_full()
-            .fill(theme.border.alpha(if theme.dark { 0.8 } else { 0.6 }))
+            .fill(style.border.alpha(if style.dark { 0.8 } else { 0.6 }))
             .a11y_hidden(),
         );
     }
@@ -492,6 +592,40 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
 mod tests {
     use super::*;
     use crate::notes_ops::test_support::{TestVault, click};
+
+    #[test]
+    fn a_large_folder_only_mounts_the_rows_around_the_viewport() {
+        let files: Vec<(String, String)> = (0..400)
+            .map(|index| (format!("Folder/Note {index:03}.md"), String::new()))
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect();
+        let vault = TestVault::new(&files);
+        let mut rt = vault.open("Folder/Note 000.md");
+
+        assert!(
+            rt.find("tree:Folder/Note 000.md").is_some(),
+            "the row at the viewport stays mounted"
+        );
+        assert!(
+            rt.find("tree:Folder/Note 399.md").is_none(),
+            "a row hundreds below the viewport is built only when scrolled to"
+        );
+
+        // Arrow keys still walk the flat list: the mounted window realizes the next rows as
+        // focus moves through them.
+        click(&mut rt, "tree:Folder/Note 000.md");
+        for _ in 0..10 {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Down,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.presented_focus_key(), Some("tree:Folder/Note 010.md"));
+    }
 
     #[test]
     fn workspace_feature_explorer_sort_updates_navigation_and_collapse() {

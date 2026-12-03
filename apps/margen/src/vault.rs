@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use core_config::{Platform, Settings, WarningKind};
 use core_index::{Index, SearchOptions};
 use core_markdown::{Document, parse};
-use core_vault::{LocalFs, Node, Storage, TreeOptions, VaultError, VaultPath, VaultTree};
+use core_vault::{Entry, LocalFs, Node, Storage, TreeOptions, VaultError, VaultPath, VaultTree};
 
 use crate::graph::GraphData;
 use rune::Waker;
@@ -31,7 +31,10 @@ pub struct LoadedVault {
     pub root: PathBuf,
     pub tree: VaultTree,
     pub tree_index: TreeIndex,
-    pub index: Index,
+    /// Shared with the operations worker, so it never reads and parses the vault a second time.
+    pub index: Arc<Index>,
+    /// The listing `index` was read from, so the worker can tell which notes it may trust.
+    pub listed: Vec<Entry>,
     /// Notes and resolved wiki links, built here so opening the graph never touches the index
     /// on the UI thread.
     pub graph: GraphData,
@@ -46,7 +49,9 @@ pub struct LoadedVault {
 pub struct LoadedRefresh {
     pub tree: VaultTree,
     pub tree_index: TreeIndex,
-    pub index: Index,
+    pub index: Arc<Index>,
+    /// The listing `index` was read from, so the worker can tell which notes it may trust.
+    pub listed: Vec<Entry>,
     pub graph: GraphData,
     /// The open notes that could still be read, as they are on disk now.
     pub notes: Vec<LoadedNote>,
@@ -75,7 +80,7 @@ pub fn refresh_vault(root: &Path, open: &[String]) -> Result<LoadedRefresh, Stri
             sources.push((vault_path, source));
         }
     }
-    let index = Index::from_sources(sources);
+    let index = Arc::new(Index::from_sources(sources));
     let graph = GraphData::from_index(&index);
     let notes = open
         .iter()
@@ -85,6 +90,7 @@ pub fn refresh_vault(root: &Path, open: &[String]) -> Result<LoadedRefresh, Stri
         tree,
         tree_index,
         index,
+        listed: entries,
         graph,
         notes,
     })
@@ -266,7 +272,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
             Err(_) => {}
         }
     }
-    let index = Index::from_sources(sources);
+    let index = Arc::new(Index::from_sources(sources));
 
     let graph = GraphData::from_index(&index);
     Ok(LoadedVault {
@@ -274,6 +280,7 @@ pub fn load_vault(candidates: &[PathBuf]) -> Result<LoadedVault, String> {
         tree,
         tree_index,
         index,
+        listed: entries,
         graph,
         note,
         note_error,
@@ -421,7 +428,7 @@ impl IndexEdit {
     pub fn into_path(self) -> VaultPath {
         match self {
             IndexEdit::Upsert(path, _) | IndexEdit::Refresh(path) => path,
-            IndexEdit::Insert(note) => note.path,
+            IndexEdit::Insert(note) => note.path.clone(),
         }
     }
 
@@ -524,7 +531,8 @@ impl Loader {
     }
 
     /// Copy `base`, apply `edits` in order and hand the new index back. The copy and the parsing
-    /// happen on the task thread, so the window never clones a large index.
+    /// happen on the task thread, so the window never clones a large index, and the copy shares
+    /// every note record with `base`: a save costs one pointer per note, not one copy of its text.
     pub fn start_index_update(
         &self,
         root: PathBuf,

@@ -6,8 +6,11 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_vault::LocalFs;
+use core_index::Index;
+use core_vault::{Entry, LocalFs, Storage};
 use core_workspace::{Change, Timestamp, Workspace};
 use support::{block_on, path};
 use tempfile::TempDir;
@@ -117,4 +120,80 @@ fn create_and_delete_change_the_folder_on_disk() {
     block_on(workspace.delete(&note)).unwrap();
     assert!(!root.join("Untitled/Untitled.md").exists());
     assert!(root.join(".trash").is_dir());
+}
+
+/// Reads the vault the way the window does before it hands the index to the worker: list, then
+/// read every Markdown note.
+fn read_vault(storage: &LocalFs) -> (Arc<Index>, Vec<Entry>) {
+    let listed = block_on(storage.list()).unwrap();
+    let sources = listed
+        .iter()
+        .filter(|entry| entry.is_file() && entry.path.is_markdown())
+        .filter_map(|entry| {
+            block_on(storage.read_to_string(&entry.path))
+                .ok()
+                .map(|source| (entry.path.clone(), source))
+        })
+        .collect();
+    (Arc::new(Index::from_sources(sources)), listed)
+}
+
+/// Moves a file's modification time to a fixed point, so a test never depends on how fast two
+/// writes follow each other.
+fn stamp(path: &Path, at: SystemTime) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("the note opens")
+        .set_modified(at)
+        .expect("the time is set");
+}
+
+#[test]
+fn a_seeded_index_rereads_a_same_size_edit_the_listing_cannot_clear() {
+    let (directory, storage) = open_vault();
+    let root = directory.path();
+    write(root, "Note.md", "first\n");
+    let (seed, listed) = read_vault(&storage);
+
+    // The external edit keeps the byte count, so only the modification time shows it.
+    write(root, "Note.md", "other\n");
+    stamp(
+        &root.join("Note.md"),
+        UNIX_EPOCH + Duration::from_secs(2_000_000),
+    );
+
+    let workspace = block_on(Workspace::load_seeded(storage, seed, listed)).unwrap();
+    assert_eq!(
+        workspace.index().note(&path("Note.md")).unwrap().source(),
+        "other\n"
+    );
+}
+
+#[test]
+fn a_seeded_index_keeps_the_records_the_listing_proves_untouched() {
+    let (directory, storage) = open_vault();
+    let root = directory.path();
+    write(root, "Kept.md", "kept\n");
+    write(root, "Touched.md", "short\n");
+    let (seed, listed) = read_vault(&storage);
+    let revision = seed.revision();
+
+    write(root, "Touched.md", "other\n");
+    stamp(
+        &root.join("Touched.md"),
+        UNIX_EPOCH + Duration::from_secs(2_000_000),
+    );
+
+    let workspace = block_on(Workspace::load_seeded(storage, seed, listed)).unwrap();
+    assert_eq!(
+        workspace
+            .index()
+            .note(&path("Touched.md"))
+            .unwrap()
+            .source(),
+        "other\n"
+    );
+    // One note was read and parsed again; the untouched one kept the record it was seeded with.
+    assert_eq!(workspace.index().revision(), revision + 1);
 }

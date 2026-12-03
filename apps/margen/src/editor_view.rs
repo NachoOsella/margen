@@ -31,8 +31,8 @@ use core_editor::{
 };
 use core_markdown::{char_count, parse, word_count};
 use rune::{
-    Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle, PointerEvent,
-    PointerPress, Span, TextEdit, Tx, col, el, icon, text_input,
+    Block, Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle,
+    PointerEvent, PointerPress, RichStyle, Span, TextEdit, Tx, col, el, icon, text_input,
 };
 
 use crate::i18n::{self, Msg};
@@ -68,6 +68,8 @@ const BULLET_PILL: &str = "bullet:";
 /// The point size a concealed Markdown marker shapes at: below Rune's hidden-run threshold, so
 /// the bytes stay in the field for editing and copy but take no width and draw nothing.
 const CONCEALED_SIZE: f32 = 0.0005;
+/// The corner radius of a quote or callout wash, so the block reads as one card in the field.
+const QUOTE_RADIUS: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -126,6 +128,9 @@ pub struct EditorTab {
     /// The blocks the user collapsed, and the ranges that place their chevrons.
     folds: FoldState,
     fold_ranges: Vec<FoldRange>,
+    /// The body changed since `fold_ranges` was computed. Folding is lazy: a note without
+    /// collapsed blocks never pays for the scan while typing.
+    fold_ranges_dirty: bool,
     /// The line under the pointer, whose fold chevron shows while it is open.
     pub(crate) hover_line: Option<usize>,
     /// The caret line the task pills were placed around: that line shows its box as source.
@@ -163,6 +168,7 @@ impl EditorTab {
             pending_edit: Cell::new(None),
             folds: FoldState::new(),
             fold_ranges: Vec::new(),
+            fold_ranges_dirty: false,
             hover_line: None,
             hover_band: None,
             task_line: None,
@@ -186,7 +192,8 @@ impl EditorTab {
         *self.decorator.get_mut() = Decorator::new();
         self.pending_edit.set(None);
         self.folds = FoldState::new();
-        self.fold_ranges = compute_fold_ranges(&self.buffer);
+        self.fold_ranges.clear();
+        self.fold_ranges_dirty = true;
         self.refresh_fold_marks();
         self.saved = note.source.clone();
         self.epoch += 1;
@@ -337,15 +344,36 @@ impl EditorTab {
         };
         self.folds
             .adjust_for_edit(from, removed_newlines, added_newlines);
-        self.fold_ranges = compute_fold_ranges(&self.buffer);
-        self.prune_folds();
+        // Without collapsed blocks nothing reads the ranges, so a keystroke only marks them
+        // stale. Folding, the gutter and a note that already has folds recompute on demand.
+        self.fold_ranges_dirty = true;
+        if !self.folds.is_empty() {
+            self.ensure_fold_ranges();
+            self.prune_folds();
+        }
         self.refresh_fold_marks();
         true
     }
 
-    /// The foldable blocks in the current body, ordered by start line.
-    pub fn fold_ranges(&self) -> &[FoldRange] {
+    /// Recomputes the foldable blocks if an edit invalidated them. Pruning the folded starts is
+    /// the editing path's job, so a read such as a hover never drops a fold by itself.
+    fn ensure_fold_ranges(&mut self) {
+        if !self.fold_ranges_dirty {
+            return;
+        }
+        self.fold_ranges = compute_fold_ranges(&self.buffer);
+        self.fold_ranges_dirty = false;
+    }
+
+    /// Recomputes the foldable blocks if needed, for callers that only hold `&mut self`.
+    fn current_fold_ranges(&mut self) -> &[FoldRange] {
+        self.ensure_fold_ranges();
         &self.fold_ranges
+    }
+
+    /// The foldable blocks in the current body, ordered by start line.
+    pub fn fold_ranges(&mut self) -> &[FoldRange] {
+        self.current_fold_ranges()
     }
 
     /// Start lines of the collapsed blocks, ascending.
@@ -364,13 +392,14 @@ impl EditorTab {
     }
 
     /// Every line a collapsed block keeps visible, ascending.
-    pub fn visible_lines(&self) -> Vec<usize> {
+    pub fn visible_lines(&mut self) -> Vec<usize> {
+        self.ensure_fold_ranges();
         self.folds
             .visible_lines(self.buffer.line_count(), &self.fold_ranges)
     }
 
     /// How many lines the collapsed blocks hide.
-    pub fn hidden_line_count(&self) -> usize {
+    pub fn hidden_line_count(&mut self) -> usize {
         self.buffer.line_count() - self.visible_lines().len()
     }
 
@@ -379,6 +408,7 @@ impl EditorTab {
     /// A fold never leaves the caret inside the block it just hid: the caret moves to the end of
     /// the start line, where the chevron sits.
     pub fn toggle_fold(&mut self, line: usize) -> bool {
+        self.ensure_fold_ranges();
         let folded = self.folds.toggle(line, &self.fold_ranges);
         if folded {
             self.rescue_caret_from_folds();
@@ -389,7 +419,11 @@ impl EditorTab {
 
     /// Unfolds every collapsed block the caret or the selection touches.
     pub fn sync_folds_to_caret(&mut self) -> bool {
-        if self.folds.is_empty() || self.fold_ranges.is_empty() {
+        if self.folds.is_empty() {
+            return false;
+        }
+        self.ensure_fold_ranges();
+        if self.fold_ranges.is_empty() {
             return false;
         }
         let (first, last) = self.caret_lines();
@@ -406,6 +440,7 @@ impl EditorTab {
     /// Folds the innermost block around the caret, its heading or list item. Returns whether a
     /// block folded.
     pub fn fold_section_at_caret(&mut self) -> bool {
+        self.ensure_fold_ranges();
         let (_, line) = self.caret_lines();
         let Some(range) = self.fold_around(line) else {
             return false;
@@ -420,6 +455,7 @@ impl EditorTab {
 
     /// Unfolds the block the caret is in, and the one that starts on its line.
     pub fn unfold_section_at_caret(&mut self) -> bool {
+        self.ensure_fold_ranges();
         let (first, last) = self.caret_lines();
         let mut changed = false;
         for line in first..=last {
@@ -434,6 +470,7 @@ impl EditorTab {
 
     /// Collapses every foldable block.
     pub fn fold_all_sections(&mut self) {
+        self.ensure_fold_ranges();
         if self.fold_ranges.is_empty() {
             return;
         }
@@ -512,57 +549,102 @@ impl EditorTab {
         }
     }
 
-    /// Places a chevron pill on the marker of every collapsed block. The marks live in the
-    /// field's model, so the runtime draws them and routes presses back through the pill id.
-    /// An open block takes no room in the line: its chevron shows in the gutter on hover
-    /// ([`fold_gutter`]), so headings and list markers keep their own alignment.
+    /// Places the fold chevrons and the task and bullet pills. The decorator already knows
+    /// which lines hold a task or list marker, so this reads its cache instead of parsing every
+    /// line of the note on each keystroke.
+    ///
+    /// The marks live in the field's model, so the runtime draws them and routes presses back
+    /// through the pill id. An open block takes no room in the line: its chevron shows in the
+    /// gutter on hover ([`fold_gutter`]), so headings and list markers keep their own alignment.
     fn refresh_fold_marks(&mut self) {
-        let starts: BTreeSet<usize> = self.folds.folded_lines().collect();
-        let mut marks = Vec::with_capacity(starts.len());
-        for line in starts {
-            let Some(marker) = self.fold_marker(line) else {
-                continue;
-            };
-            marks.push(MarkRange::new(
-                marker,
-                Mark::Pill(format!("{FOLD_PILL}{line}")),
-            ));
-        }
-        // A task's box draws as a checkbox pill on every line but the caret's, which keeps its
-        // `[ ]` source editable. Only the character inside the brackets is the pill.
+        let active = active_lines((self.text.anchor, self.text.focus), &self.buffer);
         let caret_line = self.buffer.byte_to_line(self.text.focus);
         self.task_line = Some(caret_line);
+        let mut marks = Vec::new();
+        // Quote and callout lines are paragraphs with a left indent and a rail, so their text
+        // wraps inside the block instead of running under its edge. Empty means every line is
+        // a plain paragraph, the field's default.
+        let mut blocks = Vec::new();
+        for line in self.folds.folded_lines() {
+            if let Some(marker) = self.fold_marker(line) {
+                marks.push(MarkRange::new(
+                    marker,
+                    Mark::Pill(format!("{FOLD_PILL}{line}")),
+                ));
+            }
+        }
         if self.mode == Mode::Live {
-            let mut in_fence = false;
-            for line in 0..self.buffer.line_count() {
-                let text = self.buffer.line(line);
-                let trimmed = text.trim_start();
-                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                    in_fence = !in_fence;
+            let mut decorator = self.decorator.borrow_mut();
+            let lines = match self.pending_edit.take() {
+                Some(edit) => decorator.decorate_after_edit(&self.buffer, &active, edit),
+                None => decorator.decorate_active(&self.buffer, &active),
+            };
+            for line in lines {
+                if !line.in_code
+                    && line
+                        .spans
+                        .iter()
+                        .any(|span| matches!(span.syntax, Syntax::Quote))
+                {
+                    if blocks.is_empty() {
+                        blocks = vec![Block::Paragraph; self.buffer.line_count()];
+                    }
+                    if let Some(slot) = blocks.get_mut(line.line) {
+                        *slot = Block::Quote;
+                    }
+                }
+                // A task's box draws as a checkbox pill on every line but the caret's, which
+                // keeps its `[ ]` source editable. Only the character inside the brackets is
+                // the pill, and a bullet draws as a dot unless it is a task.
+                if line.in_code || line.in_frontmatter || line.line == caret_line {
                     continue;
                 }
-                if in_fence || line == caret_line {
-                    continue;
-                }
-                let start = self.buffer.line_start(line);
-                if let Some(task) = task_box(&text) {
-                    let inner = start + task.start + 1;
+                let base = self.buffer.line_start(line.line);
+                if let Some(task) = line
+                    .spans
+                    .iter()
+                    .find(|span| matches!(span.syntax, Syntax::Task { .. }))
+                {
+                    let inner = base + task.range.start + 1;
                     marks.push(MarkRange::new(
                         inner..inner + 1,
-                        Mark::Pill(format!("{TASK_PILL}{line}")),
+                        Mark::Pill(format!("{TASK_PILL}{}", line.line)),
                     ));
-                } else if let Some(at) = bullet_marker(&text)
-                    && !self.folds.is_folded(line)
-                {
-                    // A `-`, `*` or `+` bullet draws as a dot; a collapsed item keeps its chevron.
+                    continue;
+                }
+                if self.folds.is_folded(line.line) {
+                    // A collapsed item keeps its chevron; the dot would collide with it.
+                    continue;
+                }
+                let Some(marker) = line
+                    .spans
+                    .iter()
+                    .find(|span| matches!(span.syntax, Syntax::ListMarker))
+                else {
+                    continue;
+                };
+                let text = self
+                    .buffer
+                    .slice(base + marker.range.start..self.buffer.line_end(line.line));
+                if let Some(at) = bullet_marker(&text) {
+                    let at = base + marker.range.start + at;
                     marks.push(MarkRange::new(
-                        start + at..start + at + 1,
-                        Mark::Pill(format!("{BULLET_PILL}{line}")),
+                        at..at + 1,
+                        Mark::Pill(format!("{BULLET_PILL}{}", line.line)),
                     ));
                 }
             }
         }
         self.text.set_marks(marks);
+        let current = self.text.blocks();
+        let stale = if blocks.is_empty() {
+            current != [Block::Paragraph]
+        } else {
+            current != blocks.as_slice()
+        };
+        if stale {
+            self.text.set_blocks(blocks);
+        }
     }
 
     /// Moves the task boxes' source line along with the caret.
@@ -1365,6 +1447,15 @@ pub(crate) fn apply_save_message(
     }
 }
 
+/// Rune's rich palette for the editor field. Its quote bar is hidden because Margen's line
+/// fills paint the callout's tone or the quote's accent instead.
+#[allow(clippy::field_reassign_with_default)] // `RichStyle` is non-exhaustive.
+fn rich_palette() -> RichStyle {
+    let mut style = RichStyle::default();
+    style.quote_bar = Color::TRANSPARENT;
+    style
+}
+
 fn heading_size(level: u8) -> f32 {
     match level {
         1 => theme::h1().size,
@@ -1501,33 +1592,35 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             .any(|styled| matches!(styled.syntax, Syntax::Quote))
             && end > base
         {
-            // A soft tint carries the quote's wrapped lines, which start at the field's edge
-            // under the rail, so they still read as part of the block.
-            // A callout's lines take its tone; a plain quote keeps the neutral wash.
+            // A soft tint carries the block; the quote indent keeps wrapped lines inside it.
+            // A callout's lines take its tone; a plain quote keeps the neutral wash. The block
+            // indent leaves the rail its own column, clear of the text.
             let (wash, bar) = match callout_tone {
-                Some(tone) => (tone.alpha(if theme.dark { 0.07 } else { 0.06 }), tone),
+                Some(tone) => (
+                    tone.alpha(if theme.dark { 0.075 } else { 0.065 }),
+                    Some((3.0, tone)),
+                ),
                 None => (
                     theme
                         .text_normal
                         .alpha(if theme.dark { 0.035 } else { 0.03 }),
-                    theme.accent.alpha(0.6),
+                    Some((2.0, theme.accent.alpha(0.6))),
                 ),
             };
-            // Consecutive quote lines share one fill, so the rail and wash run unbroken
-            // through the gaps between lines.
+            // Consecutive quote lines share one fill, so the wash runs unbroken through the
+            // gaps between lines.
+            let extend = quote_run_end == Some(base.saturating_sub(1));
+            let start = match fills.last() {
+                Some(last) if extend => last.range().start,
+                _ => base,
+            };
+            let mut fill = LineFill::new(start, end).bg(wash).radius(QUOTE_RADIUS);
+            if let Some((width, color)) = bar {
+                fill = fill.left_bar(width, color);
+            }
             match fills.last_mut() {
-                Some(last) if quote_run_end == Some(base.saturating_sub(1)) => {
-                    *last = LineFill::new(last.range().start, end)
-                        .bg(wash)
-                        .radius(0.0)
-                        .left_bar(2.0, bar);
-                }
-                _ => fills.push(
-                    LineFill::new(base, end)
-                        .bg(wash)
-                        .radius(0.0)
-                        .left_bar(2.0, bar),
-                ),
+                Some(last) if extend => *last = fill,
+                _ => fills.push(fill),
             }
             quote_run_end = Some(end);
         }
@@ -1854,10 +1947,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     // The note face is monospace, so a dot as wide as one character keeps the item text where
     // the `- ` source would put it.
     let marker_advance = (theme.note_size * 0.6).round();
+    let rich_style = rich_palette();
     let field = text_input(&editor.text, theme.note(400.0))
         .key(key)
         .role("textbox")
         .label(format!("{} editor", vault::note_title(&note.path)))
+        .rich_style(rich_style)
         .w_full()
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.25))
@@ -2205,6 +2300,11 @@ fn set_hover_line(state: &mut State, tab_id: u64, line: Option<usize>) {
         if line.is_none() {
             tab.editor.hover_band = None;
         }
+        // The chevron needs the blocks as they are now; an edit while the pointer rested on
+        // the note left the lazy list stale.
+        if line.is_some() {
+            tab.editor.ensure_fold_ranges();
+        }
         tab.editor.hover_line = line;
     }
 }
@@ -2492,6 +2592,28 @@ mod tests {
     }
 
     #[test]
+    fn a_callout_is_a_quote_block_so_its_text_wraps_inside_the_card() {
+        let vault = Vault::new(&[(
+            "Nota.md",
+            "intro\n\n> [!note] Rule of thumb\n> Wrapped body text.\n>\n> More body.\n\nafter\n",
+        )]);
+        let mut state = open(&vault, "Nota.md");
+        let editor = editor_mut(&mut state);
+        // The callout's four lines indent as one quote, wrapped lines included.
+        assert_eq!(editor.text.blocks()[2], rune::Block::Quote);
+        assert_eq!(editor.text.blocks()[5], rune::Block::Quote);
+        assert_eq!(editor.text.blocks()[6], rune::Block::Paragraph);
+
+        // A line added above moves the callout's blocks down with it.
+        editor.text.set_selection(0, 0);
+        editor.text.insert("new line\n");
+        editor.on_change(0.0);
+        assert_eq!(editor.text.blocks()[3], rune::Block::Quote);
+        assert_eq!(editor.text.blocks()[6], rune::Block::Quote);
+        assert_eq!(editor.text.blocks()[7], rune::Block::Paragraph);
+    }
+
+    #[test]
     fn edits_move_folds_and_drop_the_ones_whose_start_is_gone() {
         let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\n\n# Dos\n\ntexto\notro\n")]);
         let mut state = open(&vault, "Nota.md");
@@ -2543,7 +2665,7 @@ mod tests {
         let id = tab_id(&state);
         let mut tx = Tx::default();
         editor_mut(&mut state).toggle_fold(0);
-        assert_eq!(editor(&state).hidden_line_count(), 3);
+        assert_eq!(editor_mut(&mut state).hidden_line_count(), 3);
 
         // The caret lands in the collapsed body, which opens it before the text changes.
         let at = editor(&state).body().find("cuerpo").expect("the body") + "cuerpo".len();
@@ -2563,22 +2685,22 @@ mod tests {
         )]);
         let mut state = open(&vault, "Nota.md");
         let mut tx = Tx::default();
-        let ranges = editor(&state).fold_ranges().len();
+        let ranges = editor_mut(&mut state).fold_ranges().len();
         assert!(ranges > 2);
 
         crate::commands::run(&mut state, FOLD_ALL, &mut tx);
         assert_eq!(editor(&state).folded_count(), ranges);
-        assert!(editor(&state).hidden_line_count() > 0);
+        assert!(editor_mut(&mut state).hidden_line_count() > 0);
 
         // A caret that a fold hides moves to the fold's start line instead of staying inside.
         let focus = editor(&state)
             .buffer
             .byte_to_line(editor(&state).text.focus);
-        assert!(editor(&state).visible_lines().contains(&focus));
+        assert!(editor_mut(&mut state).visible_lines().contains(&focus));
 
         crate::commands::run(&mut state, UNFOLD_ALL, &mut tx);
         assert_eq!(editor(&state).folded_count(), 0);
-        assert_eq!(editor(&state).hidden_line_count(), 0);
+        assert_eq!(editor_mut(&mut state).hidden_line_count(), 0);
 
         // Fold section takes the innermost block around the caret.
         let at = editor(&state).body().find("hijo").expect("the nested item");
@@ -2588,6 +2710,83 @@ mod tests {
 
         crate::commands::run(&mut state, UNFOLD_SECTION, &mut tx);
         assert_eq!(editor(&state).folded_count(), 0);
+    }
+
+    #[test]
+    fn typing_without_a_fold_keeps_the_blocks_available() {
+        let vault = Vault::new(&[("Nota.md", "# Uno\n\ncuerpo\n\n# Dos\ntexto\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+
+        // No block is folded, so the ranges are only recomputed when something asks for them.
+        editor_mut(&mut state)
+            .text
+            .set_selection(usize::MAX, usize::MAX);
+        editor_mut(&mut state).text.insert("\n\nmas");
+        state.editor_changed(id, &mut tx);
+        assert!(editor_mut(&mut state).fold_ranges().iter().any(|range| {
+            matches!(range.kind, core_editor::FoldKind::Heading(1)) && range.start_line == 0
+        }));
+
+        // A heading after the edited paragraph still folds the body it now owns.
+        let dos = line_of(editor(&state), "# Dos");
+        assert!(editor_mut(&mut state).toggle_fold(dos));
+        assert!(editor(&state).is_folded(dos));
+        assert!(editor_mut(&mut state).hidden_line_count() >= 1);
+    }
+
+    #[test]
+    fn task_and_bullet_pills_follow_the_caret_line() {
+        let vault = Vault::new(&[("Nota.md", "Intro\n\n- item\n- [ ] task\n")]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+        let ids = |state: &State| {
+            editor(state)
+                .text
+                .pills()
+                .map(|(_, id)| id.to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        editor_mut(&mut state).text.set_caret(0);
+        state.editor_caret_changed(id);
+        let marks = ids(&state);
+        assert!(marks.iter().any(|id| id == "bullet:2"));
+        assert!(marks.iter().any(|id| id == "task:3"));
+
+        // The caret's line shows its source, so its task pill gives way to `[ ]`.
+        let at = editor(&state)
+            .body()
+            .find("- [ ] task")
+            .expect("the task line");
+        editor_mut(&mut state).text.set_caret(at);
+        state.editor_caret_changed(id);
+        let marks = ids(&state);
+        assert!(!marks.iter().any(|id| id == "task:3"));
+        assert!(marks.iter().any(|id| id == "bullet:2"));
+
+        // Typing on another line keeps the task box on its own.
+        editor_mut(&mut state).text.set_caret(0);
+        editor_mut(&mut state).text.insert("Nueva ");
+        state.editor_changed(id, &mut tx);
+        let marks = ids(&state);
+        assert!(marks.iter().any(|id| id == "task:3"));
+    }
+
+    #[test]
+    fn a_folded_bullet_keeps_its_chevron_instead_of_a_dot() {
+        let vault = Vault::new(&[("Nota.md", "Intro\n\n- item\n  - child\n")]);
+        let mut state = open(&vault, "Nota.md");
+        editor_mut(&mut state).toggle_fold(2);
+        let marks = editor(&state)
+            .text
+            .pills()
+            .map(|(_, id)| id.to_owned())
+            .collect::<Vec<_>>();
+        assert!(marks.iter().any(|id| id == "fold:2"));
+        assert!(!marks.iter().any(|id| id == "bullet:2"));
     }
 
     #[test]
@@ -2601,7 +2800,7 @@ mod tests {
         state.sync_editors();
         assert_eq!(editor(&state).folded_count(), 0);
         assert_eq!(editor(&state).body(), "# Dos\ncuerpo\n");
-        assert_eq!(editor(&state).fold_ranges().len(), 1);
+        assert_eq!(editor_mut(&mut state).fold_ranges().len(), 1);
     }
 
     #[test]

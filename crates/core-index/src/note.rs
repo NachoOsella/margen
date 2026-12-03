@@ -5,6 +5,8 @@
 //! inlines and frontmatter values with exact source spans and skips YAML keys and comments.
 
 use std::collections::HashSet;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 
 use core_markdown::{Document, LinkOccurrence, PropertyValue, parse};
 use core_vault::VaultPath;
@@ -13,8 +15,19 @@ use crate::fold::{Folded, fold};
 use crate::text::line_starts;
 
 /// A note as the indexes see it: names, structure, links and the text search scans.
+///
+/// A record is immutable, so cloning one shares its parsed text instead of copying it. An index
+/// snapshot therefore costs one pointer per note it has in common with the index it came from,
+/// which is what keeps an edit batch cheap on a vault of thousands of notes. The fields live in
+/// [`NoteData`] and are readable through this type (`note.title`).
 #[derive(Clone, Debug)]
 pub struct Note {
+    data: Arc<NoteData>,
+}
+
+/// The parsed fields of a [`Note`].
+#[derive(Debug)]
+pub struct NoteData {
     /// Vault path the note was indexed under.
     pub path: VaultPath,
     /// File name without the `.md` extension.
@@ -30,8 +43,16 @@ pub struct Note {
     pub(crate) source: String,
     pub(crate) folded: Folded,
     /// Byte ranges of literal prose: what a mention search may read.
-    pub(crate) prose: Vec<std::ops::Range<usize>>,
+    pub(crate) prose: Vec<Range<usize>>,
     pub(crate) line_starts: Vec<u32>,
+}
+
+impl Deref for Note {
+    type Target = NoteData;
+
+    fn deref(&self) -> &NoteData {
+        &self.data
+    }
 }
 
 impl Note {
@@ -53,22 +74,24 @@ impl Note {
             .collect();
 
         Note {
-            path,
-            title,
-            aliases,
-            tags,
-            headings,
-            links: core_markdown::link_occurrences(&document),
-            folded: Folded::new(source),
-            prose: document.prose.clone(),
-            line_starts: line_starts(source),
-            source: source.to_string(),
+            data: Arc::new(NoteData {
+                path,
+                title,
+                aliases,
+                tags,
+                headings,
+                links: core_markdown::link_occurrences(&document),
+                folded: Folded::new(source),
+                prose: document.prose.clone(),
+                line_starts: line_starts(source),
+                source: source.to_string(),
+            }),
         }
     }
 
     /// The source the note was indexed from.
     pub fn source(&self) -> &str {
-        &self.source
+        &self.data.source
     }
 }
 

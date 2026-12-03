@@ -69,13 +69,9 @@ impl Index {
             }
         }
 
-        matches.sort_by_cached_key(|entry| {
-            (
-                Reverse(entry.score),
-                fold(&entry.title),
-                entry.path.as_str().to_string(),
-            )
-        });
+        // The sort is stable and the notes arrive in path order, so matches with the same score
+        // and folded title keep that order and the key needs no path of its own.
+        matches.sort_by_cached_key(|entry| (Reverse(entry.score), fold(&entry.title)));
         matches.truncate(limit);
         matches
     }
@@ -83,7 +79,7 @@ impl Index {
 
 fn alphabetical<'a>(notes: impl Iterator<Item = &'a Note>, limit: usize) -> Vec<QuickMatch> {
     let mut notes: Vec<&Note> = notes.collect();
-    notes.sort_by_cached_key(|note| (fold(&note.title), note.path.as_str().to_string()));
+    notes.sort_by_cached_key(|note| fold(&note.title));
     notes
         .into_iter()
         .take(limit)

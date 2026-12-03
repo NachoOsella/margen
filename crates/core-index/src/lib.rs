@@ -31,6 +31,11 @@
 //! [`Index::rename`] are cheap; work that depends on which notes exist happens when a panel asks
 //! for [`Index::backlinks`], [`Index::tags`], [`Index::quick_switch`] or [`Index::search`].
 //!
+//! A snapshot is cheap: [`Index::clone`] shares every note record and every derived map with the
+//! index it came from, and the first change to a shared map copies only that map. A window that
+//! shows one index while a worker applies edits to a copy pays one pointer per note, not one copy
+//! of the vault's text.
+//!
 //! Search combines terms with AND. It understands bare words, `"exact phrases"`, `/regex/`,
 //! `tag:#tag`, `path:folder` and `file:name`, and [`SearchOptions::match_case`] makes the text
 //! terms match the case they are written in.
@@ -46,13 +51,14 @@ mod text;
 
 pub use core_markdown::LinkOccurrence;
 pub use links::{Backlink, UnlinkedScan, UnresolvedLink};
-pub use note::{Heading, Note};
+pub use note::{Heading, Note, NoteData};
 pub use paths::name_keys;
 pub use quick::QuickMatch;
 pub use search::{QueryError, SearchHit, SearchOptions, Snippet};
 pub use tags::{TagCount, canonical_tag};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use core_vault::VaultPath;
 
@@ -120,11 +126,12 @@ fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
 pub struct Index {
     /// Notes by path, so iteration and results are stable between runs.
     pub(crate) notes: BTreeMap<VaultPath, Note>,
-    pub(crate) paths: PathIndex,
-    /// Folded link target -> the notes that hold that target.
-    pub(crate) sources_by_target: HashMap<String, BTreeSet<VaultPath>>,
+    /// Resolution index for every path. Shared with clones until the path set changes.
+    pub(crate) paths: Arc<PathIndex>,
+    /// Folded link target -> the notes that hold that target. Shared until links change.
+    pub(crate) sources_by_target: Arc<HashMap<String, BTreeSet<VaultPath>>>,
     /// Folded link basename, with and without one `.md` -> the folded targets it can name.
-    pub(crate) targets_by_name: HashMap<String, BTreeSet<String>>,
+    pub(crate) targets_by_name: Arc<HashMap<String, BTreeSet<String>>>,
     /// Bumped on every change, so views can cache what they derive from the index.
     revision: u64,
 }
@@ -208,12 +215,20 @@ impl Index {
     fn insert_note(&mut self, note: Note) {
         self.revision += 1;
         let path = note.path.clone();
-        if let Some(previous) = self.notes.remove(&path) {
-            self.paths.remove(&path);
-            self.detach_links(&path, &previous);
+        let previous = self.notes.remove(&path);
+        if previous.is_none() {
+            Arc::make_mut(&mut self.paths).insert(&path);
         }
-        self.paths.insert(&path);
-        self.attach_links(&path, &note);
+        match previous {
+            // The link maps only depend on the folded targets, so replacing a record that keeps
+            // them leaves both maps shared with the previous snapshot. Saves do this constantly.
+            Some(previous) if same_link_targets(&previous, &note) => {}
+            Some(previous) => {
+                self.detach_links(&path, &previous);
+                self.attach_links(&path, &note);
+            }
+            None => self.attach_links(&path, &note),
+        }
         self.notes.insert(path, note);
     }
 
@@ -225,7 +240,7 @@ impl Index {
             return false;
         };
         self.revision += 1;
-        self.paths.remove(path);
+        Arc::make_mut(&mut self.paths).remove(path);
         self.detach_links(path, &note);
         true
     }
@@ -245,58 +260,65 @@ impl Index {
             return false;
         };
         self.revision += 1;
-        self.paths.remove(from);
+        Arc::make_mut(&mut self.paths).remove(from);
         self.detach_links(from, &note);
         if let Some(replaced) = self.notes.remove(&to) {
-            self.paths.remove(&to);
+            Arc::make_mut(&mut self.paths).remove(&to);
             self.detach_links(&to, &replaced);
         }
         // Rebuild under the new path so the title and quick-switch data follow the file name.
         let rebuilt = Note::build(to.clone(), note.source());
-        self.paths.insert(&to);
+        Arc::make_mut(&mut self.paths).insert(&to);
         self.attach_links(&to, &rebuilt);
         self.notes.insert(to, rebuilt);
         true
     }
 
     fn attach_links(&mut self, path: &VaultPath, note: &Note) {
+        if !has_link_targets(note) {
+            return;
+        }
+        let sources = Arc::make_mut(&mut self.sources_by_target);
+        let names = Arc::make_mut(&mut self.targets_by_name);
         for link in &note.links {
             let target = fold(&link.target);
             if target.is_empty() {
                 continue;
             }
-            self.sources_by_target
+            sources
                 .entry(target.clone())
                 .or_default()
                 .insert(path.clone());
             for key in target_name_keys(&target) {
-                self.targets_by_name
-                    .entry(key)
-                    .or_default()
-                    .insert(target.clone());
+                names.entry(key).or_default().insert(target.clone());
             }
         }
     }
 
     fn detach_links(&mut self, path: &VaultPath, note: &Note) {
+        if !has_link_targets(note) {
+            return;
+        }
+        let sources = Arc::make_mut(&mut self.sources_by_target);
+        let names = Arc::make_mut(&mut self.targets_by_name);
         for link in &note.links {
             let target = fold(&link.target);
             if target.is_empty() {
                 continue;
             }
-            let empty = match self.sources_by_target.get_mut(&target) {
-                Some(sources) => {
-                    sources.remove(path);
-                    sources.is_empty()
+            let empty = match sources.get_mut(&target) {
+                Some(set) => {
+                    set.remove(path);
+                    set.is_empty()
                 }
                 None => false,
             };
             if !empty {
                 continue;
             }
-            self.sources_by_target.remove(&target);
+            sources.remove(&target);
             for key in target_name_keys(&target) {
-                let unused = match self.targets_by_name.get_mut(&key) {
+                let unused = match names.get_mut(&key) {
                     Some(targets) => {
                         targets.remove(&target);
                         targets.is_empty()
@@ -304,11 +326,28 @@ impl Index {
                     None => false,
                 };
                 if unused {
-                    self.targets_by_name.remove(&key);
+                    names.remove(&key);
                 }
             }
         }
     }
+}
+
+/// Whether two records of the same path hold the same link targets, so the derived link maps
+/// keep the entries they already have for both.
+fn same_link_targets(previous: &Note, next: &Note) -> bool {
+    previous.links.len() == next.links.len()
+        && previous
+            .links
+            .iter()
+            .zip(&next.links)
+            .all(|(before, after)| before.target == after.target)
+}
+
+/// Whether any link occurrence names a target. A heading-only link (`[[#section]]`) folds to an
+/// empty target and never reaches the link maps, so a note that only has those does not copy them.
+fn has_link_targets(note: &Note) -> bool {
+    note.links.iter().any(|link| !link.target.is_empty())
 }
 
 #[cfg(test)]
@@ -333,6 +372,58 @@ mod tests {
         assert!(index.unresolved_links().is_empty());
         assert_eq!(index.note(&path("Note.md")).unwrap().tags, ["two"]);
         assert_eq!(index.len(), 3);
+    }
+
+    #[test]
+    fn clone_shares_the_record_but_not_later_changes() {
+        let mut index = Index::new();
+        index.upsert(path("Note.md"), "See [[First]] and #one.\n");
+        index.upsert(path("First.md"), "#one\n");
+        let snapshot = index.clone();
+
+        index.upsert(path("Note.md"), "See [[Second]].\n");
+        index.upsert(path("Second.md"), "");
+        assert!(index.remove(&path("First.md")));
+        index.rename(&path("Second.md"), path("Moved.md"));
+
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(
+            snapshot.note(&path("Note.md")).unwrap().source(),
+            "See [[First]] and #one.\n"
+        );
+        assert_eq!(snapshot.note(&path("Note.md")).unwrap().tags, ["one"]);
+        assert_eq!(snapshot.backlinks(&path("First.md")).len(), 1);
+        assert_eq!(
+            snapshot.resolve(&path("Note.md"), "First"),
+            Some(&path("First.md"))
+        );
+        assert!(snapshot.note(&path("Second.md")).is_none());
+        assert!(snapshot.note(&path("Moved.md")).is_none());
+        assert!(snapshot.unresolved_links().is_empty());
+    }
+
+    #[test]
+    fn replacing_a_note_that_keeps_its_links_keeps_them_indexed() {
+        let mut index = Index::new();
+        index.upsert(
+            path("Note.md"),
+            "See [[First|alias]] and [[First#heading]].\n",
+        );
+        index.upsert(path("First.md"), "");
+        let before = index.backlinks(&path("First.md")).len();
+
+        index.upsert(
+            path("Note.md"),
+            "Rewritten prose, still [[First|alias]] [[First#other]].\n",
+        );
+        assert_eq!(before, 2);
+        assert_eq!(index.backlinks(&path("First.md")).len(), before);
+        assert_eq!(index.backlink_count(&path("First.md")), before);
+        assert!(index.unresolved_links().is_empty());
+        assert_eq!(
+            index.resolve(&path("Note.md"), "First"),
+            Some(&path("First.md"))
+        );
     }
 
     #[test]

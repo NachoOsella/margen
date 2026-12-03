@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_config::{NewNoteLocation, commands as ids};
 use core_index::Index;
-use core_vault::{LocalFs, Storage, TreeOptions, VaultPath, VaultTree};
+use core_vault::{Entry, LocalFs, Storage, TreeOptions, VaultPath, VaultTree};
 use core_workspace::watch::{WatchOptions, Watcher};
 use core_workspace::{
     Bookmark, Bookmarks, Change, Timestamp, TrashItem, Workspace, WorkspaceError,
@@ -52,7 +52,9 @@ pub enum NotesMessage {
 
 /// The index and explorer tree after a change, built on the worker thread.
 pub struct VaultRefresh {
-    pub index: Index,
+    /// A snapshot of the workspace index. Cloning it shares every note record, so the window
+    /// takes it without copying the vault's text.
+    pub index: Arc<Index>,
     pub tree: VaultTree,
     pub tree_index: TreeIndex,
 }
@@ -100,6 +102,10 @@ enum Op {
     DailyNote { now: Timestamp },
 }
 
+/// An index built for this vault and the listing it was read from. The listing is what lets the
+/// workspace reconcile a change made while the index was handed over, without reading it all.
+type Seed = (Arc<Index>, Vec<Entry>);
+
 /// Whether the tabs an operation touches are safely on disk.
 enum Flush {
     Clean,
@@ -108,8 +114,12 @@ enum Flush {
 }
 
 enum Job {
-    /// Load bookmarks and start watching the vault.
-    Start,
+    /// Load bookmarks and start watching the vault. The index the window already built, and the
+    /// listing it was read from, seed the workspace, so the vault is read once, not twice.
+    Start(Option<Seed>),
+    /// Replace the workspace index with one the window just rebuilt from disk, keeping the
+    /// listing it was read from so anything the index cannot prove is read again.
+    Adopt(Seed),
     Stop,
     Op(Op),
     Library(LibraryJob),
@@ -232,9 +242,19 @@ impl Notes {
     /// Starts the operations worker for `root`, replacing one that watched another vault.
     ///
     /// `watching` is false for headless runs and tests: the workspace still answers commands, but
-    /// no watcher thread observes the folder.
-    pub fn start(&mut self, root: PathBuf, watching: bool) -> Result<(), String> {
+    /// no watcher thread observes the folder. `seed` is the index the window already built for
+    /// this vault, with the listing it was read from; the workspace reconciles it against a fresh
+    /// listing instead of reading and parsing every note again.
+    pub fn start(
+        &mut self,
+        root: PathBuf,
+        watching: bool,
+        seed: Option<Seed>,
+    ) -> Result<(), String> {
         if self.jobs.is_some() && self.root == root && self.watching == watching {
+            if let Some((index, listed)) = seed {
+                self.adopt(index, listed);
+            }
             return Ok(());
         }
         // The watcher holds its own sender, so explicitly terminate the old worker.
@@ -252,12 +272,13 @@ impl Notes {
             workspace: None,
             watcher: None,
             own: HashMap::new(),
+            seed: None,
         };
         rune::task::serve("margen-notes", job_receiver, move |job| ops.handle(job))
             .map_err(|error| format!("{}: {error}", i18n::t(Msg::NotesWorkerFailed)))?;
         // The watcher covers the vault from launch, not only from the first command. Its
         // recursive snapshot is why this is the worker's job and not the window's.
-        let _ = job_sender.send(Job::Start);
+        let _ = job_sender.send(Job::Start(seed));
         self.jobs = Some(job_sender);
         self.results = Some(message_receiver);
         self.root = root;
@@ -267,6 +288,14 @@ impl Notes {
 
     fn send(&mut self, op: Op) -> bool {
         self.send_job(Job::Op(op))
+    }
+
+    /// Hands the worker an index the window just rebuilt, with the listing it was read from. It
+    /// carries no answer, so it does not count as an in-flight command.
+    pub(crate) fn adopt(&self, index: Arc<Index>, listed: Vec<Entry>) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job::Adopt((index, listed)));
+        }
     }
 
     fn send_job(&mut self, job: Job) -> bool {
@@ -341,6 +370,8 @@ struct Ops {
     waker: Arc<Mutex<Option<Waker>>>,
     watching: bool,
     workspace: Option<Workspace<LocalFs>>,
+    /// The window's index, and the listing it was read from, waiting for the workspace to load.
+    seed: Option<Seed>,
     /// Kept only to keep the watcher's thread alive; dropping it stops the watcher.
     watcher: Option<Watcher>,
     /// Paths this app wrote, with how many pending watcher events they still explain.
@@ -350,14 +381,26 @@ struct Ops {
 impl Ops {
     fn handle(&mut self, job: Job) -> ControlFlow<()> {
         match job {
-            Job::Start => {
+            Job::Start(seed) => {
                 self.watch_vault();
+                self.seed = seed;
                 let result = self
                     .ensure()
                     .and_then(|workspace| vault::block_on(workspace.load_bookmarks()));
                 self.send(NotesMessage::Bookmarks(
                     result.map_err(|error| error.to_string()),
                 ));
+            }
+            Job::Adopt((index, listed)) => {
+                let result = self
+                    .ensure()
+                    .and_then(|workspace| vault::block_on(workspace.adopt_index(index, &listed)));
+                if let Err(error) = result {
+                    self.send(NotesMessage::Notice(format!(
+                        "{}: {error}",
+                        i18n::t(Msg::VaultNotReread)
+                    )));
+                }
             }
             Job::Stop => return ControlFlow::Break(()),
             Job::Op(op) => self.run(op),
@@ -508,7 +551,13 @@ impl Ops {
         if self.workspace.is_none() {
             let storage = LocalFs::open(&self.root)
                 .map_err(|error| WorkspaceError::Vault(core_vault::VaultError::Io(error)))?;
-            let workspace = vault::block_on(Workspace::load(storage))?;
+            let loaded = match self.seed.take() {
+                Some((index, listed)) => {
+                    vault::block_on(Workspace::load_seeded(storage, index, listed))
+                }
+                None => vault::block_on(Workspace::load(storage)),
+            };
+            let workspace = loaded?;
             self.workspace = Some(workspace);
             self.watch_vault();
             self.send(NotesMessage::Ready { error: None });
@@ -828,7 +877,7 @@ impl Ops {
         );
         let tree_index = vault::build_tree_index(&tree);
         Some(VaultRefresh {
-            index: workspace.index().clone(),
+            index: workspace.index_snapshot(),
             tree,
             tree_index,
         })
@@ -865,8 +914,10 @@ fn summarize(report: &core_workspace::RenameReport) -> RenameSummary {
 }
 
 impl State {
-    /// Starts the operations worker now that the vault root is known. Called from `apply_vault`.
-    pub(crate) fn start_notes(&mut self) {
+    /// Starts the operations worker now that the vault root is known. Called from `apply_vault`,
+    /// right after the loaded index was installed. `listed` is the listing that index was read
+    /// from, so the worker reconciles instead of reading and parsing the vault again.
+    pub(crate) fn start_notes(&mut self, listed: Vec<Entry>) {
         if self.root.as_os_str().is_empty() {
             return;
         }
@@ -875,7 +926,12 @@ impl State {
             self.template_picker = Default::default();
             self.trash_dialog = None;
         }
-        if let Err(error) = self.notes.start(self.root.clone(), !self.sync) {
+        // The index the window just built seeds the worker: the vault is read once at startup.
+        let seed = Arc::clone(&self.index);
+        if let Err(error) = self
+            .notes
+            .start(self.root.clone(), !self.sync, Some((seed, listed)))
+        {
             self.notice = Some(error);
         }
     }
@@ -1018,7 +1074,7 @@ impl State {
     }
 
     fn adopt_refresh(&mut self, refresh: VaultRefresh) {
-        self.install_index(refresh.index);
+        self.install_snapshot(refresh.index);
         self.replace_explorer_tree(refresh.tree, refresh.tree_index);
         self.revision += 1;
         if self.palette.is_open() {

@@ -5,10 +5,12 @@
 //! `watch`. They share the fields of this type, which stays private to the crate.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use core_config::{Platform, Settings, VAULT_SETTINGS_PATH};
 use core_index::Index;
-use core_vault::{ReplaceOutcome, Storage, VaultError, VaultPath};
+use core_vault::{Entry, ReplaceOutcome, Storage, VaultError, VaultPath};
 
 use crate::change::Change;
 use crate::error::{Result, WorkspaceError};
@@ -22,6 +24,93 @@ mod test_support;
 mod tests {
     use super::test_support::{MemoryStorage, block_on, path};
     use super::*;
+
+    #[test]
+    fn seeded_load_reuses_the_index_and_rereads_only_what_changed() {
+        block_on(async {
+            let storage = MemoryStorage::new()
+                .with_file("Kept.md", "kept text\n")
+                .with_file("Grown.md", "short\n")
+                .with_file("Gone.md", "gone\n");
+            let seed = Arc::new(Index::from_sources(vec![
+                (path("Kept.md"), "kept text\n".to_owned()),
+                (path("Grown.md"), "short\n".to_owned()),
+                (path("Gone.md"), "gone\n".to_owned()),
+            ]));
+            let listed = storage.list().await.unwrap();
+            // Changes made while the index is handed to the worker: a delete, a create and an
+            // edit. The listing reconciles the first two and the stamp catches the third.
+            storage.remove("Gone.md");
+            storage.write("New.md", "new note\n");
+            storage.write("Grown.md", "longer text now\n");
+
+            let workspace = Workspace::load_seeded(storage, Arc::clone(&seed), listed)
+                .await
+                .unwrap();
+            let index = workspace.index();
+            assert_eq!(
+                index.note(&path("Kept.md")).unwrap().source(),
+                "kept text\n"
+            );
+            assert_eq!(
+                index.note(&path("Grown.md")).unwrap().source(),
+                "longer text now\n"
+            );
+            assert_eq!(index.note(&path("New.md")).unwrap().source(), "new note\n");
+            assert!(!index.contains(&path("Gone.md")));
+            assert_eq!(workspace.is_dir(&path("New.md")), Some(false));
+
+            // The seed the caller still holds is untouched: changes copy the shared maps.
+            assert_eq!(seed.note(&path("Grown.md")).unwrap().source(), "short\n");
+            assert!(seed.contains(&path("Gone.md")));
+            assert!(!seed.contains(&path("New.md")));
+        });
+    }
+
+    #[test]
+    fn seeded_load_rereads_a_same_size_edit_it_cannot_prove_is_old() {
+        block_on(async {
+            let storage = MemoryStorage::new().with_file("Note.md", "first\n");
+            // The listing the window read, before the external edit that kept the byte count.
+            let listed = storage.list().await.unwrap();
+            storage.write("Note.md", "other\n");
+            let seed = Arc::new(Index::from_sources(vec![(
+                path("Note.md"),
+                "first\n".to_owned(),
+            )]));
+
+            // A storage that reports no modification time proves nothing, so it is read again.
+            let workspace = Workspace::load_seeded(storage, seed, listed).await.unwrap();
+            assert_eq!(
+                workspace.index().note(&path("Note.md")).unwrap().source(),
+                "other\n"
+            );
+        });
+    }
+
+    #[test]
+    fn adopting_a_fresh_index_keeps_the_path_cache_in_sync() {
+        block_on(async {
+            let storage = MemoryStorage::new().with_file("A.md", "old text\n");
+            let mut workspace = Workspace::load(storage.clone()).await.unwrap();
+
+            storage.write("A.md", "fresh text\n");
+            storage.write("B.md", "second\n");
+            let fresh = Arc::new(Index::from_sources(vec![
+                (path("A.md"), "fresh text\n".to_owned()),
+                (path("B.md"), "second\n".to_owned()),
+            ]));
+            let listed = storage.list().await.unwrap();
+            workspace.adopt_index(fresh, &listed).await.unwrap();
+
+            assert_eq!(
+                workspace.index().note(&path("A.md")).unwrap().source(),
+                "fresh text\n"
+            );
+            assert_eq!(workspace.is_dir(&path("B.md")), Some(false));
+            assert!(workspace.contains(&path("B.md")));
+        });
+    }
 
     #[test]
     fn link_mention_reads_current_disk_contents_and_updates_the_index() {
@@ -95,7 +184,9 @@ mod tests {
 pub struct Workspace<S: Storage> {
     pub(crate) storage: S,
     pub(crate) settings: Settings,
-    pub(crate) index: Index,
+    /// Shared with every snapshot handed out through [`Workspace::index_snapshot`]: a change
+    /// copies the maps only when a snapshot still holds them.
+    pub(crate) index: Arc<Index>,
     /// Every known file and folder, with `true` for folders.
     pub(crate) entries: BTreeMap<VaultPath, bool>,
     /// Bumped when `apply` removes or moves a path, so pending rewrite plans can expire.
@@ -144,16 +235,134 @@ impl<S: Storage> Workspace<S> {
         Ok(Self {
             storage,
             settings,
-            index,
+            index: Arc::new(index),
             entries,
             generation: 0,
             invalidated: BTreeMap::new(),
         })
     }
 
+    /// Loads the workspace on top of an index the caller already built from the same vault.
+    ///
+    /// The window reads the vault once at startup and the operations worker seeds itself from that
+    /// index instead of reading and parsing every note a second time. `listed` is the listing the
+    /// index was read from; it is what lets the reconciliation tell an untouched note from one
+    /// that changed while the index was handed over. See [`Workspace::adopt_index`] for the rule.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot list the vault or read a reconciled note, or when the
+    /// settings file is not valid TOML.
+    pub async fn load_seeded(storage: S, index: Arc<Index>, listed: Vec<Entry>) -> Result<Self> {
+        let seeded = stamps(&listed);
+        let current = storage.list().await?;
+        let settings = read_settings(&storage, Platform::current()).await?;
+        let mut workspace = Self {
+            storage,
+            settings,
+            index,
+            entries: BTreeMap::new(),
+            generation: 0,
+            invalidated: BTreeMap::new(),
+        };
+        workspace.reconcile_seed(current, seeded).await?;
+        Ok(workspace)
+    }
+
+    /// Installs an index the caller just rebuilt from disk, such as the one a sync refresh built,
+    /// and reconciles it with the vault as it stands now.
+    ///
+    /// `listed` is the listing the caller's index was read from. Anything the listing cannot prove
+    /// unchanged is read again: a size or modification time that moved, an entry the listing does
+    /// not name, or a note whose time the storage cannot report. A same-size edit is therefore not
+    /// lost just because the index arrived late, and the check costs one listing, no extra parse.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage cannot list the vault or read a reconciled note.
+    pub async fn adopt_index(&mut self, index: Arc<Index>, listed: &[Entry]) -> Result<()> {
+        let seeded = stamps(listed);
+        self.index = index;
+        let current = self.storage.list().await?;
+        self.reconcile_seed(current, seeded).await
+    }
+
+    /// Reconciles the seeded index and the path cache with a listing of the vault.
+    ///
+    /// Paths that no longer name a Markdown note leave the index, markdown entries the index does
+    /// not know are read, and a note whose stamp moved since `seeded` was listed is read again.
+    /// A note the stamp proves untouched keeps its parsed record, which is what makes seeding
+    /// worth the handover.
+    async fn reconcile_seed(
+        &mut self,
+        listed: Vec<Entry>,
+        seeded: BTreeMap<VaultPath, Stamp>,
+    ) -> Result<()> {
+        let mut current = BTreeMap::new();
+        let mut entries = BTreeMap::new();
+        for entry in listed {
+            current.insert(
+                entry.path.clone(),
+                Stamp {
+                    size: entry.size,
+                    modified: entry.modified,
+                },
+            );
+            entries.insert(entry.path, entry.is_dir);
+        }
+
+        let stale: Vec<VaultPath> = self
+            .index
+            .paths()
+            .filter(|path| entries.get(*path) != Some(&false) || !path.is_markdown())
+            .cloned()
+            .collect();
+        for path in stale {
+            self.index_mut().remove(&path);
+        }
+
+        let mut reread = Vec::new();
+        for (path, entry) in &entries {
+            if *entry || !path.is_markdown() {
+                continue;
+            }
+            let Some(stamp) = current.get(path) else {
+                continue;
+            };
+            // Only a modification time that still matches the caller's listing, with the size
+            // the index was built from, proves the note did not change after it was read. A
+            // storage that reports no time proves nothing, so the note is read again.
+            let fresh = stamp.modified.is_some()
+                && seeded.get(path) == Some(stamp)
+                && self.index.note(path).map(|note| note.source().len() as u64) == Some(stamp.size);
+            if !fresh {
+                reread.push(path.clone());
+            }
+        }
+        self.entries = entries;
+        for path in reread {
+            self.reload(&path).await?;
+        }
+        Ok(())
+    }
+
     /// The note index, rebuilt from the notes the workspace loaded.
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// The index as a snapshot that stays valid while the workspace keeps changing it.
+    ///
+    /// Cloning a snapshot is cheap, so callers that hand one to another thread do not copy the
+    /// vault's text.
+    pub fn index_snapshot(&self) -> Arc<Index> {
+        Arc::clone(&self.index)
+    }
+
+    /// The index for writing. Shared maps are copied here, once, on the first change after a
+    /// snapshot was taken.
+    pub(crate) fn index_mut(&mut self) -> &mut Index {
+        Arc::make_mut(&mut self.index)
     }
 
     /// The vault settings in effect. They are not reloaded when another window edits the file.
@@ -194,7 +403,7 @@ impl<S: Storage> Workspace<S> {
             .await?
         {
             ReplaceOutcome::Replaced => {
-                self.index.upsert(source_path.clone(), &updated);
+                self.index_mut().upsert(source_path.clone(), &updated);
                 Ok(Some(updated))
             }
             ReplaceOutcome::Changed => Err(WorkspaceError::ChangedOnDisk {
@@ -278,7 +487,7 @@ impl<S: Storage> Workspace<S> {
             .cloned()
             .collect();
         for path in stale {
-            self.index.remove(&path);
+            self.index_mut().remove(&path);
         }
 
         let new_notes: Vec<VaultPath> = listed
@@ -319,9 +528,9 @@ impl<S: Storage> Workspace<S> {
                         continue;
                     }
                     if let Ok(source) = String::from_utf8(bytes) {
-                        self.index.upsert(path, &source);
+                        self.index_mut().upsert(path, &source);
                     } else {
-                        self.index.remove(&path);
+                        self.index_mut().remove(&path);
                     }
                 }
                 Err(VaultError::NotFound { .. }) => self.forget(&path),
@@ -391,16 +600,24 @@ impl<S: Storage> Workspace<S> {
         Ok(())
     }
 
-    /// Reads a note again and updates the index, treating a missing file as deleted.
+    /// Reads a note again and updates the index, treating a missing file as deleted. Text that
+    /// still matches the record is not parsed again: a reconciliation may re-read a note it
+    /// cannot prove untouched, and that must cost a read, not a parse.
     pub(crate) async fn reload(&mut self, path: &VaultPath) -> Result<()> {
         match self.storage.read(path).await {
             Ok(bytes) => {
+                if self.index.note(path).map(|note| note.source().as_bytes())
+                    == Some(bytes.as_slice())
+                {
+                    self.insert_path(path, false);
+                    return Ok(());
+                }
                 if let Ok(source) = String::from_utf8(bytes) {
-                    self.index.upsert(path.clone(), &source);
+                    self.index_mut().upsert(path.clone(), &source);
                 } else {
                     // A note that is not UTF-8 cannot be indexed; one that was indexed before is
                     // dropped so the index never serves stale text.
-                    self.index.remove(path);
+                    self.index_mut().remove(path);
                 }
                 self.insert_path(path, false);
                 Ok(())
@@ -423,7 +640,7 @@ impl<S: Storage> Workspace<S> {
             .collect();
         for entry in removed {
             self.entries.remove(&entry);
-            self.index.remove(&entry);
+            self.index_mut().remove(&entry);
         }
         let stale: Vec<VaultPath> = self
             .index
@@ -432,7 +649,7 @@ impl<S: Storage> Workspace<S> {
             .cloned()
             .collect();
         for entry in stale {
-            self.index.remove(&entry);
+            self.index_mut().remove(&entry);
         }
     }
 
@@ -510,7 +727,7 @@ impl<S: Storage> Workspace<S> {
     pub(crate) fn index_move(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
         for (from, to, is_dir) in moved {
             if !is_dir {
-                self.index.rename(from, to.clone());
+                self.index_mut().rename(from, to.clone());
             }
         }
     }
@@ -519,7 +736,7 @@ impl<S: Storage> Workspace<S> {
     pub(crate) fn index_rollback(&mut self, moved: &[(VaultPath, VaultPath, bool)]) {
         for (from, to, is_dir) in moved.iter().rev() {
             if !is_dir {
-                self.index.rename(to, from.clone());
+                self.index_mut().rename(to, from.clone());
             }
         }
     }
@@ -533,6 +750,30 @@ impl<S: Storage> Workspace<S> {
             self.insert_path(to, *is_dir);
         }
     }
+}
+
+/// What a listing reported for one path: how the reconciliation tells a note the caller already
+/// read from one that changed before or after it handed the index over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+/// The stamps of a listing, keyed by path.
+fn stamps(listed: &[Entry]) -> BTreeMap<VaultPath, Stamp> {
+    listed
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                Stamp {
+                    size: entry.size,
+                    modified: entry.modified,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Reads `.app/settings.toml`, falling back to the defaults when it is missing.

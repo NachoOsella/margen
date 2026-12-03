@@ -619,7 +619,8 @@ impl<S: Storage> Workspace<S> {
                 .await
             {
                 Ok(ReplaceOutcome::Replaced) => {
-                    self.index.upsert(rewrite.path.clone(), &rewrite.contents);
+                    self.index_mut()
+                        .upsert(rewrite.path.clone(), &rewrite.contents);
                     self.insert_path(&rewrite.path, false);
                     report.rewritten.push(rewrite.path);
                 }

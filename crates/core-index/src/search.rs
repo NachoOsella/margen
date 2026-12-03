@@ -9,8 +9,12 @@
 //!
 //! Each hit carries up to three matching lines. A snippet shows at most [`MAX_SNIPPET_BYTES`]
 //! bytes around the first match on that line and reports the byte ranges to highlight.
+//!
+//! Matching a query means reading every note's text, so on native targets the scan is split
+//! across threads and the results are merged back into one ordered list. The order does not
+//! depend on how the work was split: score first, then the folded title, then the path.
 
-use std::cmp::Reverse;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -32,6 +36,10 @@ const MAX_SNIPPET_BYTES: usize = 200;
 const MAX_MATCHES: usize = 500;
 /// Score added for every term that also matches the note title.
 const TITLE_BONUS: u32 = 25;
+/// Note text each thread needs for a split scan to pay for its start. Starting a thread costs
+/// about as long as scanning this much text; below it the spawn costs more than it saves.
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_CHUNK_BYTES: usize = 128 * 1024;
 
 /// How a query is matched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,9 +55,9 @@ pub struct SearchOptions {
 impl Index {
     /// Search the vault. With an empty query or a limit of zero, the result is empty.
     ///
-    /// Hits are ordered by score, then by title. A hit with no text terms, such as `tag:#ux`,
-    /// carries no snippets. Text terms match case-insensitively; [`Index::search_with`] can
-    /// match the query's case instead.
+    /// Hits are ordered by score, then by title, then by path. A hit with no text terms, such as
+    /// `tag:#ux`, carries no snippets. Text terms match case-insensitively; [`Index::search_with`]
+    /// can match the query's case instead.
     ///
     /// # Errors
     ///
@@ -78,61 +86,160 @@ impl Index {
             return Ok(Vec::new());
         }
 
-        let mut candidates: Vec<(&Note, u32)> = Vec::new();
-        for note in self.notes.values() {
-            let path_folded = if query.paths.is_empty() {
-                String::new()
-            } else {
-                fold(note.path.as_str())
-            };
-            let file_folded = if query.files.is_empty() {
-                String::new()
-            } else {
-                fold(note.path.file_name())
-            };
-            if !query.filters_match(note, &path_folded, &file_folded) {
-                continue;
-            }
-
-            let title_folded = if query.text.is_empty() {
-                String::new()
-            } else {
-                fold(&note.title)
-            };
-            let mut score = 0;
-            let mut matched = true;
-            for term in &query.text {
-                let count = term.count(note, query.match_case);
-                if count == 0 {
-                    matched = false;
-                    break;
-                }
-                score += count as u32;
-                if term.matches_title(&note.title, &title_folded, query.match_case) {
-                    score += TITLE_BONUS;
-                }
-            }
-            if matched {
-                candidates.push((note, score));
-            }
+        let mut candidates = self.candidates(&query);
+        if candidates.len() > limit {
+            // Only `limit` hits are reported, so partition before sorting: a query that matches
+            // most of the vault must not order every note.
+            candidates.select_nth_unstable_by(limit - 1, best_first);
+            candidates.truncate(limit);
         }
-
-        candidates.sort_by_cached_key(|(note, score)| (Reverse(*score), fold(&note.title)));
-        candidates.truncate(limit);
+        candidates.sort_unstable_by(best_first);
         Ok(candidates
             .into_iter()
-            .map(|(note, score)| SearchHit {
-                path: note.path.clone(),
-                title: note.title.clone(),
-                score,
+            .map(|candidate| SearchHit {
+                path: candidate.note.path.clone(),
+                title: candidate.note.title.clone(),
+                score: candidate.score,
                 snippets: if query.text.is_empty() {
                     Vec::new()
                 } else {
-                    snippets(note, query.ranges(note))
+                    snippets(candidate.note, query.ranges(candidate.note))
                 },
             })
             .collect())
     }
+
+    /// Score the notes `query` accepts, splitting the scan across threads on native targets.
+    fn candidates(&self, query: &Query) -> Vec<Candidate<'_>> {
+        let notes: Vec<&Note> = self.notes.values().collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = scan_threads();
+            if threads > 1 {
+                let bytes: usize = notes.iter().map(|note| note.source.len()).sum();
+                if bytes >= threads * PARALLEL_CHUNK_BYTES {
+                    return scan_parallel(query, &notes, threads, bytes);
+                }
+            }
+        }
+        scan_notes(query, &notes)
+    }
+}
+
+/// A note that passed every term, with the key the order needs.
+struct Candidate<'a> {
+    note: &'a Note,
+    score: u32,
+    /// Folded title: the title bonus and the tie-break both read it, so it is folded once.
+    title_key: String,
+}
+
+/// Score `notes` against `query`, in the order given.
+fn scan_notes<'a>(query: &Query, notes: &[&'a Note]) -> Vec<Candidate<'a>> {
+    let mut candidates = Vec::new();
+    for &note in notes {
+        let path_folded = if query.paths.is_empty() {
+            String::new()
+        } else {
+            fold(note.path.as_str())
+        };
+        let file_folded = if query.files.is_empty() {
+            String::new()
+        } else {
+            fold(note.path.file_name())
+        };
+        if !query.filters_match(note, &path_folded, &file_folded) {
+            continue;
+        }
+
+        let mut score = 0;
+        let mut matched = true;
+        for term in &query.text {
+            let count = term.count(note, query.match_case);
+            if count == 0 {
+                matched = false;
+                break;
+            }
+            score += count as u32;
+        }
+        if !matched {
+            continue;
+        }
+
+        // The folded title is the tie-break the order needs and the text the title bonus reads,
+        // so it is folded once per surviving note and never for the notes the terms rejected.
+        let title_key = fold(&note.title);
+        for term in &query.text {
+            if term.matches_title(&note.title, &title_key, query.match_case) {
+                score += TITLE_BONUS;
+            }
+        }
+        candidates.push(Candidate {
+            note,
+            score,
+            title_key,
+        });
+    }
+    candidates
+}
+
+/// Scan each chunk on its own thread. A chunk whose thread cannot be created runs on this
+/// thread, so a constrained process still answers.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_parallel<'a>(
+    query: &Query,
+    notes: &[&'a Note],
+    threads: usize,
+    bytes: usize,
+) -> Vec<Candidate<'a>> {
+    // Chunks hold about the same amount of text, so one long note does not own a thread.
+    let target = bytes.div_ceil(threads).max(1);
+    let mut bounds = Vec::with_capacity(threads + 1);
+    bounds.push(0);
+    let mut taken = 0;
+    for (index, note) in notes.iter().enumerate() {
+        taken += note.source.len();
+        if taken >= target && bounds.len() < threads && index + 1 < notes.len() {
+            bounds.push(index + 1);
+            taken = 0;
+        }
+    }
+    bounds.push(notes.len());
+
+    std::thread::scope(|scope| {
+        let mut parts = Vec::with_capacity(threads);
+        for pair in bounds.windows(2) {
+            let part = &notes[pair[0]..pair[1]];
+            let spawned = std::thread::Builder::new()
+                .spawn_scoped(scope, move || scan_notes(query, part))
+                .ok();
+            parts.push((part, spawned));
+        }
+        parts
+            .into_iter()
+            .flat_map(|(part, spawned)| match spawned {
+                Some(handle) => handle.join().expect("a note scan does not panic"),
+                None => scan_notes(query, part),
+            })
+            .collect()
+    })
+}
+
+/// Best hit first: higher score, then the folded title, then the path. The path breaks the last
+/// tie, so the order is total and the same however the notes were split.
+fn best_first(a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
+    b.score
+        .cmp(&a.score)
+        .then_with(|| a.title_key.cmp(&b.title_key))
+        .then_with(|| a.note.path.cmp(&b.note.path))
+}
+
+/// Threads a search may use. The count is read once: a query asks for it on every keystroke and
+/// asking the OS costs tens of microseconds.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
 }
 
 /// A note that matched a search query.
@@ -796,5 +903,74 @@ mod tests {
 
         let hits = index.search("file:\"Quotes\"", 10).unwrap();
         assert_eq!(paths(&hits), ["Quotes.md"]);
+    }
+
+    #[test]
+    fn the_limit_returns_the_best_hits_in_order() {
+        let mut index = Index::new();
+        for (file, source) in [
+            ("One.md", "word word word\n"),
+            ("Two.md", "word word\n"),
+            ("Three.md", "word\n"),
+            ("Four.md", "word\n"),
+            ("Five.md", "word local\n"),
+        ] {
+            index.upsert(path(file), source);
+        }
+
+        let all = index.search("word", 10).unwrap();
+        assert_eq!(all.len(), 5);
+        for limit in 1..all.len() {
+            assert_eq!(
+                index.search("word", limit).unwrap(),
+                all[..limit],
+                "limit {limit} keeps the best hits in order"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_scores_and_titles_are_ordered_by_path() {
+        let mut index = Index::new();
+        for file in ["Two/Note.md", "One/Note.md", "Three/Note.md"] {
+            index.upsert(path(file), "shared words\n");
+        }
+
+        let hits = index.search("shared", 10).unwrap();
+        assert_eq!(
+            paths(&hits),
+            ["One/Note.md", "Three/Note.md", "Two/Note.md"],
+            "a tie falls back to the path, whatever order the notes were indexed in"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_split_scan_merges_back_into_one_order() {
+        let mut index = Index::new();
+        for number in 0..64 {
+            let file = format!("Notes/Note {number:02}.md");
+            let source = if number % 3 == 0 {
+                format!("# Note {number}\n\nlocal models keep notes private.\n")
+            } else {
+                "# Note\n\nlocal models keep notes private.\n".to_owned()
+            };
+            index.upsert(path(&file), &source);
+        }
+
+        let query = Query::parse("local private", SearchOptions::default()).expect("valid query");
+        let notes: Vec<&Note> = index.notes.values().collect();
+        let bytes: usize = notes.iter().map(|note| note.source.len()).sum();
+        let sequential: Vec<(String, u32)> = scan_notes(&query, &notes)
+            .into_iter()
+            .map(|candidate| (candidate.note.path.as_str().to_owned(), candidate.score))
+            .collect();
+        for threads in [1, 2, 3, 8] {
+            let split: Vec<(String, u32)> = scan_parallel(&query, &notes, threads, bytes)
+                .into_iter()
+                .map(|candidate| (candidate.note.path.as_str().to_owned(), candidate.score))
+                .collect();
+            assert_eq!(split, sequential, "{threads} threads");
+        }
     }
 }

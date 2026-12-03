@@ -36,7 +36,7 @@ impl<S: Storage> Workspace<S> {
             let path = self.unique_child(folder, "Untitled", ChildKind::Note, &taken)?;
             match self.storage.create_new(&path, b"").await {
                 Ok(()) => {
-                    self.index.upsert(path.clone(), "");
+                    self.index_mut().upsert(path.clone(), "");
                     self.insert_path(&path, false);
                     return Ok(path);
                 }
@@ -135,7 +135,7 @@ impl<S: Storage> Workspace<S> {
 
         match self.storage.create_new(&path, source.as_bytes()).await {
             Ok(()) => {
-                self.index.upsert(path.clone(), &source);
+                self.index_mut().upsert(path.clone(), &source);
                 self.insert_path(&path, false);
                 Ok(DailyNote {
                     path,
@@ -199,7 +199,7 @@ impl<S: Storage> Workspace<S> {
             .await?
         {
             ReplaceOutcome::Replaced => {
-                self.index.upsert(note.clone(), &updated);
+                self.index_mut().upsert(note.clone(), &updated);
                 Ok(())
             }
             ReplaceOutcome::Changed => Err(WorkspaceError::ChangedOnDisk { path: note.clone() }),
@@ -248,7 +248,7 @@ impl<S: Storage> Workspace<S> {
                     if path.is_markdown()
                         && let Ok(source) = std::str::from_utf8(contents)
                     {
-                        self.index.upsert(path.clone(), source);
+                        self.index_mut().upsert(path.clone(), source);
                     }
                     return Ok(path);
                 }

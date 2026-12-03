@@ -19,7 +19,9 @@
 //!
 //! # What the workspace owns
 //!
-//! - The note index, rebuilt from the storage when the workspace loads.
+//! - The note index, rebuilt from the storage when the workspace loads, or taken from a caller
+//!   that already read the vault and reconciled against the listing it read (see
+//!   [`Workspace::load_seeded`]).
 //! - The settings read from `.app/settings.toml`, with [`core_config::Settings::default`] when
 //!   the file is missing.
 //! - A path cache of every file and folder, so unique names and existence checks do not hit the

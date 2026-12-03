@@ -685,7 +685,7 @@ impl State {
         }
         self.indexed_saves.insert(path, built.request);
         if built.request <= self.refresh_save_watermark {
-            self.edit_index(vault::IndexEdit::Refresh(built.note.path));
+            self.edit_index(vault::IndexEdit::Refresh(built.note.path.clone()));
         } else {
             self.edit_index(vault::IndexEdit::Insert(Box::new(built.note)));
         }
@@ -2146,7 +2146,7 @@ impl State {
                 self.embeds.adopt(&self.root, &vault.tree);
                 self.pdf.adopt(&self.root);
                 self.replace_explorer_tree(vault.tree, vault.tree_index);
-                self.install_index(vault.index);
+                self.install_snapshot(vault.index);
                 self.graph.seed(self.index_revision, vault.graph, true);
                 self.expanded.clear();
                 self.toggled_callouts.clear();
@@ -2154,7 +2154,7 @@ impl State {
                     .legacy_trash
                     .then(|| crate::i18n::t(crate::i18n::Msg::LegacyTrashKept).to_owned());
                 self.loading = false;
-                self.start_notes();
+                self.start_notes(vault.listed);
                 self.error = vault.note_error;
                 self.recent.clear();
                 let id = self.allocate_tab_id();
@@ -2223,7 +2223,10 @@ impl State {
         };
         self.embeds.adopt(&self.root, &refreshed.tree);
         self.replace_explorer_tree(refreshed.tree, refreshed.tree_index);
-        self.install_index(refreshed.index);
+        self.install_snapshot(Arc::clone(&refreshed.index));
+        // The worker takes the same index, so a command after the sync plans against the files
+        // the refresh just read instead of its older copy.
+        self.notes.adopt(refreshed.index, refreshed.listed);
         self.graph.seed(self.index_revision, refreshed.graph, false);
         let mut kept = Vec::new();
         for pane in &mut self.panes {
@@ -2262,10 +2265,17 @@ impl State {
         }
     }
 
-    /// Install an index revision and re-run the search pane against it.
+    /// Install an owned index revision, for tests and callers that built one.
+    #[cfg(test)]
     pub(crate) fn install_index(&mut self, index: Index) {
+        self.install_snapshot(Arc::new(index));
+    }
+
+    /// Install an index revision and re-run the search pane against it. A snapshot keeps its
+    /// shared note records, so installing one never copies the vault's text.
+    pub(crate) fn install_snapshot(&mut self, index: Arc<Index>) {
         self.disk_epoch += 1;
-        self.index = Arc::new(index);
+        self.index = index;
         self.index_epoch += 1;
         self.index_revision += 1;
         self.refresh_save_watermark = self.next_save_request;
@@ -2746,6 +2756,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.drop_stale_props();
     changed |= editor_view::poll(state, now, tx);
+    changed |= state.poll_preview(now, tx);
     changed |= search::poll(state, now, tx);
     changed |= rightpanel::poll(state);
     changed |= graph::poll(state, now, tx);
@@ -2797,6 +2808,28 @@ fn scene_kitchen_sink(state: &mut State) {
         return;
     }
     let _ = state.open_sync(KITCHEN_SINK_NOTE);
+}
+
+/// `--scene callouts`: a note with a callout in live preview, off the caret so the badge shows.
+fn scene_callouts(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync("Notes/UX/Affordances tell users what is possible.md");
+    state.sync_editors();
+    editor_view::scene(state, "An affordance is a promise");
+}
+
+/// `--scene callouts-reading`: the same note rendered by the reading view.
+fn scene_callouts_reading(state: &mut State) {
+    scene_callouts(state);
+    for pane in &mut state.panes {
+        for tab in &mut pane.tabs {
+            if tab.note.is_some() {
+                tab.editor.mode = editor_view::Mode::Reading;
+            }
+        }
+    }
 }
 
 fn scene_kitchen_sink_light(state: &mut State) {
@@ -3252,6 +3285,8 @@ fn main() {
             ("pdf-light", scene_pdf_light),
             ("pdf-embed", scene_pdf_embed),
             ("kitchen-sink", scene_kitchen_sink),
+            ("callouts", scene_callouts),
+            ("callouts-reading", scene_callouts_reading),
             ("kitchen-sink-light", scene_kitchen_sink_light),
             ("source-mode", scene_source_mode),
             ("vault-switcher", scene_vault_switcher),
@@ -3267,6 +3302,7 @@ fn main() {
             ("split-left-narrow", |state| scene_split_ratio(state, 0.05)),
             ("split-left-wide", |state| scene_split_ratio(state, 0.95)),
             ("wikilinks", wikilinks::scene),
+            ("wikilinks-preview", wikilinks::preview_scene),
             ("wikilinks-create", |state| {
                 wikilinks::scene(state);
                 state.wikilinks.create = Some("Ghost note".to_owned());
