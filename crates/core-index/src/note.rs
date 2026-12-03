@@ -40,7 +40,7 @@ pub struct NoteData {
     pub headings: Vec<Heading>,
     /// Wikilinks and embeds, frontmatter values first, with their exact source spans.
     pub links: Vec<LinkOccurrence>,
-    pub(crate) source: String,
+    pub(crate) source: Arc<str>,
     pub(crate) folded: Folded,
     /// Byte ranges of literal prose: what a mention search may read.
     pub(crate) prose: Vec<Range<usize>>,
@@ -60,7 +60,17 @@ impl Note {
     /// [`Index::upsert`](crate::Index::upsert); callers can run it on another thread and hand the
     /// result to [`Index::insert`](crate::Index::insert).
     pub fn build(path: VaultPath, source: &str) -> Self {
-        let document = parse(source);
+        Self::build_shared(path, Arc::from(source))
+    }
+
+    /// Parse a source the caller already shares.
+    ///
+    /// The record keeps the given allocation instead of copying the text again, so a caller
+    /// that materializes a vault as [`Arc`] strings pays for that text once. The web store uses
+    /// this to hand over the strings it derives from its cached bytes.
+    pub fn build_shared(path: VaultPath, source: Arc<str>) -> Self {
+        let text: &str = &source;
+        let document = parse(text);
         let title = title_of(&path);
         let aliases = aliases(&document);
         let tags = tags(&document);
@@ -81,10 +91,10 @@ impl Note {
                 tags,
                 headings,
                 links: core_markdown::link_occurrences(&document),
-                folded: Folded::new(source),
+                folded: Folded::new(text),
                 prose: document.prose.clone(),
-                line_starts: line_starts(source),
-                source: source.to_string(),
+                line_starts: line_starts(text),
+                source,
             }),
         }
     }

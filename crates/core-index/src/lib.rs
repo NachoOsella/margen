@@ -212,6 +212,20 @@ impl Index {
         index
     }
 
+    /// Index notes whose text the caller already shares.
+    ///
+    /// Each record keeps the [`Arc`] it was given instead of copying the text, so a caller that
+    /// materializes a vault as shared strings pays for that text once. Parsing runs on this
+    /// thread; a native caller with many notes can build them with [`Note::build_shared`] on
+    /// worker threads and insert the results here.
+    pub fn from_shared_sources(items: Vec<(VaultPath, Arc<str>)>) -> Self {
+        let mut index = Self::new();
+        for (path, source) in items {
+            index.insert_note(Note::build_shared(path, source));
+        }
+        index
+    }
+
     fn insert_note(&mut self, note: Note) {
         self.revision += 1;
         let path = note.path.clone();
@@ -532,6 +546,26 @@ mod tests {
 #[cfg(test)]
 mod from_sources_tests {
     use super::*;
+
+    fn path(value: &str) -> VaultPath {
+        VaultPath::new(value).unwrap()
+    }
+
+    #[test]
+    fn shared_sources_keep_the_callers_text() {
+        let source: Arc<str> = Arc::from("# One\n\nSee [[Two]] and #tag.\n");
+        let index = Index::from_shared_sources(vec![(path("One.md"), source.clone())]);
+
+        let note = index.note(&path("One.md")).expect("the note is indexed");
+        assert_eq!(note.source(), &*source);
+        assert_eq!(
+            note.source().as_ptr(),
+            source.as_ptr(),
+            "the record shares the caller's allocation instead of copying it"
+        );
+        assert_eq!(note.links[0].target, "Two");
+        assert_eq!(note.tags, ["tag"]);
+    }
 
     #[test]
     fn failed_thread_creation_falls_back_in_order() {
