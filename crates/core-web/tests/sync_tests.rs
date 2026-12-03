@@ -409,9 +409,20 @@ fn warm_start_rebuilds_files_index_and_cards_from_the_cache_alone() {
         store.dirty_paths().contains("Notes/One.md"),
         "the id annotation is queued for the next push"
     );
-    // The base blob came back too, ready for the next three-way merge.
+    // The base stays in the cache; the store does not hold a copy of every synced file.
+    // A three-way merge reads the one base it needs and verifies its blob SHA.
+    assert!(
+        store.bases.is_empty(),
+        "a warm start does not load merge bases eagerly"
+    );
+    assert!(
+        store.meta.bases.is_empty(),
+        "the sync state alone records the blob SHAs"
+    );
     assert_eq!(
-        store.bases.get("Welcome.md").map(Vec::as_slice),
+        pollster::block_on(store.cache.get_meta("base:Welcome.md"))
+            .unwrap()
+            .as_deref(),
         Some(b"# Welcome\n".as_slice())
     );
     assert_eq!(store.last_synced_unix(), None, "no sync has run yet");
@@ -491,9 +502,15 @@ fn local_edit_pushes_in_one_batch_and_tracks_the_new_base() {
         "the state records the pushed blob"
     );
     assert_eq!(
-        store.bases.get("Welcome.md").map(Vec::as_slice),
+        pollster::block_on(store.cache.get_meta("base:Welcome.md"))
+            .unwrap()
+            .as_deref(),
         Some(edited.as_bytes()),
-        "the pushed bytes become the next merge base"
+        "the pushed bytes persist as the next merge base"
+    );
+    assert!(
+        store.bases.is_empty(),
+        "the pushed base is read from the cache only when a merge needs it"
     );
     assert_eq!(store.meta.last_commit.as_deref(), Some("c2"));
     assert_eq!(store.last_synced_unix(), Some(NOW + 120));

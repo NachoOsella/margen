@@ -233,7 +233,8 @@ impl<H: HttpClient + ?Sized> HttpClient for HttpRef<'_, H> {
 /// refreshes only that path, so the cost of a normal edit does not grow with the vault. `files`
 /// is public for reads; code that replaces it wholesale must go through a load method, which
 /// rebuilds the views. `meta` persists the sync state and the pending local work, and `bases`
-/// holds the last synced bytes of each path for three-way merges.
+/// caches only the merge bases the current sync reads: the bytes of the whole vault stay in the
+/// cache until a three-way merge needs one.
 pub struct WebVaultStore<C: CacheBackend> {
     /// The cache everything persists through.
     pub cache: C,
@@ -249,7 +250,11 @@ pub struct WebVaultStore<C: CacheBackend> {
     /// `Arc` rather than `Rc` because the app's own event type crosses the UI handle's `Send`
     /// bound even on the single-threaded web runtime.
     pub files: Arc<BTreeMap<String, Vec<u8>>>,
-    /// Last synced bytes per path, for three-way merges.
+    /// Merge bases read during the current sync, by path.
+    ///
+    /// The cache stores a base for every synced path, and a three-way merge is its only reader.
+    /// Keeping a second copy of every base here made the store hold the vault twice; a sync now
+    /// reads the one base it needs and this map is cleared when it ends.
     pub bases: BTreeMap<String, Vec<u8>>,
     /// The file explorer's view, shared the same way as `files`.
     pub tree: Arc<VaultTree>,
@@ -376,27 +381,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
         files.retain(|path, _| VaultPath::new(path).is_ok());
         self.files = Arc::new(files);
 
-        let keys: Vec<_> = self
-            .meta
-            .bases
-            .keys()
-            .map(|path| base_meta_key(path))
-            .collect();
-        let mut cached_bases = self
-            .cache
-            .read_meta(&keys)
-            .await
-            .map_err(WebStoreError::Cache)?;
-        self.bases = self
-            .meta
-            .bases
-            .iter()
-            .zip(keys)
-            .filter_map(|((path, sha), key)| {
-                let bytes = cached_bases.remove(&key)?;
-                (blob_sha(&bytes) == *sha).then(|| (path.clone(), bytes))
-            })
-            .collect();
+        // Merge bases stay in the cache until a three-way merge reads the one it needs. Loading
+        // every base here duplicated the vault, and the sync state already records the blob SHA
+        // that a base has to match. The old meta index is dropped; `save_meta` persists that.
+        self.bases.clear();
+        self.meta.bases.clear();
 
         self.rebuild_derived_annotated().await?;
         self.sync_needs_rebuild = false;
@@ -464,6 +453,8 @@ impl<C: CacheBackend> WebVaultStore<C> {
         now_unix: i64,
     ) -> Result<SyncReport, WebStoreError> {
         let result = self.sync_remote(http, now_unix).await;
+        // Merge bases are a per-sync cache; the cache backend keeps the persisted copies.
+        self.bases.clear();
         if result.is_err() {
             // An ETag received before a failed pull does not describe the local snapshot.
             self.meta.etag = None;
@@ -853,16 +844,20 @@ impl<C: CacheBackend> WebVaultStore<C> {
     fn rebuild_derived_with(&mut self, cards: VaultCards) {
         self.rebuild_tree();
         self.content_revision += 1;
-        let sources: Vec<(VaultPath, String)> = self
+        let sources: Vec<(VaultPath, Arc<str>)> = self
             .files
             .iter()
             .filter_map(|(raw, bytes)| {
                 let path = VaultPath::new(raw).ok()?;
-                path.is_markdown()
-                    .then(|| (path, String::from_utf8_lossy(bytes).into_owned()))
+                path.is_markdown().then(|| {
+                    // One copy from the cached bytes into the shared text the note keeps; the
+                    // index never sees an intermediate owned string it has to copy again.
+                    let text = String::from_utf8_lossy(bytes);
+                    (path, Arc::from(text.as_ref()))
+                })
             })
             .collect();
-        self.index = Arc::new(Index::from_sources(sources));
+        self.index = Arc::new(Index::from_shared_sources(sources));
         self.vault_cards = cards;
         self.reload_reviews();
         self.reload_exams();
@@ -979,20 +974,14 @@ impl<C: CacheBackend> WebVaultStore<C> {
         self.meta.sync_state.set_blob(path, sha);
         self.meta.dirty_paths.remove(path.as_str());
         self.meta.deleted_paths.remove(path.as_str());
-        self.store_base(path, bytes, sha).await
+        self.store_base(path, bytes).await
     }
 
-    /// Caches `bytes` as the merge base of `path`, recorded under `sha`.
-    async fn store_base(
-        &mut self,
-        path: &VaultPath,
-        bytes: &[u8],
-        sha: &str,
-    ) -> Result<(), WebStoreError> {
-        self.bases.insert(path.as_str().to_owned(), bytes.to_vec());
-        self.meta
-            .bases
-            .insert(path.as_str().to_owned(), sha.to_owned());
+    /// Caches `bytes` as the merge base of `path`.
+    ///
+    /// The base lives in the cache only. A merge reads it back on demand, so a full sync does
+    /// not keep a second copy of every file it just pulled.
+    async fn store_base(&self, path: &VaultPath, bytes: &[u8]) -> Result<(), WebStoreError> {
         self.cache
             .put_meta(&base_meta_key(path.as_str()), bytes)
             .await
@@ -1034,7 +1023,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
 
     /// Merges `ours` and `theirs` over the last synced version, when the path is a mergeable
     /// text file with a verified base. `None` means a conflict copy must preserve both sides.
-    fn merge_text(&self, path: &VaultPath, ours: &[u8], theirs: &[u8]) -> Option<String> {
+    async fn merge_text(&mut self, path: &VaultPath, ours: &[u8], theirs: &[u8]) -> Option<String> {
         let extension = path.extension()?;
         if !MERGEABLE_EXTENSIONS
             .iter()
@@ -1045,22 +1034,39 @@ impl<C: CacheBackend> WebVaultStore<C> {
         if self.meta.sync_state.target() != self.target().as_ref() {
             return None;
         }
-        let base_sha = self.meta.sync_state.blob(path)?;
-        let base = self.bases.get(path.as_str())?;
-        if blob_sha(base) != base_sha
-            || base.contains(&0)
-            || ours.contains(&0)
-            || theirs.contains(&0)
-        {
+        let base_sha = self.meta.sync_state.blob(path)?.to_owned();
+        let base = self.merge_base(path, &base_sha).await?;
+        if base.contains(&0) || ours.contains(&0) || theirs.contains(&0) {
             return None;
         }
-        let base = std::str::from_utf8(base).ok()?;
+        let base = std::str::from_utf8(&base).ok()?;
         let ours = std::str::from_utf8(ours).ok()?;
         let theirs = std::str::from_utf8(theirs).ok()?;
         match merge3(base, ours, theirs) {
             MergeResult::Merged(text) => Some(text),
             MergeResult::Conflict => None,
         }
+    }
+
+    /// Reads the merge base the cache stored for `path`, when its bytes still match `sha`.
+    ///
+    /// A base is only needed when both sides edited the same file, so it is read on demand
+    /// instead of keeping one copy per synced note in memory. The map holds the bases this sync
+    /// touched, so a retry does not read the same record twice.
+    async fn merge_base(&mut self, path: &VaultPath, sha: &str) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.bases.get(path.as_str()) {
+            return (blob_sha(bytes) == sha).then(|| bytes.clone());
+        }
+        let bytes = self
+            .cache
+            .get_meta(&base_meta_key(path.as_str()))
+            .await
+            .ok()??;
+        if blob_sha(&bytes) != sha {
+            return None;
+        }
+        self.bases.insert(path.as_str().to_owned(), bytes.clone());
+        Some(bytes)
     }
 
     /// Pulls every remote change into the cache without losing local bytes, returning how many
@@ -1147,9 +1153,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
                         continue;
                     }
                     let remote_bytes = fetch_blob(client, repo, remote_sha).await?;
+                    // The lazy base read needs `&mut self`; own the local bytes before it.
+                    let local = local.clone();
                     if is_study_log(path) {
                         // Event-level reconciliation: keep every line from both devices.
-                        let merged = merge_jsonl(local, &remote_bytes);
+                        let merged = merge_jsonl(&local, &remote_bytes);
                         if merged == remote_bytes {
                             self.write_file(path, &remote_bytes).await?;
                             self.set_synced(path, &remote_bytes, remote_sha).await?;
@@ -1157,9 +1165,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
                         } else {
                             self.write_file(path, &merged).await?;
                             self.meta.dirty_paths.insert(path.as_str().to_owned());
-                            self.store_base(path, &remote_bytes, remote_sha).await?;
+                            self.store_base(path, &remote_bytes).await?;
                         }
-                    } else if let Some(merged) = self.merge_text(path, local, &remote_bytes) {
+                    } else if let Some(merged) = self.merge_text(path, &local, &remote_bytes).await
+                    {
                         if merged.as_bytes() == remote_bytes {
                             self.write_file(path, &remote_bytes).await?;
                             self.set_synced(path, &remote_bytes, remote_sha).await?;
@@ -1168,18 +1177,18 @@ impl<C: CacheBackend> WebVaultStore<C> {
                             let merged = merged.into_bytes();
                             self.write_file(path, &merged).await?;
                             self.meta.dirty_paths.insert(path.as_str().to_owned());
-                            self.store_base(path, &remote_bytes, remote_sha).await?;
+                            self.store_base(path, &remote_bytes).await?;
                         }
                     } else {
                         // Conflict: keep the local note, save the remote bytes as a copy.
                         let copy = new_conflict_copy(path, &date, &taken)?;
                         taken.insert(copy.clone());
                         self.write_file(&copy, &remote_bytes).await?;
-                        self.store_base(&copy, &remote_bytes, remote_sha).await?;
+                        self.store_base(&copy, &remote_bytes).await?;
                         self.meta.dirty_paths.insert(copy.as_str().to_owned());
                         self.meta.conflict_copies.push(copy.as_str().to_owned());
                         self.meta.dirty_paths.insert(path.as_str().to_owned());
-                        self.store_base(path, &remote_bytes, remote_sha).await?;
+                        self.store_base(path, &remote_bytes).await?;
                     }
                 }
                 Some(_) => {
@@ -1196,7 +1205,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                     let copy = new_conflict_copy(path, &date, &taken)?;
                     taken.insert(copy.clone());
                     self.write_file(&copy, &bytes).await?;
-                    self.store_base(&copy, &bytes, remote_sha).await?;
+                    self.store_base(&copy, &bytes).await?;
                     self.meta.dirty_paths.insert(copy.as_str().to_owned());
                     self.meta.conflict_copies.push(copy.as_str().to_owned());
                 }
@@ -1333,10 +1342,6 @@ impl<C: CacheBackend> WebVaultStore<C> {
             self.meta.dirty_paths.remove(&write.path);
             self.meta.deleted_paths.remove(&write.path);
             if let Some(bytes) = self.files.get(&write.path) {
-                self.bases.insert(write.path.clone(), bytes.clone());
-                self.meta
-                    .bases
-                    .insert(write.path.clone(), write.sha.clone());
                 self.cache
                     .put_meta(&base_meta_key(&write.path), bytes)
                     .await
