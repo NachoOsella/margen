@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,7 +13,9 @@ import {
 import { Backlinks } from './Backlinks';
 import { Explorer, type Reveal } from './Explorer';
 import { warmIndex } from './indexClient';
+import { applyTheme, DARK_QUERY, savePreferences, type Preferences } from './preferences';
 import { Reader } from './Reader';
+import { Settings } from './Settings';
 import type { OpenTarget, SwitcherMode } from './Switcher';
 import { noteHref, readLastNote, readRouteNote, writeLastNote } from './route';
 import { pickBlock } from './text';
@@ -180,15 +183,19 @@ const ICONS = {
   outline: 'M3 5h1.5M7 5h10M5 10h1.5M9 10h8M5 15h1.5M9 15h8',
   close: 'M5.5 5.5l9 9M14.5 5.5l-9 9',
   search: 'M9 3.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11zM13 13l4 4',
+  settings: 'M3 5h4m4 0h6M3 10h8m4 0h2M3 15h2m4 0h8M9 3v4M13 8v4M7 13v4',
   expand: 'M6.5 8.5L10 12l3.5-3.5',
   note: 'M5 2.5h6.5L15 6v11.5H5zM11.5 2.5V6H15',
   vault: 'M3 6.5L10 3l7 3.5v7L10 17l-7-3.5zM3 6.5l7 3.5 7-3.5M10 10v7',
 };
 
-export function App() {
+export function App({ initialPreferences }: { initialPreferences: Preferences }) {
   const tree = useMemo(() => buildTree(notePaths), []);
   const wide = useMedia(WIDE_QUERY);
   const roomy = useMedia(ROOMY_QUERY);
+  const prefersDark = useMedia(DARK_QUERY);
+  const [preferences, setPreferences] = useState(initialPreferences);
+  const settingsRef = useRef<HTMLDialogElement>(null);
   const [note, setNote] = useState(initialNote);
   // The note on screen, for handlers that outlive a render (history, links, panels).
   const noteRef = useRef(note);
@@ -232,6 +239,16 @@ export function App() {
   // Set when the outline sheet opens; focus waits for the current heading to be marked.
   const focusOutline = useRef(false);
   const headingCount = useRef(0);
+
+  useLayoutEffect(() => {
+    applyTheme(preferences.theme, prefersDark);
+  }, [preferences.theme, prefersDark]);
+
+  const changePreferences = (next: Preferences) => {
+    setPreferences(next);
+    savePreferences(next);
+    repick.current?.();
+  };
 
   // Normalize the address to the note being shown, so a reload or a shared link reopens it, and
   // number the entry so the back and forward buttons know where they are.
@@ -524,9 +541,18 @@ export function App() {
     if (restoreFocus && opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
   }, []);
 
+  const openSettings = (event: MouseEvent<HTMLButtonElement>) => {
+    setSheet(null);
+    sheetOpener.current = null;
+    // Safari does not focus clicked buttons. Give the dialog an opener to restore on close.
+    event.currentTarget.focus({ preventScroll: true });
+    settingsRef.current?.showModal();
+  };
+
   // The desktop hotkeys: Mod+O for the quick switcher, Mod+Shift+F to search all files.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (settingsRef.current?.open) return;
       const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
@@ -702,6 +728,17 @@ export function App() {
             <Icon d={ICONS.outline} />
             <span className="sr-only">Outline</span>
           </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-haspopup="dialog"
+            aria-controls="reader-settings"
+            aria-label="Settings"
+            title="Settings"
+            onClick={openSettings}
+          >
+            <Icon d={ICONS.settings} />
+          </button>
         </nav>
       )}
 
@@ -775,11 +812,22 @@ export function App() {
             </button>
           </header>
         )}
-        <main id="note" className="reader" ref={mainRef} tabIndex={-1} onClick={onReaderClick}>
+        <main
+          id="note"
+          className="reader"
+          data-font={preferences.font}
+          data-text-size={preferences.textSize}
+          data-line-spacing={preferences.lineSpacing}
+          ref={mainRef}
+          tabIndex={-1}
+          onClick={onReaderClick}
+        >
           <Reader path={note} onShown={onShown} />
-          {stats && <Backlinks key={note} path={note} onOpen={(source, target) => navigate(source, '', target)} />}
+          {stats && preferences.showBacklinks && (
+            <Backlinks key={note} path={note} onOpen={(source, target) => navigate(source, '', target)} />
+          )}
         </main>
-        {stats && (
+        {stats && preferences.showStatistics && (
           <footer className={wide ? 'status note-meta' : 'note-meta'} aria-label="Note statistics">
             <div>
               <span>{plural(stats.properties, 'property', 'properties')}</span>
@@ -815,6 +863,8 @@ export function App() {
           <Switcher mode={switcher} onMode={setSwitcher} recent={recent} onOpen={openFromSwitcher} onClose={closeSwitcher} />
         </Suspense>
       )}
+
+      <Settings dialogRef={settingsRef} preferences={preferences} onChange={changePreferences} />
 
       {!wide && (
         <>
@@ -854,6 +904,10 @@ export function App() {
             >
               <Icon d={ICONS.search} />
               <span className="dock-label">Find</span>
+            </button>
+            <button type="button" aria-haspopup="dialog" aria-controls="reader-settings" onClick={openSettings}>
+              <Icon d={ICONS.settings} />
+              <span className="dock-label">Settings</span>
             </button>
           </nav>
         </>

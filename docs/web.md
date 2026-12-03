@@ -24,6 +24,10 @@ In a local Chromium baseline run at 412 × 839 CSS pixels with 4× CPU throttlin
 
 Find opens the quick switcher or full-text search. Backlinks appear below the note. These features use desktop `core-index` through a Rune-free Wasm adapter in a worker. The worker and its note requests start on demand, not on the reader's startup path.
 
+Open **Settings** from the bottom bar on phones or the left rail on wider screens. You can follow the system theme or choose light or dark, adjust the reading font, text size, and line spacing, and hide backlinks or note statistics. Changes apply immediately and stay in that browser. **Reset settings** restores the defaults without changing the open note.
+
+JetBrains Mono is the default reading font. The reader bundles version 2.304 of the [JetBrains Mono variable fonts](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) as WOFF2 under the [SIL Open Font License](../apps/margen-web-next/public/licenses/JetBrainsMono-OFL.txt). The System Sans and System Serif options use fonts from the device.
+
 Proposed follow-up: move reader Markdown parsing into a Rune-free worker and evaluate the same approach for FSRS. Private notes, editing, sync, and study stay in the Rune app.
 
 ## Rune web app development
