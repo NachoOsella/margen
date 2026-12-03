@@ -11,8 +11,11 @@ use crate::{
     theme::{RADIUS, Theme},
 };
 
-// Keep ordinary notes fully mounted for accessibility and keyboard traversal.
-const WINDOW_MIN_BLOCKS: usize = 400;
+// Short notes stay fully mounted for accessibility and keyboard traversal. A phone lays out
+// about a viewport of rows per commit either way, but a fully mounted note pays for every block
+// on each open and scroll frame: a 240-block note opened in 840 ms and scrolled at 730 ms of
+// script per 1.5 s at 6x CPU throttle, against 320 ms and 400 ms for a windowed one.
+const WINDOW_MIN_BLOCKS: usize = 120;
 
 pub(crate) struct ReaderDocument {
     blocks: Vec<Block>,
@@ -23,12 +26,16 @@ impl ReaderDocument {
     pub(crate) fn new(source: &str) -> Self {
         let blocks = core_markdown::parse(source).blocks;
         let estimated_row_height = (blocks.len() >= WINDOW_MIN_BLOCKS).then(|| {
-            let height = blocks
-                .iter()
-                .enumerate()
-                .map(|(i, block)| block_gap(i, block) + block_height(block))
-                .sum::<f32>();
-            (height / blocks.len() as f32).max(24.0)
+            // A sample keeps the estimate independent of the note's length: it only steers the
+            // scroll extent until rows measure themselves.
+            const SAMPLE: usize = 64;
+            let stride = blocks.len().div_ceil(SAMPLE);
+            let (mut height, mut rows) = (0.0, 0usize);
+            for i in (0..blocks.len()).step_by(stride) {
+                height += block_gap(i, &blocks[i]) + block_height(&blocks[i]);
+                rows += 1;
+            }
+            (height / rows as f32).max(24.0)
         });
         Self {
             blocks,
@@ -135,7 +142,8 @@ impl Markdown<'_> {
         let count = document.blocks.len();
         let path = self.path.clone();
         let key = self.key.to_owned();
-        let version = (self.state.vault.revision, self.path.as_str());
+        let version = (self.state.vault.revision, path.clone());
+        let row_version = (version.clone(), self.t.light);
         let keys = Rc::clone(&document);
         let key_name = key.clone();
         col()
@@ -156,12 +164,17 @@ impl Markdown<'_> {
                         key: &key,
                         size: 16.0,
                     };
-                    col()
-                        .w_full()
-                        .role("article")
-                        .position_in_set(i + 1, count)
-                        .pt(block_gap(i, block))
-                        .child(markdown.block(block))
+                    // A row that stays mounted across commits keeps its built block: scrolling
+                    // then only builds the rows entering the window, and a mounted code block is
+                    // tokenized once instead of once per frame.
+                    rune::memo(reader_row_key(&key, block), (&row_version, i), || {
+                        col()
+                            .w_full()
+                            .role("article")
+                            .position_in_set(i + 1, count)
+                            .pt(block_gap(i, block))
+                            .child(markdown.block(block))
+                    })
                 },
             )
             .virtual_rows_version(version)

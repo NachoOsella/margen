@@ -5,6 +5,7 @@ use std::{
 };
 
 use core_github::{PairingPayload, Repo, Token};
+use core_index::Backlink;
 use core_review::Rating;
 use core_vault::VaultPath;
 use core_web::WebCardPrompt;
@@ -30,6 +31,14 @@ pub(crate) struct NoteMarkdown {
     document: Rc<ReaderDocument>,
 }
 
+/// The backlinks the reader last rendered, with the snippets the index builds for them: a commit
+/// only looks them up instead of clipping one context line per occurrence.
+pub(crate) struct NoteBacklinks {
+    path: VaultPath,
+    revision: u64,
+    links: Rc<Vec<Backlink>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Pane {
     #[default]
@@ -52,9 +61,173 @@ pub(crate) enum Study {
     Done(usize),
 }
 
+/// One note being edited. The source is split into contiguous chunks, each with its own field, so
+/// a field only lays out the text it shows: a phone re-lays out a whole `TextEdit` on every
+/// keystroke and on entry. `edit` is the first chunk; a note under one chunk's limits is that
+/// one chunk and behaves exactly like a single-field editor.
 pub(crate) struct Draft {
     pub base: String,
     pub edit: TextEdit,
+    /// Chunks after the first, in source order.
+    rest: Vec<TextEdit>,
+    /// Source offset each chunk starts at; `starts.len() == 1 + rest.len()`.
+    starts: Vec<usize>,
+    /// Mean chunk height in points, for the editor's virtual rows.
+    row_estimate: f32,
+}
+
+/// The most one editor field holds before the next chunk starts. Layout, not bytes, is what a
+/// commit pays for: at 6x CPU throttle on a 390x844 viewport a field costs about 0.3 ms per
+/// line per keystroke and per mount, so 120 lines keep both under a frame. The byte cap stops a
+/// note of very long lines from shaping one huge line per chunk.
+const EDITOR_CHUNK_LINES: usize = 120;
+const EDITOR_CHUNK_BYTES: usize = 6 * 1024;
+
+/// The editor's line height in points, for the virtual rows' height estimate.
+const EDITOR_LINE_HEIGHT: f32 = 24.0;
+
+impl Draft {
+    pub(crate) fn new(base: &str) -> Self {
+        let starts = chunk_starts(base);
+        let chunks: Vec<TextEdit> = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| {
+                let end = starts.get(i + 1).copied().unwrap_or(base.len());
+                TextEdit::new(&base[start..end])
+            })
+            .collect();
+        let lines = chunks
+            .iter()
+            .map(|chunk| chunk.text.lines().count())
+            .sum::<usize>();
+        let row_estimate = (lines as f32 / chunks.len() as f32) * EDITOR_LINE_HEIGHT;
+        let mut chunks = chunks.into_iter();
+        let edit = chunks.next().expect("a draft holds at least one chunk");
+        Self {
+            base: base.to_owned(),
+            edit,
+            rest: chunks.collect(),
+            starts,
+            row_estimate: row_estimate.max(EDITOR_LINE_HEIGHT),
+        }
+    }
+
+    pub(crate) fn chunks(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub(crate) fn chunk(&self, i: usize) -> &TextEdit {
+        match i {
+            0 => &self.edit,
+            _ => &self.rest[i - 1],
+        }
+    }
+
+    pub(crate) fn chunk_mut(&mut self, i: usize) -> &mut TextEdit {
+        match i {
+            0 => &mut self.edit,
+            _ => &mut self.rest[i - 1],
+        }
+    }
+
+    /// The whole source as the fields hold it now.
+    pub(crate) fn text(&self) -> String {
+        if self.rest.is_empty() {
+            return self.edit.text.clone();
+        }
+        let mut out = String::with_capacity(self.base.len() + 64);
+        out.push_str(&self.edit.text);
+        for chunk in &self.rest {
+            out.push_str(&chunk.text);
+        }
+        out
+    }
+
+    /// Whether any field differs from the source the draft started from.
+    pub(crate) fn changed(&self) -> bool {
+        (0..self.chunks()).any(|i| {
+            let start = self.starts[i];
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.base.len());
+            self.chunk(i).text != self.base[start..end]
+        })
+    }
+
+    pub(crate) fn words(&self) -> usize {
+        (0..self.chunks())
+            .map(|i| self.chunk(i).text.split_whitespace().count())
+            .sum()
+    }
+
+    pub(crate) fn row_estimate(&self) -> f32 {
+        self.row_estimate
+    }
+}
+
+/// Where the editor starts each of its fields: at a blank line once a chunk reaches its line or
+/// byte target, never inside a fenced code block, and at a newline when one block alone is longer
+/// than a chunk.
+fn chunk_starts(source: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut line_start = 0;
+    let mut chunk_start = 0;
+    let mut chunk_lines = 0;
+    let mut fenced = false;
+    while line_start < source.len() {
+        let line_end = source[line_start..]
+            .find('\n')
+            .map_or(source.len(), |i| line_start + i);
+        let line = &source[line_start..line_end];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        let next = (line_end + 1).min(source.len());
+        chunk_lines += 1;
+        if !fenced
+            && line.trim().is_empty()
+            && (chunk_lines >= EDITOR_CHUNK_LINES || next - chunk_start >= EDITOR_CHUNK_BYTES)
+            && next < source.len()
+        {
+            starts.push(next);
+            chunk_start = next;
+            chunk_lines = 0;
+        }
+        line_start = next;
+    }
+    // One block longer than two chunks (a huge code block, a table, a single wrapped line) still
+    // has to fit a field: cut it at a newline, or mid-line when it has none.
+    let mut i = 0;
+    while i < starts.len() {
+        let start = starts[i];
+        let end = starts.get(i + 1).copied().unwrap_or(source.len());
+        if end - start <= EDITOR_CHUNK_BYTES * 2
+            && source[start..end].lines().count() <= EDITOR_CHUNK_LINES * 2
+        {
+            i += 1;
+            continue;
+        }
+        let mut cut = start;
+        let mut lines = 0;
+        let mut cursor = start;
+        while cursor < end {
+            let line_end = source[cursor..].find('\n').map_or(end, |k| cursor + k);
+            let next = (line_end + 1).min(end);
+            lines += 1;
+            if lines >= EDITOR_CHUNK_LINES || next - start >= EDITOR_CHUNK_BYTES * 2 {
+                cut = next;
+                break;
+            }
+            cursor = next;
+        }
+        if cut <= start || cut >= end {
+            i += 1;
+            continue;
+        }
+        starts.insert(i + 1, cut);
+        i += 1;
+    }
+    starts
 }
 
 pub struct WebAppState {
@@ -83,6 +256,7 @@ pub struct WebAppState {
     pub(crate) menu_open: bool,
     pub(crate) pending_reveal: Option<HeadingReveal>,
     pub(crate) markdown: RefCell<Option<NoteMarkdown>>,
+    pub(crate) backlinks: RefCell<Option<NoteBacklinks>>,
     pub(crate) file_rows: RefCell<Option<FileRows>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) handle: Option<rune::AppHandle<Self>>,
@@ -120,6 +294,7 @@ impl Default for WebAppState {
             menu_open: false,
             pending_reveal: None,
             markdown: RefCell::new(None),
+            backlinks: RefCell::new(None),
             file_rows: RefCell::new(None),
             #[cfg(target_arch = "wasm32")]
             handle: None,
@@ -342,13 +517,38 @@ impl WebAppState {
         document
     }
 
+    /// The note's backlinks, sharing the last lookup while the note and the vault are unchanged.
+    pub(crate) fn note_backlinks(&self, path: &VaultPath) -> Rc<Vec<Backlink>> {
+        let mut slot = self.backlinks.borrow_mut();
+        if let Some(cache) = slot.as_ref()
+            && cache.path == *path
+            && cache.revision == self.vault.revision
+        {
+            return Rc::clone(&cache.links);
+        }
+        let links = Rc::new(self.vault.index.backlinks(path));
+        *slot = Some(NoteBacklinks {
+            path: path.clone(),
+            revision: self.vault.revision,
+            links: Rc::clone(&links),
+        });
+        links
+    }
+
     pub(crate) fn edit(&mut self, tx: &mut Tx) {
         if let Some(base) = self.note.as_ref().and_then(|path| self.vault.note(path)) {
-            self.draft = Some(Draft {
-                base: base.to_owned(),
-                edit: TextEdit::new(base),
-            });
-            tx.focus_when_shown("editor", false);
+            let draft = Draft::new(base);
+            // A long note opens at its end, where appending a line is the common edit, with the
+            // caret on screen. The first chunk keeps the `editor` key a short note already had.
+            if draft.chunks() > 1 {
+                // The last chunk holds the end of the note, where the caret starts: scroll it in so
+                // the field is built, then let the field reveal the caret itself.
+                tx.scroll_to_bottom_instant("editor-body");
+                tx.focus_when_shown(format!("editor-chunk-{}", draft.chunks() - 1), false);
+            } else {
+                tx.focus_when_shown("editor", false);
+            }
+            self.draft = Some(draft);
         }
     }
 
@@ -362,7 +562,7 @@ impl WebAppState {
         let command = Command::Save {
             path: path.clone(),
             base: draft.base.clone(),
-            draft: draft.edit.text.clone(),
+            draft: draft.text(),
         };
         self.local_action = Some(Action::Save);
         self.dispatch(command, tx);
