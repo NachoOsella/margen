@@ -75,7 +75,7 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool, top: f32) -> El {
 
 fn vault(s: &WebAppState, t: Theme) -> El {
     let (status, dot) = sync_status(s, t);
-    let synced = s.vault.last_synced.map(|at| ago(s, at));
+    let synced = s.sync_status.last_synced.map(|at| ago(s, at));
     let mut detail = status;
     if let Some(synced) = synced {
         detail.push_str(" · ");
@@ -103,7 +103,7 @@ fn vault(s: &WebAppState, t: Theme) -> El {
                         .grow(1.0)
                         .gap(3.0)
                         .child(
-                            text(s.vault.repo.clone())
+                            text(s.sync_status.repo.clone())
                                 .font(TextStyle::new(15.0, 650.0))
                                 .color(t.ink)
                                 .truncate()
@@ -115,7 +115,7 @@ fn vault(s: &WebAppState, t: Theme) -> El {
                                 .center_y()
                                 .child(icon(&icons::BRANCH, 13.0).color(t.faint))
                                 .child(
-                                    text(s.vault.branch.clone())
+                                    text(s.sync_status.branch.clone())
                                         .font(TextStyle::new(12.0, 500.0))
                                         .color(t.muted)
                                         .truncate(),
@@ -164,7 +164,7 @@ fn vault(s: &WebAppState, t: Theme) -> El {
             ),
         );
     let busy = s.local_action.is_some() || s.draft.is_some();
-    for path in &s.vault.conflicts {
+    for path in &s.sync_status.conflicts {
         out = out.child(
             col()
                 .w_full()

@@ -90,8 +90,8 @@ fn notices(s: &WebAppState, t: Theme, narrow: bool) -> Vec<El> {
     if let Some(issue) = s.issue {
         out.push(wrap(issue_view(s, t, issue)));
     }
-    if !s.vault.conflicts.is_empty() {
-        let count = s.vault.conflicts.len();
+    if !s.sync_status.conflicts.is_empty() {
+        let count = s.sync_status.conflicts.len();
         let label = if count == 1 {
             s.t("1 conflict copy", "1 copia en conflicto").to_owned()
         } else {
@@ -153,16 +153,16 @@ pub(crate) fn sync_status(s: &WebAppState, t: Theme) -> (String, Color) {
     if s.syncing {
         return (s.t("Syncing…", "Sincronizando…").to_owned(), t.accent);
     }
-    if !s.vault.conflicts.is_empty() {
+    if !s.sync_status.conflicts.is_empty() {
         return (s.t("Conflict", "Conflicto").to_owned(), t.coral);
     }
-    if s.vault.pending > 0 {
-        let word = if s.vault.pending == 1 {
+    if s.sync_status.pending > 0 {
+        let word = if s.sync_status.pending == 1 {
             s.t("pending", "pendiente")
         } else {
             s.t("pending", "pendientes")
         };
-        let pending = format!("{} {word}", s.vault.pending);
+        let pending = format!("{} {word}", s.sync_status.pending);
         let label = if s.offline {
             format!("{} · {pending}", s.t("Offline", "Sin conexión"))
         } else {
@@ -406,10 +406,10 @@ fn select_pane(s: &mut WebAppState, pane: Pane, tx: &mut Tx) {
 }
 
 fn sidebar(s: &WebAppState, t: Theme) -> El {
-    let repo = if s.vault.repo.is_empty() {
+    let repo = if s.sync_status.repo.is_empty() {
         s.t("Vault", "Bóveda").to_owned()
     } else {
-        format!("{} · {}", s.vault.repo, s.vault.branch)
+        format!("{} · {}", s.sync_status.repo, s.sync_status.branch)
     };
     let head = row()
         .w_full()
@@ -504,7 +504,7 @@ fn conflicts(s: &WebAppState, t: Theme, narrow: bool) -> El {
         "La sincronización conservó ambas versiones. Elige cuál se queda.",
     )));
     let busy = s.local_action.is_some() || s.draft.is_some();
-    for path in &s.vault.conflicts {
+    for path in &s.sync_status.conflicts {
         let source = s
             .vault
             .files

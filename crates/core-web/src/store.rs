@@ -145,18 +145,23 @@ impl VaultCards {
                     used.insert(id.clone());
                 }
             }
-            let with_ids = if extracted.iter().any(|card| card.id.is_none()) {
-                insert_missing_ids(source, &path, &mut used).source
-            } else {
-                source.to_owned()
-            };
-            cards.extend(
+            let extracted = if extracted.iter().any(|card| card.id.is_none()) {
+                let with_ids = insert_missing_ids(source, &path, &mut used).source;
                 core_study::extract(&with_ids, &path)
-                    .into_iter()
-                    .filter(|card| card.key().is_some()),
-            );
+            } else {
+                extracted
+            };
+            cards.extend(extracted.into_iter().filter(|card| card.id.is_some()));
         }
+        // Keep the order used by replace_note even for cache paths that normalize.
+        cards.sort_by(|a, b| a.note.cmp(&b.note));
         Self { cards }
+    }
+
+    fn replace_note(&mut self, note: &VaultPath, cards: Vec<Card>) {
+        let start = self.cards.partition_point(|card| &card.note < note);
+        let end = self.cards.partition_point(|card| &card.note <= note);
+        self.cards.splice(start..end, cards);
     }
 
     /// Every card, in note order.
@@ -228,6 +233,8 @@ pub struct WebVaultStore<C: CacheBackend> {
     pub review_records: Vec<Record>,
     /// The parsed exam definitions.
     pub exams: Vec<Exam>,
+    content_revision: u64,
+    sync_needs_rebuild: bool,
 }
 
 impl<C: CacheBackend> WebVaultStore<C> {
@@ -244,7 +251,14 @@ impl<C: CacheBackend> WebVaultStore<C> {
             vault_cards: VaultCards::default(),
             review_records: Vec::new(),
             exams: Vec::new(),
+            content_revision: 0,
+            sync_needs_rebuild: false,
         }
+    }
+
+    /// In-memory version of the vault contents and their derived views, not sync status.
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
     }
 
     /// Paths with local edits the next sync pushes.
@@ -304,45 +318,39 @@ impl<C: CacheBackend> WebVaultStore<C> {
             }
         }
 
-        let mut files = BTreeMap::new();
-        let paths = self
+        let mut files = self
             .cache
-            .list_files()
+            .read_files()
             .await
             .map_err(WebStoreError::Cache)?;
-        for path in paths {
-            if VaultPath::new(&path).is_err() {
-                continue;
-            }
-            if let Some(bytes) = self
-                .cache
-                .get_file(&path)
-                .await
-                .map_err(WebStoreError::Cache)?
-            {
-                files.insert(path, bytes);
-            }
-        }
+        files.retain(|path, _| VaultPath::new(path).is_ok());
         self.files = files;
 
-        let mut bases = BTreeMap::new();
-        for (path, sha) in self.meta.bases.clone() {
-            let Some(bytes) = self
-                .cache
-                .get_meta(&base_meta_key(&path))
-                .await
-                .map_err(WebStoreError::Cache)?
-            else {
-                continue;
-            };
-            if blob_sha(&bytes) == sha {
-                bases.insert(path, bytes);
-            }
-        }
-        self.bases = bases;
+        let keys: Vec<_> = self
+            .meta
+            .bases
+            .keys()
+            .map(|path| base_meta_key(path))
+            .collect();
+        let mut cached_bases = self
+            .cache
+            .read_meta(&keys)
+            .await
+            .map_err(WebStoreError::Cache)?;
+        self.bases = self
+            .meta
+            .bases
+            .iter()
+            .zip(keys)
+            .filter_map(|((path, sha), key)| {
+                let bytes = cached_bases.remove(&key)?;
+                (blob_sha(&bytes) == *sha).then(|| (path.clone(), bytes))
+            })
+            .collect();
 
         self.ensure_card_ids().await?;
         self.rebuild_derived();
+        self.sync_needs_rebuild = false;
         self.save_meta().await?;
         Ok(self.session.is_some())
     }
@@ -402,6 +410,24 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// the push leaves the edits queued and is reported as [`SyncReport::offline_queued`]
     /// instead of an error.
     pub async fn sync<H: HttpClient>(
+        &mut self,
+        http: &H,
+        now_unix: i64,
+    ) -> Result<SyncReport, WebStoreError> {
+        let result = self.sync_remote(http, now_unix).await;
+        if result.is_err() {
+            // An ETag received before a failed pull does not describe the local snapshot.
+            self.meta.etag = None;
+            if self.sync_needs_rebuild {
+                // Publish accepted files even if a later fetch fails. Retry ID normalization
+                // on the next sync before pushing the remaining work.
+                self.rebuild_derived();
+            }
+        }
+        result
+    }
+
+    async fn sync_remote<H: HttpClient>(
         &mut self,
         http: &H,
         now_unix: i64,
@@ -467,7 +493,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
                     git_ref
                 }
                 None => {
-                    if self.meta.dirty_paths.is_empty() && self.meta.deleted_paths.is_empty() {
+                    if !self.sync_needs_rebuild
+                        && self.meta.dirty_paths.is_empty()
+                        && self.meta.deleted_paths.is_empty()
+                    {
                         self.meta.last_synced_unix = Some(now_unix);
                         self.meta.etag = ref_response.etag;
                         self.save_meta().await?;
@@ -501,8 +530,13 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 self.meta.last_tree = Some(commit.tree.sha);
             }
 
-            // 4. Give every card its id so review history stays stable across devices.
-            self.ensure_card_ids().await?;
+            // 4. Only a pull (or a previously interrupted pull) can introduce unprocessed
+            // notes here. The local edit path already updates cards and the note index.
+            if self.sync_needs_rebuild {
+                self.ensure_card_ids().await?;
+                self.rebuild_derived();
+                self.sync_needs_rebuild = false;
+            }
 
             // 5. Push local work in one guarded batch.
             match self.push(&client, &repo, &branch, now_unix).await {
@@ -527,7 +561,6 @@ impl<C: CacheBackend> WebVaultStore<C> {
         }
 
         self.meta.last_synced_unix = Some(now_unix);
-        self.rebuild_derived();
         self.save_meta().await?;
         report.head_sha = self.meta.last_commit.clone();
         report.conflicts = self.meta.conflict_copies.clone();
@@ -555,16 +588,46 @@ impl<C: CacheBackend> WebVaultStore<C> {
         path: &VaultPath,
         markdown: &str,
     ) -> Result<(), WebStoreError> {
-        let bytes = markdown.as_bytes().to_vec();
-        self.files.insert(path.as_str().to_owned(), bytes.clone());
+        let raw = path.as_str();
+        let mut cards = if path.is_markdown() {
+            core_study::extract(markdown, path)
+        } else {
+            Vec::new()
+        };
+        let annotated;
+        let markdown = if cards.iter().any(|card| card.id.is_none()) {
+            let mut used = self
+                .vault_cards
+                .all()
+                .iter()
+                .filter(|card| &card.note != path)
+                .filter_map(|card| card.id.clone())
+                .collect();
+            annotated = insert_missing_ids(markdown, path, &mut used).source;
+            cards = core_study::extract(&annotated, path);
+            &annotated
+        } else {
+            markdown
+        };
+        let bytes = markdown.as_bytes();
         self.cache
-            .put_file(path.as_str(), &bytes)
+            .put_file(raw, bytes)
             .await
             .map_err(WebStoreError::Cache)?;
-        self.meta.dirty_paths.insert(path.as_str().to_owned());
-        self.meta.deleted_paths.remove(path.as_str());
-        self.ensure_card_ids().await?;
-        self.rebuild_derived();
+        let old = self.files.insert(raw.to_owned(), bytes.to_vec());
+        self.meta.dirty_paths.insert(raw.to_owned());
+        self.meta.deleted_paths.remove(raw);
+        if path.is_markdown() {
+            self.index.upsert(path.clone(), markdown);
+            cards.retain(|card| card.id.is_some());
+            self.vault_cards.replace_note(path, cards);
+            if old.as_ref().map(Vec::len) != Some(bytes.len()) {
+                self.rebuild_tree();
+            }
+            self.content_revision += 1;
+        } else {
+            self.rebuild_derived();
+        }
         self.save_meta().await?;
         Ok(())
     }
@@ -613,6 +676,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
             .map_err(WebStoreError::Cache)?;
         self.meta.dirty_paths.insert(raw.to_owned());
         self.review_records = log.records().cloned().collect();
+        self.content_revision += 1;
         self.save_meta().await?;
         Ok(record)
     }
@@ -652,8 +716,10 @@ impl<C: CacheBackend> WebVaultStore<C> {
             self.meta.sync_state.remove(&copy);
             self.drop_base(&copy).await?;
         }
-        self.save_meta().await?;
+        self.ensure_card_ids().await?;
         self.rebuild_derived();
+        self.sync_needs_rebuild = false;
+        self.save_meta().await?;
         Ok(())
     }
 
@@ -666,6 +732,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         self.files.clear();
         self.bases.clear();
         self.rebuild_derived();
+        self.sync_needs_rebuild = false;
         Ok(())
     }
 
@@ -678,8 +745,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         self.rebuild_derived();
     }
 
-    /// Rebuilds the explorer tree, index, cards, review records and exams from `files`.
-    fn rebuild_derived(&mut self) {
+    fn rebuild_tree(&mut self) {
         let entries: Vec<Entry> = self
             .files
             .iter()
@@ -689,7 +755,12 @@ impl<C: CacheBackend> WebVaultStore<C> {
             })
             .collect();
         self.tree = VaultTree::build(&entries);
+    }
 
+    /// Rebuilds the explorer tree, index, cards, review records and exams from `files`.
+    fn rebuild_derived(&mut self) {
+        self.rebuild_tree();
+        self.content_revision += 1;
         let sources: Vec<(VaultPath, String)> = self
             .files
             .iter()
@@ -722,51 +793,44 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// annotated notes are queued for the next push like any other edit.
     async fn ensure_card_ids(&mut self) -> Result<(), WebStoreError> {
         let mut used: HashSet<String> = HashSet::new();
-        let paths: Vec<String> = self
-            .files
-            .keys()
-            .filter(|raw| VaultPath::new(raw).is_ok_and(|path| path.is_markdown()))
-            .cloned()
-            .collect();
-        for raw in &paths {
-            let Some(bytes) = self.files.get(raw) else {
+        let mut unannotated = Vec::new();
+        for (raw, bytes) in &self.files {
+            let Ok(note) = VaultPath::new(raw) else {
                 continue;
             };
+            if !note.is_markdown() {
+                continue;
+            }
             let Ok(source) = std::str::from_utf8(bytes) else {
                 continue;
             };
-            let note = VaultPath::new(raw).expect("filtered to vault paths");
+            let mut missing = false;
             for card in core_study::extract(source, &note) {
                 if let Some(id) = card.id {
                     used.insert(id);
+                } else {
+                    missing = true;
                 }
             }
-        }
-        for raw in &paths {
-            let Some(bytes) = self.files.get(raw) else {
-                continue;
-            };
-            let Ok(source) = std::str::from_utf8(bytes) else {
-                continue;
-            };
-            let note = VaultPath::new(raw).expect("filtered to vault paths");
-            if core_study::extract(source, &note)
-                .iter()
-                .all(|card| card.id.is_some())
-            {
-                continue;
+            if missing {
+                unannotated.push(note);
             }
+        }
+        for note in unannotated {
+            let raw = note.as_str();
+            let Some(source) = self
+                .files
+                .get(raw)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            else {
+                continue;
+            };
             let update = insert_missing_ids(source, &note, &mut used);
             if update.source == source {
                 continue;
             }
-            let bytes = update.source.into_bytes();
-            self.files.insert(raw.clone(), bytes.clone());
-            self.cache
-                .put_file(raw, &bytes)
-                .await
-                .map_err(WebStoreError::Cache)?;
-            self.meta.dirty_paths.insert(raw.clone());
+            self.write_file(&note, update.source.as_bytes()).await?;
+            self.meta.dirty_paths.insert(raw.to_owned());
         }
         Ok(())
     }
@@ -822,11 +886,15 @@ impl<C: CacheBackend> WebVaultStore<C> {
 
     /// Writes `bytes` to `files` and the cache.
     async fn write_file(&mut self, path: &VaultPath, bytes: &[u8]) -> Result<(), WebStoreError> {
-        self.files.insert(path.as_str().to_owned(), bytes.to_vec());
         self.cache
             .put_file(path.as_str(), bytes)
             .await
-            .map_err(WebStoreError::Cache)
+            .map_err(WebStoreError::Cache)?;
+        if self.files.get(path.as_str()).map(Vec::as_slice) != Some(bytes) {
+            self.files.insert(path.as_str().to_owned(), bytes.to_vec());
+            self.sync_needs_rebuild = true;
+        }
+        Ok(())
     }
 
     /// The parsed `.syncignore`, plus the reserved `.app/local`, `.app/cache`, `.git` and
@@ -1037,11 +1105,12 @@ impl<C: CacheBackend> WebVaultStore<C> {
                         self.meta.dirty_paths.insert(path.as_str().to_owned());
                     } else {
                         // The remote deleted it and the local copy is untouched: follow.
-                        self.files.remove(path.as_str());
                         self.cache
                             .delete_file(path.as_str())
                             .await
                             .map_err(WebStoreError::Cache)?;
+                        self.files.remove(path.as_str());
+                        self.sync_needs_rebuild = true;
                         self.meta.sync_state.remove(&path);
                         self.drop_base(&path).await?;
                     }

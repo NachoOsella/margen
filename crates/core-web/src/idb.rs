@@ -5,6 +5,8 @@
 //! here logs a credential: the pairing fragment is read, stripped from the URL immediately, and
 //! returned to the caller without ever being formatted into a log.
 
+use std::collections::BTreeMap;
+
 use js_sys::{Array, Promise, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -17,6 +19,7 @@ const DB_NAME: &str = "margen-web-v1";
 const META_STORE: &str = "meta";
 /// Object store for the cached vault files.
 const FILES_STORE: &str = "files";
+const READ_BATCH: u32 = 128;
 
 /// The Promise-based IndexedDB helper, defined as inline JavaScript so the browser compiles
 /// it with the rest of the bindings.
@@ -36,38 +39,40 @@ function margenIdbOpen() {
 
 function margenIdbRequest(storeName, mode, run) {
     return margenIdbOpen().then(db => new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
-        const done = () => db.close();
+        let tx;
         try {
-            const request = run(tx.objectStore(storeName));
-            if (request === undefined) {
-                tx.oncomplete = () => { done(); resolve(undefined); };
-                tx.onerror = () => { done(); reject(tx.error); };
-                tx.onabort = () => { done(); reject(tx.error); };
-                return;
-            }
-            request.onsuccess = () => { done(); resolve(request.result); };
-            request.onerror = () => { done(); reject(request.error); };
+            tx = db.transaction(storeName, mode);
+            const result = run(tx.objectStore(storeName));
+            tx.oncomplete = () => { db.close(); resolve(result()); };
+            tx.onabort = () => { db.close(); reject(tx.error); };
         } catch (error) {
-            done();
+            if (tx) tx.abort();
+            db.close();
             reject(error);
         }
     }));
 }
 
 export function margen_idb_get(storeName, key) {
-    return margenIdbRequest(storeName, "readonly",
-        store => store.get(key)).then(value => value === undefined ? null : value);
+    return margenIdbRequest(storeName, "readonly", store => {
+        const request = store.get(key);
+        return () => request.result ?? null;
+    });
 }
 
 export function margen_idb_put(storeName, key, value) {
-    return margenIdbRequest(storeName, "readwrite",
-        store => store.put(value, key));
+    const bytes = value.slice();
+    return margenIdbRequest(storeName, "readwrite", store => {
+        store.put(bytes, key);
+        return () => undefined;
+    });
 }
 
 export function margen_idb_delete(storeName, key) {
-    return margenIdbRequest(storeName, "readwrite",
-        store => store.delete(key));
+    return margenIdbRequest(storeName, "readwrite", store => {
+        store.delete(key);
+        return () => undefined;
+    });
 }
 
 export function margen_idb_list(storeName) {
@@ -83,6 +88,22 @@ export function margen_idb_list(storeName) {
         tx.onerror = () => { db.close(); reject(tx.error); };
         tx.onabort = () => { db.close(); reject(tx.error); };
     }));
+}
+
+export function margen_idb_files_page(storeName, after, limit) {
+    return margenIdbRequest(storeName, "readonly", store => {
+        const range = after === null ? null : IDBKeyRange.lowerBound(after, true);
+        const keys = store.getAllKeys(range, limit);
+        const values = store.getAll(range, limit);
+        return () => [keys.result, values.result];
+    });
+}
+
+export function margen_idb_read_meta(storeName, keys) {
+    return margenIdbRequest(storeName, "readonly", store => {
+        const requests = keys.map(key => store.get(key));
+        return () => requests.map(request => request.result ?? null);
+    });
 }
 
 export function margen_idb_clear_all() {
@@ -108,6 +129,16 @@ extern "C" {
 
     #[wasm_bindgen(catch)]
     fn margen_idb_list(store_name: &str) -> Result<Promise, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn margen_idb_files_page(
+        store_name: &str,
+        after: &JsValue,
+        limit: u32,
+    ) -> Result<Promise, JsValue>;
+
+    #[wasm_bindgen(catch)]
+    fn margen_idb_read_meta(store_name: &str, keys: &Array) -> Result<Promise, JsValue>;
 
     #[wasm_bindgen(catch)]
     fn margen_idb_clear_all() -> Result<Promise, JsValue>;
@@ -182,6 +213,45 @@ impl CacheBackend for IndexedDbCache {
         }
         paths.sort();
         Ok(paths)
+    }
+
+    async fn read_files(&self) -> Result<BTreeMap<String, Vec<u8>>, CacheError> {
+        let mut files = BTreeMap::new();
+        let mut after = JsValue::NULL;
+        loop {
+            let promise =
+                margen_idb_files_page(FILES_STORE, &after, READ_BATCH).map_err(js_error)?;
+            let result = Array::from(&JsFuture::from(promise).await.map_err(js_error)?);
+            let keys = Array::from(&result.get(0));
+            let values = Array::from(&result.get(1));
+            for (key, value) in keys.iter().zip(values.iter()) {
+                let path = key.as_string().ok_or_else(|| {
+                    CacheError::Codec("a cached file key is not a string".to_owned())
+                })?;
+                if let Some(bytes) = bytes_of(&value) {
+                    files.insert(path, bytes);
+                }
+            }
+            if keys.length() < READ_BATCH {
+                return Ok(files);
+            }
+            after = keys.get(keys.length() - 1);
+        }
+    }
+
+    async fn read_meta(&self, keys: &[String]) -> Result<BTreeMap<String, Vec<u8>>, CacheError> {
+        let mut records = BTreeMap::new();
+        for chunk in keys.chunks(READ_BATCH as usize) {
+            let batch: Array = chunk.iter().map(|key| JsValue::from_str(key)).collect();
+            let promise = margen_idb_read_meta(META_STORE, &batch).map_err(js_error)?;
+            let values = Array::from(&JsFuture::from(promise).await.map_err(js_error)?);
+            for (key, value) in chunk.iter().zip(values.iter()) {
+                if let Some(bytes) = bytes_of(&value) {
+                    records.insert(key.clone(), bytes);
+                }
+            }
+        }
+        Ok(records)
     }
 
     async fn clear_all(&self) -> Result<(), CacheError> {

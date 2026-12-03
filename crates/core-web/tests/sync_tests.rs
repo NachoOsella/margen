@@ -421,12 +421,14 @@ fn warm_start_rebuilds_files_index_and_cards_from_the_cache_alone() {
 fn etag_304_short_circuits_without_any_extra_request() {
     let (mut store, mock) = connected_store();
     let before = mock.requests().len();
+    let revision = store.content_revision();
 
     let script = vec![ref_not_modified("\"et-1\"")];
     *mock.script.borrow_mut() = script.into();
     let report = pollster::block_on(store.sync(&mock, NOW + 60)).expect("the poll succeeds");
 
     assert!(report.up_to_date);
+    assert_eq!(store.content_revision(), revision);
     assert_eq!(report.downloaded, 0);
     assert_eq!(report.uploaded, 0);
     assert_eq!(
@@ -457,6 +459,7 @@ fn local_edit_pushes_in_one_batch_and_tracks_the_new_base() {
     pollster::block_on(store.save_note(&path("Welcome.md"), edited)).expect("the save works");
     assert!(store.dirty_paths().contains("Welcome.md"));
 
+    let revision = store.content_revision();
     let edited_blob = blob_sha(edited.as_bytes());
     let script = vec![
         ref_response("c1", Some("\"et-2\"")),
@@ -471,6 +474,11 @@ fn local_edit_pushes_in_one_batch_and_tracks_the_new_base() {
     let report = pollster::block_on(store.sync(&mock, NOW + 120)).expect("the push succeeds");
 
     assert_eq!(report.uploaded, 1);
+    assert_eq!(
+        store.content_revision(),
+        revision,
+        "a push alone changes only sync status"
+    );
     assert_eq!(report.downloaded, 0);
     assert_eq!(report.head_sha.as_deref(), Some("c2"));
     assert!(!report.up_to_date);
@@ -791,4 +799,89 @@ fn session_and_meta_records_round_trip_through_the_cache() {
     let restored = WebSyncMeta::from_json(&meta.to_json());
     assert_eq!(restored, meta);
     assert_eq!(EXAMS_PATH, ".app/study/exams.jsonl");
+}
+
+#[test]
+fn editing_one_note_preserves_other_index_records_and_card_ids() {
+    pollster::block_on(async {
+        let mut store = WebVaultStore::new(seeded_cache());
+        store.load_from_cache().await.unwrap();
+        let untouched = path("Welcome.md");
+        let edited = path("Notes/One.md");
+        let source_ptr = store.index.note(&untouched).unwrap().source().as_ptr();
+        let existing_key = store.vault_cards.in_note(&edited)[0].key().unwrap();
+        let draft = format!(
+            "{}\nNew question :: New answer\n\n[[Welcome]]\n",
+            store.read_note(edited.as_str()).unwrap(),
+        );
+        store.save_note(&edited, &draft).await.unwrap();
+
+        assert_eq!(
+            store.index.note(&untouched).unwrap().source().as_ptr(),
+            source_ptr
+        );
+        assert_eq!(store.index.note(&edited).unwrap().links.len(), 1);
+        let cards = store.vault_cards.in_note(&edited);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].key().as_deref(), Some(existing_key.as_str()));
+        assert!(cards[1].key().is_some());
+        assert_eq!(
+            store.cache.get_file(edited.as_str()).await.unwrap(),
+            store.files.get(edited.as_str()).cloned()
+        );
+        assert!(store.dirty_paths().contains(edited.as_str()));
+    });
+}
+
+#[test]
+fn a_failed_pull_retries_without_sending_the_unapplied_etag() {
+    let welcome = b"# Welcome\n";
+    let sha = blob_sha(welcome);
+    let mut script = initial_script();
+    script.truncate(4);
+    script.extend([
+        tree_recursive("t1", &[("Welcome.md", &sha)]),
+        blob(&sha, welcome),
+    ]);
+    let mock = Mock::new(script);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    pollster::block_on(initial_pull(&mut store, &mock));
+    let changed = b"# Remote update\n";
+    let changed_sha = blob_sha(changed);
+    let commit_url = format!("{BASE}/repos/{REPO}/git/commits/c2");
+    *mock.script.borrow_mut() = vec![
+        ref_response("c2", Some("\"et-2\"")),
+        step(Method::Get, &commit_url, 500, Vec::new(), Vec::new()),
+    ]
+    .into();
+    let revision = store.content_revision();
+    assert!(pollster::block_on(store.sync(&mock, NOW + 60)).is_err());
+    assert_eq!(store.content_revision(), revision);
+
+    let before = mock.requests().len();
+    *mock.script.borrow_mut() = vec![
+        ref_response("c2", Some("\"et-2\"")),
+        commit_info("c2", "t2"),
+        tree_recursive("t2", &[("Welcome.md", &changed_sha)]),
+        blob(&changed_sha, changed),
+    ]
+    .into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 120)).unwrap();
+    assert!(
+        !mock.requests()[before]
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("if-none-match"))
+    );
+    assert_eq!(report.downloaded, 1);
+    assert_ne!(store.content_revision(), revision);
+    assert_eq!(
+        store
+            .index
+            .note(&path("Welcome.md"))
+            .unwrap()
+            .source()
+            .as_bytes(),
+        changed
+    );
 }

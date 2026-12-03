@@ -6,7 +6,7 @@ use core_vault::VaultPath;
 use core_web::WebCardPrompt;
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
-use crate::engine::{Action, Command, Issue, Vault, WebEvent};
+use crate::engine::{Action, Command, Issue, SyncStatus, Vault, WebEvent};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Pane {
@@ -50,6 +50,7 @@ pub struct WebAppState {
     pub(crate) branch: TextEdit,
     pub(crate) token: TextEdit,
     pub(crate) vault: Vault,
+    pub(crate) sync_status: SyncStatus,
     pub(crate) pane: Pane,
     pub(crate) note: Option<VaultPath>,
     pub(crate) draft: Option<Draft>,
@@ -83,6 +84,7 @@ impl Default for WebAppState {
             branch: TextEdit::new("main"),
             token: TextEdit::default().secure(),
             vault: Vault::default(),
+            sync_status: SyncStatus::default(),
             pane: Pane::Files,
             note: None,
             draft: None,
@@ -119,7 +121,13 @@ impl WebAppState {
             } else {
                 core_web::clock::now_utc()
             };
-            let event = ready(execute(&mut self.preview, command, &DemoHttp, now));
+            let event = ready(execute(
+                &mut self.preview,
+                command,
+                &DemoHttp,
+                now,
+                self.vault.today.map(|date| (date, self.vault.revision)),
+            ));
             self.apply_web_event(event, tx);
         }
     }
@@ -129,8 +137,13 @@ impl WebAppState {
             action,
             result,
             vault,
+            status,
             connected,
         } = event;
+        self.sync_status = status;
+        if self.sync_status.conflicts.is_empty() {
+            self.conflicts_open = false;
+        }
         if let Some(vault) = vault {
             self.vault = vault;
             if self.draft.is_none()
@@ -140,9 +153,6 @@ impl WebAppState {
                     .is_some_and(|path| self.vault.note(path).is_none())
             {
                 self.note = None;
-            }
-            if self.vault.conflicts.is_empty() {
-                self.conflicts_open = false;
             }
         }
         match action {
