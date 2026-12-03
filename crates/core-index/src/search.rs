@@ -13,6 +13,12 @@
 //! Matching a query means reading every note's text, so on native targets the scan is split
 //! across threads and the results are merged back into one ordered list. The order does not
 //! depend on how the work was split: score first, then the folded title, then the path.
+//!
+//! A search box asks once per pause, and each query is usually the previous one with a character
+//! added or removed. [`SearchSession`] keeps the notes the queries just before it accepted, so a
+//! query that can only narrow one of them rescans those notes instead of the vault. Only the
+//! input set is reused: every reported result is scored and ordered from the note text, so a
+//! reused scan and a cold one return the same list.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -86,58 +92,164 @@ impl Index {
             return Ok(Vec::new());
         }
 
-        let mut candidates = self.candidates(&query);
-        if candidates.len() > limit {
-            // Only `limit` hits are reported, so partition before sorting: a query that matches
-            // most of the vault must not order every note.
-            candidates.select_nth_unstable_by(limit - 1, best_first);
-            candidates.truncate(limit);
-        }
-        candidates.sort_unstable_by(best_first);
-        Ok(candidates
-            .into_iter()
-            .map(|candidate| SearchHit {
-                path: candidate.note.path.clone(),
-                title: candidate.note.title.clone(),
-                score: candidate.score,
-                snippets: if query.text.is_empty() {
-                    Vec::new()
-                } else {
-                    snippets(candidate.note, query.ranges(candidate.note))
-                },
-            })
-            .collect())
+        let candidates = self.candidates(&query);
+        Ok(ordered_hits(&query, candidates, limit))
     }
 
     /// Score the notes `query` accepts, splitting the scan across threads on native targets.
     fn candidates(&self, query: &Query) -> Vec<Candidate<'_>> {
         let notes: Vec<&Note> = self.notes.values().collect();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let threads = scan_threads();
-            if threads > 1 {
-                let bytes: usize = notes.iter().map(|note| note.source.len()).sum();
-                if bytes >= threads * PARALLEL_CHUNK_BYTES {
-                    return scan_parallel(query, &notes, threads, bytes);
-                }
-            }
-        }
-        scan_notes(query, &notes)
+        let positions = index_positions(notes.len());
+        let terms = query.ordered_terms();
+        scan_everything(query, &terms, &notes, &positions)
     }
+}
+
+/// Keeps the work of a search between queries that differ by a character or a term.
+///
+/// The session belongs to the view that asks, not to the index: it holds no lock and changes
+/// nothing about [`Index::search`], which remains the straight scan. Reuse is only ever an input
+/// filter. A query that adds a character to a term, or another term, accepts a subset of the
+/// notes the previous query accepted, so those notes are scored again and every hit, score and
+/// snippet is recomputed exactly as a cold scan would. A repeated query scans the candidates it
+/// kept, and any change to the index starts from a full scan.
+#[derive(Debug, Default)]
+pub struct SearchSession {
+    /// Scans just before this one, newest first, so a backspace or a repeated pause is cheap.
+    recent: Vec<RecentScan>,
+}
+
+#[derive(Debug)]
+struct RecentScan {
+    revision: u64,
+    options: SearchOptions,
+    source: String,
+    query: Query,
+    /// Positions in `Index::notes` of every note the query accepted, ascending.
+    candidates: Vec<u32>,
+}
+
+/// Queries kept for a backspace or a repeated pause.
+const RECENT_QUERIES: usize = 4;
+
+impl SearchSession {
+    /// [`Index::search_with`] reusing the previous query where it can.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Index::search`]. A rejected query leaves the session unchanged.
+    pub fn search_with(
+        &mut self,
+        index: &Index,
+        query: &str,
+        limit: usize,
+        options: SearchOptions,
+    ) -> Result<Vec<SearchHit>, QueryError> {
+        let parsed = Query::parse(query, options)?;
+        if parsed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let revision = index.revision();
+        let reused = self
+            .recent
+            .iter()
+            .find(|recent| {
+                recent.revision == revision
+                    && recent.options == options
+                    && (recent.source == query || recent.query.narrows_to(&parsed))
+            })
+            .map(|recent| recent.candidates.as_slice());
+        let candidates = match reused {
+            Some(positions) => scan_selected(index, &parsed, positions),
+            None => {
+                let notes: Vec<&Note> = index.notes.values().collect();
+                let positions = index_positions(notes.len());
+                let terms = parsed.ordered_terms();
+                scan_everything(&parsed, &terms, &notes, &positions)
+            }
+        };
+        let positions: Vec<u32> = candidates.iter().map(|c| c.position).collect();
+        let hits = ordered_hits(&parsed, candidates, limit);
+        self.recent.retain(|recent| {
+            recent.revision != revision || recent.options != options || recent.source != query
+        });
+        self.recent.insert(
+            0,
+            RecentScan {
+                revision,
+                options,
+                source: query.to_owned(),
+                query: parsed,
+                candidates: positions,
+            },
+        );
+        self.recent.truncate(RECENT_QUERIES);
+        Ok(hits)
+    }
+
+    /// [`Index::search`] with the session's reuse.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Index::search`].
+    pub fn search(
+        &mut self,
+        index: &Index,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, QueryError> {
+        self.search_with(index, query, limit, SearchOptions::default())
+    }
+}
+
+/// Sort, limit and shape the accepted notes into hits.
+fn ordered_hits(query: &Query, mut candidates: Vec<Candidate<'_>>, limit: usize) -> Vec<SearchHit> {
+    if candidates.len() > limit {
+        // Only `limit` hits are reported, so partition before sorting: a query that matches most
+        // of the vault must not order every note.
+        candidates.select_nth_unstable_by(limit - 1, best_first);
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable_by(best_first);
+    candidates
+        .into_iter()
+        .map(|candidate| SearchHit {
+            path: candidate.note.path.clone(),
+            title: candidate.note.title.clone(),
+            score: candidate.score,
+            snippets: if query.text.is_empty() {
+                Vec::new()
+            } else {
+                snippets(candidate.note, query.ranges(candidate.note))
+            },
+        })
+        .collect()
 }
 
 /// A note that passed every term, with the key the order needs.
 struct Candidate<'a> {
     note: &'a Note,
+    /// Position in `Index::notes`, so a session can scan the accepted notes again.
+    position: u32,
     score: u32,
     /// Folded title: the title bonus and the tie-break both read it, so it is folded once.
     title_key: String,
 }
 
-/// Score `notes` against `query`, in the order given.
-fn scan_notes<'a>(query: &Query, notes: &[&'a Note]) -> Vec<Candidate<'a>> {
+/// The positions of the notes in `Index::notes`, in the order a scan visits them.
+fn index_positions(count: usize) -> Vec<u32> {
+    (0..count as u32).collect()
+}
+
+/// Score `notes` against `query`. `positions[i]` is `notes[i]`'s position in `Index::notes`.
+fn scan_notes<'a>(
+    query: &Query,
+    terms: &[&TextTerm],
+    notes: &[&'a Note],
+    positions: &[u32],
+) -> Vec<Candidate<'a>> {
     let mut candidates = Vec::new();
-    for &note in notes {
+    for (offset, &note) in notes.iter().enumerate() {
         let path_folded = if query.paths.is_empty() {
             String::new()
         } else {
@@ -154,7 +266,7 @@ fn scan_notes<'a>(query: &Query, notes: &[&'a Note]) -> Vec<Candidate<'a>> {
 
         let mut score = 0;
         let mut matched = true;
-        for term in &query.text {
+        for term in terms {
             let count = term.count(note, query.match_case);
             if count == 0 {
                 matched = false;
@@ -176,6 +288,7 @@ fn scan_notes<'a>(query: &Query, notes: &[&'a Note]) -> Vec<Candidate<'a>> {
         }
         candidates.push(Candidate {
             note,
+            position: positions[offset],
             score,
             title_key,
         });
@@ -183,12 +296,52 @@ fn scan_notes<'a>(query: &Query, notes: &[&'a Note]) -> Vec<Candidate<'a>> {
     candidates
 }
 
+/// Score the notes at `positions`, in index order. The positions come from a previous scan and
+/// are ascending, so one pass over the index finds them without a lookup per note.
+fn scan_selected<'a>(index: &'a Index, query: &Query, positions: &[u32]) -> Vec<Candidate<'a>> {
+    let terms = query.ordered_terms();
+    let mut wanted = positions.iter().copied().peekable();
+    let mut found: Vec<u32> = Vec::with_capacity(positions.len());
+    let mut notes: Vec<&Note> = Vec::with_capacity(positions.len());
+    for (position, note) in index.notes.values().enumerate() {
+        if wanted.peek() != Some(&(position as u32)) {
+            continue;
+        }
+        wanted.next();
+        found.push(position as u32);
+        notes.push(note);
+    }
+    scan_everything(query, &terms, &notes, &found)
+}
+
+/// Scan a whole vault or the accepted part of one, across threads where the target has them.
+fn scan_everything<'a>(
+    query: &Query,
+    terms: &[&TextTerm],
+    notes: &[&'a Note],
+    positions: &[u32],
+) -> Vec<Candidate<'a>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = scan_threads();
+        if threads > 1 {
+            let bytes: usize = notes.iter().map(|note| note.source.len()).sum();
+            if bytes >= threads * PARALLEL_CHUNK_BYTES {
+                return scan_parallel(query, terms, notes, positions, threads, bytes);
+            }
+        }
+    }
+    scan_notes(query, terms, notes, positions)
+}
+
 /// Scan each chunk on its own thread. A chunk whose thread cannot be created runs on this
 /// thread, so a constrained process still answers.
 #[cfg(not(target_arch = "wasm32"))]
 fn scan_parallel<'a>(
     query: &Query,
+    terms: &[&TextTerm],
     notes: &[&'a Note],
+    positions: &[u32],
     threads: usize,
     bytes: usize,
 ) -> Vec<Candidate<'a>> {
@@ -210,16 +363,19 @@ fn scan_parallel<'a>(
         let mut parts = Vec::with_capacity(threads);
         for pair in bounds.windows(2) {
             let part = &notes[pair[0]..pair[1]];
+            let part_positions = &positions[pair[0]..pair[1]];
             let spawned = std::thread::Builder::new()
-                .spawn_scoped(scope, move || scan_notes(query, part))
+                .spawn_scoped(scope, move || {
+                    scan_notes(query, terms, part, part_positions)
+                })
                 .ok();
-            parts.push((part, spawned));
+            parts.push((part, part_positions, spawned));
         }
         parts
             .into_iter()
-            .flat_map(|(part, spawned)| match spawned {
+            .flat_map(|(part, part_positions, spawned)| match spawned {
                 Some(handle) => handle.join().expect("a note scan does not panic"),
-                None => scan_notes(query, part),
+                None => scan_notes(query, terms, part, part_positions),
             })
             .collect()
     })
@@ -417,6 +573,36 @@ impl Query {
             && self.files.is_empty()
     }
 
+    /// The terms longest first, so a rare term rejects a note before the common ones are counted.
+    ///
+    /// The score is a sum, so the order does not change the result: it only decides which term
+    /// makes a note fail first. Regular expressions go last because their length says nothing
+    /// about how many notes they reject.
+    fn ordered_terms(&self) -> Vec<&TextTerm> {
+        let mut terms: Vec<&TextTerm> = self.text.iter().collect();
+        terms.sort_by_key(|term| std::cmp::Reverse(term.length(self.match_case)));
+        terms
+    }
+
+    /// Whether every note `next` accepts was also accepted by `self`.
+    ///
+    /// True when each term only grew on the right, an unchanged regular expression stayed, and
+    /// any new terms were appended; filters have to be equal for the note set to be a subset.
+    /// Extending a term can only turn a substring match into a narrower one, so the previous
+    /// accepted notes are the only candidates left to score.
+    fn narrows_to(&self, next: &Self) -> bool {
+        self.match_case == next.match_case
+            && self.tags == next.tags
+            && self.paths == next.paths
+            && self.files == next.files
+            && next.text.len() >= self.text.len()
+            && self
+                .text
+                .iter()
+                .zip(&next.text)
+                .all(|(before, after)| before.extends_to(after, self.match_case))
+    }
+
     fn filters_match(&self, note: &Note, path_folded: &str, file_folded: &str) -> bool {
         self.tags
             .iter()
@@ -441,6 +627,36 @@ enum Filter {
 }
 
 impl TextTerm {
+    /// The bytes a note has to contain for this term, used to try the most selective term first.
+    fn length(&self, match_case: bool) -> usize {
+        match self {
+            Self::Text { literal, .. } if match_case => literal.len(),
+            Self::Text { folded, .. } => folded.len(),
+            Self::Regex(_) => 0,
+        }
+    }
+
+    /// Whether a match for `next` always contains a match for `self`.
+    fn extends_to(&self, next: &Self, match_case: bool) -> bool {
+        match (self, next) {
+            (
+                Self::Text {
+                    folded: before,
+                    literal: before_literal,
+                },
+                Self::Text {
+                    folded: after,
+                    literal: after_literal,
+                },
+            ) => {
+                after.starts_with(before.as_str())
+                    && (!match_case || after_literal.starts_with(before_literal.as_str()))
+            }
+            (Self::Regex(before), Self::Regex(after)) => before.as_str() == after.as_str(),
+            _ => false,
+        }
+    }
+
     fn count(&self, note: &Note, match_case: bool) -> usize {
         match self {
             Self::Text { folded, literal } if match_case => note
@@ -944,6 +1160,144 @@ mod tests {
         );
     }
 
+    fn session_matches(
+        session: &mut SearchSession,
+        index: &Index,
+        query: &str,
+        limit: usize,
+        options: SearchOptions,
+    ) {
+        let cold = index.search_with(query, limit, options);
+        let mut reused = session.search_with(index, query, limit, options);
+        assert_eq!(reused, cold, "{query:?} limit {limit} {options:?}");
+        // A second ask must not change what the first returned.
+        let again = session.search_with(index, query, limit, options);
+        if let Ok(hits) = &mut reused {
+            hits.clear();
+        }
+        assert_eq!(again, cold, "{query:?} repeated");
+    }
+
+    #[test]
+    fn a_session_returns_the_same_hits_as_a_cold_search() {
+        let mut index = Index::new();
+        for number in 0..40 {
+            let file = format!("Folder {}/Note {number:02}.md", number % 4);
+            let source = format!(
+                "# Note {number}\n\nlocal models keep the latency budget private #{}.\n\n{}\n",
+                if number % 2 == 0 {
+                    "draft"
+                } else {
+                    "privacy/deep"
+                },
+                "The reading queue keeps growing. ".repeat(number % 5)
+            );
+            index.upsert(path(&file), &source);
+        }
+
+        let mut session = SearchSession::default();
+        let queries = [
+            "",
+            "l",
+            "lo",
+            "loc",
+            "loca",
+            "local",
+            "local m",
+            "local mo",
+            "local models",
+            "local models private",
+            "local zzz",
+            "latency",
+            "lat",
+            "privacy",
+            "priv",
+            "the reading queue",
+            "tag:#draft",
+            "tag:#privacy/deep local",
+            "path:folder file:note",
+            "\"local models\"",
+            "\"local models\" priv",
+            "/latenc[a-z]/",
+            "/latenc[a-z]/ local",
+            "/zzz/",
+        ];
+        for query in queries {
+            for limit in [1, 3, 60] {
+                session_matches(&mut session, &index, query, limit, SearchOptions::default());
+            }
+            session_matches(&mut session, &index, query, 60, case_sensitive());
+        }
+
+        // Backspace walks back through the recent queries and the prefixes it kept.
+        for query in [
+            "local mode",
+            "local mod",
+            "local mo",
+            "local m",
+            "local ",
+            "loc",
+            "lo",
+            "l",
+        ] {
+            session_matches(&mut session, &index, query, 60, SearchOptions::default());
+        }
+    }
+
+    #[test]
+    fn a_session_starts_over_when_the_index_changes() {
+        let mut index = index();
+        let mut session = SearchSession::default();
+        session_matches(&mut session, &index, "loc", 10, SearchOptions::default());
+        session_matches(&mut session, &index, "local", 10, SearchOptions::default());
+
+        index.upsert(path("Added.md"), "A local note that appears later.\n");
+        session_matches(&mut session, &index, "local", 10, SearchOptions::default());
+
+        assert!(index.remove(&path("Added.md")));
+        session_matches(&mut session, &index, "local", 10, SearchOptions::default());
+    }
+
+    #[test]
+    fn appended_terms_and_unchanged_regexes_reuse_the_previous_notes() {
+        let mut index = Index::new();
+        for number in 0..12 {
+            index.upsert(
+                path(&format!("Note {number:02}.md")),
+                &format!("local models {number} keep the latency record.\n"),
+            );
+        }
+        let mut session = SearchSession::default();
+        for query in [
+            "/local/",
+            "/local/ models",
+            "/local/ models latency",
+            "/local/ model",
+            "/local/",
+            "local",
+            "local models",
+            "local models latency",
+            "local",
+        ] {
+            session_matches(&mut session, &index, query, 60, SearchOptions::default());
+        }
+    }
+
+    #[test]
+    fn a_session_never_reuses_notes_across_a_narrower_filter() {
+        let index = index();
+        let mut session = SearchSession::default();
+        for query in [
+            "local",
+            "local path:pitches",
+            "local path:notes",
+            "local path:pitches tag:#privacy",
+            "local",
+        ] {
+            session_matches(&mut session, &index, query, 10, SearchOptions::default());
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_split_scan_merges_back_into_one_order() {
@@ -959,17 +1313,20 @@ mod tests {
         }
 
         let query = Query::parse("local private", SearchOptions::default()).expect("valid query");
+        let terms = query.ordered_terms();
         let notes: Vec<&Note> = index.notes.values().collect();
+        let positions = index_positions(notes.len());
         let bytes: usize = notes.iter().map(|note| note.source.len()).sum();
-        let sequential: Vec<(String, u32)> = scan_notes(&query, &notes)
+        let sequential: Vec<(String, u32)> = scan_notes(&query, &terms, &notes, &positions)
             .into_iter()
             .map(|candidate| (candidate.note.path.as_str().to_owned(), candidate.score))
             .collect();
         for threads in [1, 2, 3, 8] {
-            let split: Vec<(String, u32)> = scan_parallel(&query, &notes, threads, bytes)
-                .into_iter()
-                .map(|candidate| (candidate.note.path.as_str().to_owned(), candidate.score))
-                .collect();
+            let split: Vec<(String, u32)> =
+                scan_parallel(&query, &terms, &notes, &positions, threads, bytes)
+                    .into_iter()
+                    .map(|candidate| (candidate.note.path.as_str().to_owned(), candidate.score))
+                    .collect();
             assert_eq!(split, sequential, "{threads} threads");
         }
     }

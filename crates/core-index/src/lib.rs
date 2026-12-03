@@ -54,7 +54,7 @@ pub use links::{Backlink, UnlinkedScan, UnresolvedLink};
 pub use note::{Heading, Note, NoteData};
 pub use paths::name_keys;
 pub use quick::QuickMatch;
-pub use search::{QueryError, SearchHit, SearchOptions, Snippet};
+pub use search::{QueryError, SearchHit, SearchOptions, SearchSession, Snippet};
 pub use tags::{TagCount, canonical_tag};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
