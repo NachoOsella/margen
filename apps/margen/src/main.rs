@@ -19,6 +19,7 @@ mod hotkeys;
 mod i18n;
 mod icons;
 mod link_complete;
+mod list_marks;
 mod mermaid;
 mod motion;
 mod notes_ops;
@@ -2435,6 +2436,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
     cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
+    cx.help_look(theme.help_look());
     // Every pressable surface points: an element's own cursor (splitter resize, graph grab,
     // picker crosshair, text fields) still wins over this default.
     cx.press_cursor(Cursor::Pointer);

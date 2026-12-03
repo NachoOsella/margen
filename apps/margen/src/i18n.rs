@@ -201,6 +201,8 @@ catalog! {
     NewTab => "New tab", "Nueva pestaña";
     AllTabs => "All tabs", "Todas las pestañas";
     CloseTabNamed => "Close {}", "Cerrar {}";
+    CloseTab => "Close tab", "Cerrar pestaña";
+    UnsavedChanges => "Unsaved changes", "Cambios sin guardar";
     Back => "Back", "Atrás";
     Forward => "Forward", "Adelante";
     ReadingView => "Reading view", "Vista de lectura";
@@ -222,6 +224,7 @@ catalog! {
     WordMany => "{} words", "{} palabras";
     CharacterOne => "{} character", "{} carácter";
     CharacterMany => "{} characters", "{} caracteres";
+    ShowBacklinks => "Show backlinks", "Mostrar enlaces entrantes";
 
     // Palette and commands
     QuickSwitcher => "Quick switcher", "Cambio rápido";

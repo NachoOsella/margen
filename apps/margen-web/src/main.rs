@@ -7,7 +7,12 @@ fn main() {
     let desktop = std::env::args_os()
         .skip(1)
         .zip(std::env::args_os().skip(2))
-        .any(|(flag, name)| flag == "--scene" && name == "desktop-note");
+        .any(|(flag, name)| {
+            flag == "--scene"
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("desktop-"))
+        });
     rune::App::new(rune::AppSpec {
         size: if desktop {
             (1280.0, 800.0)
@@ -27,6 +32,7 @@ fn main() {
             ("mobile-study-light", |s| scene("mobile-study-light", s)),
             ("mobile-menu", |s| scene("mobile-menu", s)),
             ("desktop-note", |s| scene("desktop-note", s)),
+            ("desktop-study", |s| scene("desktop-study", s)),
         ],
         ..margen_web::spec()
     })

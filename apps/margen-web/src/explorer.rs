@@ -87,7 +87,8 @@ fn nodes(s: &WebAppState, t: Theme, list: &[Node], narrow: bool) -> El {
                                 .color(t.ink)
                                 .w(0.0)
                                 .grow(1.0)
-                                .truncate(),
+                                .truncate()
+                                .help_when_truncated(path.as_str().to_owned()),
                         )
                         .on_press(move |s: &mut WebAppState| {
                             if !s.collapsed.remove(&toggled) {
@@ -138,6 +139,7 @@ fn nodes(s: &WebAppState, t: Theme, list: &[Node], narrow: bool) -> El {
                         .w(0.0)
                         .grow(1.0)
                         .truncate()
+                        .help_when_truncated(path.as_str().to_owned())
                         .color(if selected { t.accent } else { t.ink }),
                 );
             out = out.child(
@@ -330,6 +332,7 @@ pub(crate) fn note_result(
             .font(TextStyle::new(14.0, 600.0))
             .color(t.ink)
             .truncate()
+            .help_when_truncated(title.clone())
             .shrink(),
     );
     if let Some(folder) = folder {

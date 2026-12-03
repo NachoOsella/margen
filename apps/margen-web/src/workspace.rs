@@ -190,10 +190,11 @@ fn status_line(s: &WebAppState, t: Theme) -> El {
         .gap(6.0)
         .child(el().w(6.0).h(6.0).radius(3.0).fill(dot))
         .child(
-            text(label)
+            text(label.clone())
                 .font(TextStyle::new(12.0, 500.0))
                 .color(t.muted)
                 .truncate()
+                .help_when_truncated(label)
                 .role("status"),
         )
 }
@@ -316,6 +317,7 @@ fn desktop_header(s: &WebAppState, t: Theme) -> El {
     if s.pane != Pane::Study && s.note.is_some() && !s.conflicts_open {
         bar = bar.child(
             t.ghost("edit", Some(&icons::PENCIL), s.t("Edit", "Editar"))
+                .help(s.t("Edit this note", "Editar esta nota"))
                 .on_press_tx(|s: &mut WebAppState, tx| s.edit(tx)),
         );
     }
@@ -360,6 +362,8 @@ fn tab_bar(s: &WebAppState, t: Theme, bottom: f32) -> El {
                 .key(key)
                 .role("tab")
                 .label(pane_name(s, pane))
+                .help(pane_name(s, pane))
+                .help_above()
                 .focus_selected(active)
                 .w(0.0)
                 .grow(1.0)
@@ -367,6 +371,7 @@ fn tab_bar(s: &WebAppState, t: Theme, bottom: f32) -> El {
                 .items_center()
                 .cursor(rune::Cursor::Pointer)
                 .press_scale(0.96)
+                .hover_fill(t.hover)
                 .press_fill(t.press)
                 .focus_fill(t.hover)
                 .no_focus_ring()
@@ -432,10 +437,11 @@ fn sidebar(s: &WebAppState, t: Theme) -> El {
                         .color(t.ink),
                 )
                 .child(
-                    text(repo)
+                    text(repo.clone())
                         .font(TextStyle::new(12.0, 500.0))
                         .color(t.faint)
                         .truncate()
+                        .help_when_truncated(repo)
                         .w_full(),
                 ),
         )
@@ -451,6 +457,7 @@ fn sidebar(s: &WebAppState, t: Theme) -> El {
             !s.conflicts_open && (s.pane == pane || (pane == Pane::Files && s.pane == Pane::Note));
         switcher = switcher.child(
             t.segment(key, Some(glyph), pane_name(s, pane), active)
+                .help(pane_name(s, pane))
                 .role("tab")
                 .focus_selected(active)
                 .on_press_tx(move |s: &mut WebAppState, tx| select_pane(s, pane, tx)),

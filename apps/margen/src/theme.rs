@@ -259,6 +259,42 @@ impl Theme {
         self.scaled(property_heading())
     }
 
+    /// The shell's tooltips: an elevated card in the palette's own surface and ink, a hairline
+    /// edge, a soft shadow and keycaps on a faint tint. Keyboard focus shows no tooltip, so
+    /// tabbing through the ribbon stays quiet.
+    pub fn help_look(&self) -> rune::HelpLook {
+        rune::HelpLook::system(self.dark)
+            .fill(self.bg_elevated)
+            .ink(self.text_normal)
+            .ring(1.0, self.modal_border)
+            .radius(6.0)
+            .padding(8.0, 5.0)
+            .font(self.scaled(TextStyle::new(12.0, 450.0).lh(16.0)))
+            .max_width(Some(320.0))
+            .gap(6.0)
+            .margin(6.0)
+            .delay(0.45)
+            .skip_delay(0.3)
+            .on_focus(false)
+            .fade(0.08, 0.06, 0.97)
+            .shadows([Shadow {
+                x: 0.0,
+                y: 4.0,
+                blur: 14.0,
+                spread: 0.0,
+                color: self.shadow.alpha(if self.dark { 0.45 } else { 0.14 }),
+                inset: false,
+            }])
+            .keycaps(
+                self.tint,
+                self.text_muted,
+                self.scaled(TextStyle::new(10.5, 550.0).lh(11.0)),
+                false,
+            )
+            .keycap_shape(17.0, 4.5, 4.0, 3.0, 8.0)
+            .keycap_icon(rune::HelpKey::modifier_icon)
+    }
+
     /// A raised keyboard key: a soft fill with a heavier bottom edge, sized for `font`.
     pub fn keycap(&self, label: impl Into<String>) -> rune::El {
         rune::el()
@@ -630,7 +666,11 @@ pub const SYNC_RADIUS: f32 = 8.0;
 pub const SYNC_HEADER_HEIGHT: f32 = 46.0;
 pub const SYNC_PAD: f32 = 22.0;
 pub const SYNC_BUTTON_HEIGHT: f32 = 30.0;
-pub const SYNC_LABEL_WIDTH: f32 = 96.0;
+/// Wide enough for "Local changes" and "Pairing scope" at the largest UI size; longer
+/// Spanish labels wrap inside it.
+pub const SYNC_LABEL_WIDTH: f32 = 124.0;
+/// Points between a sync label and its value.
+pub const SYNC_LABEL_GAP: f32 = 16.0;
 pub const SYNC_CODE_SIZE: f32 = 22.0;
 
 // The quick switcher and the command palette share one modal.

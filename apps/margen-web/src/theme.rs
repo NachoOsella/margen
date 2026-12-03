@@ -4,7 +4,9 @@
 //! Interactive elements show hover and press with fills and never draw a coloured focus ring;
 //! keyboard focus reuses the neutral hover fill.
 
-use rune::{Color, Cursor, El, Icon, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, HelpLook, Icon, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text,
+};
 
 use crate::WebAppState;
 
@@ -29,6 +31,7 @@ pub(crate) struct Tone {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Theme {
+    pub light: bool,
     pub bg: Color,
     pub sidebar: Color,
     pub surface: Color,
@@ -81,6 +84,7 @@ impl Theme {
         if light {
             let accent = c("#B55E22");
             Self {
+                light,
                 bg: c("#FBF9F5"),
                 sidebar: c("#F3EFE8"),
                 surface: c("#FFFFFF"),
@@ -116,6 +120,7 @@ impl Theme {
         } else {
             let accent = c("#D98A4E");
             Self {
+                light,
                 bg: c("#141210"),
                 sidebar: c("#181613"),
                 surface: c("#1D1A17"),
@@ -160,6 +165,34 @@ impl Theme {
             color: self.shadow,
             inset: false,
         }
+    }
+
+    /// Tooltips on the palette's elevated surface with a hairline edge and a soft shadow.
+    /// Keyboard focus never opens one, so tabbing stays quiet.
+    pub fn help_look(self) -> HelpLook {
+        HelpLook::system(!self.light)
+            .fill(self.elevated)
+            .ink(self.ink)
+            .ring(1.0, self.line_strong)
+            .radius(RADIUS_SM - 1.0)
+            .padding(9.0, 6.0)
+            .font(TextStyle::new(12.5, 500.0).lh(16.0))
+            .max_width(Some(280.0))
+            .gap(6.0)
+            .margin(8.0)
+            .delay(0.45)
+            .skip_delay(0.3)
+            .on_focus(false)
+            .fade(0.08, 0.06, 0.97)
+            .shadows([self.elevation(4.0, 14.0)])
+            .keycaps(
+                self.hover,
+                self.muted,
+                TextStyle::new(11.0, 600.0).lh(11.0).features(TNUM),
+                false,
+            )
+            .keycap_shape(18.0, 5.0, 5.0, 3.0, 8.0)
+            .keycap_icon(rune::HelpKey::modifier_icon)
     }
 
     pub fn line(self) -> El {
@@ -219,6 +252,7 @@ impl Theme {
             el().key(key)
                 .role("button")
                 .label(label)
+                .help(label)
                 .size(44.0, 44.0)
                 .center()
                 .radius(RADIUS)

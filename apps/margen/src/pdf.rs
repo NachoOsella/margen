@@ -925,14 +925,17 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
                     .truncate(),
             ),
         )
-        .child(step_button(
-            theme,
-            pane_key(pane, "pdf-prev"),
-            t(Msg::PdfPreviousPage),
-            &PREV,
-            page > 1,
-            move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, -1, tx),
-        ))
+        .child(
+            step_button(
+                theme,
+                pane_key(pane, "pdf-prev"),
+                t(Msg::PdfPreviousPage),
+                &PREV,
+                page > 1,
+                move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, -1, tx),
+            )
+            .help_keys(["←"]),
+        )
         .child(
             el().key(pane_key(pane, "pdf-page-count"))
                 .role("status")
@@ -946,14 +949,17 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
                         .nowrap(),
                 ),
         )
-        .child(step_button(
-            theme,
-            pane_key(pane, "pdf-next"),
-            t(Msg::PdfNextPage),
-            &NEXT,
-            pages > 0 && page < pages,
-            move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, 1, tx),
-        ))
+        .child(
+            step_button(
+                theme,
+                pane_key(pane, "pdf-next"),
+                t(Msg::PdfNextPage),
+                &NEXT,
+                pages > 0 && page < pages,
+                move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, 1, tx),
+            )
+            .help_keys(["→"]),
+        )
         .child(separator(theme))
         .child(zoom_button(
             theme,
@@ -1015,6 +1021,7 @@ fn step_button(
         .key(key)
         .role("button")
         .label(label)
+        .help(label)
         .size(24.0, 24.0)
         .radius(theme::CONTROL_RADIUS)
         .center()
@@ -1029,6 +1036,8 @@ fn step_button(
             .focusable(true)
             .hover_fill(theme.item_hover)
             .press_fill(theme.item_active)
+            .press_scale(0.94)
+            .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
             .on_press_tx(on_press);
     } else {
         button = button.disabled(true);
@@ -1045,6 +1054,7 @@ fn zoom_button(
 ) -> El {
     widgets::ghost_button(theme, key, text_label)
         .label(label)
+        .help(label)
         .on_press_tx(on_press)
 }
 

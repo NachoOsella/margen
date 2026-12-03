@@ -643,7 +643,7 @@ fn callout_view(
     container
 }
 
-fn callout_style(theme: &Theme, kind: &str) -> (Color, &'static rune::Icon) {
+pub(crate) fn callout_style(theme: &Theme, kind: &str) -> (Color, &'static rune::Icon) {
     match kind {
         "warning" | "caution" | "attention" => (tone("#e0b341"), &icons::CALLOUT_WARNING),
         "danger" | "error" | "failure" | "fail" | "bug" | "missing" => {
@@ -682,6 +682,20 @@ fn list_view(
     if item_scope.indent > MAX_TARGET_DEPTH {
         return block;
     }
+    // The marker column fits the widest number in the list, so `9.` and `10.` share an edge,
+    // and is one line tall, so the marker centres on its item's first line.
+    let digits = if list.ordered {
+        (list.start + list.items.len().saturating_sub(1) as u64)
+            .to_string()
+            .len()
+    } else {
+        0
+    };
+    let marker_w = if list.ordered {
+        ((digits + 1) as f32 * theme.note_size * 0.6 + 4.0).ceil()
+    } else {
+        (theme.note_size * 1.1).ceil()
+    };
     for (index, item) in list.items.iter().enumerate() {
         let marker = match item.task {
             Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
@@ -689,18 +703,24 @@ fn list_view(
                 .font(theme.note(400.0))
                 .color(theme.text_muted)
                 .nowrap(),
-            None => text("•")
-                .font(theme.note(400.0))
-                .color(theme.text_muted)
-                .nowrap(),
+            None => el()
+                .size(BULLET_DOT, BULLET_DOT)
+                .radius(BULLET_DOT / 2.0)
+                .fill(theme.text_muted),
         };
         let mut content = col().gap(4.0);
         let container = if item_scope.indent <= MAX_INDENT_DEPTH {
-            content = content.grow(1.0).min_w(0.0).mt(2.0);
+            content = content.grow(1.0).min_w(0.0);
+            let slot = row().w(marker_w).h(theme.note_line).items_center();
+            let slot = if list.ordered && item.task.is_none() {
+                slot.justify_end().pr(4.0)
+            } else {
+                slot.justify_center()
+            };
             row()
                 .items_start()
-                .gap(2.0)
-                .child(el().w(20.0).h(24.0).center().child(marker))
+                .gap(if item.task.is_some() { 8.0 } else { 4.0 })
+                .child(slot.child(marker))
         } else {
             content = content.w_full();
             col().items_start().child(marker)
@@ -726,6 +746,9 @@ fn list_view(
     }
     block
 }
+
+/// A bullet's dot, in points.
+const BULLET_DOT: f32 = 5.0;
 
 fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
     let checked = task == TaskState::Checked;

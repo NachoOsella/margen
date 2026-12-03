@@ -1,8 +1,9 @@
 //! The ribbon: a narrow strip of vault-level actions on the far left.
 
-use rune::{El, Icon, Tx, col, el, spacer};
+use rune::{El, Icon, Side, Tx, col, el, spacer};
 
 use crate::State;
+use crate::commands::hotkey;
 use crate::i18n::{self, Lang, Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
@@ -26,16 +27,25 @@ fn zen_label() -> &'static str {
 
 /// One ribbon slot: the shared icon button at the ribbon's size, with a subtle left-edge accent
 /// indicator when its panel or mode is active.
+///
+/// Its tooltip opens to the right with the command's hotkey, so it never clips at the window's
+/// left edge.
+#[allow(clippy::too_many_arguments)]
 fn slot(
     theme: &Theme,
+    state: &State,
     key: &str,
     label: &str,
+    command: Option<&str>,
     glyph: &'static Icon,
     active: bool,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let keys = command.map(|id| hotkey(state, id)).unwrap_or_default();
     let button = icon_toggle(theme, key, label, glyph, active)
         .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+        .help_keys(keys)
+        .help_side(Side::Right)
         .on_press_tx(on_press);
     let mut row = el()
         .w(theme::RIBBON_WIDTH)
@@ -80,6 +90,8 @@ pub fn view(theme: &Theme, state: &State) -> El {
         &icons::SIDEBAR,
     )
     .size(theme::RIBBON_BUTTON, theme::RIBBON_BUTTON)
+    .help_keys(hotkey(state, core_config::commands::TOGGLE_LEFT_SIDEBAR))
+    .help_side(Side::Right)
     .on_press_tx(|s: &mut State, tx: &mut Tx| {
         s.toggle_sidebar();
         let target = if s.sidebar_open {
@@ -94,8 +106,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .items_center()
         .child(slot(
             theme,
+            state,
             "ribbon-new-note",
             t(Msg::NewNote),
+            Some(core_config::commands::NEW_NOTE),
             &icons::FILE_PLUS,
             false,
             |state: &mut State, tx: &mut Tx| {
@@ -104,8 +118,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-search",
             t(Msg::Search),
+            Some(core_config::commands::SEARCH),
             &icons::SEARCH,
             search_active,
             |state: &mut State, tx: &mut Tx| {
@@ -116,8 +132,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-daily",
             t(Msg::DailyNotes),
+            Some(core_config::commands::OPEN_DAILY_NOTE),
             &icons::CALENDAR,
             false,
             |state: &mut State, tx: &mut Tx| {
@@ -126,8 +144,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-graph",
             t(Msg::GraphView),
+            Some(core_config::commands::OPEN_GRAPH),
             &icons::GRAPH,
             graph_active,
             |state: &mut State, tx: &mut Tx| {
@@ -137,8 +157,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-study",
             study_label(),
+            None,
             &icons::CARDS,
             study_active,
             |state: &mut State, _: &mut Tx| {
@@ -150,8 +172,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .items_center()
         .child(slot(
             theme,
+            state,
             "ribbon-sync",
             t(Msg::GitHubSync),
+            Some(core_config::commands::SYNC),
             &icons::SYNC,
             sync_active,
             |state: &mut State, tx: &mut Tx| {
@@ -160,8 +184,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-command",
             t(Msg::CommandPalette),
+            Some(core_config::commands::COMMAND_PALETTE),
             &icons::TERMINAL,
             palette_active,
             |state: &mut State, _: &mut Tx| {
@@ -170,8 +196,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
         ))
         .child(slot(
             theme,
+            state,
             "ribbon-zen",
             zen_label(),
+            Some("app:toggle-zen-mode"),
             &crate::zen::ZEN,
             zen_active,
             |state: &mut State, tx: &mut Tx| {
@@ -353,6 +381,59 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("ribbon-graph"))
             .expect("ribbon-graph");
         assert_eq!(graph_btn.fill, soft);
+    }
+
+    /// Rests the pointer on `key` past the tooltip delay and returns the tooltip and its box.
+    fn hover(rt: &mut Runtime<crate::State>, key: &str) -> Option<(String, [f32; 4])> {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is visible"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(2.0);
+        rt.frame(2.1);
+        rt.help_tooltip()
+            .map(|(text, rect)| (text.to_owned(), rect))
+    }
+
+    #[test]
+    fn ribbon_tooltips_open_to_the_right_with_the_hotkey() {
+        let mut rt = shell(crate::fixture::root());
+        let (text, rect) = hover(&mut rt, "ribbon-search").expect("a tooltip");
+        assert!(text.starts_with("Search"), "{text}");
+        let keys = crate::commands::hotkey(&rt.state, core_config::commands::SEARCH);
+        assert!(!keys.is_empty());
+        assert!(text.ends_with(keys.last().unwrap().as_str()), "{text}");
+        assert!(
+            rect[0] >= theme::RIBBON_WIDTH,
+            "it opens right of the ribbon, inside the window: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn ribbon_tooltips_speak_spanish() {
+        let mut rt = shell(crate::fixture::root());
+        rt.update(|state, _| {
+            state.preview_setting(|config| config.general.language = Language::Es)
+        });
+        rt.frame(0.0);
+        let (text, _) = hover(&mut rt, "ribbon-graph").expect("a tooltip");
+        assert!(text.starts_with("Vista de grafo"), "{text}");
+        i18n::set(Language::En);
+    }
+
+    #[test]
+    fn keyboard_focus_opens_no_tooltip() {
+        let mut rt = shell(crate::fixture::root());
+        rt.update(|_, tx| tx.focus("ribbon-graph", true));
+        rt.frame(0.0);
+        rt.frame(2.0);
+        assert_eq!(rt.presented_focus_key(), Some("ribbon-graph"));
+        assert!(rt.help_tooltip().is_none());
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("ribbon-graph"))
+            .expect("the graph button");
+        assert_ne!(button.border_color, Some(rt.state.theme(true).accent));
     }
 
     #[test]

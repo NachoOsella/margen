@@ -249,13 +249,15 @@ pub fn view(theme: &Theme, state: &State) -> El {
                                     text(item.title())
                                         .font(theme.ui(500.0))
                                         .color(theme.text_normal)
-                                        .truncate(),
+                                        .truncate()
+                                        .help_when_truncated(item.title()),
                                 )
                                 .child(
                                     text(detail)
                                         .font(theme.ui_small(400.0))
                                         .color(theme.text_faint)
-                                        .truncate(),
+                                        .truncate()
+                                        .help_when_truncated(detail),
                                 ),
                         ),
                 )

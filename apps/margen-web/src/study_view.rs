@@ -378,6 +378,8 @@ fn session(
                 .child(
                     t.enabled(
                         t.ghost("skip", Some(&icons::SKIP), s.t("Skip", "Saltar"))
+                            .help(s.t("Skip this card", "Saltar esta tarjeta"))
+                            .help_keys(["S"])
                             .h(36.0)
                             .px(10.0)
                             .mr(-10.0)
@@ -466,6 +468,9 @@ fn session(
         rating_grid(s, t, card, narrow, busy)
     } else {
         t.primary("reveal", None, s.t("Show answer", "Mostrar respuesta"))
+            .help(s.t("Show answer", "Mostrar respuesta"))
+            .help_keys([s.t("Space", "Espacio")])
+            .help_above()
             .w_full()
             .h(52.0)
             .on_press(|s: &mut WebAppState| s.reveal())
@@ -493,6 +498,9 @@ fn rating_grid(s: &WebAppState, t: Theme, card: &WebCardPrompt, narrow: bool, bu
             .key(key)
             .role("button")
             .label(format!("{label} · {interval}"))
+            .help(format!("{label} · {interval}"))
+            .help_keys([(i + 1).to_string()])
+            .help_above()
             .w(0.0)
             .grow(1.0)
             .h(58.0)

@@ -2,9 +2,13 @@
 
 use rune::{Color, El, ScrollPos, ScrollSpec, Tx, col, el, icon, row, text};
 
+use core_config::commands as ids;
+
+use crate::commands::hotkey;
 use crate::editor_view;
 use crate::i18n::{Lang, Msg, fill, t};
 use crate::icons;
+use crate::notes_ops::localized;
 use crate::reading;
 use crate::rightpanel;
 use crate::splitter;
@@ -190,6 +194,7 @@ fn tab_strip(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El
                 &icons::PLUS,
             )
             .size(28.0, 28.0)
+            .help_keys(hotkey(state, ids::NEW_TAB))
             .ml(4.0)
             .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 state.new_empty_tab(pane_index, tx);
@@ -221,6 +226,9 @@ fn toggle_for_last_pane(theme: &Theme, state: &State, pane_index: usize) -> El {
     }
 }
 
+/// Points the hairline between two resting tabs keeps clear of the strip's top and bottom.
+const TAB_DIVIDER_INSET: f32 = 9.0;
+
 fn tab_view(
     theme: &Theme,
     state: &State,
@@ -240,6 +248,12 @@ fn tab_view(
     }
     .clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
     let dirty = tab.editor.dirty;
+    let tab_help = tab.file_path().map_or_else(|| title.clone(), str::to_owned);
+    let close_keys = if active {
+        hotkey(state, ids::CLOSE_TAB)
+    } else {
+        Vec::new()
+    };
     let mut frame = row()
         .key(format!("pane:{pane_index}:tab-frame:{}", tab.id))
         .w(width)
@@ -271,6 +285,17 @@ fn tab_view(
         })
         .hover_group_pointer()
         .items_center();
+    // A hairline between two resting tabs keeps their titles apart; it gives way beside the
+    // active tab, whose own border already frames it.
+    if index > 0 && !active && pane.active + 1 != index {
+        frame = frame.child(
+            el().absolute(0.0, TAB_DIVIDER_INSET)
+                .w(1.0)
+                .h(theme::TAB_STRIP_HEIGHT - 6.0 - 2.0 * TAB_DIVIDER_INSET)
+                .fill(theme.border)
+                .a11y_hidden(),
+        );
+    }
     if active {
         frame = frame.child(
             el().absolute(theme::TAB_RADIUS, 0.0)
@@ -313,7 +338,8 @@ fn tab_view(
                         })
                         .group_color(theme.text_normal)
                         .grow(1.0)
-                        .truncate(),
+                        .truncate()
+                        .help_when_truncated(tab_help),
                 ),
         )
         .child({
@@ -321,6 +347,8 @@ fn tab_view(
                 .key(format!("pane:{pane_index}:tab-close:{}", tab.id))
                 .role("button")
                 .label(fill(Msg::CloseTabNamed, &title))
+                .help(t(Msg::CloseTab))
+                .help_keys(close_keys)
                 .size(20.0, 20.0)
                 .radius(4.0)
                 .center()
@@ -395,7 +423,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 })
                 .nowrap();
             crumbs = crumbs.child(if index == last {
-                crumb.truncate()
+                crumb.truncate().help_when_truncated(path.to_owned())
             } else {
                 crumb
             });
@@ -419,6 +447,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     t(Msg::Back),
                     &icons::ARROW_LEFT,
                     state.can_back(pane_index),
+                    hotkey(state, ids::BACK),
                     move |state: &mut State, tx: &mut Tx| state.go_back(pane_index, tx),
                 ))
                 .child(nav_button(
@@ -427,6 +456,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     t(Msg::Forward),
                     &icons::ARROW_RIGHT,
                     state.can_forward(pane_index),
+                    hotkey(state, ids::FORWARD),
                     move |state: &mut State, tx: &mut Tx| state.go_forward(pane_index, tx),
                 )),
         )
@@ -446,6 +476,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     tab.note.is_some() && tab.editor.mode == editor_view::Mode::Reading,
                 )
                 .size(26.0, 26.0)
+                .help_keys(hotkey(state, ids::TOGGLE_READING_VIEW))
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.toggle_editor_mode(pane_index, tx);
                 }),
@@ -466,6 +497,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     source,
                 )
                 .size(26.0, 26.0)
+                .help_keys(hotkey(state, "markdown:source-mode"))
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.toggle_source_mode(pane_index, tx);
                 }),
@@ -528,6 +560,10 @@ fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Optio
         el().key(pane_key(pane_index, "flashcards-badge"))
             .role("button")
             .label(label.clone())
+            .help(localized(
+                "Review this note's cards",
+                "Repasar las tarjetas de esta nota",
+            ))
             .focusable(true)
             .press_on_return()
             .hover_group_pointer()
@@ -566,12 +602,15 @@ fn nav_button(
     label: &str,
     glyph: &'static rune::Icon,
     enabled: bool,
+    keys: Vec<String>,
     on_press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     let mut button = el()
         .key(key)
         .role("button")
         .label(label)
+        .help(label)
+        .help_keys(keys)
         .size(26.0, 26.0)
         .radius(theme::CONTROL_RADIUS)
         .center()
@@ -834,6 +873,60 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn a_cut_tab_title_offers_its_path_and_resting_tabs_are_divided() {
+        let mut state = State::open(vec![crate::fixture::root()], true);
+        crate::tab_menu::scene_many_tabs(&mut state);
+        let mut rt = runtime_with(state);
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        let elements = rt.elements();
+        // Eight tabs share the strip, so long titles are cut and their text offers the path.
+        let cut = elements
+            .iter()
+            .find(|element| {
+                element.path.contains("tab-frame") && element.text_cut && element.help.is_some()
+            })
+            .expect("a cut tab title with a tooltip");
+        let help = cut.help.as_deref().unwrap();
+        assert!(help.contains('/') && help.ends_with(".md"), "{help}");
+        // A one-point hairline sits between resting tabs.
+        let dividers = elements
+            .iter()
+            .filter(|element| {
+                element.path.contains("tab-frame")
+                    && element.rect[2] == 1.0
+                    && element.rect[3] > 10.0
+            })
+            .count();
+        assert!(dividers >= 5, "{dividers} dividers");
+    }
+
+    #[test]
+    fn tab_close_and_new_tab_buttons_name_their_hotkeys() {
+        let rt = shell();
+        let elements = rt.elements();
+        let help = |prefix: &str| {
+            elements
+                .iter()
+                .find(|element| {
+                    element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with(prefix))
+                })
+                .and_then(|element| element.help.clone())
+                .unwrap_or_else(|| panic!("{prefix} has a tooltip"))
+        };
+        let new_tab = help("pane:0:new-tab");
+        assert!(new_tab.starts_with("New tab"), "{new_tab}");
+        let keys = crate::commands::hotkey(&rt.state, ids::NEW_TAB).join(" ");
+        assert!(new_tab.ends_with(&keys), "{new_tab} ends with {keys}");
+        let close = help("pane:0:tab-close:");
+        assert!(close.starts_with("Close tab"), "{close}");
     }
 
     fn texts(rt: &Runtime<State>) -> Vec<String> {

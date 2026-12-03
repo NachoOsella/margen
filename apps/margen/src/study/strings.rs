@@ -28,6 +28,20 @@ pub fn rating_name(rating: Rating) -> &'static str {
     })
 }
 
+/// What a rating tells the scheduler, for its button's tooltip.
+pub fn rating_help(rating: Rating) -> &'static str {
+    match (rating, i18n::active()) {
+        (Rating::Again, i18n::Lang::En) => "Forgot it: show it again soon",
+        (Rating::Again, i18n::Lang::Es) => "La olvidé: volver a verla pronto",
+        (Rating::Hard, i18n::Lang::En) => "Recalled with effort",
+        (Rating::Hard, i18n::Lang::Es) => "La recordé con esfuerzo",
+        (Rating::Good, i18n::Lang::En) => "Recalled after a moment",
+        (Rating::Good, i18n::Lang::Es) => "La recordé tras pensarlo",
+        (Rating::Easy, i18n::Lang::En) => "Recalled at once",
+        (Rating::Easy, i18n::Lang::Es) => "La recordé al instante",
+    }
+}
+
 /// The name of the rating bound to key `1` through `4`, and empty when `slot` has no rating.
 pub fn rating_at(slot: usize) -> &'static str {
     RATINGS.get(slot).copied().map_or("", rating_name)

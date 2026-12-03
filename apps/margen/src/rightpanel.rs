@@ -355,6 +355,7 @@ pub fn strip_toggle(theme: &Theme, state: &State) -> El {
         24.0,
     )
     .shortcut_hint(commands::hotkey(state, TOGGLE).join("+"))
+    .help_keys(commands::hotkey(state, TOGGLE))
     .press_on_return()
     .on_press_tx(|state: &mut State, tx: &mut Tx| state.toggle_right_sidebar(tx))
 }
@@ -363,6 +364,7 @@ fn tool_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon, size
     el().key(key)
         .role("button")
         .label(label)
+        .help(label)
         .focusable(true)
         .size(size, size)
         .radius(theme::CONTROL_RADIUS)
@@ -728,11 +730,12 @@ fn group_row(theme: &Theme, group: &Group, open: bool, kind: Mentions) -> El {
             .group_color(theme.text_normal),
         )
         .child(
-            text(title)
+            text(title.clone())
                 .font(theme.ui(500.0))
                 .color(theme.text_normal)
                 .grow(1.0)
-                .truncate(),
+                .truncate()
+                .help_when_truncated(title),
         )
         .child(widgets::count_pill(theme, count))
         .press_on_return()
@@ -1121,7 +1124,7 @@ fn outgoing_row(
         row.label(format!("{label}, {}", t(Msg::Unresolved)))
     };
     row.child(
-        text(label)
+        text(label.clone())
             .font(theme.ui(400.0))
             .color(if resolved {
                 theme.text_normal
@@ -1129,7 +1132,8 @@ fn outgoing_row(
                 theme.text_faint
             })
             .grow(1.0)
-            .truncate(),
+            .truncate()
+            .help_when_truncated(label),
     )
 }
 
@@ -1305,7 +1309,8 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
                 theme.text_muted
             })
             .grow(1.0)
-            .truncate(),
+            .truncate()
+            .help_when_truncated(label),
     );
     content = content.child(widgets::count_pill(theme, node.count));
     row()
@@ -1442,7 +1447,8 @@ fn flashcards_view(theme: &Theme, note: Option<&LoadedNote>, cache: &Cache) -> E
                         .font(theme.ui(400.0))
                         .color(theme.text_normal)
                         .w_full()
-                        .truncate(),
+                        .truncate()
+                        .help_when_truncated(front.to_owned()),
                 )
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     state.open_search_match(
@@ -1511,6 +1517,7 @@ fn outline_row(theme: &Theme, row: &OutlineRow) -> El {
                 .group_color(theme.text_normal)
                 .grow(1.0)
                 .truncate()
+                .help_when_truncated(row.text.clone())
                 .ml(row.level.saturating_sub(1) as f32 * 14.0),
         )
         .press_on_return()

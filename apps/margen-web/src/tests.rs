@@ -397,6 +397,7 @@ fn every_scene_renders_its_key_landmarks() {
         ("mobile-study-light", (390.0, 844.0), "rate-easy"),
         ("mobile-menu", (390.0, 844.0), "settings"),
         ("desktop-note", (1280.0, 800.0), "sidebar"),
+        ("desktop-study", (1280.0, 800.0), "rate-good"),
     ] {
         let rt = runtime(name, size);
         assert!(rt.find(key).is_some(), "{name} is missing {key}");
@@ -408,4 +409,88 @@ fn the_editor_fills_the_pane_down_to_the_bottom_edge() {
     let rt = runtime("mobile-edit", (390.0, 844.0));
     let [_, y, _, h] = rt.presented("editor-body").expect("editor frame").0;
     assert!(y + h > 844.0 - 40.0, "editor ends at {}", y + h);
+}
+
+/// Rests the pointer on `key` past the tooltip delay and returns the tooltip Rune shows.
+fn hover_tooltip(rt: &mut Runtime<WebAppState>, key: &str) -> Option<String> {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0);
+    rt.frame(2.1);
+    rt.help_tooltip().map(|(text, _)| text.to_owned())
+}
+
+#[test]
+fn icon_buttons_and_tabs_show_localized_tooltips_on_hover() {
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    // `help_regions` lists only macOS's native tooltips, which a custom look turns off; the
+    // element tree carries every help text on all hosts.
+    assert!(
+        rt.help_regions().is_empty(),
+        "Rune draws the themed tooltips itself"
+    );
+    let helps: Vec<String> = rt.elements().into_iter().filter_map(|el| el.help).collect();
+    for expected in [
+        "Sync now", "Edit", "Settings", "Files", "Note", "Search", "Study",
+    ] {
+        assert!(
+            helps.iter().any(|help| help == expected),
+            "{expected} in {helps:?}"
+        );
+    }
+    assert_eq!(hover_tooltip(&mut rt, "sync").as_deref(), Some("Sync now"));
+    assert_eq!(
+        hover_tooltip(&mut rt, "nav-study").as_deref(),
+        Some("Study")
+    );
+
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    rt.update(|s, _| s.spanish = true);
+    rt.frame(0.0);
+    assert_eq!(
+        hover_tooltip(&mut rt, "sync").as_deref(),
+        Some("Sincronizar ahora")
+    );
+    assert_eq!(
+        hover_tooltip(&mut rt, "nav-search").as_deref(),
+        Some("Buscar")
+    );
+}
+
+#[test]
+fn rating_buttons_name_their_keys_and_skip_names_its_shortcut() {
+    let mut rt = runtime("desktop-study", (1280.0, 800.0));
+    let good = hover_tooltip(&mut rt, "rate-good").expect("a tooltip on Good");
+    assert!(good.starts_with("Good"), "{good}");
+    assert!(good.ends_with('3'), "the keycap follows the words: {good}");
+    let skip = hover_tooltip(&mut rt, "skip").expect("a tooltip on Skip");
+    assert!(skip.ends_with('S'), "{skip}");
+}
+
+#[test]
+fn controls_draw_no_accent_outline_and_tooltips_wait_for_the_pointer() {
+    for (name, size, light) in [
+        ("desktop-study", (1280.0, 800.0), false),
+        ("mobile-menu", (390.0, 844.0), false),
+        ("mobile-study-light", (390.0, 844.0), true),
+    ] {
+        let mut rt = runtime(name, size);
+        rt.frame(2.0);
+        assert!(
+            rt.help_tooltip().is_none(),
+            "{name}: no tooltip without a pointer"
+        );
+        let accent = Theme::new(light).accent;
+        let outlined: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|el| el.border_color == Some(accent))
+            .map(|el| el.key)
+            .collect();
+        assert!(
+            outlined.is_empty(),
+            "{name}: accent outlines on {outlined:?}"
+        );
+    }
 }

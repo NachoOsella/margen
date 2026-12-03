@@ -426,9 +426,13 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         let options = folders
             .iter()
             .map(|folder| {
-                let depth = folder.matches('/').count();
-                let name = folder.rsplit('/').next().unwrap_or(folder);
-                (folder.clone(), name.to_owned(), depth)
+                // A nested folder names its parents, as the list only holds folders that have
+                // notes: `Notes/UX` must not read as a child of the row above it.
+                let (parent, name) = match folder.rsplit_once('/') {
+                    Some((parent, name)) => (Some(parent.replace('/', " / ")), name),
+                    None => (None, folder.as_str()),
+                };
+                (folder.clone(), name.to_owned(), parent)
             })
             .collect();
         card = card.child(hairline(theme)).child(option_list(
@@ -445,7 +449,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
     if show_lists && !tags.is_empty() {
         let options = tags
             .iter()
-            .map(|tag| (tag.clone(), format!("#{tag}"), 0))
+            .map(|tag| (tag.clone(), format!("#{tag}"), None))
             .collect();
         card = card.child(hairline(theme)).child(option_list(
             theme,
@@ -485,11 +489,13 @@ fn hairline(theme: &Theme) -> El {
 /// Global or Local as one recessed track, the active half raised.
 fn scope_switch(theme: &Theme, scope: GraphScope, pane: usize) -> El {
     let local = matches!(scope, GraphScope::Local { .. });
-    let segment = |key: &str, label: &str, active: bool, next: GraphScope| {
+    let segment = |key: &str, label: &str, help: &str, active: bool, next: GraphScope| {
         row()
             .key(pane_key(pane, key))
             .role("radio")
             .label(label)
+            .help(help)
+            .help_above()
             .checked(active)
             .focusable(true)
             .press_on_return()
@@ -546,12 +552,17 @@ fn scope_switch(theme: &Theme, scope: GraphScope, pane: usize) -> El {
         .child(segment(
             "graph-scope-global",
             t(Msg::GraphGlobal),
+            localized("Every note in the vault", "Todas las notas de la bóveda"),
             !local,
             GraphScope::Global,
         ))
         .child(segment(
             "graph-scope-local",
             t(Msg::GraphLocal),
+            localized(
+                "Notes linked to the active note",
+                "Notas enlazadas con la nota activa",
+            ),
             local,
             GraphScope::Local { depth: 1 },
         ))
@@ -572,14 +583,32 @@ fn depth_row(theme: &Theme, depth: u8, pane: usize) -> El {
                 .key(pane_key(pane, &format!("graph-depth-{value}")))
                 .role("radio")
                 .label(value.to_string())
+                .help(if value == 1 {
+                    localized("Direct links only", "Solo enlaces directos")
+                } else {
+                    localized(
+                        "Links of links, two steps out",
+                        "Enlaces de enlaces, a dos pasos",
+                    )
+                })
+                .help_above()
                 .checked(active)
                 .focusable(true)
                 .press_on_return()
-                .w(24.0)
+                .w(26.0)
                 .h(24.0)
                 .center()
                 .radius(theme::CONTROL_RADIUS)
-                .hover_fill(theme.item_hover)
+                .fill(if active {
+                    theme.item_active
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover_fill(if active {
+                    theme.item_active
+                } else {
+                    theme.item_hover
+                })
                 .press_fill(theme.item_active)
                 .focus_border(theme.text_faint)
                 .on_press(move |state: &mut State| state.graph.set_local_depth(value))
@@ -626,7 +655,7 @@ fn option_list(
     prefix: &str,
     title: &str,
     selected: Option<&str>,
-    options: Vec<(String, String, usize)>,
+    options: Vec<(String, String, Option<String>)>,
     pick: fn(&mut State, Option<String>),
 ) -> El {
     let selected = selected.map(str::to_lowercase);
@@ -644,18 +673,18 @@ fn option_list(
             pane_key(pane, &format!("{prefix}-all")),
             t(Msg::GraphAll),
             None,
-            0,
+            None,
             selected.is_none(),
             pick,
         ));
-    for (index, (value, name, depth)) in options.into_iter().enumerate() {
+    for (index, (value, name, parent)) in options.into_iter().enumerate() {
         let active = selected.as_deref() == Some(value.to_lowercase().as_str());
         list = list.child(option_row(
             theme,
             pane_key(pane, &format!("{prefix}-{index}")),
             &name,
             Some(value),
-            depth,
+            parent,
             active,
             pick,
         ));
@@ -677,7 +706,7 @@ fn option_row(
     key: String,
     name: &str,
     value: Option<String>,
-    depth: usize,
+    parent: Option<String>,
     active: bool,
     pick: fn(&mut State, Option<String>),
 ) -> El {
@@ -685,34 +714,47 @@ fn option_row(
     let mut line = row()
         .key(key)
         .role("radio")
-        .label(label)
+        .label(label.clone())
         .checked(active)
         .focusable(true)
         .press_on_return()
         .w_full()
         .h(OPTION_ROW_HEIGHT)
-        .pl(6.0 + depth as f32 * 10.0)
-        .pr(6.0)
-        .gap(6.0)
+        .px(6.0)
+        .gap(4.0)
         .items_center()
         .radius(theme::CONTROL_RADIUS)
+        .hover_group_pointer()
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .focus_border(theme.text_faint)
-        .on_press(move |state: &mut State| pick(state, value.clone()))
-        .child(
-            text(name.to_owned())
-                .font(theme.ui(if active { 600.0 } else { 400.0 }))
-                .color(if active {
-                    theme.text_normal
-                } else {
-                    theme.text_muted
-                })
-                .grow(1.0)
+        .on_press(move |state: &mut State| pick(state, value.clone()));
+    if let Some(parent) = parent {
+        line = line.child(
+            text(format!("{parent} /"))
+                .font(theme.ui(400.0))
+                .color(theme.text_faint)
+                .shrink()
                 .min_w(0.0)
                 .nowrap()
                 .truncate(),
         );
+    }
+    line = line.child(
+        text(name.to_owned())
+            .font(theme.ui(if active { 600.0 } else { 400.0 }))
+            .color(if active {
+                theme.text_normal
+            } else {
+                theme.text_muted
+            })
+            .group_color(theme.text_normal)
+            .grow(1.0)
+            .min_w(0.0)
+            .nowrap()
+            .truncate()
+            .help_when_truncated(label),
+    );
     if active {
         line = line.child(icon(&icons::CHECK, 12.0).color(theme.accent));
     }
@@ -832,5 +874,25 @@ mod view_tests {
         assert_eq!(rt.state.graph.tag_filter.as_deref(), Some(tags[0].as_str()));
         click(&mut rt, "pane:0:graph-tag-all");
         assert!(rt.state.graph.tag_filter.is_none());
+
+        // A nested folder names its parent, so `Notes/UX` never reads as a child of the folder
+        // listed above it.
+        let nested = folders
+            .iter()
+            .position(|folder| folder == "Notes/UX")
+            .expect("the fixture's nested folder");
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                element
+                    .path
+                    .contains(&format!("pane:0:graph-folder-{nested}"))
+                    || element.key.as_deref() == Some(&format!("pane:0:graph-folder-{nested}"))
+            })
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(texts.iter().any(|text| text == "Notes /"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "UX"), "{texts:?}");
     }
 }

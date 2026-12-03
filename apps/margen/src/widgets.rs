@@ -130,7 +130,8 @@ pub fn ghost_button(theme: &Theme, key: impl Into<String>, label: &str) -> El {
 }
 
 /// A square ghost icon button, the shell's shared toolbar control. The glyph rests faint and
-/// brightens under the pointer, so the hover reads on the icon as well as the pill.
+/// brightens under the pointer, so the hover reads on the icon as well as the pill. Its label
+/// doubles as its tooltip; a caller adds keycaps with `help_keys` or moves it with `help_side`.
 pub fn icon_button(theme: &Theme, key: &str, label: &str, glyph: &'static Icon) -> El {
     icon_toggle(theme, key, label, glyph, false)
 }
@@ -152,6 +153,7 @@ pub fn icon_toggle(
     el().key(key)
         .role("button")
         .label(label)
+        .help(label)
         .focusable(true)
         .press_on_return()
         .hover_group_pointer()
@@ -192,6 +194,7 @@ pub fn segment_tab(theme: &Theme, label: &str, glyph: &'static Icon, active: boo
     let mut tab = el()
         .role("tab")
         .label(label)
+        .help(label)
         .focusable(true)
         .focus_selected(active)
         .press_on_return()

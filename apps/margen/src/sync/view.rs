@@ -502,13 +502,14 @@ fn scope_row(theme: &Theme, state: &State) -> El {
     row()
         .key("sync:scope")
         .w_full()
-        .gap(12.0)
+        .gap(theme::SYNC_LABEL_GAP)
         .items_start()
         .child(
             text(strings::label(Label::ScopeTitle))
                 .font(theme.ui(400.0))
                 .color(theme.text_faint)
-                .w(theme::SYNC_LABEL_WIDTH),
+                .w(theme::SYNC_LABEL_WIDTH)
+                .wrap(),
         )
         .child(
             row()
@@ -1131,13 +1132,14 @@ fn muted(theme: &Theme, key: &str, label: Label) -> El {
 fn field_row(theme: &Theme, label: &str, control: El) -> El {
     row()
         .w_full()
-        .gap(12.0)
+        .gap(theme::SYNC_LABEL_GAP)
         .items_center()
         .child(
             text(label.to_owned())
                 .font(theme.ui(400.0))
                 .color(theme.text_muted)
-                .w(theme::SYNC_LABEL_WIDTH),
+                .w(theme::SYNC_LABEL_WIDTH)
+                .wrap(),
         )
         .child(control.grow(1.0))
 }
@@ -1146,13 +1148,14 @@ fn info_row(theme: &Theme, key: &str, label: &str, value: String) -> El {
     row()
         .key(key)
         .w_full()
-        .gap(12.0)
+        .gap(theme::SYNC_LABEL_GAP)
         .items_start()
         .child(
             text(label.to_owned())
                 .font(theme.ui(400.0))
                 .color(theme.text_faint)
-                .w(theme::SYNC_LABEL_WIDTH),
+                .w(theme::SYNC_LABEL_WIDTH)
+                .wrap(),
         )
         .child(
             text(value)

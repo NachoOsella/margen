@@ -32,7 +32,7 @@ use core_editor::{
 use core_markdown::{char_count, parse, word_count};
 use rune::{
     Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle, PointerEvent,
-    PointerPress, Span, TextEdit, Tx, col, text_input,
+    PointerPress, Span, TextEdit, Tx, col, el, icon, text_input,
 };
 
 use crate::i18n::{self, Msg};
@@ -63,6 +63,8 @@ pub const UNFOLD_ALL: &str = "editor:unfold-all";
 const FOLD_PILL: &str = "fold:";
 /// The id prefix of a task box's pill: `task:<line>`.
 const TASK_PILL: &str = "task:";
+/// The id prefix of a bullet's dot: `bullet:<line>`.
+const BULLET_PILL: &str = "bullet:";
 /// The point size a concealed Markdown marker shapes at: below Rune's hidden-run threshold, so
 /// the bytes stay in the field for editing and copy but take no width and draw nothing.
 const CONCEALED_SIZE: f32 = 0.0005;
@@ -510,14 +512,12 @@ impl EditorTab {
         }
     }
 
-    /// Places one chevron pill on the marker of every foldable block. The marks live in the
+    /// Places a chevron pill on the marker of every collapsed block. The marks live in the
     /// field's model, so the runtime draws them and routes presses back through the pill id.
+    /// An open block takes no room in the line: its chevron shows in the gutter on hover
+    /// ([`fold_gutter`]), so headings and list markers keep their own alignment.
     fn refresh_fold_marks(&mut self) {
-        let starts: BTreeSet<usize> = self
-            .fold_ranges
-            .iter()
-            .map(|range| range.start_line)
-            .collect();
+        let starts: BTreeSet<usize> = self.folds.folded_lines().collect();
         let mut marks = Vec::with_capacity(starts.len());
         for line in starts {
             let Some(marker) = self.fold_marker(line) else {
@@ -544,11 +544,20 @@ impl EditorTab {
                 if in_fence || line == caret_line {
                     continue;
                 }
+                let start = self.buffer.line_start(line);
                 if let Some(task) = task_box(&text) {
-                    let inner = self.buffer.line_start(line) + task.start + 1;
+                    let inner = start + task.start + 1;
                     marks.push(MarkRange::new(
                         inner..inner + 1,
                         Mark::Pill(format!("{TASK_PILL}{line}")),
+                    ));
+                } else if let Some(at) = bullet_marker(&text)
+                    && !self.folds.is_folded(line)
+                {
+                    // A `-`, `*` or `+` bullet draws as a dot; a collapsed item keeps its chevron.
+                    marks.push(MarkRange::new(
+                        start + at..start + at + 1,
+                        Mark::Pill(format!("{BULLET_PILL}{line}")),
                     ));
                 }
             }
@@ -1397,6 +1406,10 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
     let active_table = table_lines_around(&editor.buffer, active.first().copied());
     // The open fence's language and the byte its body starts at, while walking a code block.
     let mut fence: Option<(Option<String>, usize)> = None;
+    // The tone of the callout the walk is inside, from its `[!type]` line to the quote's end.
+    let mut callout_tone: Option<Color> = None;
+    // Where the last quote fill ends, so the next quote line can extend it.
+    let mut quote_run_end: Option<usize> = None;
     let highlight = |spans: &mut Vec<Span>, lang: Option<String>, start: usize, stop: usize| {
         if stop <= start {
             return;
@@ -1440,6 +1453,38 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     .radius(3.0),
             );
         }
+        if let Some(opener) = callout_opener(&editor.buffer.slice(base..end)) {
+            let (tone, _) = reading::callout_style(theme, &opener.kind.to_ascii_lowercase());
+            callout_tone = Some(tone);
+            if !active.contains(&line.line) {
+                // Off the caret's line the `[!type]` reads as a small badge in the callout's
+                // tone and the title in its ink; the brackets and fold sign take no room. The
+                // bytes stay in place, so the caret's line shows the source.
+                let at = |range: &std::ops::Range<usize>| base + range.start..base + range.end;
+                for hidden in [&opener.open, &opener.close] {
+                    let hidden = at(hidden);
+                    spans.push(Span::new(hidden.start, hidden.end).size(CONCEALED_SIZE));
+                }
+                let kind = at(&opener.kind_range);
+                spans.push(
+                    Span::new(kind.start, kind.end)
+                        .size(theme.note_size * 0.8)
+                        .weight(650.0)
+                        .color(tone)
+                        .bg(tone.alpha(if theme.dark { 0.16 } else { 0.12 }), 4.0),
+                );
+                let title = at(&opener.title);
+                if title.start < title.end {
+                    spans.push(Span::new(title.start, title.end).weight(600.0).color(tone));
+                }
+            }
+        } else if !line
+            .spans
+            .iter()
+            .any(|styled| matches!(styled.syntax, Syntax::Quote))
+        {
+            callout_tone = None;
+        }
         if line.in_code {
             if end > base {
                 fills.push(LineFill::new(base, end).bg(theme.code_bg).radius(0.0));
@@ -1458,14 +1503,41 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         {
             // A soft tint carries the quote's wrapped lines, which start at the field's edge
             // under the rail, so they still read as part of the block.
-            fills.push(
-                LineFill::new(base, end)
-                    .bg(theme
+            // A callout's lines take its tone; a plain quote keeps the neutral wash.
+            let (wash, bar) = match callout_tone {
+                Some(tone) => (tone.alpha(if theme.dark { 0.07 } else { 0.06 }), tone),
+                None => (
+                    theme
                         .text_normal
-                        .alpha(if theme.dark { 0.035 } else { 0.03 }))
-                    .radius(0.0)
-                    .left_bar(2.0, theme.accent.alpha(0.6)),
-            );
+                        .alpha(if theme.dark { 0.035 } else { 0.03 }),
+                    theme.accent.alpha(0.6),
+                ),
+            };
+            // Consecutive quote lines share one fill, so the rail and wash run unbroken
+            // through the gaps between lines.
+            match fills.last_mut() {
+                Some(last) if quote_run_end == Some(base.saturating_sub(1)) => {
+                    *last = LineFill::new(last.range().start, end)
+                        .bg(wash)
+                        .radius(0.0)
+                        .left_bar(2.0, bar);
+                }
+                _ => fills.push(
+                    LineFill::new(base, end)
+                        .bg(wash)
+                        .radius(0.0)
+                        .left_bar(2.0, bar),
+                ),
+            }
+            quote_run_end = Some(end);
+        }
+        if editor.mode == Mode::Live && editor.task_line != Some(line.line) {
+            let text = editor.buffer.slice(base..end);
+            if let (Some(task), Some(at)) = (task_box(&text), bullet_marker(&text)) {
+                // A task's checkbox stands in for its bullet, as in Obsidian: the `- ` before
+                // the box takes no room off the caret's line.
+                spans.push(Span::new(base + at, base + task.start).size(CONCEALED_SIZE));
+            }
         }
         for styled in &line.spans {
             let start = base + styled.range.start;
@@ -1517,15 +1589,10 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                         && editor.mode == Mode::Live
                         && editor.task_line != Some(line.line) =>
                 {
-                    // The box draws as a checkbox pill over its inner character: the brackets
-                    // take no room and the character's own glyph is clear, so only the chip shows.
+                    // The box draws as a square checkbox image in place of its inner character
+                    // (`checkbox`); the brackets take no room.
                     spans.push(Span::new(start, start + 1).size(CONCEALED_SIZE));
                     spans.push(Span::new(stop - 1, stop).size(CONCEALED_SIZE));
-                    if matches!(styled.syntax, Syntax::Task { checked: false }) {
-                        spans.push(Span::new(start + 1, stop - 1).color(Color::TRANSPARENT));
-                    } else {
-                        spans.push(Span::new(start + 1, stop - 1).weight(700.0));
-                    }
                     continue;
                 }
                 Syntax::Task { .. } => Span::new(start, stop).color(theme.text_faint),
@@ -1764,27 +1831,8 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         return content.child(field);
     }
     let (spans, strikes, fills) = decorate(theme, state, note, tab);
-    let folded: Vec<usize> = editor.folds.folded_lines().collect();
-    let pill_folded = folded.clone();
-    let style_folded = folded;
-    let icon_hover_line = editor.hover_line;
-    // A quote's chevron sits on its `>`, which the rail replaces off the caret's line: the label
-    // shows only with the chevron, under the pointer or on the caret's line.
-    let caret_line = editor.buffer.byte_to_line(editor.text.focus);
-    let quote_lines: BTreeSet<usize> = editor
-        .fold_ranges
-        .iter()
-        .filter(|range| range.kind == core_editor::FoldKind::Quote)
-        .map(|range| range.start_line)
-        .filter(|line| Some(*line) != icon_hover_line && *line != caret_line)
-        .collect();
-    let (accent, faint, chip, soft, on_accent) = (
-        theme.accent,
-        theme.text_faint,
-        theme.control_bg,
-        theme.accent_soft,
-        theme.on_accent,
-    );
+    let gutter = fold_gutter(theme, editor, tab_id);
+    let (accent, soft, on_accent) = (theme.accent, theme.accent_soft, theme.on_accent);
     // A task pill's id names its line; whether it is ticked is read from the text it covers.
     let checked_lines: BTreeSet<usize> = editor
         .text
@@ -1800,6 +1848,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .collect();
     let task_checked =
         move |id: &str| task_pill_line(id).is_some_and(|line| checked_lines.contains(&line));
+    let note_size = theme.note_size;
+    let box_edge = theme.text_faint.mix(theme.text_muted, 0.4);
+    let bullet_ink = theme.text_muted;
+    // The note face is monospace, so a dot as wide as one character keeps the item text where
+    // the `- ` source would put it.
+    let marker_advance = (theme.note_size * 0.6).round();
     let field = text_input(&editor.text, theme.note(400.0))
         .key(key)
         .role("textbox")
@@ -1811,69 +1865,35 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .spans(spans)
         .strikes(strikes)
         .line_fills(fills)
-        .pill_icon(move |id| {
-            if task_pill_line(id).is_some() {
-                return None;
+        .pill_icon(move |id| fold_pill_line(id).map(|_| &icons::CHEVRON_RIGHT))
+        .pill_inline_image(move |id| {
+            if id.starts_with(BULLET_PILL) {
+                return Some(crate::list_marks::bullet(
+                    note_size,
+                    marker_advance,
+                    bullet_ink,
+                ));
             }
-            // An open block's chevron shows only under the pointer, as Obsidian's does, so it
-            // never crowds the marker or a quote's rail; a collapsed one always shows.
-            let line = fold_pill_line(id)?;
-            if pill_folded.contains(&line) {
-                Some(&icons::CHEVRON_RIGHT)
-            } else {
-                // A blank glyph keeps the chevron's room, so the line never shifts on hover.
-                Some(if icon_hover_line == Some(line) {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::BLANK
-                })
-            }
+            task_pill_line(id)?;
+            Some(crate::list_marks::image(
+                note_size,
+                crate::list_marks::Look {
+                    side: (note_size * 0.86).round(),
+                    checked: task_checked(id),
+                    edge: box_edge,
+                    fill: accent,
+                    ink: on_accent,
+                },
+            ))
         })
-        .pill_style(move |id| {
-            if task_pill_line(id).is_some() {
-                return if task_checked(id) {
-                    // A ticked box shows its own `x` on the accent, the size of an empty one.
-                    PillStyle::new()
-                        .bg(accent)
-                        .fg(on_accent)
-                        .radius(4.0)
-                        .pad_x(4.0)
-                        .margin_x(1.0)
-                } else {
-                    PillStyle::new()
-                        .bg(chip.alpha(0.0))
-                        .ring(faint, 1.5)
-                        .radius(4.0)
-                        .pad_x(4.0)
-                        .margin_x(1.0)
-                };
-            }
-            let folded = fold_pill_line(id).is_some_and(|line| style_folded.contains(&line));
-            if folded {
-                PillStyle::new()
-                    .bg(soft)
-                    .fg(accent)
-                    .radius(5.0)
-                    .pad_x(3.0)
-                    .margin_x(2.0)
-            } else {
-                // An open block's chevron keeps no chip: only the glyph marks the line.
-                let quiet = fold_pill_line(id).is_some_and(|line| quote_lines.contains(&line));
-                PillStyle::new()
-                    .bg(chip.alpha(0.0))
-                    .fg(if quiet { faint.alpha(0.0) } else { faint })
-                    .radius(5.0)
-                    .pad_x(3.0)
-                    .margin_x(2.0)
-            }
-        })
-        .on_pointer_move_local(move |state: &mut State, event: PointerEvent, tx: &mut Tx| {
-            hover_fold_line(state, tab_id, &hover_key, event, tx);
-        })
-        .on_hover_change(move |state: &mut State, inside, _: &mut Tx| {
-            if !inside {
-                set_hover_line(state, tab_id, None);
-            }
+        .pill_style(move |_| {
+            // Only a collapsed block keeps a chip: a soft accent tag on its marker.
+            PillStyle::new()
+                .bg(soft)
+                .fg(accent)
+                .radius(5.0)
+                .pad_x(3.0)
+                .margin_x(2.0)
         })
         .on_pill_press(
             move |state: &mut State, id, _press: PointerPress, tx: &mut Tx| {
@@ -1906,7 +1926,68 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             let _ = press(state, tab_id, &press_key, tx);
         });
-    content.child(field)
+    // The field sits inside a band that reaches into the left gutter, so the pointer can leave
+    // the text for the chevron without the hovered line clearing under it.
+    let mut body = el()
+        .w_full()
+        .ml(-FOLD_GUTTER)
+        .pl(FOLD_GUTTER)
+        .on_pointer_move_local(move |state: &mut State, event: PointerEvent, tx: &mut Tx| {
+            hover_fold_line(state, tab_id, &hover_key, event, tx);
+        })
+        .on_hover_change(move |state: &mut State, inside, _: &mut Tx| {
+            if !inside {
+                set_hover_line(state, tab_id, None);
+            }
+        })
+        .child(field);
+    if let Some(chevron) = gutter {
+        body = body.child(chevron);
+    }
+    content.child(body)
+}
+
+/// Points left of the text the fold chevron sits in.
+const FOLD_GUTTER: f32 = 24.0;
+
+/// The chevron of the open block under the pointer, in the gutter beside its first line, as
+/// Obsidian draws it. A collapsed block shows its own chip in the line instead.
+fn fold_gutter(theme: &Theme, editor: &EditorTab, tab_id: u64) -> Option<El> {
+    let line = editor.hover_line?;
+    let (top, bottom) = editor.hover_band?;
+    if editor.folds.is_folded(line)
+        || !editor
+            .fold_ranges
+            .iter()
+            .any(|range| range.start_line == line)
+    {
+        return None;
+    }
+    const SIZE: f32 = 18.0;
+    Some(
+        el().key(format!("fold-gutter:{tab_id}"))
+            .role("button")
+            .label(i18n::t(Msg::FoldSection))
+            .help(i18n::t(Msg::FoldSection))
+            .absolute(
+                (FOLD_GUTTER - SIZE) / 2.0 - 1.0,
+                top + (bottom - top - SIZE) / 2.0,
+            )
+            .size(SIZE, SIZE)
+            .radius(4.0)
+            .center()
+            .hover_group_pointer()
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                state.toggle_editor_fold(tab_id, line, tx);
+            })
+            .child(
+                icon(&icons::CHEVRON_DOWN, 14.0)
+                    .color(theme.text_faint)
+                    .group_color(theme.text_normal),
+            ),
+    )
 }
 
 fn primary(mods: Mods) -> bool {
@@ -2014,6 +2095,67 @@ fn task_box(line: &str) -> Option<std::ops::Range<usize>> {
             .get(at + 3)
             .is_none_or(|next| matches!(next, b' ' | b'\t')))
     .then_some(at..at + 3)
+}
+
+/// The parts of a callout's first line, as byte ranges in that line: `[!` and `]` with any
+/// `-` or `+` fold sign, the type between them and the title after them.
+struct CalloutOpener {
+    kind: String,
+    open: std::ops::Range<usize>,
+    kind_range: std::ops::Range<usize>,
+    close: std::ops::Range<usize>,
+    title: std::ops::Range<usize>,
+}
+
+fn callout_opener(line: &str) -> Option<CalloutOpener> {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'>') {
+        return None;
+    }
+    at += 1;
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let rest = line.get(at..)?;
+    if !rest.starts_with("[!") {
+        return None;
+    }
+    let close = rest.find(']')?;
+    if close < 3 || rest[2..close].contains(char::is_whitespace) {
+        return None;
+    }
+    let mut stop = at + close + 1;
+    if matches!(bytes.get(stop), Some(b'-' | b'+')) {
+        stop += 1;
+    }
+    let mut title = stop;
+    while matches!(bytes.get(title), Some(b' ' | b'\t')) {
+        title += 1;
+    }
+    Some(CalloutOpener {
+        kind: rest[2..close].to_owned(),
+        open: at..at + 2,
+        kind_range: at + 2..at + close,
+        close: at + close..stop,
+        title: title..line.trim_end().len().max(title),
+    })
+}
+
+/// Where a bullet item's `-`, `*` or `+` sits in `line`, after any indentation and quote
+/// markers, when a space follows it.
+fn bullet_marker(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'>') {
+        at += 1;
+    }
+    (matches!(bytes.get(at)?, b'-' | b'*' | b'+')
+        && matches!(bytes.get(at + 1), Some(b' ' | b'\t')))
+    .then_some(at)
 }
 
 /// The line a task box's pill id names.
@@ -2484,6 +2626,19 @@ mod tests {
     #[test]
     fn only_fold_pill_ids_name_a_line() {
         assert_eq!(fold_pill_line("fold:12"), Some(12));
+        assert_eq!(super::bullet_marker("  - item"), Some(2));
+        assert_eq!(super::bullet_marker("> * quoted"), Some(2));
+        assert_eq!(super::bullet_marker("-not a bullet"), None);
+        assert_eq!(super::bullet_marker("--- rule"), None);
+        let opener =
+            super::callout_opener("> [!warning]- Collapsed by default").expect("a callout");
+        let line = "> [!warning]- Collapsed by default";
+        assert_eq!(&line[opener.open.clone()], "[!");
+        assert_eq!(&line[opener.kind_range.clone()], "warning");
+        assert_eq!(&line[opener.close.clone()], "]-");
+        assert_eq!(&line[opener.title.clone()], "Collapsed by default");
+        assert!(super::callout_opener("> [!not a type] text").is_none());
+        assert!(super::callout_opener("plain [!note]").is_none());
         assert_eq!(fold_pill_line("url:12"), None);
         assert_eq!(fold_pill_line("fold:x"), None);
     }

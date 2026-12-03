@@ -25,6 +25,7 @@ pub fn app_view(state: &WebAppState, cx: &mut Cx<WebAppState>) -> El {
     // Focus shows through hover-style fills; no view draws a coloured outline.
     cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
     let theme = Theme::new(state.light);
+    cx.help_look(theme.help_look());
     let [top, right, bottom, left] = cx.safe_area();
     let mut root = col()
         .key("margen-web")
@@ -100,7 +101,7 @@ pub fn scene(name: &str, state: &mut WebAppState) {
         state.note = Some(VaultPath::new("Welcome.md").expect("fixture path"));
         state.pane = if name.starts_with("mobile-search") {
             Pane::Search
-        } else if name.starts_with("mobile-study") {
+        } else if name.starts_with("mobile-study") || name == "desktop-study" {
             Pane::Study
         } else if name == "mobile-files" {
             Pane::Files
@@ -112,7 +113,7 @@ pub fn scene(name: &str, state: &mut WebAppState) {
             "mobile-search" => state.query = TextEdit::new("Rust"),
             "mobile-menu" => state.menu_open = true,
             "mobile-edit" => state.edit(&mut tx),
-            "mobile-study-card" | "mobile-study-light" => {
+            "mobile-study-card" | "mobile-study-light" | "desktop-study" => {
                 state.start_review(None, &mut tx);
                 state.reveal();
             }

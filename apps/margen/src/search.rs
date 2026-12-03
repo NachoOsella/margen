@@ -591,7 +591,8 @@ fn file_row(theme: &Theme, state: &State, hit: &SearchHit) -> El {
             .font(theme.ui(500.0))
             .color(theme.text_normal)
             .grow(1.0)
-            .truncate(),
+            .truncate()
+            .help_when_truncated(path.to_owned()),
     );
     if expandable {
         header = header.child(widgets::count_pill(theme, hit.snippets.len()).mr(2.0));

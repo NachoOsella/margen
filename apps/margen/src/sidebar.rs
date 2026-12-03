@@ -212,6 +212,10 @@ fn toolbar(theme: &Theme, state: &State) -> El {
                 &icons::NEW_NOTE,
             )
             .size(theme::TOOLBAR_BUTTON_SIZE, theme::TOOLBAR_BUTTON_SIZE)
+            .help_keys(crate::commands::hotkey(
+                state,
+                core_config::commands::NEW_NOTE,
+            ))
             .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.new_note(tx)),
         )
         .child(
@@ -294,6 +298,9 @@ fn footer(theme: &Theme, state: &State) -> El {
                 .key("vault-switcher")
                 .role("button")
                 .label(t(Msg::SwitchVault))
+                .help(t(Msg::SwitchVault))
+                .help_keys(crate::commands::hotkey(state, "vault:switch"))
+                .help_above()
                 .focusable(true)
                 .press_on_return()
                 .hover_group_pointer()
@@ -329,6 +336,8 @@ fn footer(theme: &Theme, state: &State) -> El {
         .child(
             icon_button(theme, "help", t(Msg::Help), &icons::HELP)
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
+                .help_keys(crate::commands::hotkey(state, "app:help"))
+                .help_above()
                 .on_press_tx(|state: &mut State, tx: &mut rune::Tx| {
                     state.open_help();
                     tx.focus_when_shown(crate::help::CLOSE_KEY, tx.focus_visible());
@@ -337,6 +346,11 @@ fn footer(theme: &Theme, state: &State) -> El {
         .child(
             icon_button(theme, "settings", t(Msg::Settings), &icons::SETTINGS)
                 .size(theme::BUTTON_SIZE - 4.0, theme::BUTTON_SIZE - 4.0)
+                .help_keys(crate::commands::hotkey(
+                    state,
+                    core_config::commands::SETTINGS,
+                ))
+                .help_above()
                 .on_press_tx(|state: &mut State, tx: &mut rune::Tx| state.open_settings(tx)),
         )
 }
@@ -382,7 +396,8 @@ fn entry_row(theme: &Theme, state: &State, node: &Node, depth: usize) -> El {
                 theme.text_muted
             })
             .grow(1.0)
-            .truncate(),
+            .truncate()
+            .help_when_truncated(path.clone()),
     );
     if let Some(badge) = attachment_badge(&path) {
         content = content.child(
