@@ -18,7 +18,33 @@ Conventional Commits, one logical change per commit:
 - Scopes: `workspace`, `vault`, `markdown`, `index`, `config`, `sync`, `ui`, `editor`, `explorer`, `tabs`, `theme`, `palette`, `search`, `fixtures`, `docs`.
 - Example: `feat(explorer): collapse and expand folders with arrow keys`.
 
-## Latest checkpoint — Phase 3 Margen Web & pairing (`e5e1ef2`)
+## Latest checkpoint — Wave 7 Desktop & Web UX/UI overhaul (`33ac5a3`)
+
+Last code commit on `main`: `33ac5a3` (ahead of `origin/main` `7e5ec29`; nothing pushed to remote). Wave 7 integrated **Opus 7A** desktop craft fixes (`c176026`), **Opus 7B** Margen Web redesign (`663b8a9`), and coordinator micro-polishes (`33ac5a3`). Both Wave 7 `t3-*` worktrees were removed and pruned; only the 3 pre-existing `Margen-wt` worktrees remain.
+
+### Integrated in Wave 7
+
+| Area | What landed |
+| --- | --- |
+| Zero colored focus rings (`c176026`, `663b8a9`) | Removed default colored outline rings on desktop (`main.rs` transparent focus ring + `.no_focus_ring()` / neutral `text_faint` borders) and web (`lib.rs` transparent focus ring + hover-matched keyboard focus fills) while keeping keyboard navigation and Tab order intact. |
+| Desktop UX/UI polish (`c176026`) | Live Preview hides raw markdown syntax off-caret (links, wikilinks, strikethrough, inline code, `#`), shows fold chevrons only on hover or when collapsed, renders clickable task checkboxes (`toggle_task_line`), removes blockquote `>` chevron overlap, and fades pipe tables off-caret. Responsive tab widths up to 250px with hover `×`, 180px Properties keys, deduplicated Motion heading + corner theme check in Settings, fixed Mon/Wed/Fri heatmap labels and relative exam countdown in Study Hub. |
+| Margen Web flagship redesign (`663b8a9`, `33ac5a3`) | Vector icon catalog (`icons.rs`), warm obsidian/paper palettes without violet/pills, compact 56px header + floating account/settings popover (`menu.rs`) for Dark/Light, EN/ES, Sync, conflicts & Sign out, native-like bottom tabs with due counts, elevated Sign-in card, full-height editor, code header bars, vector task checkboxes, interactive deck rows, exam readiness progress bars, centered card stage with visible session progress bar and semantic 2×2 FSRS dock, and fixed wikilink search snippet highlights. |
+
+### Verification at `33ac5a3`
+
+- `cargo fmt --all --check`: **exit 0**.
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- Targeted suites: `core-github` (**24 unit + 35 api + 10 device + 7 doc** passed), `core-web` (**16 unit + 11 sync_tests** passed), `margen-web` (**16 headless tests** passed), and `margen` (**611 passed, 0 failed, 2 ignored**).
+- `wasm32-unknown-unknown`: `check` passed cleanly for `core-github --features fetch`, `core-web`, and `margen-web --lib`; `--no-deps` `clippy --target wasm32-unknown-unknown -- -D warnings` exited 0 on `margen-web --lib` (only the pre-existing `build_part` dead-code warning in `crates/core-index/src/lib.rs:74` when checking dependencies).
+- Release bundle `./scripts/web-build.sh --out /tmp/margen-web-dist`: **exit 0** in 4 s (`app_bg.wasm`: `13,695,342` bytes raw / `4,923,361` gzip; `app.js`: `195,443` bytes raw / `27,839` gzip, `node --check` passed; all 5 `snippets/` directories, `Inter-*.ttf`, `.nojekyll`, and `index.html` present).
+- Visual PNG audit inspected across desktop (`pitches`, `kitchen-sink-light`, `search`, `study-planner`, `study`, `settings-appearance`, `settings-appearance-light`, `right-panel`, `sync-pair`) and web (`signin`, `signin-es`, `mobile-files`, `mobile-note`, `mobile-note-light`, `mobile-edit`, `mobile-search`, `mobile-study`, `mobile-study-card`, `mobile-study-light`, `mobile-menu`, `desktop-note`).
+
+### Still unverified
+
+- Live desktop window interaction (hover chevrons, task checkbox clicks, smooth scrolling clearance behind the status bar, table editing transitions).
+- Live phone and desktop browsers (WebGPU / WebGL2 fallback, safe-area insets, touch keyboards, IndexedDB across reloads, subpath deploy on GitHub Pages, E2E GitHub private repo sync).
+
+## Previous checkpoint — Phase 3 Margen Web & pairing (`e5e1ef2`)
 
 Last code commit on `main`: `e5e1ef2` (ahead of `origin/main` `7e5ec29`; nothing pushed to remote). Wave 5 (`9301f5e` scaffold, `26503fb` DeepSeek 5A pairing/QR/FetchHttp, `3d68cc1` DeepSeek 5B `core-web`, `51ca677` DeepSeek 5C `scripts/web-build.sh` & `.github/workflows/pages.yml`, `672220d` `sync-pair` preview scenes) and Wave 6 (`e5e1ef2` GPT-6.2 Sol `apps/margen-web`) are integrated into `main`, followed by CI wasm checks and documentation updates. All temporary Wave 5 & Wave 6 `t3-*` worktrees were removed and pruned; only the 3 pre-existing `Margen-wt` worktrees remain.
 
