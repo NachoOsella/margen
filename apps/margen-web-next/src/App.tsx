@@ -762,6 +762,7 @@ export function App() {
         <div className="panel-foot">
           <Icon d={ICONS.vault} />
           <span className="vault-name">{VAULT_NAME}</span>
+          {import.meta.env.VITE_GITHUB_VAULT === '1' && <a href="./?vault=github">Connect with GitHub</a>}
         </div>
       </aside>
 

@@ -245,7 +245,7 @@ fn pat_row(theme: &Theme, state: &State, enabled: bool) -> El {
 fn device_flow(theme: &Theme, state: &State) -> El {
     let ui = &state.sync_ui;
     let code = ui.user_code.clone().unwrap_or_default();
-    let url = ui.verification_uri.clone().unwrap_or_default();
+    let url = super::DEVICE_PAGE;
     let mut card = col()
         .key("sync:device")
         .w_full()
@@ -276,7 +276,7 @@ fn device_flow(theme: &Theme, state: &State) -> El {
                     .color(theme.text_normal),
             )
             .child(
-                text(url.clone())
+                text(url)
                     .key("sync:url")
                     .font(theme.mono_at(12.0))
                     .color(theme.accent),
@@ -294,7 +294,7 @@ fn device_flow(theme: &Theme, state: &State) -> El {
                 "Open the GitHub page",
                 true,
                 move |_: &mut State, tx: &mut Tx| {
-                    let _ = tx.open_url(&url);
+                    let _ = tx.open_url(url);
                 },
             )
             .key("sync:open-page"),
