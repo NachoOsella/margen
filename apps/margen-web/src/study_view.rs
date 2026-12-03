@@ -386,7 +386,7 @@ fn session(
                     ),
                 ),
         )
-        .child(t.progress((number - 1) as f32 / total.max(1) as f32, 3.0, t.accent));
+        .child(t.progress(number as f32 / total.max(1) as f32, 3.0, t.accent));
     let mut face = col()
         .w_full()
         .gap(18.0)

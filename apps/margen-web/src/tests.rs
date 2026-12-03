@@ -363,6 +363,13 @@ fn backlink_snippets_show_link_names_without_brackets() {
     );
     assert_eq!(text, "See the guide and Cells now");
     assert_eq!(ranges, vec![4..13]);
+
+    let (text, ranges) = crate::explorer::clean_snippet(
+        "It links to [[Notes/Rust]] now",
+        std::iter::once(20..24).collect(),
+    );
+    assert_eq!(text, "It links to Rust now");
+    assert_eq!(ranges, vec![12..16]);
 }
 
 #[test]

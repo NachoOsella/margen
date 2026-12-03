@@ -391,17 +391,30 @@ pub(crate) fn clean_snippet(
             && let Some(close) = inner.find("]]")
         {
             let link = &inner[..close];
-            let shown_start = link.find('|').map_or(0, |bar| bar + 1);
-            let shown = &link[shown_start..];
-            let shown = shown.rsplit_once('#').map_or(shown, |(target, heading)| {
-                if target.is_empty() { heading } else { target }
-            });
-            let shown = shown.rsplit('/').next().unwrap_or(shown);
+            let bar_base = link.find('|').map_or(0, |bar| bar + 1);
+            let after_bar = &link[bar_base..];
+            let (base, shown) = match after_bar.rsplit_once('#') {
+                Some(("", heading)) => (bar_base + 1, heading),
+                Some((target, _)) => (bar_base, target),
+                None => (bar_base, after_bar),
+            };
+            let (seg_offset, shown) = match shown.rsplit_once('/') {
+                Some((prefix, tail)) => (base + prefix.len() + 1, tail),
+                None => (base, shown),
+            };
+            let vis_start = i + 2 + seg_offset;
+            let vis_end = vis_start + shown.len();
             let end = i + 2 + close + 2;
-            for offset in &mut map[i..end] {
+            for offset in &mut map[i..vis_start] {
                 *offset = out.len();
             }
+            for (k, offset) in map[vis_start..vis_end].iter_mut().enumerate() {
+                *offset = out.len() + k;
+            }
             out.push_str(shown);
+            for offset in &mut map[vis_end..end] {
+                *offset = out.len();
+            }
             i = end;
             continue;
         }
