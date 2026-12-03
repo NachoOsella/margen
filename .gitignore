@@ -1,2 +1,6 @@
 /target
 /dist
+
+# Device-local vault state: GitHub credentials and sync baselines.
+**/.app/local/
+**/.app/cache/
