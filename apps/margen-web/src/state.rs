@@ -201,7 +201,9 @@ fn chunk_starts(source: &str) -> Vec<usize> {
     while i < starts.len() {
         let start = starts[i];
         let end = starts.get(i + 1).copied().unwrap_or(source.len());
-        if end - start <= EDITOR_CHUNK_BYTES * 2 && source[start..end].lines().count() <= EDITOR_CHUNK_LINES * 2 {
+        if end - start <= EDITOR_CHUNK_BYTES * 2
+            && source[start..end].lines().count() <= EDITOR_CHUNK_LINES * 2
+        {
             i += 1;
             continue;
         }

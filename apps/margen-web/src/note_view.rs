@@ -1,8 +1,6 @@
 use std::{borrow::Cow, rc::Rc};
 
-use rune::{
-    El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text, text_input,
-};
+use rune::{El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::{
     WebAppState,
@@ -63,7 +61,14 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
                         move |s: &WebAppState, i| {
                             let top = if i == 0 { pad } else { 0.0 };
                             let bottom = if i + 1 == rows { pad } else { 0.0 };
-                            editor_field(s, i, s.local_action == Some(Action::Save), pad, top, bottom)
+                            editor_field(
+                                s,
+                                i,
+                                s.local_action == Some(Action::Save),
+                                pad,
+                                top,
+                                bottom,
+                            )
                         },
                     )
                     .virtual_rows_version(rows)
@@ -177,25 +182,22 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
 fn editor_field(s: &WebAppState, i: usize, busy: bool, pad: f32, top: f32, bottom: f32) -> El {
     let t = Theme::new(s.light);
     let draft = s.draft.as_ref().expect("editing");
-    let field = text_input(
-        draft.chunk(i),
-        TextStyle::new(15.0, 400.0).mono().lh(24.0),
-    )
-    .key(if i == 0 {
-        "editor".to_owned()
-    } else {
-        format!("editor-chunk-{i}")
-    })
-    .label(s.t("Markdown source", "Código Markdown"))
-    .w_full()
-    .padding(pad)
-    .pt(top)
-    .pb(bottom)
-    .wrap_anywhere()
-    .color(t.ink)
-    .caret(t.accent, t.accent_soft)
-    .reveal_caret_on_focus(true)
-    .no_focus_ring();
+    let field = text_input(draft.chunk(i), TextStyle::new(15.0, 400.0).mono().lh(24.0))
+        .key(if i == 0 {
+            "editor".to_owned()
+        } else {
+            format!("editor-chunk-{i}")
+        })
+        .label(s.t("Markdown source", "Código Markdown"))
+        .w_full()
+        .padding(pad)
+        .pt(top)
+        .pb(bottom)
+        .wrap_anywhere()
+        .color(t.ink)
+        .caret(t.accent, t.accent_soft)
+        .reveal_caret_on_focus(true)
+        .no_focus_ring();
     if busy {
         return field.disabled(true);
     }
