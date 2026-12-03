@@ -18,7 +18,34 @@ Conventional Commits, one logical change per commit:
 - Scopes: `workspace`, `vault`, `markdown`, `index`, `config`, `sync`, `ui`, `editor`, `explorer`, `tabs`, `theme`, `palette`, `search`, `fixtures`, `docs`.
 - Example: `feat(explorer): collapse and expand folders with arrow keys`.
 
-## Latest checkpoint — Wave 7 Desktop & Web UX/UI overhaul (`33ac5a3`)
+## Latest checkpoint — Wave 8 Tooltips, hover craft & UI micro-fixes (`1ca8fa0`)
+
+Last code commit on `main`: `1ca8fa0` (ahead of `origin/main` `7ade954`; nothing pushed to remote). Wave 8 integrated **Opus 8A** (`pi` `claude-code/claude-opus-5-5`, `thinking: high`) from commit `5d00cec`, focusing on fine-grained UX/UI craft across desktop (`apps/margen`) and Margen Web (`apps/margen-web`). Its temporary `t3-*` worktree was removed and pruned; only the 3 pre-existing `Margen-wt` worktrees remain.
+
+### Integrated in Wave 8 (`1ca8fa0`)
+
+| Area | What landed |
+| --- | --- |
+| Themed tooltips & keycaps (`apps/margen`, `apps/margen-web`) | Configured `cx.help_look(theme.help_look())` in both dark and light themes with `on_focus(false)` so keyboard tabbing never opens tooltips or reintroduces colored focus rings. Added localized EN/ES `.help`, `.help_keys`, `.help_above`, `.help_side`, and `.help_when_truncated` tooltips across Ribbon (with shortcut caps), sidebar/explorer/bookmarks/search, tabs & Close/New-tab buttons, Right Panel tabs, Status Bar, Sync actions, Study rating buttons (`1`–`4`, `S`, `Space`), PDF controls, and Margen Web header/bottom tabs/file tree/review actions. |
+| Live Preview & Reading micro-craft (`list_marks.rs`, `editor_view.rs`, `reading.rs`) | Replaced tall checkbox bars with custom small square checkboxes in theme colors (accent-filled tick when checked, vertical clearance between adjacent task lines, hidden `- ` prefix off-caret), bullet dots for `-`/`*`/`+`, margin fold chevrons on hover without shifting heading/paragraph alignment, cohesive callout badges (`> [!note]` / `> [!warning]`), and level markers (`9.`/`10.`, dots, checkboxes) in Reading view. |
+| Visual alignment fixes (`workspace.rs`, `sync/view.rs`, `graph/view.rs`) | Added hairline vertical dividers between resting tabs, widened `SYNC_LABEL_WIDTH` / `SYNC_LABEL_GAP` (`124.0` / `16.0`) so `Local changes` and `Pairing scope` cleanly clear their values, and formatted nested Graph folders with parent context (`Notes / UX`) instead of appearing indented beneath `Journal`. |
+| Margen Web `desktop-study` scene & headless tests | Registered `desktop-study` (`1280×800`) preview scene and added desktop + web headless assertions covering `help_regions()`, `help_tooltip()` on pointer hover, quiet keyboard focus (`on_focus(false)`), and absence of colored focus rings (`618` desktop + `19` web tests). |
+
+### Verification at `1ca8fa0`
+
+- `cargo fmt --all --check`: **exit 0**.
+- `MARGEN_JOBS=3 margen-cargo clippy --workspace --all-targets -- -D warnings`: **exit 0** (zero warnings).
+- Targeted suites: `core-github` (**24 unit + 35 api + 10 device + 1 transport + 7 doc** passed), `core-web` (**16 unit + 11 sync_tests** passed), `margen-web` (**19 passed**, 0 failed), and `margen` (**618 passed, 0 failed, 2 ignored**).
+- `wasm32-unknown-unknown`: `check` across `core-vault`, `core-markdown`, `core-index`, `core-config`, `core-study`, `core-github`, `core-web`, and `margen-web` exited 0 (only the pre-existing `build_part` dead-code warning in `crates/core-index/src/lib.rs:74`); `clippy -p margen-web --target wasm32-unknown-unknown --no-deps -- -D warnings` exited 0 (zero warnings).
+- Release bundle `./scripts/web-build.sh --out /tmp/margen-web-dist`: **exit 0** in 5 s (`app_bg.wasm`: `13,703,272` bytes raw / `4,927,345` gzip; `app.js`: `195,443` bytes raw / `27,837` gzip, `node --check` passed).
+- Headless PNG audit inspected directly: desktop (`sync`, `tabs-many`, `right-panel`, `graph-local`, `kitchen-sink`, `kitchen-sink-light`, `study`, `pitches`) and web (`desktop-note`, `desktop-study`, `mobile-study-card`, `mobile-menu`).
+
+### Still unverified
+
+- Live desktop window interaction (real pointer hover/delays, smooth scrolling, live checkbox toggling, proportional-font alignment since 1-char-wide custom list marks assume a monospace editor font).
+- Live mobile and desktop browser runtime (WebGPU / WebGL2, real tooltips & hover states, pairing fragment sync, IndexedDB persistence across reloads, subpath hosting on GitHub Pages).
+
+## Previous checkpoint — Wave 7 Desktop & Web UX/UI overhaul (`33ac5a3`)
 
 Last code commit on `main`: `33ac5a3` (ahead of `origin/main` `7e5ec29`; nothing pushed to remote). Wave 7 integrated **Opus 7A** desktop craft fixes (`c176026`), **Opus 7B** Margen Web redesign (`663b8a9`), and coordinator micro-polishes (`33ac5a3`). Both Wave 7 `t3-*` worktrees were removed and pruned; only the 3 pre-existing `Margen-wt` worktrees remain.
 
