@@ -1,4 +1,4 @@
-use rune::{Color, El, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, Span, TextStyle, Tx, col, el, icon, rich, row, text, tok::motion};
 
 use crate::{
     WebAppState,
@@ -371,6 +371,9 @@ fn tab_bar(s: &WebAppState, t: Theme, bottom: f32) -> El {
                 .items_center()
                 .cursor(rune::Cursor::Pointer)
                 .press_scale(0.96)
+                // A tab answers at the touch and stops: the default release spring kept the
+                // whole canvas drawing for another ten frames after every tap.
+                .press_motion(motion::INSTANT, motion::INSTANT)
                 .hover_fill(t.hover)
                 .press_fill(t.press)
                 .focus_fill(t.hover)

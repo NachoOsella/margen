@@ -3,6 +3,7 @@ use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 use core_vault::{Node, VaultPath};
 use rune::{
     Color, El, GrowthSpec, Key, Span, TextStyle, col, el, icon, memo, rich, row, text, text_input,
+    tok::motion,
 };
 
 use crate::{
@@ -236,7 +237,10 @@ fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) 
                     if !s.collapsed.remove(&toggled) {
                         s.collapsed.insert(toggled.clone());
                     }
-                }),
+                })
+                // Rows answer at the touch and stop: a released press must not keep the canvas
+                // drawing for the length of the default spring on every tap.
+                .press_motion(motion::INSTANT, motion::INSTANT),
         )
     } else {
         let title = note_title(s, path).to_owned();
@@ -260,7 +264,8 @@ fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) 
                             .color(if selected { t.accent } else { t.ink }),
                     ),
             )
-            .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx)),
+            .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx))
+            .press_motion(motion::INSTANT, motion::INSTANT),
             s.draft.is_none() || selected,
         )
     }
