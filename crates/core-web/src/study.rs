@@ -3,7 +3,7 @@
 //! Everything here is built from the store's loaded cards, records, exams and `today`; no
 //! function reads the wall clock, so tests and headless scenes pass a fixed date.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use core_index::Index;
 use core_review::{
@@ -157,6 +157,61 @@ pub fn states(
     review_log(records).rebuild(scheduler)
 }
 
+/// The parsed review history and the state of every reviewed card, kept in step with the vault.
+///
+/// Replaying the whole log is what makes each rating cost proportionally to the vault's age, so
+/// the store keeps this cache: a review newer than everything already recorded advances one card,
+/// and any other change to the records bumps their revision and forces a rebuild here.
+#[derive(Debug, Default)]
+pub struct StudyHistory {
+    /// The records revision this cache reflects, or `None` when it holds nothing yet.
+    built: Option<u64>,
+    log: ReviewLog,
+    states: BTreeMap<CardId, CardState>,
+}
+
+impl StudyHistory {
+    /// The log and the card states for `records`, rebuilt only when the revision moved.
+    pub fn sync(
+        &mut self,
+        revision: u64,
+        records: &[core_review::Record],
+        scheduler: &Scheduler,
+    ) -> (&ReviewLog, &BTreeMap<CardId, CardState>) {
+        if self.built != Some(revision) {
+            self.log = review_log(records);
+            self.states = self.log.rebuild(scheduler);
+            self.built = Some(revision);
+        }
+        (&self.log, &self.states)
+    }
+
+    /// Applies the review the store just recorded, when it is the newest one in the log.
+    ///
+    /// Anything else (an empty cache, a clock that moved backwards, a log the sync rewrote) leaves
+    /// the cache stale, and the next [`sync`](Self::sync) rebuilds it.
+    pub fn advance(&mut self, record: &core_review::Record, revision: u64, scheduler: &Scheduler) {
+        if self.built.is_none() {
+            return;
+        }
+        if self.log.records().last().is_some_and(|last| last > record) {
+            self.built = None;
+            return;
+        }
+        let before = self.log.len();
+        if self.log.push(record.clone()).is_err() || self.log.len() == before {
+            // The line was already in the log: replaying it again would count it twice.
+            self.built = None;
+            return;
+        }
+        self.states.insert(
+            record.card_id.clone(),
+            scheduler.review(self.states.get(&record.card_id), record.rating, record.ts),
+        );
+        self.built = Some(revision);
+    }
+}
+
 /// The exclusive end of `today`, in UTC: the start of tomorrow. A card due at 23:00 belongs to
 /// today's session.
 pub fn day_end(today: Date) -> OffsetDateTime {
@@ -206,15 +261,86 @@ pub fn session_queue(
     today: Date,
     config: &QueueConfig,
 ) -> SessionQueue {
-    let end = day_end(today);
-    let prompts = card_prompts(cards, index, states, scheduler, end);
-    let by_id: BTreeMap<&str, WebCardPrompt> = prompts
+    let decks = decks_of(cards, index);
+    queue_from(cards, &decks, states, scheduler, day_end(today), config)
+}
+
+/// The card ids of every card, in the order [`Card::key`] reports them.
+fn card_ids(cards: &[Card]) -> Vec<CardId> {
+    cards.iter().filter_map(Card::key).collect()
+}
+
+/// A lookup from a card id to the card that reports it.
+///
+/// The keys borrow `ids`, so building the map costs one hash insert per card and allocates
+/// nothing for the keys themselves.
+fn cards_by_id<'a>(cards: &'a [Card], ids: &'a [CardId]) -> HashMap<&'a str, &'a Card> {
+    cards
         .iter()
-        .map(|prompt| (prompt.card_id.as_str(), prompt.clone()))
-        .collect();
-    let ids: Vec<CardId> = cards.iter().filter_map(Card::key).collect();
+        .filter(|card| card.id.is_some())
+        .zip(ids)
+        .map(|(card, id)| (id.as_str(), card))
+        .collect()
+}
+
+/// The deck of every note that holds a card, resolved once per snapshot.
+///
+/// [`deck_of`] reads the note's tags, so resolving it per card copied the same tag list once per
+/// card on every study view.
+fn decks_of<'a>(cards: &'a [Card], index: &Index) -> BTreeMap<&'a VaultPath, String> {
+    let mut decks = BTreeMap::new();
+    for card in cards {
+        if decks.contains_key(&card.note) {
+            continue;
+        }
+        let tags = index
+            .note(&card.note)
+            .map(|note| note.tags.as_slice())
+            .unwrap_or_default();
+        decks.insert(&card.note, deck_of(&card.note, tags));
+    }
+    decks
+}
+
+/// One card of the queue, as the card view renders it.
+fn prompt(
+    card: &Card,
+    card_id: &CardId,
+    deck: &str,
+    states: &BTreeMap<CardId, CardState>,
+    scheduler: &Scheduler,
+    now: OffsetDateTime,
+) -> WebCardPrompt {
+    WebCardPrompt {
+        card_id: card_id.clone(),
+        deck: deck.to_owned(),
+        source_note: card.note.as_str().to_owned(),
+        kind_label: kind_label(card.kind),
+        front_md: card.front.clone(),
+        back_md: card.back.clone(),
+        interval_previews: scheduler
+            .preview_intervals(states.get(card_id), now)
+            .map(format_interval),
+    }
+}
+
+/// Today's session over `cards`, with the decks already resolved.
+fn queue_from(
+    cards: &[Card],
+    decks: &BTreeMap<&VaultPath, String>,
+    states: &BTreeMap<CardId, CardState>,
+    scheduler: &Scheduler,
+    end: OffsetDateTime,
+    config: &QueueConfig,
+) -> SessionQueue {
+    let ids = card_ids(cards);
     let queue = DailyQueue::build(&ids, states, end, config);
-    let pick = |id: &String| by_id.get(id.as_str()).cloned();
+    let by_id = cards_by_id(cards, &ids);
+    let pick = |id: &CardId| {
+        let card = by_id.get(id.as_str())?;
+        let deck = decks.get(&card.note)?;
+        Some(prompt(card, id, deck, states, scheduler, end))
+    };
     SessionQueue {
         due: queue.due.iter().filter_map(pick).collect(),
         new: queue.new.iter().filter_map(pick).collect(),
@@ -229,24 +355,36 @@ pub fn deck_summaries(
     today: Date,
     new_limit: usize,
 ) -> Vec<WebDeckSummary> {
-    let mut decks: BTreeMap<String, Vec<CardId>> = BTreeMap::new();
-    for card in cards {
-        let Some(card_id) = card.key() else {
+    deck_summaries_of(cards, &decks_of(cards, index), states, today, new_limit)
+}
+
+/// The deck summaries, with the decks already resolved.
+fn deck_summaries_of(
+    cards: &[Card],
+    decks: &BTreeMap<&VaultPath, String>,
+    states: &BTreeMap<CardId, CardState>,
+    today: Date,
+    new_limit: usize,
+) -> Vec<WebDeckSummary> {
+    // Card positions per deck, so each deck's ids are built once and the cards stay borrowed.
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (position, card) in cards.iter().enumerate() {
+        let Some(deck) = decks.get(&card.note) else {
             continue;
         };
-        let tags = index
-            .note(&card.note)
-            .map(|note| note.tags.clone())
-            .unwrap_or_default();
-        decks
-            .entry(deck_of(&card.note, &tags))
-            .or_default()
-            .push(card_id);
+        if card.id.is_none() {
+            continue;
+        }
+        groups.entry(deck.as_str()).or_default().push(position);
     }
 
     let end = day_end(today);
-    let mut summaries = Vec::with_capacity(decks.len());
-    for (id, ids) in decks {
+    let mut summaries = Vec::with_capacity(groups.len());
+    for (id, positions) in groups {
+        let ids: Vec<CardId> = positions
+            .into_iter()
+            .filter_map(|position| cards[position].key())
+            .collect();
         let queue = DailyQueue::build(
             &ids,
             states,
@@ -254,8 +392,8 @@ pub fn deck_summaries(
             &QueueConfig::default().with_new_limit(new_limit),
         );
         summaries.push(WebDeckSummary {
-            title: id.clone(),
-            id,
+            title: id.to_owned(),
+            id: id.to_owned(),
             due: queue.due.len(),
             new_count: queue.new.len(),
             total: ids.len(),
@@ -281,10 +419,10 @@ pub fn exam_summaries(
                     let card_id = card.key()?;
                     let tags = index
                         .note(&card.note)
-                        .map(|note| note.tags.clone())
+                        .map(|note| note.tags.as_slice())
                         .unwrap_or_default();
                     exam.subject
-                        .contains(card.note.as_str(), &tags)
+                        .contains(card.note.as_str(), tags)
                         .then_some(card_id)
                 })
                 .collect();
@@ -303,16 +441,37 @@ pub fn exam_summaries(
         .collect()
 }
 
-/// The complete Study Hub overview, from the store and the user's date.
-pub fn overview<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> WebStudyOverview {
-    let cards = store.vault_cards.all();
-    let ids = store.vault_cards.ids();
+/// The Study Hub overview and today's session, as one computation.
+///
+/// Both views read the same states, decks and progress, so building them together parses the
+/// review log once instead of once per view and resolves every note's deck once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StudySnapshot {
+    /// The Study Hub's counters, decks and exams.
+    pub overview: WebStudyOverview,
+    /// Today's due and new prompts.
+    pub queue: SessionQueue,
+}
+
+/// The complete Study Hub overview and today's session, from the store and the user's date.
+pub fn study_snapshot<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> StudySnapshot {
     let scheduler = Scheduler::new();
-    let states = states(&store.review_records, &scheduler);
-    let log = review_log(&store.review_records);
-    let progress = Progress::build(&log, &states, &ids, today);
-    let queue = DailyQueue::build(&ids, &states, day_end(today), &QueueConfig::default());
-    WebStudyOverview {
+    let mut history = store.study.borrow_mut();
+    let (log, states) = history.sync(store.records_revision(), &store.review_records, &scheduler);
+    let cards = store.vault_cards.all();
+    let decks = decks_of(cards, &store.index);
+    let end = day_end(today);
+    let queue = queue_from(
+        cards,
+        &decks,
+        states,
+        &scheduler,
+        end,
+        &QueueConfig::default(),
+    );
+    let ids = card_ids(cards);
+    let progress = Progress::build(log, states, &ids, today);
+    let overview = WebStudyOverview {
         total_cards: ids.len(),
         due_today: queue.due.len(),
         new_today: queue.new.len(),
@@ -322,9 +481,15 @@ pub fn overview<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> WebSt
         streak: progress.streak,
         reviews_today: progress.reviews_today,
         retention: progress.retention,
-        decks: deck_summaries(cards, &store.index, &states, today, DEFAULT_NEW_PER_DAY),
-        exams: exam_summaries(&store.exams, cards, &store.index, &states, today),
-    }
+        decks: deck_summaries_of(cards, &decks, states, today, DEFAULT_NEW_PER_DAY),
+        exams: exam_summaries(&store.exams, cards, &store.index, states, today),
+    };
+    StudySnapshot { overview, queue }
+}
+
+/// The complete Study Hub overview, from the store and the user's date.
+pub fn overview<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> WebStudyOverview {
+    study_snapshot(store, today).overview
 }
 
 /// A whole-day interval as the rating buttons preview it: `1d`, `3d`, `2w`, `3mo`, `1y`.
