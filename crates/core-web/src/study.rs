@@ -157,6 +157,61 @@ pub fn states(
     review_log(records).rebuild(scheduler)
 }
 
+/// The parsed review history and the state of every reviewed card, kept in step with the vault.
+///
+/// Replaying the whole log is what makes each rating cost proportionally to the vault's age, so
+/// the store keeps this cache: a review newer than everything already recorded advances one card,
+/// and any other change to the records bumps their revision and forces a rebuild here.
+#[derive(Debug, Default)]
+pub struct StudyHistory {
+    /// The records revision this cache reflects, or `None` when it holds nothing yet.
+    built: Option<u64>,
+    log: ReviewLog,
+    states: BTreeMap<CardId, CardState>,
+}
+
+impl StudyHistory {
+    /// The log and the card states for `records`, rebuilt only when the revision moved.
+    pub fn sync(
+        &mut self,
+        revision: u64,
+        records: &[core_review::Record],
+        scheduler: &Scheduler,
+    ) -> (&ReviewLog, &BTreeMap<CardId, CardState>) {
+        if self.built != Some(revision) {
+            self.log = review_log(records);
+            self.states = self.log.rebuild(scheduler);
+            self.built = Some(revision);
+        }
+        (&self.log, &self.states)
+    }
+
+    /// Applies the review the store just recorded, when it is the newest one in the log.
+    ///
+    /// Anything else (an empty cache, a clock that moved backwards, a log the sync rewrote) leaves
+    /// the cache stale, and the next [`sync`](Self::sync) rebuilds it.
+    pub fn advance(&mut self, record: &core_review::Record, revision: u64, scheduler: &Scheduler) {
+        if self.built.is_none() {
+            return;
+        }
+        if self.log.records().last().is_some_and(|last| last > record) {
+            self.built = None;
+            return;
+        }
+        let before = self.log.len();
+        if self.log.push(record.clone()).is_err() || self.log.len() == before {
+            // The line was already in the log: replaying it again would count it twice.
+            self.built = None;
+            return;
+        }
+        self.states.insert(
+            record.card_id.clone(),
+            scheduler.review(self.states.get(&record.card_id), record.rating, record.ts),
+        );
+        self.built = Some(revision);
+    }
+}
+
 /// The exclusive end of `today`, in UTC: the start of tomorrow. A card due at 23:00 belongs to
 /// today's session.
 pub fn day_end(today: Date) -> OffsetDateTime {
@@ -390,6 +445,7 @@ pub fn exam_summaries(
 ///
 /// Both views read the same states, decks and progress, so building them together parses the
 /// review log once instead of once per view and resolves every note's deck once.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StudySnapshot {
     /// The Study Hub's counters, decks and exams.
     pub overview: WebStudyOverview,
@@ -399,22 +455,22 @@ pub struct StudySnapshot {
 
 /// The complete Study Hub overview and today's session, from the store and the user's date.
 pub fn study_snapshot<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> StudySnapshot {
-    let cards = store.vault_cards.all();
     let scheduler = Scheduler::new();
-    let log = review_log(&store.review_records);
-    let states = log.rebuild(&scheduler);
+    let mut history = store.study.borrow_mut();
+    let (log, states) = history.sync(store.records_revision(), &store.review_records, &scheduler);
+    let cards = store.vault_cards.all();
     let decks = decks_of(cards, &store.index);
     let end = day_end(today);
     let queue = queue_from(
         cards,
         &decks,
-        &states,
+        states,
         &scheduler,
         end,
         &QueueConfig::default(),
     );
     let ids = card_ids(cards);
-    let progress = Progress::build(&log, &states, &ids, today);
+    let progress = Progress::build(log, states, &ids, today);
     let overview = WebStudyOverview {
         total_cards: ids.len(),
         due_today: queue.due.len(),
@@ -425,8 +481,8 @@ pub fn study_snapshot<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) ->
         streak: progress.streak,
         reviews_today: progress.reviews_today,
         retention: progress.retention,
-        decks: deck_summaries_of(cards, &decks, &states, today, DEFAULT_NEW_PER_DAY),
-        exams: exam_summaries(&store.exams, cards, &store.index, &states, today),
+        decks: deck_summaries_of(cards, &decks, states, today, DEFAULT_NEW_PER_DAY),
+        exams: exam_summaries(&store.exams, cards, &store.index, states, today),
     };
     StudySnapshot { overview, queue }
 }

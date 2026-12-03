@@ -496,3 +496,67 @@ fn a_review_is_appended_in_canonical_order_without_touching_the_notes() {
 
     assert_same_views(&store, &reloaded(&store.files));
 }
+
+#[test]
+fn advancing_the_study_history_matches_a_rebuild() {
+    // A rating advances the cached history by one card; a rating whose clock moved backwards
+    // invalidates it. Either way the study views must match a history rebuilt from the log.
+    let mut store = seeded(&fixture());
+    let today = parse_date("2026-06-01").unwrap();
+    let rebuilt = |store: &WebVaultStore<MemoryCache>| {
+        let fresh = reloaded(&store.files);
+        core_web::study_snapshot(&fresh, today)
+    };
+    let at = |offset: i64| OffsetDateTime::from_unix_timestamp(1_780_300_000 + offset).unwrap();
+
+    let first = core_web::study_snapshot(&store, today);
+    assert_eq!(first, rebuilt(&store), "the first build matches a rebuild");
+
+    pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Good, at(0))).unwrap();
+    pollster::block_on(store.record_review("Notes/Beta.md#^c-bbbb", Rating::Easy, at(60))).unwrap();
+    let advanced = core_web::study_snapshot(&store, today);
+    assert_eq!(
+        advanced,
+        rebuilt(&store),
+        "reviews newer than the log advance the cached history"
+    );
+    assert_ne!(advanced, first, "the reviews changed the study state");
+
+    // A review that belongs earlier in the log cannot be appended, so the cache starts over.
+    pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Again, at(-3600)))
+        .unwrap();
+    assert_eq!(
+        core_web::study_snapshot(&store, today),
+        rebuilt(&store),
+        "an out-of-order review still matches a rebuild"
+    );
+}
+
+#[test]
+fn a_newer_review_appends_one_line_and_rewrites_nothing() {
+    // A rating newer than the whole log must not parse and rewrite the history: the earlier bytes
+    // stay byte for byte and the new line lands at the end.
+    let mut store = seeded(&fixture());
+    let before = store.files[REVIEWS_PATH].clone();
+    let at = OffsetDateTime::from_unix_timestamp(1_780_400_000).unwrap();
+
+    pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Good, at)).unwrap();
+
+    let after = store.files[REVIEWS_PATH].clone();
+    assert!(
+        after.starts_with(&before),
+        "the history that was already cached is untouched"
+    );
+    let appended = String::from_utf8(after[before.len()..].to_vec()).unwrap();
+    assert_eq!(appended.lines().count(), 1, "exactly one line was added");
+    assert!(appended.contains("\"Notes/Alpha.md#^c-aaaa\""));
+
+    // The stored log is what the store reads back, and a reload agrees with it.
+    assert_eq!(
+        pollster::block_on(store.cache.get_file(REVIEWS_PATH))
+            .unwrap()
+            .as_deref(),
+        Some(after.as_slice())
+    );
+    assert_same_views(&store, &reloaded(&store.files));
+}

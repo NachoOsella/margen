@@ -5,6 +5,7 @@
 //! pushes local edits in one guarded batch. Every path in this module is a [`VaultPath`];
 //! invalid names from the remote tree are skipped rather than mapped into the cache.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -260,7 +261,11 @@ pub struct WebVaultStore<C: CacheBackend> {
     pub review_records: Vec<Record>,
     /// The parsed exam definitions.
     pub exams: Vec<Exam>,
+    /// The study views' cache: the parsed log and the card states, advanced one review at a time.
+    pub(crate) study: RefCell<crate::study::StudyHistory>,
     content_revision: u64,
+    /// Bumped whenever `review_records` changes, so the study cache knows when it is behind.
+    records_revision: u64,
     sync_needs_rebuild: bool,
 }
 
@@ -278,7 +283,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
             vault_cards: VaultCards::default(),
             review_records: Vec::new(),
             exams: Vec::new(),
+            study: RefCell::new(crate::study::StudyHistory::default()),
             content_revision: 0,
+            records_revision: 0,
             sync_needs_rebuild: false,
         }
     }
@@ -297,6 +304,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// In-memory version of the vault contents and their derived views, not sync status.
     pub fn content_revision(&self) -> u64 {
         self.content_revision
+    }
+
+    /// A counter that changes whenever the parsed review records change.
+    pub(crate) fn records_revision(&self) -> u64 {
+        self.records_revision
     }
 
     /// Paths with local edits the next sync pushes.
@@ -705,25 +717,39 @@ impl<C: CacheBackend> WebVaultStore<C> {
             })?;
         let raw = REVIEWS_PATH;
         let current = self.files.get(raw).cloned().unwrap_or_default();
-        let (mut log, _) = ReviewLog::parse(&String::from_utf8_lossy(&current));
-        let before = log.len();
-        log.push(record.clone()).map_err(|error| {
-            WebStoreError::Sync(format!("the review does not fit the log: {error}"))
-        })?;
-        let bytes = log.to_jsonl().into_bytes();
+        // A review newer than every line already recorded keeps the log canonical by gaining one
+        // line at the end, so the history does not have to be parsed and rewritten for it.
+        let (bytes, grew) = match appended_line(&current, &record) {
+            Some(bytes) => (bytes, true),
+            None => {
+                let (mut log, _) = ReviewLog::parse(&String::from_utf8_lossy(&current));
+                let before = log.len();
+                log.push(record.clone()).map_err(|error| {
+                    WebStoreError::Sync(format!("the review does not fit the log: {error}"))
+                })?;
+                // A byte-identical retry keeps one line, and its record is already in the view.
+                (log.to_jsonl().into_bytes(), log.len() == before + 1)
+            }
+        };
         self.files_mut().insert(raw.to_owned(), bytes.clone());
         self.cache
             .put_file(raw, &bytes)
             .await
             .map_err(WebStoreError::Cache)?;
         self.meta.dirty_paths.insert(raw.to_owned());
-        if log.len() == before + 1 {
+        self.records_revision += 1;
+        if grew {
             // One line joined the log, so one record joins the parsed view: cloning the whole
             // history per rating is what made a review cost scale with the vault's age.
             let at = self
                 .review_records
                 .partition_point(|stored| stored < &record);
             self.review_records.insert(at, record.clone());
+            self.study.get_mut().advance(
+                &record,
+                self.records_revision,
+                &core_review::Scheduler::new(),
+            );
         }
         // A review changes the study log, not the notes: the reader, the explorer and the note
         // index keep the revision that publishes their caches, and the study views refresh from
@@ -863,6 +889,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
     fn reload_reviews(&mut self) {
         let (log, _) = ReviewLog::parse(&self.cached_text(REVIEWS_PATH));
         self.review_records = log.records().cloned().collect();
+        self.records_revision += 1;
     }
 
     /// Re-parses the exam definitions from `files`.
@@ -1431,6 +1458,35 @@ fn review_id(now: &OffsetDateTime) -> String {
     let nanos = now.unix_timestamp_nanos() as u64;
     let counter = REVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{nanos:016x}{counter:016x}")
+}
+
+/// `current` with `record` as its last line, when the record belongs after every line there.
+///
+/// Only the tail of the log is parsed: a review newer than everything recorded keeps the log in
+/// canonical order by gaining one line, which is the case for every rating. An empty or unreadable
+/// tail, a record that belongs earlier, and a byte-identical retry all return `None`, so the
+/// caller keeps the full parse-and-rewrite path for them.
+fn appended_line(current: &[u8], record: &Record) -> Option<Vec<u8>> {
+    let line = record.to_jsonl().ok()?;
+    if current.is_empty() {
+        return Some(line.into_bytes());
+    }
+    let text = std::str::from_utf8(current).ok()?;
+    let tail = text.trim_end_matches('\n').rsplit('\n').next()?;
+    let (log, problems) = ReviewLog::parse(tail);
+    if !problems.is_empty() {
+        return None;
+    }
+    let last = log.records().last()?;
+    if last >= record {
+        return None;
+    }
+    let mut bytes = current.to_vec();
+    if !text.ends_with('\n') {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(line.as_bytes());
+    Some(bytes)
 }
 
 /// `YYYY-MM-DD` in UTC, for conflict copy names.

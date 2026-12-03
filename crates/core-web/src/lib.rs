@@ -30,9 +30,9 @@ pub use cache::{
 pub use clock::{now_unix_secs, now_utc, today_utc};
 pub use store::{SyncReport, VaultCards, WEB_DEVICE, WebStoreError, WebVaultStore};
 pub use study::{
-    SessionQueue, StudySnapshot, WebCardPrompt, WebDeckSummary, WebExamSummary, WebStudyOverview,
-    card_prompts, day_end, deck_of, deck_summaries, exam_summaries, format_interval, kind_label,
-    overview, review_log, session_queue, states, study_snapshot,
+    SessionQueue, StudyHistory, StudySnapshot, WebCardPrompt, WebDeckSummary, WebExamSummary,
+    WebStudyOverview, card_prompts, day_end, deck_of, deck_summaries, exam_summaries,
+    format_interval, kind_label, overview, review_log, session_queue, states, study_snapshot,
 };
 
 #[cfg(target_arch = "wasm32")]
