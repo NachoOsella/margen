@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use core_github::{GithubError, HttpClient, PairingPayload};
 use core_index::Index;
-use core_review::{QueueConfig, Rating, Scheduler};
+use core_review::Rating;
 use core_vault::{VaultPath, VaultTree};
 use core_web::{CacheBackend, SessionQueue, WebStoreError, WebStudyOverview, WebVaultStore};
 use time::{Date, OffsetDateTime};
 
+/// What the views read: the vault, its derived views and today's study state.
+///
+/// The file map, the explorer tree and the note index are shared with the store, so publishing a
+/// snapshot after a rating, a save or a sync copies three pointers instead of the whole vault.
 #[derive(Default)]
 pub(crate) struct Vault {
-    pub files: BTreeMap<String, Vec<u8>>,
-    pub tree: VaultTree,
-    pub index: Index,
+    pub files: Arc<BTreeMap<String, Vec<u8>>>,
+    pub tree: Arc<VaultTree>,
+    pub index: Arc<Index>,
     pub overview: WebStudyOverview,
     pub queue: SessionQueue,
     pub today: Option<Date>,
@@ -50,22 +55,13 @@ impl SyncStatus {
 
 impl Vault {
     pub fn from_store<C: CacheBackend>(store: &WebVaultStore<C>, today: Date) -> Self {
-        let scheduler = Scheduler::new();
-        let states = core_web::states(&store.review_records, &scheduler);
-        let queue = core_web::session_queue(
-            store.vault_cards.all(),
-            &store.index,
-            &states,
-            &scheduler,
-            today,
-            &QueueConfig::default(),
-        );
+        let snapshot = core_web::study_snapshot(store, today);
         Self {
-            files: store.files.clone(),
-            tree: store.tree.clone(),
-            index: store.index.clone(),
-            overview: core_web::overview(store, today),
-            queue,
+            files: Arc::clone(&store.files),
+            tree: Arc::clone(&store.tree),
+            index: Arc::clone(&store.index),
+            overview: snapshot.overview,
+            queue: snapshot.queue,
             today: Some(today),
             revision: store.content_revision(),
         }
