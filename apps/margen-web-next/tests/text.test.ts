@@ -2,7 +2,7 @@
 // which strips TypeScript types without a build step).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { backlinkParts, clipSnippet, pickBlock, plainInline } from '../src/text.ts';
+import { backlinkParts, clipSnippet, pickBlock, plainInline, readableSnippet } from '../src/text.ts';
 
 const marked = (text: string, ranges: [number, number][]) => ranges.map(([s, e]) => text.slice(s, e));
 
@@ -64,4 +64,27 @@ test('backlink context reads as text and keeps the link as its label', () => {
     '',
   ]);
   assert.equal(plainInline('**bold** and `code` and [label](https://x.test)'), 'bold and code and label');
+});
+
+test('a search snippet reads as text and keeps its match', () => {
+  const text = '- The ~~old~~ **frontmatter** is the `source` of [[Notes/Truth|truth]]';
+  const start = text.indexOf('frontmatter');
+  const readable = readableSnippet(text, [[start, start + 11]]);
+  assert.equal(readable.text, 'The old frontmatter is the source of truth');
+  assert.deepEqual(marked(readable.text, readable.ranges), ['frontmatter']);
+});
+
+test('a snippet range inside a heading marker or past the end is clamped', () => {
+  const text = '## Frontmatter keys';
+  const readable = readableSnippet(text, [[3, 14], [40, 50]]);
+  assert.equal(readable.text, 'Frontmatter keys');
+  assert.deepEqual(marked(readable.text, readable.ranges), ['Frontmatter']);
+});
+
+test('a tight lead keeps the match near the start of a one-line snippet', () => {
+  const text = `${'Markdown is the source of truth and '.repeat(3)}frontmatter holds the properties`;
+  const start = text.indexOf('frontmatter');
+  const clipped = clipSnippet(text, [[start, start + 11]], 14);
+  assert.ok(clipped.ranges[0][0] <= 14 + 3, `match at ${clipped.ranges[0][0]}`);
+  assert.deepEqual(marked(clipped.text, clipped.ranges), ['frontmatter']);
 });

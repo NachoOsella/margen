@@ -4,7 +4,7 @@ GitHub Pages serves only the [React sample reader](https://nachoosella.github.io
 
 ## Mobile reader experiment
 
-`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its light and dark palettes, file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection.
+`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection. [Reader settings](../apps/margen-web-next/README.md#settings) include light, dark, and Gruvbox Material Dark Hard with a green accent, plus per-style colors, reading font, size, and spacing.
 
 The prototype reads the synthetic vault in `fixtures/sample-vault`. It does not connect to GitHub or open private notes. The desktop app and Rust workspace are unchanged.
 

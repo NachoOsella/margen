@@ -14,44 +14,25 @@
   font-display: swap;
 }
 
-/* Palettes follow the desktop presets in crates/core-config/src/theme.rs. */
+/* Colors come from src/theme.ts: the script inlined in index.html sets the chosen preset's tokens
+   (and the reader's validated overrides) on <html> before the first paint. The tokens below are
+   derived from those, plus type, spacing and motion. */
 :root {
-  color-scheme: light;
-  --bg-primary: #ffffff;
-  --bg-secondary: #f6f6f6;
-  --bg-elevated: #ffffff;
-  --code-bg: #f5f5f5;
-  --border: #e4e4e4;
-  --border-strong: #d4d4d4;
-  --text-normal: #222222;
-  --text-muted: #5c5c5c;
-  /* Faint text stays at 4.5:1 or more on the primary and secondary surfaces. */
-  --text-faint: #6b6b6b;
-  --accent: #7852ee;
-  /* Accent as small text on its own tint (tags, backlink marks). */
-  --accent-ink: #6440d6;
-  /* How much of a callout's tone its title keeps; the rest is body text, for 4.5:1 on the tint. */
-  --callout-ink: 48%;
-  --item-active: #e4e4e4;
-  --item-hover: #efefef;
-  --item-press: #dddddd;
-  --accent-soft: rgba(120, 82, 238, 0.1);
-  --selection: rgba(120, 82, 238, 0.22);
-  --tint: rgba(34, 34, 34, 0.04);
-  --mark: rgba(240, 198, 116, 0.45);
-  --scrim: rgba(0, 0, 0, 0.2);
-  --shadow-sheet: 0 -1px 0 var(--border), 0 -12px 40px rgba(0, 0, 0, 0.12);
-  --skeleton: #ececec;
-  --scroll-shadow: rgba(0, 0, 0, 0.16);
+  --mark: color-mix(in srgb, var(--md-mark) var(--mark-alpha), transparent);
+  --focus-ring: var(--accent);
 
   --ui: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
 
-  /* Type: UI text is 13 to 15px; note text follows the desktop editor at 16px and 1.5. */
+  /* Type: UI text is 13 to 16px; note text is 17px at the default reading size, and the reader
+     can pick 15.5px or 19px (`data-scale`). Everything inside a note scales with it in em. */
   --t-label: 0.8125rem;
-  --t-ui: 0.875rem;
-  --t-ui-lg: 0.9375rem;
-  --t-body: 1rem;
+  --t-ui: 0.90625rem;
+  --t-ui-lg: 1rem;
+  /* Rows in phone sheets: fixed, so the reading size never changes a touch target. */
+  --t-touch: 1.03125rem;
+  --t-body: 1.0625rem;
+  --lh-body: 1.65;
 
   /* Spacing, on a 4px step. */
   --s-1: 4px;
@@ -99,56 +80,41 @@
   --icon-quote: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"%3E%3Cpath d="M3 6h3v3l-2 3H2l2-3H3Z"/%3E%3Cpath d="M9 6h3v3l-2 3H8l2-3H9Z"/%3E%3C/svg%3E');
 }
 
-:root[data-theme='dark'],
-:root[data-theme='gruvbox-material-dark-hard'] {
-  color-scheme: dark;
-  --bg-primary: #1e1e1e;
-  --bg-secondary: #262626;
-  --bg-elevated: #2b2b2b;
-  --code-bg: #2a2a2a;
-  --border: #363636;
-  --border-strong: #444444;
-  --text-normal: #dadada;
-  --text-muted: #b3b3b3;
-  --text-faint: #999999;
-  --accent: #a88bfa;
-  --accent-ink: #bba5fc;
-  --callout-ink: 72%;
-  --item-active: #363636;
-  --item-hover: #2e2e2e;
-  --item-press: #3d3d3d;
-  --accent-soft: rgba(168, 139, 250, 0.16);
-  --selection: rgba(168, 139, 250, 0.3);
-  --tint: rgba(218, 218, 218, 0.05);
-  --mark: rgba(240, 198, 116, 0.22);
-  --scrim: rgba(0, 0, 0, 0.45);
-  --shadow-sheet: 0 -1px 0 var(--border), 0 -12px 40px rgba(0, 0, 0, 0.45);
-  --skeleton: #2c2c2c;
-  --scroll-shadow: rgba(255, 255, 255, 0.14);
+/* Reading preferences. The boot script sets the same attributes on <html> before the first paint,
+   and the Settings dialog writes them through the same function. */
+:root {
+  --reading-font: var(--mono);
+  --reading-size: var(--t-body);
+  --reading-leading: 1.65;
 }
 
-:root[data-theme='gruvbox-material-dark-hard'] {
-  --bg-primary: #1d2021;
-  --bg-secondary: #181a1b;
-  --bg-elevated: #282828;
-  --code-bg: #282828;
-  --border: #3c3836;
-  --border-strong: #504945;
-  --text-normal: #d4be98;
-  --text-muted: #bdae93;
-  --text-faint: #a89984;
-  --accent: #d8a657;
-  --accent-ink: #e4bb76;
-  --link: #7daea3;
-  --item-active: #3c3836;
-  --item-hover: #282828;
-  --item-press: #45403d;
-  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-  --selection: color-mix(in srgb, var(--accent) 30%, transparent);
-  --tint: color-mix(in srgb, var(--text-normal) 5%, transparent);
-  --mark: color-mix(in srgb, var(--accent) 22%, transparent);
-  --skeleton: #282828;
+:root[data-font='system-sans'] {
+  --reading-font: var(--ui);
 }
+
+:root[data-font='system-serif'] {
+  --reading-font: ui-serif, Georgia, serif;
+}
+
+:root[data-text-size='large'] {
+  --reading-size: 1.1875rem;
+}
+
+:root[data-text-size='extra-large'] {
+  --reading-size: 1.3125rem;
+}
+
+:root[data-line-spacing='relaxed'] {
+  --reading-leading: 1.85;
+}
+
+/* Sheets and dialogs sit on a raised surface where a palette's faint text may need a lighter step. */
+.narrow .panel,
+.switcher-panel,
+.settings-panel {
+  --text-faint: var(--text-faint-raised);
+}
+
 
 *,
 *::before,
@@ -161,8 +127,9 @@
 }
 
 html {
-  background: var(--bg-primary);
-  color: var(--text-normal);
+  /* The fallbacks only apply if the inline appearance script could not run. */
+  background: var(--bg-primary, #ffffff);
+  color: var(--text-normal, #222222);
   scroll-padding-top: calc(var(--topbar-h) + env(safe-area-inset-top) + var(--s-3));
 }
 
@@ -180,7 +147,7 @@ body {
 
 /* The ring appears at once and never animates. */
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -261,8 +228,7 @@ button {
 }
 
 .icon-button svg,
-.dock svg,
-.where svg {
+.dock svg {
   width: 18px;
   height: 18px;
   fill: none;
@@ -455,7 +421,7 @@ button.crumb:active,
   align-items: center;
   gap: var(--s-1);
   width: 100%;
-  height: var(--row-h, 28px);
+  height: var(--row-h, 30px);
   padding: 0 var(--s-2) 0 calc(6px + var(--depth, 0) * 16px);
   border: 0;
   border-radius: var(--r-sm);
@@ -487,9 +453,11 @@ button.crumb:active,
   padding-left: calc(26px + var(--depth, 0) * 16px);
 }
 
-.row.note[aria-current='page'] {
+/* The open note and the current heading are marked by a surface and their ink, never a bar. */
+.row.note[aria-current='page'],
+.outline-list a[aria-current='location'] {
   background: var(--item-active);
-  color: var(--text-normal);
+  color: var(--item-active-ink);
   font-weight: 500;
 }
 
@@ -504,7 +472,8 @@ button.crumb:active,
   top: 0;
   bottom: 0;
   left: calc(13px + var(--level) * 16px);
-  border-left: 1px solid var(--border);
+  /* Visible on the active row's surface too, which can share the border's tone. */
+  border-left: 1px solid color-mix(in srgb, var(--text-faint) 32%, transparent);
 }
 
 .chevron {
@@ -546,68 +515,19 @@ button.crumb:active,
   text-decoration: none;
 }
 
-.outline-list a::before {
-  content: '';
-  position: absolute;
-  top: 7px;
-  bottom: 7px;
-  left: 3px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--accent);
-  opacity: 0;
-  transform: scaleY(0.4);
-  transition:
-    opacity var(--m-out) var(--ease),
-    transform var(--m-out) var(--ease);
-}
-
-.outline-list a[aria-current='location'] {
-  color: var(--text-normal);
-  background: var(--item-active);
-}
-
-.outline-list a[aria-current='location']::before {
-  opacity: 1;
-  transform: none;
-  transition-duration: var(--m-panel);
-}
 
 /* Note */
 
 .reader {
   display: block;
-  --reading-font: var(--mono);
-  --reading-size: var(--t-body);
-  --reading-leading: 1.6;
-}
-
-.reader[data-font='system-sans'] {
-  --reading-font: var(--ui);
-}
-
-.reader[data-font='system-serif'] {
-  --reading-font: ui-serif, Georgia, serif;
-}
-
-.reader[data-text-size='large'] {
-  --reading-size: 1.125rem;
-}
-
-.reader[data-text-size='extra-large'] {
-  --reading-size: 1.25rem;
-}
-
-.reader[data-line-spacing='relaxed'] {
-  --reading-leading: 1.85;
 }
 
 .sheet {
   max-width: calc(var(--line) + 2 * var(--pad-x, 20px));
   margin: 0 auto;
-  padding: var(--s-5) var(--pad-x, 20px) 72px;
   font-family: var(--reading-font);
   font-size: var(--reading-size);
+  padding: var(--s-5) var(--pad-x, 20px) 72px;
 }
 
 .sheet-head:empty {
@@ -625,14 +545,16 @@ button.crumb:active,
   line-height: 1.25;
   letter-spacing: -0.012em;
   text-wrap: balance;
+  overflow-wrap: break-word;
 }
 
+/* Sizes in em of the reading size: 32, 28, 24, 20.5, 18, 17 and 16px at the default 17px. */
 .note-title,
 .prose.has-title > h1:first-child {
   margin: 0 0 var(--s-3);
-  font-size: 1.875em;
+  font-size: 1.882em;
   letter-spacing: -0.02em;
-  overflow-wrap: anywhere;
+  color: var(--md-title);
 }
 
 .note-title:focus,
@@ -666,7 +588,7 @@ button.crumb:active,
   padding: var(--s-1) 0;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
-  font-size: 0.875em;
+  font-size: 0.882em;
 }
 
 .properties div {
@@ -706,11 +628,38 @@ button.crumb:active,
   min-width: 0;
 }
 
+/* A long value takes the full width under its key instead of a narrow strip beside it. */
+.narrow .properties dd.long {
+  flex-basis: 100%;
+}
+
 .properties a {
-  color: var(--link, var(--accent));
+  color: var(--md-link);
   text-decoration-line: underline;
-  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-decoration-color: var(--md-link-underline);
   text-underline-offset: 0.2em;
+}
+
+/* List values: tags as the same pills as in the text, other lists as separate items. */
+.properties .values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.properties .values li:not(.tag):not(:last-child)::after {
+  content: ',';
+}
+
+.properties .tag {
+  display: inline-block;
+  padding: 0 0.55em;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--md-tag);
 }
 
 .empty-note {
@@ -783,25 +732,64 @@ button.crumb:active,
 }
 
 .prose h1 {
-  margin: var(--s-6) 0 var(--s-3);
-  font-size: 1.75em;
+  margin: 1.9em 0 0.45em;
+  font-size: 1.647em;
+  color: var(--md-h1);
 }
 
 .prose h2 {
-  margin: var(--s-6) 0 var(--s-3);
-  font-size: 1.5em;
+  margin: 1.6em 0 0.45em;
+  font-size: 1.412em;
+  color: var(--md-h2);
 }
 
 .prose h3 {
-  margin: var(--s-5) 0 var(--s-2);
-  font-size: 1.25em;
+  margin: 1.4em 0 0.4em;
+  font-size: 1.206em;
+  color: var(--md-h3);
 }
 
-.prose h4,
-.prose h5,
+.prose h4 {
+  margin: 1.4em 0 0.35em;
+  font-size: 1.059em;
+  color: var(--md-h4);
+}
+
+.prose h5 {
+  margin: 1.4em 0 0.35em;
+  font-size: 1em;
+  color: var(--md-h5);
+}
+
 .prose h6 {
-  margin: var(--s-5) 0 var(--s-2);
-  font-size: 1.0625em;
+  margin: 1.4em 0 0.35em;
+  font-size: 0.941em;
+  letter-spacing: 0.01em;
+  color: var(--md-h6);
+}
+
+/* Emphasis carries its own color; inside a heading or a link it keeps theirs. */
+.prose strong {
+  color: var(--md-bold);
+}
+
+.prose em {
+  color: var(--md-italic);
+}
+
+.prose del {
+  color: var(--md-del);
+}
+
+.prose u {
+  text-decoration-line: underline;
+  text-decoration-color: var(--md-underline);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+}
+
+.prose :is(h1, h2, h3, h4, h5, h6, a, .callout-title, summary) :is(strong, em) {
+  color: inherit;
 }
 
 .prose :is(h1, h2, h3, h4, h5, h6) {
@@ -809,9 +797,9 @@ button.crumb:active,
 }
 
 .prose a {
-  color: var(--link, var(--accent));
+  color: var(--md-link);
   text-decoration-line: underline;
-  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-decoration-color: var(--md-link-underline);
   text-decoration-thickness: 1px;
   text-underline-offset: 0.2em;
   transition: text-decoration-color var(--m-out) var(--ease);
@@ -847,15 +835,18 @@ button.crumb:active,
 }
 
 .prose li::marker {
-  color: var(--text-faint);
+  color: var(--md-marker);
 }
 
-.prose li:has(> input[type='checkbox']) {
+/* A task hangs its checkbox in the list's gutter, so wrapped lines align with the first word. */
+.prose li:is(:has(> input[type='checkbox']), :has(> p:first-child > input[type='checkbox']:first-child)) {
+  position: relative;
   list-style: none;
   margin-left: -1.5rem;
+  padding-left: 1.65em;
 }
 
-.prose li:has(> input[type='checkbox']:checked) {
+.prose li:is(:has(> input[type='checkbox']:checked), :has(> p:first-child > input[type='checkbox']:checked:first-child)) {
   color: var(--text-muted);
 }
 
@@ -864,33 +855,42 @@ button.crumb:active,
   appearance: none;
   display: inline-grid;
   place-items: center;
-  width: 1rem;
-  height: 1rem;
-  margin: 0 var(--s-2) 0 0;
+  width: 1.06em;
+  height: 1.06em;
+  margin: 0 0.5em 0 0;
   border: 1.5px solid var(--text-muted);
   border-radius: 3px;
-  vertical-align: -0.14rem;
+  font-size: inherit;
+  vertical-align: -0.16em;
   background: transparent;
 }
 
+.prose li > input[type='checkbox'],
+.prose li > p:first-child > input[type='checkbox']:first-child {
+  position: absolute;
+  left: 0;
+  top: calc((var(--lh-body) * 1em - 1.06em) / 2);
+  margin: 0;
+}
+
 .prose input[type='checkbox']:checked {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--md-task);
+  background: var(--md-task);
 }
 
 .prose input[type='checkbox']:checked::after {
   content: '';
-  width: 0.3rem;
-  height: 0.55rem;
-  margin-top: -0.12rem;
-  border-right: 2px solid var(--bg-primary);
-  border-bottom: 2px solid var(--bg-primary);
+  width: 0.3em;
+  height: 0.58em;
+  margin-top: -0.12em;
+  border-right: 2px solid var(--accent-on);
+  border-bottom: 2px solid var(--accent-on);
   transform: rotate(45deg);
 }
 
 .prose blockquote {
   padding: 2px 0 2px var(--s-4);
-  border-left: 2px solid var(--accent);
+  border-left: 2px solid var(--md-quote);
   color: var(--text-normal);
 }
 
@@ -920,7 +920,7 @@ button.crumb:active,
   padding: 0 0.5em;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent-ink);
+  color: var(--md-tag);
   font-size: 0.875em;
   line-height: 1.6;
 }
@@ -940,7 +940,11 @@ button.crumb:active,
   border-radius: var(--r-sm);
   background: var(--code-bg);
   font-family: var(--mono);
-  font-size: 0.875em;
+  font-size: 0.88em;
+}
+
+.prose :not(pre) > code:not(.math) {
+  color: var(--md-code);
 }
 
 /* Code, formulas and tables keep their own horizontal scroll so the page never pans sideways. */
@@ -959,8 +963,8 @@ button.crumb:active,
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: var(--code-bg);
-  font-size: 0.875em;
-  line-height: var(--reading-leading);
+  font-size: 0.853em;
+  line-height: 1.6;
   tab-size: 4;
 }
 
@@ -984,23 +988,23 @@ button.crumb:active,
   border-radius: var(--r-md);
   /* Edge shadows appear only on a side with more table to scroll to. */
   background:
-    linear-gradient(to right, var(--bg-primary) 30%, transparent) left / 24px 100% no-repeat local,
-    linear-gradient(to left, var(--bg-primary) 30%, transparent) right / 24px 100% no-repeat local,
-    radial-gradient(farthest-side at 0 50%, var(--scroll-shadow), transparent) left / 10px 100% no-repeat scroll,
-    radial-gradient(farthest-side at 100% 50%, var(--scroll-shadow), transparent) right / 10px 100% no-repeat scroll;
+    linear-gradient(to right, var(--bg-primary) 30%, transparent) left / 40px 100% no-repeat local,
+    linear-gradient(to left, var(--bg-primary) 30%, transparent) right / 40px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--scroll-shadow), transparent) left / 16px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--scroll-shadow), transparent) right / 16px 100% no-repeat scroll;
 }
 
 .prose table {
   min-width: 100%;
   border-collapse: collapse;
-  font-size: 0.9375em;
+  font-size: 0.912em;
   line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 
 .prose th,
 .prose td {
-  padding: 7px var(--s-3);
+  padding: 9px var(--s-3);
   border-right: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   text-align: left;
@@ -1010,7 +1014,7 @@ button.crumb:active,
 }
 
 .narrow .prose :is(th, td):first-child {
-  min-width: 10rem;
+  min-width: 7.5rem;
 }
 
 .prose th:last-child,
@@ -1023,15 +1027,16 @@ button.crumb:active,
 }
 
 .prose th {
-  font-size: calc(var(--reading-size) * 0.875);
+  font-size: 0.935em;
   font-weight: 600;
+  color: var(--md-th);
   background: var(--tint);
   white-space: nowrap;
 }
 
 /* Callout tones and icons from the desktop reading view (apps/margen/src/reading.rs). */
 .prose .callout {
-  --tone: #7aa2f7;
+  --tone: var(--callout-info);
   --icon: var(--icon-info);
   padding: var(--s-3) var(--s-4);
   border: 1px solid color-mix(in srgb, var(--tone) 28%, transparent);
@@ -1040,7 +1045,7 @@ button.crumb:active,
 }
 
 .prose .callout:is([data-callout='warning'], [data-callout='caution'], [data-callout='attention']) {
-  --tone: #e0b341;
+  --tone: var(--callout-warning);
   --icon: var(--icon-warning);
 }
 
@@ -1052,22 +1057,22 @@ button.crumb:active,
     [data-callout='bug'],
     [data-callout='missing']
   ) {
-  --tone: #e05252;
+  --tone: var(--callout-danger);
   --icon: var(--icon-danger);
 }
 
 .prose .callout:is([data-callout='success'], [data-callout='check'], [data-callout='done']) {
-  --tone: #4caf7d;
+  --tone: var(--callout-success);
   --icon: var(--icon-success);
 }
 
 .prose .callout:is([data-callout='tip'], [data-callout='hint'], [data-callout='important']) {
-  --tone: #4cc2a5;
+  --tone: var(--callout-tip);
   --icon: var(--icon-tip);
 }
 
 .prose .callout:is([data-callout='abstract'], [data-callout='summary'], [data-callout='tldr']) {
-  --tone: #54c2c2;
+  --tone: var(--callout-abstract);
 }
 
 .prose .callout:is([data-callout='quote'], [data-callout='cite']) {
@@ -1156,7 +1161,7 @@ button.crumb:active,
   margin-top: var(--s-7);
   padding-top: var(--s-4);
   border-top: 1px solid var(--border);
-  font-size: var(--t-ui);
+  font-size: 0.88em;
   color: var(--text-muted);
 }
 
@@ -1207,7 +1212,7 @@ button.crumb:active,
 
 .where {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto;
   align-content: center;
   column-gap: var(--s-1);
@@ -1244,14 +1249,6 @@ button.crumb:active,
   color: var(--text-normal);
 }
 
-.where svg {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  align-self: center;
-  width: 18px;
-  height: 18px;
-  color: var(--text-muted);
-}
 
 .narrow .button {
   min-height: var(--target);
@@ -1283,7 +1280,7 @@ button.crumb:active,
   left: 0;
   z-index: 25;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 200px));
+  grid-template-columns: repeat(3, minmax(0, 200px));
   justify-content: center;
   gap: var(--s-2);
   height: calc(var(--dock-h) + env(safe-area-inset-bottom));
@@ -1437,7 +1434,7 @@ button.crumb:active,
 }
 
 .narrow .row {
-  font-size: var(--t-body);
+  font-size: var(--t-touch);
   gap: var(--s-2);
   padding-left: calc(10px + var(--depth, 0) * 18px);
   border-radius: var(--r-md);
@@ -1462,7 +1459,7 @@ button.crumb:active,
   min-height: var(--target);
   padding-left: calc(16px + var(--depth, 0) * 16px);
   border-radius: var(--r-md);
-  font-size: var(--t-body);
+  font-size: var(--t-touch);
 }
 
 .narrow .outline-list a::before {
@@ -1476,7 +1473,7 @@ button.crumb:active,
 
 .narrow .panel-empty {
   padding: var(--s-4);
-  font-size: var(--t-body);
+  font-size: var(--t-touch);
   color: var(--text-muted);
 }
 
@@ -1807,7 +1804,6 @@ button.crumb:active,
   display: block;
   padding: var(--s-2) var(--s-3);
   border-top: 1px solid var(--border);
-  font-family: var(--reading-font);
   font-size: var(--t-ui);
   line-height: 1.5;
   color: var(--text-muted);
@@ -1852,81 +1848,6 @@ button.crumb:active,
 
 .narrow .backlinks {
   padding-bottom: var(--s-5);
-}
-
-/* Reader preferences */
-
-.settings {
-  width: min(420px, calc(100% - max(16px, env(safe-area-inset-left)) - max(16px, env(safe-area-inset-right))));
-  max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - max(16px, env(safe-area-inset-bottom)));
-  padding: var(--s-4);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-lg);
-  background: var(--bg-elevated);
-  color: var(--text-normal);
-  overscroll-behavior: contain;
-}
-
-.settings::backdrop {
-  background: var(--scrim);
-}
-
-.settings-head,
-.settings-row,
-.settings-foot {
-  display: flex;
-  align-items: center;
-  gap: var(--s-3);
-}
-
-.settings-head,
-.settings-row {
-  justify-content: space-between;
-}
-
-.settings-head {
-  padding-bottom: var(--s-3);
-}
-
-.settings-head h2 {
-  margin: 0;
-  font-size: var(--t-body);
-}
-
-.settings-row {
-  min-height: 56px;
-  padding-block: var(--s-1);
-  border-top: 1px solid var(--border);
-  font-size: var(--t-ui-lg);
-  cursor: pointer;
-}
-
-.settings select {
-  min-height: var(--target);
-  max-width: 62%;
-  padding-inline: var(--s-2);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
-  background: var(--bg-primary);
-  color: inherit;
-  font: inherit;
-  font-size: var(--t-body);
-}
-
-.settings input {
-  width: 20px;
-  height: 20px;
-  margin: 0 var(--s-2);
-  accent-color: var(--accent);
-}
-
-.settings .button {
-  min-height: var(--target);
-}
-
-.settings-foot {
-  padding-top: var(--s-3);
-  border-top: 1px solid var(--border);
 }
 
 /* Quick switcher and text search: one modal, as the desktop palette. */
@@ -2040,7 +1961,7 @@ button.crumb:active,
   color: var(--text-normal);
   font: inherit;
   /* 16px keeps mobile browsers from zooming into the field. */
-  font-size: var(--t-body);
+  font-size: 1rem;
   outline: none;
 }
 
@@ -2169,6 +2090,359 @@ button.crumb:active,
   text-align: center;
 }
 
+/* Appearance: a small settings dialog, beside the rail on desktop and a bottom sheet on phones. */
+
+.settings {
+  inset: auto auto var(--s-3) calc(var(--rail-w) + var(--s-2));
+  width: min(360px, calc(100vw - 32px));
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-normal);
+  overflow: visible;
+}
+
+.settings::backdrop {
+  background: var(--scrim);
+  animation: appear var(--m-panel) var(--ease);
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: min(640px, calc(100dvh - 2 * var(--s-3)));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sheet);
+  overflow: hidden;
+  animation: lift var(--m-panel) var(--ease);
+}
+
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-2) var(--s-2) var(--s-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-head h2 {
+  margin: 0;
+  font-size: var(--t-ui-lg);
+  font-weight: 600;
+}
+
+.settings-body {
+  display: grid;
+  gap: var(--s-4);
+  padding: var(--s-3) var(--s-4) var(--s-4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.settings-field h3,
+.color-group legend {
+  margin: 0 0 var(--s-2);
+  padding: 0;
+  font-size: var(--t-label);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.settings .segments {
+  display: grid;
+  width: 100%;
+}
+
+.spacing-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* One control per preference: a native select for the reading font and checkboxes for the note
+   sections. Both keep the 44px touch target on phones. */
+.settings-select {
+  width: 100%;
+  min-height: 36px;
+  padding: 0 var(--s-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-primary);
+  color: inherit;
+  font: inherit;
+  font-size: var(--t-ui);
+}
+
+.settings-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  min-height: 36px;
+  font-size: var(--t-ui);
+  cursor: pointer;
+}
+
+.settings-toggle input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.settings-foot {
+  padding: var(--s-3) var(--s-4);
+  border-top: 1px solid var(--border);
+}
+
+.settings-reset {
+  width: 100%;
+  justify-content: center;
+}
+
+.settings-reset:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.theme-options {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.scale-options {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.settings .segments button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  min-width: 0;
+  min-height: 36px;
+}
+
+.settings .theme-options button {
+  justify-content: flex-start;
+  padding-left: var(--s-3);
+}
+
+.swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.swatch > span {
+  width: 4px;
+  height: 10px;
+  border-radius: 1px;
+}
+
+.swatch-split {
+  gap: 0;
+  border-color: var(--border-strong);
+}
+
+.swatch-split > .swatch {
+  width: 50%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+.swatch-split > .swatch > span {
+  display: none;
+}
+
+.scale-a {
+  font-weight: 600;
+  line-height: 1;
+}
+
+.scale-regular {
+  font-size: 1.0625rem;
+}
+
+.scale-large {
+  font-size: 1.1875rem;
+}
+
+.scale-extra-large {
+  font-size: 1.3125rem;
+}
+
+.colors {
+  border-top: 1px solid var(--border);
+}
+
+.colors summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 40px;
+  font-size: var(--t-ui);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+
+.colors summary::-webkit-details-marker {
+  display: none;
+}
+
+.colors summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  margin: 0 4px 3px 0;
+  border-right: 1.5px solid var(--text-faint);
+  border-bottom: 1.5px solid var(--text-faint);
+  transform: rotate(45deg);
+  transition: transform var(--m-out) var(--ease);
+}
+
+.colors[open] summary::after {
+  margin-bottom: -3px;
+  transform: rotate(-135deg);
+}
+
+.colors-for {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t-label);
+  font-weight: 400;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.colors-note {
+  margin: 0 0 var(--s-3);
+  font-size: var(--t-label);
+  color: var(--text-muted);
+}
+
+.color-group {
+  min-width: 0;
+  margin: 0 0 var(--s-3);
+  padding: 0;
+  border: 0;
+}
+
+.color-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'label value'
+    'note reset';
+  align-items: center;
+  column-gap: var(--s-2);
+  min-height: 40px;
+  border-top: 1px solid var(--border);
+}
+
+.color-row label {
+  grid-area: label;
+  font-size: var(--t-ui);
+}
+
+.color-value {
+  grid-area: value;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.color-value code {
+  min-width: 7ch;
+  font-family: var(--mono);
+  font-size: var(--t-label);
+  color: var(--text-muted);
+}
+
+.color-value input {
+  width: 36px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: none;
+  cursor: pointer;
+}
+
+.color-value input::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+.color-value input::-webkit-color-swatch {
+  border: 0;
+  border-radius: 3px;
+}
+
+.color-value input::-moz-color-swatch {
+  border: 0;
+  border-radius: 3px;
+}
+
+.contrast-low {
+  grid-area: note;
+  padding-bottom: var(--s-1);
+  font-size: var(--t-label);
+  color: var(--text-muted);
+}
+
+.contrast-low::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--callout-warning);
+  vertical-align: 0.05em;
+}
+
+.color-reset {
+  grid-area: reset;
+  justify-self: end;
+  min-height: 28px;
+  margin-bottom: var(--s-1);
+  padding: 0 var(--s-2);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--accent-ink);
+  font-size: var(--t-label);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.colors-reset {
+  justify-content: center;
+  width: 100%;
+}
+
+.button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.rail .rail-end {
+  margin-top: auto;
+  margin-bottom: var(--s-2);
+}
+
 /* On a phone the dialog sits at the top of the visible area, above the on-screen keyboard, and is
    only as tall as its results. `--vv-*` come from the visual viewport when the browser has it. */
 @media (max-width: 959px) {
@@ -2207,6 +2481,60 @@ button.crumb:active,
 
   .switcher-keys {
     display: none;
+  }
+}
+
+/* On a phone, Appearance is a bottom sheet with touch-sized controls. */
+@media (max-width: 959px) {
+  .settings {
+    inset: auto 0 0;
+    width: 100%;
+  }
+
+  .settings-panel {
+    max-width: 640px;
+    max-height: calc(100dvh - env(safe-area-inset-top) - var(--s-4));
+    margin: 0 auto;
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border-bottom: 0;
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+  }
+
+  .settings-head .icon-button {
+    width: var(--target);
+    height: var(--target);
+    border-radius: var(--r-md);
+  }
+
+  .settings .segments button,
+  .settings-select,
+  .settings-toggle,
+  .colors summary,
+  .color-reset {
+    min-height: var(--target);
+  }
+
+  .color-row {
+    min-height: 52px;
+  }
+
+  /* A full touch target; the wider wrapper padding keeps the swatch itself small. */
+  .color-value input {
+    width: var(--target);
+    height: var(--target);
+    border-color: transparent;
+  }
+
+  .color-value input::-webkit-color-swatch-wrapper {
+    padding: 8px 6px;
+  }
+
+  .color-value input::-webkit-color-swatch {
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .color-reset {
+    margin-bottom: 0;
   }
 }
 

@@ -3,7 +3,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,9 +12,9 @@ import {
 import { Backlinks } from './Backlinks';
 import { Explorer, type Reveal } from './Explorer';
 import { warmIndex } from './indexClient';
-import { applyTheme, DARK_QUERY, savePreferences, type Preferences } from './preferences';
+import { useMedia } from './media';
+import { readPreferences, savePreferences, type Preferences } from './preferences';
 import { Reader } from './Reader';
-import { Settings } from './Settings';
 import type { OpenTarget, SwitcherMode } from './Switcher';
 import { noteHref, readLastNote, readRouteNote, writeLastNote } from './route';
 import { pickBlock } from './text';
@@ -29,8 +28,10 @@ const VAULT_NAME = 'sample-vault';
 // The desktop lists this many recent notes first in the empty switcher (`RECENT_NOTES`).
 const RECENT_NOTES = 20;
 
-// The switcher and search dialog, with the index client behind it, load on first use.
+// The switcher and search dialog, with the index client behind it, and the reader's Settings
+// dialog load on first use.
 const Switcher = lazy(() => import('./Switcher'));
+const Settings = lazy(() => import('./Settings'));
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
 type HistoryState = { scroll?: number; idx?: number } | null;
@@ -66,17 +67,6 @@ function historyState(): HistoryState {
 // scrolling and before leaving the entry, never once per frame.
 function saveScroll() {
   window.history.replaceState({ ...historyState(), scroll: window.scrollY } satisfies HistoryState, '');
-}
-
-function useMedia(query: string): boolean {
-  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const onChange = () => setMatches(media.matches);
-    media.addEventListener('change', onChange);
-    return () => media.removeEventListener('change', onChange);
-  }, [query]);
-  return matches;
 }
 
 const numbers = new Intl.NumberFormat('en');
@@ -183,19 +173,29 @@ const ICONS = {
   outline: 'M3 5h1.5M7 5h10M5 10h1.5M9 10h8M5 15h1.5M9 15h8',
   close: 'M5.5 5.5l9 9M14.5 5.5l-9 9',
   search: 'M9 3.5a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11zM13 13l4 4',
-  settings: 'M3 5h4m4 0h6M3 10h8m4 0h2M3 15h2m4 0h8M9 3v4M13 8v4M7 13v4',
   expand: 'M6.5 8.5L10 12l3.5-3.5',
   note: 'M5 2.5h6.5L15 6v11.5H5zM11.5 2.5V6H15',
   vault: 'M3 6.5L10 3l7 3.5v7L10 17l-7-3.5zM3 6.5l7 3.5 7-3.5M10 10v7',
+  settings: 'M3 5h4m4 0h6M3 10h8m4 0h2M3 15h2m4 0h8M9 3v4M13 8v4M7 13v4',
 };
 
-export function App({ initialPreferences }: { initialPreferences: Preferences }) {
+/** The control that opened a panel or dialog, to return focus to it on close. */
+function takeOpener(opener?: HTMLElement): HTMLElement | null {
+  const focused = document.activeElement;
+  return opener ?? (focused instanceof HTMLElement && focused !== document.body ? focused : null);
+}
+
+/** Focuses the stored opener after the closing render commits, without scrolling the note to it. */
+function returnFocus(ref: { current: HTMLElement | null }) {
+  const opener = ref.current;
+  ref.current = null;
+  if (opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+}
+
+export function App() {
   const tree = useMemo(() => buildTree(notePaths), []);
   const wide = useMedia(WIDE_QUERY);
   const roomy = useMedia(ROOMY_QUERY);
-  const prefersDark = useMedia(DARK_QUERY);
-  const [preferences, setPreferences] = useState(initialPreferences);
-  const settingsRef = useRef<HTMLDialogElement>(null);
   const [note, setNote] = useState(initialNote);
   // The note on screen, for handlers that outlive a render (history, links, panels).
   const noteRef = useRef(note);
@@ -212,8 +212,11 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
   const headings = stats?.headings ?? NO_HEADINGS;
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const [switcher, setSwitcher] = useState<SwitcherMode | null>(null);
+  const [preferences, setPreferences] = useState(readPreferences);
+  const [settings, setSettings] = useState(false);
   const [recent, setRecent] = useState<string[]>([]);
-  const switcherOpener = useRef<HTMLElement | null>(null);
+  // The trigger of the open dialog (Find or Settings). One dialog replacing another keeps the first trigger.
+  const dialogOpener = useRef<HTMLElement | null>(null);
   const [nav, setNav] = useState(() => {
     const idx = historyState()?.idx ?? 0;
     return { idx, max: idx };
@@ -239,16 +242,6 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
   // Set when the outline sheet opens; focus waits for the current heading to be marked.
   const focusOutline = useRef(false);
   const headingCount = useRef(0);
-
-  useLayoutEffect(() => {
-    applyTheme(preferences.theme, prefersDark);
-  }, [preferences.theme, prefersDark]);
-
-  const changePreferences = (next: Preferences) => {
-    setPreferences(next);
-    savePreferences(next);
-    repick.current?.();
-  };
 
   // Normalize the address to the note being shown, so a reload or a shared link reopens it, and
   // number the entry so the back and forward buttons know where they are.
@@ -502,11 +495,8 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
 
   const closeSheet = useCallback(() => {
     setSheet(null);
-    // The opener sits in the inert note area until this render commits, so focus it afterwards,
-    // without scrolling the note to it.
-    const opener = sheetOpener.current;
-    sheetOpener.current = null;
-    if (opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+    // The opener sits in the inert note area until this render commits.
+    returnFocus(sheetOpener);
   }, []);
 
   // `opener` is the control that asked for the panel. Safari does not focus a pressed button, so
@@ -516,43 +506,49 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
       closeSheet();
       return;
     }
-    if (!sheet) {
-      const focused = document.activeElement;
-      sheetOpener.current = opener ?? (focused instanceof HTMLElement && focused !== document.body ? focused : null);
-    }
+    if (!sheet) sheetOpener.current = takeOpener(opener);
     setSheet(panel);
   };
 
   const openSwitcher = useCallback((mode: SwitcherMode, opener?: HTMLElement) => {
-    setSwitcher((current) => {
-      if (!current) {
-        const focused = document.activeElement;
-        switcherOpener.current = opener ?? (focused instanceof HTMLElement && focused !== document.body ? focused : null);
-      }
-      return mode;
-    });
+    if (!dialogOpener.current) dialogOpener.current = takeOpener(opener);
+    setSwitcher(mode);
+    setSettings(false);
     setSheet(null);
   }, []);
 
   const closeSwitcher = useCallback((restoreFocus = true) => {
     setSwitcher(null);
-    const opener = switcherOpener.current;
-    switcherOpener.current = null;
-    if (restoreFocus && opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+    if (restoreFocus) returnFocus(dialogOpener);
+    else dialogOpener.current = null;
   }, []);
 
-  const openSettings = (event: MouseEvent<HTMLButtonElement>) => {
+  const openSettings = (opener: HTMLElement) => {
+    if (!dialogOpener.current) dialogOpener.current = takeOpener(opener);
+    setSettings(true);
     setSheet(null);
-    sheetOpener.current = null;
-    // Safari does not focus clicked buttons. Give the dialog an opener to restore on close.
-    event.currentTarget.focus({ preventScroll: true });
-    settingsRef.current?.showModal();
+  };
+
+  const closeSettings = useCallback(() => {
+    setSettings(false);
+    returnFocus(dialogOpener);
+  }, []);
+
+  // One write path for every control in the dialog. The patch merges into the latest state, so two
+  // changes in the same tick cannot drop each other; the stored copy is applied at once, so the
+  // change is visible behind the dialog and survives a reload.
+  const changePreferences = (patch: Partial<Preferences>) => {
+    setPreferences((current) => {
+      const next = { ...current, ...patch };
+      savePreferences(next);
+      return next;
+    });
   };
 
   // The desktop hotkeys: Mod+O for the quick switcher, Mod+Shift+F to search all files.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (settingsRef.current?.open) return;
+      if (settings) return;
       const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!mod || event.altKey) return;
       const key = event.key.toLowerCase();
@@ -563,7 +559,7 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openSwitcher]);
+  }, [openSwitcher, settings]);
 
   const openFromSwitcher = useCallback(
     (path: string, target: OpenTarget) => {
@@ -730,14 +726,16 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
           </button>
           <button
             type="button"
-            className="icon-button"
+            className="icon-button rail-end"
             aria-haspopup="dialog"
+            aria-expanded={settings}
             aria-controls="reader-settings"
+            onClick={(event) => openSettings(event.currentTarget)}
             aria-label="Settings"
             title="Settings"
-            onClick={openSettings}
           >
             <Icon d={ICONS.settings} />
+            <span className="sr-only">Settings</span>
           </button>
         </nav>
       )}
@@ -760,7 +758,7 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
             </button>
           )}
         </div>
-        <Explorer tree={tree} current={note} onOpen={openFromFiles} reveal={reveal} rowHeight={wide ? 28 : 44} />
+        <Explorer tree={tree} current={note} onOpen={openFromFiles} reveal={reveal} rowHeight={wide ? 30 : 44} />
         <div className="panel-foot">
           <Icon d={ICONS.vault} />
           <span className="vault-name">{VAULT_NAME}</span>
@@ -808,20 +806,22 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
               <span className="sr-only">Show in files: </span>
               {folder && <span className="where-folder">{segments.join(' / ')}</span>}
               <span className="where-title">{title}</span>
-              <Icon d={ICONS.files} />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              aria-haspopup="dialog"
+              aria-expanded={settings}
+              aria-controls="reader-settings"
+              onClick={(event) => openSettings(event.currentTarget)}
+              aria-label="Settings"
+              title="Settings"
+            >
+              <Icon d={ICONS.settings} />
             </button>
           </header>
         )}
-        <main
-          id="note"
-          className="reader"
-          data-font={preferences.font}
-          data-text-size={preferences.textSize}
-          data-line-spacing={preferences.lineSpacing}
-          ref={mainRef}
-          tabIndex={-1}
-          onClick={onReaderClick}
-        >
+        <main id="note" className="reader" ref={mainRef} tabIndex={-1} onClick={onReaderClick}>
           <Reader path={note} onShown={onShown} />
           {stats && preferences.showBacklinks && (
             <Backlinks key={note} path={note} onOpen={(source, target) => navigate(source, '', target)} />
@@ -864,12 +864,16 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
         </Suspense>
       )}
 
-      <Settings dialogRef={settingsRef} preferences={preferences} onChange={changePreferences} />
+      {settings && (
+        <Suspense fallback={null}>
+          <Settings preferences={preferences} onChange={changePreferences} onClose={closeSettings} />
+        </Suspense>
+      )}
 
       {!wide && (
         <>
           <div className="scrim" data-open={sheet ? '' : undefined} onClick={closeSheet} aria-hidden="true" />
-          <nav className="dock" aria-label="Panels" inert={switcher ? true : undefined}>
+          <nav className="dock" aria-label="Panels" inert={switcher || settings ? true : undefined}>
             <button
               type="button"
               aria-expanded={sheet === 'files'}
@@ -891,7 +895,7 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
                 <span className="dock-count">
                   <span className="sr-only">, </span>
                   {headings.length}
-                  <span className="sr-only"> headings</span>
+                  <span className="sr-only">{headings.length === 1 ? ' heading' : ' headings'}</span>
                 </span>
               )}
             </button>
@@ -904,10 +908,6 @@ export function App({ initialPreferences }: { initialPreferences: Preferences })
             >
               <Icon d={ICONS.search} />
               <span className="dock-label">Find</span>
-            </button>
-            <button type="button" aria-haspopup="dialog" aria-controls="reader-settings" onClick={openSettings}>
-              <Icon d={ICONS.settings} />
-              <span className="dock-label">Settings</span>
             </button>
           </nav>
         </>

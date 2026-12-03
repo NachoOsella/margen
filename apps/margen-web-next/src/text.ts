@@ -85,6 +85,30 @@ export function plainInline(text: string): string {
 }
 
 /**
+ * A search snippet as reading text, the way backlinks show their line: list, quote and heading
+ * markers dropped and the text around each match cleaned with `plainInline`. The matched text is
+ * kept as it is and its offsets move with the cleaned text, so the highlight still slices it.
+ */
+export function readableSnippet(text: string, ranges: Range16[]): { text: string; ranges: Range16[] } {
+  const [body, cut] = trimMarkers(text);
+  const clean = (part: string) => plainInline(part).replace(/\[\[|\]\]/g, '');
+  let out = '';
+  let at = 0;
+  const moved: Range16[] = [];
+  for (const [rawStart, rawEnd] of ranges) {
+    const start = Math.max(rawStart - cut, at);
+    const end = Math.min(rawEnd - cut, body.length);
+    if (end <= start) continue;
+    out += clean(body.slice(at, start));
+    moved.push([out.length, out.length + end - start]);
+    out += body.slice(start, end);
+    at = end;
+  }
+  out += clean(body.slice(at));
+  return { text: out, ranges: moved };
+}
+
+/**
  * A backlink's line as three readable parts: before the link, the link's label and after it.
  * Table rows lose their outer pipes, frontmatter values their quotes.
  */

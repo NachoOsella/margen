@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { RenderedNote } from './markdown';
+import type { Property, RenderedNote } from './markdown';
 import { noteHref } from './route';
 import { baseName, loadNote, resolveNote } from './vault';
 
@@ -39,6 +39,29 @@ function propertyValue(value: string): ReactNode[] {
   return out;
 }
 
+// A value wider than this takes the whole row on a phone instead of a strip beside its key.
+const LONG_VALUE = 40;
+
+/** `tags` read as pills, like tags in the text; other lists keep one item per entry. */
+function PropertyValues({ property }: { property: Property }) {
+  const { key, values, list } = property;
+  if (!values.length) return <dd className="empty">Empty</dd>;
+  const long = values.some((value) => value.length > LONG_VALUE) ? 'long' : undefined;
+  if (!list) return <dd className={long}>{propertyValue(values[0])}</dd>;
+  const tags = /^tags?$/i.test(key);
+  return (
+    <dd className={long}>
+      <ul className="values">
+        {values.map((value, i) => (
+          <li key={i} className={tags ? 'tag' : undefined}>
+            {tags ? value.replace(/^#/, '') : propertyValue(value)}
+          </li>
+        ))}
+      </ul>
+    </dd>
+  );
+}
+
 // The parser is fetched in parallel with the first note instead of sitting in the startup bundle.
 const markdown = import('./markdown');
 
@@ -71,7 +94,7 @@ export function Reader({ path, onShown }: Props) {
   const failed = state.status === 'error' && state.path === path;
 
   return (
-    <article className="sheet" aria-busy={!ready && !failed} lang="en">
+    <article className="sheet" aria-busy={!ready && !failed}>
       <header className="sheet-head">
         {!ready?.leadingTitle && (
           <h1 className="note-title" ref={title} tabIndex={-1} data-note-title>
@@ -80,10 +103,10 @@ export function Reader({ path, onShown }: Props) {
         )}
         {ready && ready.properties.length > 0 && (
           <dl className="properties">
-            {ready.properties.map(([key, value]) => (
-              <div key={key}>
-                <dt>{key}</dt>
-                <dd className={value ? undefined : 'empty'}>{value ? propertyValue(value) : 'Empty'}</dd>
+            {ready.properties.map((property, i) => (
+              <div key={`${i}:${property.key}`}>
+                <dt>{property.key}</dt>
+                <PropertyValues property={property} />
               </div>
             ))}
           </dl>

@@ -1,7 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { quickSwitch, search } from './indexClient';
 import type { QuickRow, SearchHit } from './indexProtocol';
-import { clipSnippet } from './text';
+import { Modal, Segmented, type Segment } from './Dialog';
+import { useMedia } from './media';
+import { clipSnippet, readableSnippet } from './text';
 import { folderOf } from './vault';
 
 export type SwitcherMode = 'notes' | 'text';
@@ -62,7 +64,16 @@ function withRecent(rows: QuickRow[], recent: string[]): Row[] {
   return [...first, ...rows.filter((row) => !seen.has(row.path))].slice(0, SWITCHER_LIMIT);
 }
 
-const MODES: SwitcherMode[] = ['notes', 'text'];
+// Where a snippet shows one short line (a phone, or any short window), less text comes before the
+// match so the highlight stays in view; matches styles.css.
+const TIGHT_QUERY = '(max-width: 420px), (max-width: 959px) and (max-height: 500px)';
+const LEAD = 32;
+const TIGHT_LEAD = 14;
+
+const MODES: Segment<SwitcherMode>[] = [
+  { value: 'notes', label: 'Notes' },
+  { value: 'text', label: 'Text' },
+];
 // A pending query shows its status only when it takes longer than this, so fast answers do not flash.
 const SLOW = 300;
 
@@ -70,7 +81,6 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
-  const radios = useRef<(HTMLButtonElement | null)[]>([]);
   const [query, setQuery] = useState('');
   const [resolved, setResolved] = useState<{
     mode: SwitcherMode;
@@ -85,10 +95,10 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   // The last mouse position; a list that scrolls under a resting pointer must not move the selection.
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const listId = useId();
+  const lead = useMedia(TIGHT_QUERY) ? TIGHT_LEAD : LEAD;
 
+  // Modal opens the dialog in its own layout effect, which runs before this one.
   useLayoutEffect(() => {
-    const el = dialog.current;
-    if (el && !el.open) el.showModal();
     input.current?.focus();
   }, []);
 
@@ -208,17 +218,6 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
     event.preventDefault();
   };
 
-  // The segments are a radio group: one tab stop, arrow keys move and select.
-  const onRadioKey = (event: KeyboardEvent<HTMLButtonElement>) => {
-    const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    const next = MODES[(MODES.indexOf(mode) + step + MODES.length) % MODES.length];
-    focusField.current = false;
-    onMode(next);
-    radios.current[MODES.indexOf(next)]?.focus();
-  };
-
   const clear = () => {
     setQuery('');
     input.current?.focus();
@@ -236,39 +235,24 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
         : 'Type to search the text of every note.';
 
   return (
-    <dialog
-      ref={dialog}
+    <Modal
+      dialogRef={dialog}
       className="switcher"
-      aria-label={mode === 'notes' ? 'Quick switcher' : 'Search'}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        // A press on the backdrop, outside the panel, dismisses.
-        if (event.target === dialog.current) onClose();
-      }}
+      label={mode === 'notes' ? 'Quick switcher' : 'Search'}
+      onClose={onClose}
     >
       <div className="switcher-panel">
         <div className="switcher-head">
-          <div className="segments" role="radiogroup" aria-label="Search in">
-            {MODES.map((value, i) => (
-              <button
-                key={value}
-                ref={(el) => {
-                  radios.current[i] = el;
-                }}
-                type="button"
-                role="radio"
-                aria-checked={mode === value}
-                tabIndex={mode === value ? 0 : -1}
-                onClick={() => onMode(value)}
-                onKeyDown={onRadioKey}
-              >
-                {value === 'notes' ? 'Notes' : 'Text'}
-              </button>
-            ))}
-          </div>
+          <Segmented
+            label="Search in"
+            options={MODES}
+            value={mode}
+            onChange={(next, keyboard) => {
+              // A mode picked with the arrow keys keeps focus on the segment.
+              if (keyboard) focusField.current = false;
+              onMode(next);
+            }}
+          />
           <button type="button" className="icon-button switcher-close" onClick={onClose} aria-label="Close">
             <svg viewBox="0 0 20 20" aria-hidden="true">
               <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" />
@@ -349,7 +333,8 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
                 <span className="option-title">{row.title}</span>
                 {folder && <span className="option-path">{folder.split('/').join(' / ')}</span>}
                 {row.snippets?.slice(0, 2).map((snippet) => {
-                  const clipped = clipSnippet(snippet.text, snippet.ranges);
+                  const readable = readableSnippet(snippet.text, snippet.ranges);
+                  const clipped = clipSnippet(readable.text, readable.ranges, lead);
                   return (
                     <span key={snippet.line} className="option-snippet">
                       {highlight(clipped.text, clipped.ranges)}
@@ -405,6 +390,6 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
           </p>
         )}
       </div>
-    </dialog>
+    </Modal>
   );
 }
