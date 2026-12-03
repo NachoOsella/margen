@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use core_vault::{Node, VaultPath};
 use rune::{
-    Color, El, GrowthSpec, Key, Span, TextStyle, col, el, icon, rich, row, text, text_input,
+    Color, El, GrowthSpec, Key, Span, TextStyle, col, el, icon, memo, rich, row, text, text_input,
 };
 
 use crate::{
@@ -11,7 +11,9 @@ use crate::{
 };
 
 const INDENT: f32 = 20.0;
-const WINDOW_MIN_ROWS: usize = 128;
+/// Rows a column lays out one by one; anything longer is windowed, so a commit builds the rows
+/// near the viewport instead of every row in the vault.
+const WINDOW_MIN_ROWS: usize = 24;
 const FILES_SCROLL: &str = "files-body";
 
 pub(crate) struct FileRows {
@@ -23,9 +25,24 @@ pub(crate) struct FileRows {
 
 struct FileRow {
     path: VaultPath,
-    key: String,
     depth: usize,
     is_dir: bool,
+}
+
+impl FileRow {
+    /// The row's element key, built when a row mounts or a list rekeys rather than for every
+    /// row of the vault on every rebuild.
+    fn key(&self) -> String {
+        format!(
+            "{}:{}",
+            if self.is_dir { "folder" } else { "file" },
+            self.path
+        )
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        self.depth == other.depth && self.is_dir == other.is_dir && self.path == other.path
+    }
 }
 
 impl FileRows {
@@ -40,8 +57,18 @@ impl FileRows {
 
         let mut rows = Vec::new();
         collect_rows(s, s.vault.tree.children(), 0, &mut rows);
-        let rows = Rc::from(rows);
-        let version = slot.as_ref().map_or(0, |cache| cache.version + 1);
+        // A save or a pull that leaves the tree alone keeps the rows as they are: the list keeps
+        // its keys, its mounted rows and the reader's scroll anchor instead of rekeying every
+        // row for a title that did not move.
+        let unchanged = slot.as_ref().is_some_and(|cache| {
+            cache.rows.len() == rows.len()
+                && cache.rows.iter().zip(&rows).all(|(old, new)| old.same_as(new))
+        });
+        let (rows, version) = match slot.as_ref() {
+            Some(cache) if unchanged => (Rc::clone(&cache.rows), cache.version),
+            Some(cache) => (Rc::from(rows), cache.version.wrapping_add(1)),
+            None => (Rc::from(rows), 0),
+        };
         *slot = Some(Self {
             revision: s.vault.revision,
             collapsed: s.collapsed.clone(),
@@ -59,7 +86,6 @@ fn collect_rows(s: &WebAppState, nodes: &[Node], depth: usize, rows: &mut Vec<Fi
             continue;
         }
         rows.push(FileRow {
-            key: format!("{}:{path}", if node.is_dir { "folder" } else { "file" }),
             path: path.clone(),
             depth,
             is_dir: node.is_dir,
@@ -72,39 +98,35 @@ fn collect_rows(s: &WebAppState, nodes: &[Node], depth: usize, rows: &mut Vec<Fi
 
 pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
     let (rows, version) = FileRows::get(s);
-    let height = if narrow { 44.0 } else { 32.0 };
-    let list = if rows.len() >= WINDOW_MIN_ROWS {
-        let keys = Rc::clone(&rows);
-        col()
-            .key("file-rows")
+    let no_notes = s.vault.index.is_empty();
+    // The list is rebuilt only when something it shows changes. Commits that leave it alone (a
+    // sync status, focus, a draft being typed in the note pane) reuse the built subtree instead
+    // of rebuilding its rows and reshaping their text.
+    let key = (
+        version,
+        s.vault.revision,
+        no_notes,
+        narrow,
+        t.light,
+        s.spanish,
+        s.draft.is_some(),
+        s.note.as_ref().map_or("", VaultPath::as_str),
+    );
+    let body = memo("files-rows", key, || {
+        let mut body = col()
             .w_full()
-            .growth(GrowthSpec::default())
-            .virtual_rows(
-                rows.len(),
-                height + 1.0,
-                move |_: &WebAppState, i| Cow::Owned(keys[i].key.clone()),
-                move |s: &WebAppState, i| file_row(s, Theme::new(s.light), &rows, i, height),
-            )
-            .virtual_rows_version(version)
-            .virtual_overscan(0.5, 0.25)
-    } else {
-        rows.iter().enumerate().fold(col().w_full(), |out, (i, _)| {
-            out.child(file_row(s, t, &rows, i, height))
-        })
-    };
-
-    let mut body = col()
-        .w_full()
-        .px(if narrow { 12.0 } else { 8.0 })
-        .py(if narrow { 12.0 } else { 4.0 });
-    if s.vault.index.is_empty() {
-        body = body.child(empty(
-            t,
-            &icons::FOLDER,
-            s.t("No notes yet", "Aún no hay notas"),
-        ));
-    }
-    let out = scroll(FILES_SCROLL).child(body.child(list.on_key(navigate_files)));
+            .px(if narrow { 12.0 } else { 8.0 })
+            .py(if narrow { 12.0 } else { 4.0 });
+        if no_notes {
+            body = body.child(empty(
+                t,
+                &icons::FOLDER,
+                s.t("No notes yet", "Aún no hay notas"),
+            ));
+        }
+        body.child(file_list(s, t, &rows, version, narrow))
+    });
+    let out = scroll(FILES_SCROLL).child(body);
     if narrow {
         column(true)
             .px(0.0)
@@ -117,12 +139,37 @@ pub(crate) fn files(s: &WebAppState, t: Theme, narrow: bool) -> El {
     }
 }
 
+fn file_list(s: &WebAppState, t: Theme, rows: &Rc<[FileRow]>, version: u64, narrow: bool) -> El {
+    let height = if narrow { 44.0 } else { 32.0 };
+    let list = if rows.len() > WINDOW_MIN_ROWS {
+        let keys = Rc::clone(rows);
+        let rows = Rc::clone(rows);
+        col()
+            .key("file-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                rows.len(),
+                height + 1.0,
+                move |_: &WebAppState, i| Cow::Owned(keys[i].key()),
+                move |s: &WebAppState, i| file_row(s, t, &rows, i, height),
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(0.25, 0.2)
+    } else {
+        rows.iter().enumerate().fold(col().w_full(), |out, (i, _)| {
+            out.child(file_row(s, t, rows, i, height))
+        })
+    };
+    list.on_key(navigate_files)
+}
+
 fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) -> El {
     let file = &rows[i];
     let path = &file.path;
     let selected = !file.is_dir && s.note.as_ref() == Some(path);
     let mut item = row()
-        .key(file.key.clone())
+        .key(file.key())
         .role("button")
         .focusable(file.is_dir || s.draft.is_none() || selected)
         .press_on_return()
@@ -231,7 +278,7 @@ fn navigate_files(s: &mut WebAppState, event: &rune::KeyEvent, tx: &mut rune::Tx
     let (rows, _) = FileRows::get(s);
     let Some(i) = tx
         .focused()
-        .and_then(|key| rows.iter().position(|row| row.key == key))
+        .and_then(|key| rows.iter().position(|row| row.key() == key))
     else {
         return false;
     };
@@ -245,9 +292,10 @@ fn navigate_files(s: &mut WebAppState, event: &rune::KeyEvent, tx: &mut rune::Tx
         _ => unreachable!(),
     };
     if let Some(target) = target {
+        let key = target.key();
         tx.instant();
-        tx.scroll_into_view_in(FILES_SCROLL, target.key.clone());
-        tx.focus_when_shown(target.key.clone(), true);
+        tx.scroll_into_view_in(FILES_SCROLL, key.clone());
+        tx.focus_when_shown(key, true);
     }
     true
 }
@@ -534,4 +582,108 @@ pub(crate) fn clean_snippet(
         .filter(|range| !range.is_empty())
         .collect();
     (out, ranges)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use core_index::Index;
+    use core_vault::{Entry, VaultTree};
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::engine::Vault;
+    use crate::state::Pane;
+
+    /// A connected vault of `folders` folders with `per_folder` notes each.
+    fn state(folders: usize, per_folder: usize) -> WebAppState {
+        let mut entries = Vec::new();
+        let mut files = BTreeMap::new();
+        let mut sources = Vec::new();
+        for folder in 0..folders {
+            let dir = format!("Folder {folder:02}");
+            entries.push(Entry::directory(VaultPath::new(&dir).unwrap(), None));
+            for note in 0..per_folder {
+                let path = VaultPath::new(&format!("{dir}/Note {note:04}.md")).unwrap();
+                let source = format!("# Note {folder}{note:02}\n\nBody.\n");
+                entries.push(Entry::file(path.clone(), source.len() as u64, None));
+                files.insert(path.as_str().to_owned(), source.clone().into_bytes());
+                sources.push((path, source));
+            }
+        }
+        let mut state = WebAppState {
+            connected: true,
+            pane: Pane::Files,
+            ..WebAppState::default()
+        };
+        state.vault = Vault {
+            files,
+            tree: VaultTree::build(&entries),
+            index: Index::from_sources(sources),
+            revision: 1,
+            ..Vault::default()
+        };
+        state
+    }
+
+    fn keys(state: WebAppState) -> Vec<String> {
+        let mut rt = Runtime::new(state, crate::app_view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_save_that_leaves_the_tree_alone_keeps_the_rows_and_their_version() {
+        let mut state = state(3, 12);
+        let (rows, version) = FileRows::get(&state);
+        state.vault.revision += 1;
+        let (again, again_version) = FileRows::get(&state);
+        assert_eq!(version, again_version);
+        assert_eq!(rows.len(), again.len());
+        assert!(Rc::ptr_eq(&rows, &again), "rows rebuilt for a revision change");
+    }
+
+    #[test]
+    fn collapsing_a_folder_renumbers_the_rows() {
+        let mut state = state(3, 12);
+        let (rows, version) = FileRows::get(&state);
+        state
+            .collapsed
+            .insert(VaultPath::new("Folder 01").unwrap());
+        let (folded, folded_version) = FileRows::get(&state);
+        assert_ne!(version, folded_version);
+        assert_eq!(rows.len() - folded.len(), 12, "the folder's notes");
+        assert!(!folded.iter().any(|row| row.path.as_str().starts_with("Folder 01/")));
+    }
+
+    #[test]
+    fn a_list_longer_than_the_viewport_builds_only_rows_near_it() {
+        let keys = keys(state(4, 24));
+        assert!(keys.iter().any(|key| key == "folder:Folder 00"));
+        assert!(keys.iter().any(|key| key == "file:Folder 00/Note 0000.md"));
+        assert!(
+            !keys.iter().any(|key| key == "file:Folder 03/Note 0023.md"),
+            "a row far outside the viewport was built"
+        );
+    }
+
+    #[test]
+    fn a_short_list_builds_every_row() {
+        let keys = keys(state(2, 4));
+        for folder in 0..2 {
+            assert!(keys.iter().any(|key| key == &format!("folder:Folder {folder:02}")));
+            for note in 0..4 {
+                assert!(
+                    keys.iter()
+                        .any(|key| key == &format!("file:Folder {folder:02}/Note {note:04}.md")),
+                    "missing Folder {folder:02}/Note {note:04}.md"
+                );
+            }
+        }
+    }
 }
