@@ -280,6 +280,9 @@ fn toolbar(theme: &Theme, state: &State) -> El {
 /// of keys, not thousands of elements the runtime has to lay out on every commit.
 fn explorer(theme: &Theme, state: &State) -> El {
     let (rows, version) = visible_rows(state);
+    if rows.is_empty() && !state.loading && state.error.is_none() {
+        return empty_explorer(theme);
+    }
     let rows = Rc::new(rows);
     let count = rows.len();
     let key_rows = rows.clone();
@@ -306,6 +309,34 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .px(4.0)
         .scroll(ScrollSpec::default())
         .child(tree)
+}
+
+/// An open vault with nothing in it: a calm line and the one action that fills it.
+fn empty_explorer(theme: &Theme) -> El {
+    col()
+        .key("file-tree-empty")
+        .grow(1.0)
+        .w_full()
+        .px(16.0)
+        .pt(24.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(t(Msg::NoNotesYet))
+                .font(theme.ui(400.0))
+                .color(theme.text_faint)
+                .align(rune::Align::Center)
+                .wrap(),
+        )
+        .child(
+            crate::widgets::button(
+                theme,
+                "file-tree-empty-new-note",
+                t(Msg::CreateNewNote),
+                crate::widgets::Tier::Secondary,
+            )
+            .on_press_tx(|state: &mut State, tx: &mut Tx| state.new_note(tx)),
+        )
 }
 
 /// One visible row of the tree: a file or folder with its nesting depth.

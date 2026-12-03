@@ -495,11 +495,12 @@ fn studio_body(
     let wide = state.window_width >= 1200.0;
     let can_write = state.settings.writable && state.settings.saver.is_some();
     let preview_height = if wide { 300.0 } else { 190.0 };
-    let preview_col = col()
-        .w(if wide { 300.0 } else { 0.0 })
-        .grow(if wide { 0.0 } else { 1.0 })
-        .shrink()
-        .min_w(if wide { 300.0 } else { 0.0 })
+    let preview_col = if wide {
+        col().w(300.0).min_w(300.0)
+    } else {
+        col().w_full().min_w(0.0)
+    };
+    let preview_col = preview_col
         .gap(10.0)
         .child(
             text(t(Msg::LivePreview))
@@ -513,10 +514,14 @@ fn studio_body(
                 .child(preview(active, preview_height, true)),
         )
         .child(
+            // Long labels (Spanish, a wide UI font) wrap the destructive action onto its own
+            // line instead of running into the token column beside the preview.
             row()
                 .w_full()
                 .gap(6.0)
+                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .pt(2.0)
                 .child(
                     button(
@@ -536,7 +541,6 @@ fn studio_body(
                         }
                     }),
                 )
-                .child(spacer())
                 .child(delete_controls(theme, state, custom, can_write)),
         );
     let groups = [
@@ -820,6 +824,7 @@ fn delete_controls(theme: &Theme, state: &State, custom: &CustomTheme, can_write
     if state.settings.studio.confirming_delete {
         row()
             .gap(6.0)
+            .flex_wrap()
             .child(
                 button(theme, "settings:theme:cancel-delete", t(Msg::Cancel), false)
                     .on_press(|state: &mut State| state.settings.studio.confirming_delete = false),

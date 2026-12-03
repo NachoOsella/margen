@@ -565,7 +565,10 @@ impl EditorTab {
         // wraps inside the block instead of running under its edge. Empty means every line is
         // a plain paragraph, the field's default.
         let mut blocks = Vec::new();
-        for line in self.folds.folded_lines() {
+        // Source mode draws no chips at all: a fold kept from Live Preview waits there, and its
+        // chevron comes back with the other marks when the tab returns to Live.
+        let live = self.mode == Mode::Live;
+        for line in self.folds.folded_lines().filter(|_| live) {
             if let Some(marker) = self.fold_marker(line) {
                 marks.push(MarkRange::new(
                     marker,
@@ -2840,6 +2843,68 @@ mod tests {
         assert!(super::callout_opener("plain [!note]").is_none());
         assert_eq!(fold_pill_line("url:12"), None);
         assert_eq!(fold_pill_line("fold:x"), None);
+    }
+
+    #[test]
+    fn source_mode_draws_no_chips_and_live_rebuilds_them_without_touching_the_text() {
+        let vault = Vault::new(&[(
+            "Nota.md",
+            "Intro\n\n- item\n  - child\n- [ ] task\n- [x] done\n",
+        )]);
+        let mut state = open(&vault, "Nota.md");
+        let id = tab_id(&state);
+        let mut tx = Tx::default();
+        let pills = |state: &State| {
+            let mut ids = editor(state)
+                .text
+                .pills()
+                .map(|(_, id)| id.to_owned())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        };
+        editor_mut(&mut state).toggle_fold(2);
+        editor_mut(&mut state).text.set_caret(0);
+        state.editor_caret_changed(id);
+        let live = pills(&state);
+        assert!(live.iter().any(|id| id == "fold:2"));
+        assert!(live.iter().any(|id| id.starts_with("task:")));
+
+        // An edit made in Live Preview, then a selection, both survive the round trip.
+        editor_mut(&mut state).text.insert("Hola ");
+        state.editor_changed(id, &mut tx);
+        editor_mut(&mut state).text.set_selection(1, 4);
+        let text = editor(&state).text.text.clone();
+
+        crate::commands::run(&mut state, "markdown:source-mode", &mut tx);
+        assert_eq!(state.active_mode(), super::Mode::Source);
+        assert!(
+            pills(&state).is_empty(),
+            "source mode draws every marker as text"
+        );
+        assert_eq!(editor(&state).text.text, text);
+        assert_eq!(
+            (editor(&state).text.anchor, editor(&state).text.focus),
+            (1, 4)
+        );
+
+        crate::commands::run(&mut state, "markdown:source-mode", &mut tx);
+        assert_eq!(state.active_mode(), super::Mode::Live);
+        assert_eq!(pills(&state), live, "live preview rebuilds the same chips");
+        assert_eq!(editor(&state).text.text, text);
+        assert_eq!(
+            (editor(&state).text.anchor, editor(&state).text.focus),
+            (1, 4)
+        );
+        assert!(
+            editor(&state).is_folded(2),
+            "the fold waited through source mode"
+        );
+
+        // Undo still reaches the edit made before the round trip.
+        editor_mut(&mut state).text.undo();
+        state.editor_changed(id, &mut tx);
+        assert!(!editor(&state).text.text.contains("Hola "));
     }
 
     #[test]

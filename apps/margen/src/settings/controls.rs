@@ -209,7 +209,9 @@ pub fn dropdown_menu(
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(theme.item_hover)
+                .hover_fill(theme.menu_hover())
+                .focus_fill(theme.menu_hover())
+                .no_focus_ring()
                 .press_fill(theme.item_active)
                 .press_scale(0.99)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {

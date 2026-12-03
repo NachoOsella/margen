@@ -75,6 +75,8 @@ pub fn button_at(theme: &Theme, key: &str, label: &str, tier: Tier, height: f32)
         .px(12.0)
         .gap(6.0)
         .items_center()
+        // A button stretched to its container keeps its label centered.
+        .justify_center()
         .radius(theme::CONTROL_RADIUS)
         .fill(fill)
         .border(

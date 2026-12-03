@@ -12,11 +12,14 @@ npm run build:index  # generate the Wasm worker bindings
 npm run dev          # development server
 npm run build        # type check and static bundle in dist/
 npm run preview      # serve dist/
+npm test             # text helper regression tests (Node 22.18 or newer)
 ```
+
+The tests cover the pure helpers in `src/text.ts`: snippet clipping around a match, the block a search hit lands on, and backlink context. They run on Node's built-in test runner without a build step.
 
 ## Find, search and backlinks
 
-Find (`Mod+O`, or the Find button) opens the quick switcher; its Text tab, or `Mod+Shift+F`, searches the text of every note with the desktop's query syntax. Notes show their backlinks under the text. All three come from `core-index`, the desktop's index, compiled to WebAssembly in `index-wasm/` and run in a Web Worker. The worker and the 1.6 MB module (about 500 KB gzipped) load only when Find opens or the backlinks section has been on screen for a moment, so opening a note never waits for them.
+Find (`Mod+O`, or the Find button) opens the quick switcher; its Text tab, or `Mod+Shift+F`, searches the text of every note with the desktop's query syntax. Notes show their backlinks under the text. All three come from `core-index`, the desktop's index, compiled to WebAssembly in `index-wasm/` and run in a Web Worker. The worker and the 1.6 MB module (about 500 KB gzipped) load only when Find opens or the backlinks section has been on screen for a moment, so opening a note never waits for them. Once the index is built, later notes ask for their backlinks right away.
 
 The generated files in `src/index-wasm/` are ignored by Git. Run `npm run build:index` after cloning and whenever the adapter or the core crates it uses change.
 

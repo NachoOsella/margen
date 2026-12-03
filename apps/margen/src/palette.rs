@@ -1,8 +1,8 @@
 //! The quick switcher and the command palette: one Obsidian-style modal, two lists.
 //!
 //! The prompt owns the keyboard. Up and Down move a highlight through the results, Return opens
-//! the highlighted note or runs the highlighted command, Shift+Return asks to create a note, and
-//! Escape dismisses; `El::modal` traps focus, makes the shell behind it inert and hands focus
+//! the highlighted note or runs the highlighted command, and Escape dismisses. The switcher does
+//! not create notes by name yet, so it promises nothing it cannot do; `El::modal` traps focus, makes the shell behind it inert and hands focus
 //! back to whatever held it when the palette opened.
 //!
 //! Results are computed once per query and index revision by [`crate::State::refresh_palette`],
@@ -20,7 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::State;
 use crate::commands::{self, Command};
-use crate::i18n::{Msg, fill, t};
+use crate::i18n::{Msg, t};
 use crate::icons;
 use crate::theme::{self, Theme};
 
@@ -261,9 +261,6 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .px(12.0)
                 .center_y(),
         );
-        if mode == Mode::Switcher && !query.trim().is_empty() {
-            results = results.child(create_hint(theme, query.trim()));
-        }
     }
     let list = col().w_full().py(theme::PALETTE_LIST_INSET).child(results);
 
@@ -301,6 +298,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             .items_center()
             .pt(theme::PALETTE_TOP)
             .child(panel),
+        state,
     )
 }
 
@@ -333,29 +331,6 @@ fn footer_keys(keys: &str) -> Vec<String> {
         return vec![keys.to_owned()];
     }
     keys.chars().map(String::from).collect()
-}
-
-/// The "Enter to create ..." row under a switcher query that matches no note.
-fn create_hint(theme: &Theme, query: &str) -> El {
-    let label = fill(Msg::EnterToCreate, query);
-    // The template ends in `"{}"`, so the query starts after the text before the placeholder.
-    let start = t(Msg::EnterToCreate).find("{}").unwrap_or(0);
-    let spans = vec![
-        Span::new(start, start + query.len())
-            .weight(600.0)
-            .color(theme.text_muted),
-    ];
-    text_row(theme, rich(label, spans), "palette-create-hint")
-}
-
-fn text_row(theme: &Theme, content: El, key: &str) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .h(theme::PALETTE_ROW_HEIGHT)
-        .px(12.0)
-        .items_center()
-        .child(content.font(theme.palette_meta()).color(theme.text_faint))
 }
 
 fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El {
@@ -497,17 +472,12 @@ fn move_selection(state: &mut State, delta: isize, tx: &mut Tx) -> bool {
 }
 
 fn activate(state: &mut State, mods: Mods, tx: &mut Tx) {
-    let mode = state.palette.mode.unwrap_or(Mode::Switcher);
-    let query = state.palette.query.text.trim().to_owned();
-    if mode == Mode::Switcher && mods.shift {
-        create_notice(state);
-        return;
-    }
     let len = state.palette.entries().len();
     if len == 0 {
-        if mode == Mode::Switcher && !query.is_empty() {
-            create_notice(state);
-        } else {
+        // Nothing to open: a switcher query that matches no note stays in the prompt to be
+        // corrected, and an empty command list closes as before.
+        if state.palette.mode != Some(Mode::Switcher) || state.palette.query.text.trim().is_empty()
+        {
             state.palette.close();
         }
         return;
@@ -527,12 +497,6 @@ fn activate(state: &mut State, mods: Mods, tx: &mut Tx) {
 enum Pick {
     Note(String),
     Command(&'static str),
-}
-
-/// Creating through the workspace crate is not wired yet.
-fn create_notice(state: &mut State) {
-    state.palette.close();
-    state.show_notice(crate::i18n::t(Msg::CreateNotice).to_owned());
 }
 
 /// Byte ranges of `value` the query matched, from nucleo's own alignment, so the highlight is the

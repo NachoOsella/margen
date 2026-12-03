@@ -352,7 +352,7 @@ pub fn strip_toggle(theme: &Theme, state: &State) -> El {
         "sidebar-right-toggle",
         label,
         &crate::icons::SIDEBAR_RIGHT,
-        24.0,
+        theme::BUTTON_SIZE,
     )
     .shortcut_hint(commands::hotkey(state, TOGGLE).join("+"))
     .help_keys(commands::hotkey(state, TOGGLE))
@@ -412,7 +412,9 @@ fn header(theme: &Theme, state: &State) -> El {
 
 fn tab(theme: &Theme, state: &State, view: View) -> El {
     let active = state.right.view == view;
+    // Five tabs and the collapse button fit the panel's narrowest width.
     segment_tab(theme, view.label(), view.glyph(), active)
+        .w(theme::BUTTON_SIZE)
         .key(view.key())
         .controls("right-panel-body")
         .on_press(move |state: &mut State| state.right.view = view)
@@ -516,6 +518,7 @@ fn empty(theme: &Theme, key: &str, message: &str) -> El {
         .w_full()
         .px(4.0)
         .py(8.0)
+        .wrap()
 }
 
 fn show_more(theme: &Theme, page: Page) -> El {

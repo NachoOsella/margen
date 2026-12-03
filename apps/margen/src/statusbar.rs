@@ -24,6 +24,7 @@ pub fn view(theme: &Theme, note: &LoadedNote, backlinks: usize) -> El {
         note,
         backlinks,
         crate::sync::SyncStatus::Disconnected,
+        0.0,
     )
 }
 
@@ -33,14 +34,16 @@ pub fn view_with_sync(
     note: &LoadedNote,
     backlinks: usize,
     sync: crate::sync::SyncStatus,
+    room: f32,
 ) -> El {
-    view_counts_with_sync(
+    view_counts_fitted(
         theme,
         backlinks,
         note.document.properties.len(),
         note.document.word_count(&note.source),
         note.document.char_count(&note.source),
         sync,
+        room,
     )
 }
 
@@ -72,6 +75,26 @@ pub fn view_counts_with_sync(
     characters: usize,
     sync: crate::sync::SyncStatus,
 ) -> El {
+    view_counts_fitted(theme, backlinks, properties, words, characters, sync, 0.0)
+}
+
+/// Below these pane widths the box drops its least useful counts, characters first, so it
+/// never runs past the pane it sits in. Sync and backlinks, its two controls, always stay.
+const FULL_MIN_ROOM: f32 = 560.0;
+const PROPERTIES_MIN_ROOM: f32 = 440.0;
+const WORDS_MIN_ROOM: f32 = 320.0;
+
+/// The box for a pane `room` points wide (`0.0` before the first layout shows everything).
+pub fn view_counts_fitted(
+    theme: &Theme,
+    backlinks: usize,
+    properties: usize,
+    words: usize,
+    characters: usize,
+    sync: crate::sync::SyncStatus,
+    room: f32,
+) -> El {
+    let fits = |min: f32| room <= 0.0 || room >= min;
     let mut bar = row()
         .key("status-bar")
         .role("status")
@@ -85,23 +108,32 @@ pub fn view_counts_with_sync(
         .fill(theme.bg_secondary)
         .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0]);
+    if room > 0.0 {
+        bar = bar.max_w(room).clip_soft(0.0);
+    }
     // An unlinked vault has nothing to report, so the box keeps to the note's counts.
     if sync != crate::sync::SyncStatus::Disconnected {
         bar = bar.child(sync_status(theme, sync)).child(dot(theme));
     }
-    bar.child(backlink_count(theme, backlinks))
-        .child(dot(theme))
-        .child(item(
+    bar = bar.child(backlink_count(theme, backlinks));
+    if fits(PROPERTIES_MIN_ROOM) {
+        bar = bar.child(dot(theme)).child(item(
             theme,
             &counted(properties, Msg::PropertyOne, Msg::PropertyMany),
-        ))
-        .child(dot(theme))
-        .child(item(theme, &counted(words, Msg::WordOne, Msg::WordMany)))
-        .child(dot(theme))
-        .child(item(
+        ));
+    }
+    if fits(WORDS_MIN_ROOM) {
+        bar = bar
+            .child(dot(theme))
+            .child(item(theme, &counted(words, Msg::WordOne, Msg::WordMany)));
+    }
+    if fits(FULL_MIN_ROOM) {
+        bar = bar.child(dot(theme)).child(item(
             theme,
             &counted(characters, Msg::CharacterOne, Msg::CharacterMany),
-        ))
+        ));
+    }
+    bar
 }
 
 /// The backlinks count is the box's one control: it opens the right sidebar on them.

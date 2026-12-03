@@ -775,7 +775,7 @@ fn preset_section(theme: &Theme, state: &State) -> El {
     let selected = PRESETS
         .iter()
         .position(|preset| *current == core_config::Keybindings::for_preset(*preset));
-    controls::section(theme, t(Msg::HotkeyPresetLabel))
+    controls::section(theme, t(Msg::HotkeyPresetSection))
         .row(
             theme,
             controls::setting_row(

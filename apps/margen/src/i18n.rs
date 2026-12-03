@@ -195,7 +195,6 @@ catalog! {
     Settings => "Settings", "Ajustes";
 
     // Workspace, tabs and panes
-    CouldNotOpenNote => "Could not open note", "No se pudo abrir la nota";
     OpenNotes => "Open notes", "Notas abiertas";
     OpenTabs => "Open tabs", "Pestañas abiertas";
     NewTab => "New tab", "Nueva pestaña";
@@ -213,6 +212,7 @@ catalog! {
     CreateNewNoteShortcut => "Create new note (Ctrl N)", "Crear nota nueva (Ctrl N)";
     GoToFileShortcut => "Go to file (Ctrl O)", "Ir al archivo (Ctrl O)";
     Close => "Close", "Cerrar";
+    DismissNotice => "Dismiss notice", "Descartar el aviso";
 
     // Status bar
     DocumentStatistics => "Document statistics", "Estadísticas del documento";
@@ -228,15 +228,14 @@ catalog! {
 
     // Palette and commands
     QuickSwitcher => "Quick switcher", "Cambio rápido";
-    SwitcherPlaceholder => "Find or create a note...", "Buscar o crear una nota...";
+    SwitcherPlaceholder => "Find a note...", "Buscar una nota...";
     CommandsPlaceholder => "Select a command...", "Elige un comando...";
-    SwitcherFooter => "↑↓ to navigate   ↵ to open   ⇧↵ to create   esc to dismiss",
-        "↑↓ para moverte   ↵ para abrir   ⇧↵ para crear   esc para cerrar";
+    SwitcherFooter => "↑↓ to navigate   ↵ to open   esc to dismiss",
+        "↑↓ para moverte   ↵ para abrir   esc para cerrar";
     CommandsFooter => "↑↓ to navigate   ↵ to run   esc to dismiss",
         "↑↓ para moverte   ↵ para ejecutar   esc para cerrar";
     NoNotesFound => "No notes found.", "No se encontraron notas.";
     NoCommandsFound => "No commands found.", "No se encontraron comandos.";
-    EnterToCreate => "Enter to create \"{}\"", "Intro para crear \"{}\"";
     OpenQuickSwitcher => "Open quick switcher", "Abrir el cambio rápido";
     OpenCommandPalette => "Open command palette", "Abrir la paleta de comandos";
     FocusExplorer => "Focus file explorer", "Enfocar el explorador de archivos";
@@ -247,8 +246,6 @@ catalog! {
     PreviousTab => "Previous tab", "Pestaña anterior";
     NavigateBack => "Navigate back", "Ir atrás";
     NavigateForward => "Navigate forward", "Ir adelante";
-    CreateNotice => "Creating a note by name is not available yet. Use the new-note command instead.",
-        "Crear una nota por nombre aún no está disponible. Usa el comando de nota nueva.";
 
     // Note operations
     NotesWorkerFailed => "Could not start the notes worker", "No se pudo iniciar el trabajador de notas";
@@ -320,6 +317,19 @@ catalog! {
     // Reading view
     Properties => "Properties", "Propiedades";
     AddProperty => "+ Add property", "+ Añadir propiedad";
+    AddItem => "+ Add item", "+ Añadir elemento";
+    PropertyName => "Property name", "Nombre de la propiedad";
+    PropertyNamePlaceholder => "Name", "Nombre";
+    PropertyValue => "Property value", "Valor de la propiedad";
+    PropertyType => "Property type", "Tipo de propiedad";
+    PropertyTypeNamed => "Property type: {}", "Tipo de propiedad: {}";
+    RemoveProperty => "Remove property", "Quitar la propiedad";
+    RemovePropertyNamed => "Remove property {}", "Quitar la propiedad {}";
+    ListItem => "List item", "Elemento de la lista";
+    ListItemPlaceholder => "Item", "Elemento";
+    RemoveItem => "Remove item", "Quitar el elemento";
+    PropertyExists => "A property named \"{}\" already exists", "Ya existe una propiedad llamada «{}»";
+    PropertyNeedsName => "A property needs a name", "Una propiedad necesita un nombre";
     Empty => "Empty", "Vacío";
     Task => "Task", "Tarea";
     CouldNotOpenTarget => "Could not open {}", "No se pudo abrir {}";
@@ -743,6 +753,9 @@ catalog! {
     OpenVault => "Open vault", "Abrir bóveda";
     CurrentVault => "Current", "Actual";
     VaultNotFound => "Vault not found", "Bóveda no encontrada";
+    VaultCouldNotOpen => "This vault could not be opened", "No se pudo abrir esta bóveda";
+    OpenAnotherVault => "Open another vault", "Abrir otra bóveda";
+    NoNotesYet => "No notes yet", "Aún no hay notas";
 
     // Graph filters
     GraphGlobal => "Global", "Global";
@@ -761,6 +774,7 @@ catalog! {
     MotionReduced => "Reduced", "Reducida";
     MotionOff => "Off", "Sin animación";
     HotkeyPresetLabel => "Shortcut preset", "Preajuste de atajos";
+    HotkeyPresetSection => "Presets", "Preajustes";
     HotkeyPresetSummary => "Start from Obsidian or VS Code shortcuts.",
         "Empieza con los atajos de Obsidian o VS Code.";
     PresetObsidian => "Obsidian", "Obsidian";

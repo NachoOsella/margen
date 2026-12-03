@@ -254,6 +254,8 @@ fn device_flow(theme: &Theme, state: &State) -> El {
         .radius(theme::SYNC_RADIUS)
         .fill(theme.code_bg)
         .border(1.0, theme.border);
+    // The card's actions sit on one row at their own width, so neither reads as a field.
+    let mut actions = row().gap(8.0).items_center().flex_wrap();
     if code.is_empty() {
         card = card.child(
             text("Waiting for a code from GitHub")
@@ -280,32 +282,34 @@ fn device_flow(theme: &Theme, state: &State) -> El {
                     .color(theme.accent),
             )
             .child(
-                secondary(
-                    theme,
-                    "Open the GitHub page",
-                    true,
-                    move |_: &mut State, tx: &mut Tx| {
-                        let _ = tx.open_url(&url);
-                    },
-                )
-                .key("sync:open-page"),
-            )
-            .child(
                 text("The panel continues by itself once GitHub confirms the code.")
                     .font(theme.palette_footer())
                     .color(theme.text_faint)
                     .w_full()
                     .wrap(),
             );
+        actions = actions.child(
+            secondary(
+                theme,
+                "Open the GitHub page",
+                true,
+                move |_: &mut State, tx: &mut Tx| {
+                    let _ = tx.open_url(&url);
+                },
+            )
+            .key("sync:open-page"),
+        );
     }
     card.child(
-        secondary(theme, "Cancel", true, |state: &mut State, _: &mut Tx| {
-            for effect in state.sync_ui.cancel_sign_in() {
-                state.run_sync_effect(effect);
-            }
-        })
-        .key("sync:cancel")
-        .autofocus(),
+        actions.child(
+            secondary(theme, "Cancel", true, |state: &mut State, _: &mut Tx| {
+                for effect in state.sync_ui.cancel_sign_in() {
+                    state.run_sync_effect(effect);
+                }
+            })
+            .key("sync:cancel")
+            .autofocus(),
+        ),
     )
 }
 
@@ -1036,7 +1040,12 @@ fn diff_view(theme: &Theme, version: &super::history::Version) -> El {
 
 fn diff_line(theme: &Theme, line: &DiffLine, hunk: usize, index: usize) -> El {
     let (fill, ink, sign, number) = match line {
-        DiffLine::Added { new_line, .. } => (theme.accent_soft, theme.accent, "+", *new_line),
+        DiffLine::Added { new_line, .. } => (
+            theme.added().alpha(if theme.dark { 0.12 } else { 0.08 }),
+            theme.added(),
+            "+",
+            *new_line,
+        ),
         DiffLine::Removed { old_line, .. } => (
             theme.danger.alpha(if theme.dark { 0.12 } else { 0.08 }),
             theme.danger,
@@ -1196,6 +1205,7 @@ fn primary(
         .h(theme::SYNC_BUTTON_HEIGHT)
         .px(14.0)
         .items_center()
+        .justify_center()
         .radius(theme::CONTROL_RADIUS)
         .fill(if enabled { theme.accent } else { theme.border })
         .child(
@@ -1234,8 +1244,10 @@ fn secondary(
         .h(theme::SYNC_BUTTON_HEIGHT)
         .px(12.0)
         .items_center()
+        .justify_center()
         .radius(theme::CONTROL_RADIUS)
         .border(1.0, theme.border)
+        .focus_border(theme.text_faint)
         .fill(theme.control_bg)
         .child(
             text(label.to_owned())

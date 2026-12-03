@@ -1440,9 +1440,15 @@ fn clicking_a_command_records_it_once() {
 }
 
 #[test]
-fn shift_enter_asks_for_note_creation() {
+fn the_switcher_promises_no_creation_it_cannot_do() {
     let mut rt = shell(None, (1500.0, 844.0));
     shortcut(&mut rt, Key::Command('o'));
+    assert!(
+        !texts(&rt)
+            .iter()
+            .any(|text| text.contains("create") || text.contains('⇧')),
+        "no hint offers to create a note"
+    );
     type_text(&mut rt, "A new idea");
     rt.key(KeyEvent {
         key: Key::Enter,
@@ -1452,12 +1458,19 @@ fn shift_enter_asks_for_note_creation() {
         },
     });
     rt.frame(0.0);
-    assert!(!rt.state.palette.is_open());
-    assert_eq!(
-        rt.state.notice.as_deref(),
-        Some(crate::i18n::t(crate::i18n::Msg::CreateNotice))
+    assert!(
+        rt.state.notice.is_none(),
+        "no notice about a missing feature"
     );
-    assert!(rt.find("note-notice").is_some());
+    // Shift+Return acts as Return: it opens the highlighted match, never a new file.
+    let path = active_path(&rt);
+    assert!(
+        rt.state
+            .index
+            .contains(&core_vault::VaultPath::new(&path).unwrap()),
+        "{path} is an existing note"
+    );
+    assert!(!sample_root().join("A new idea.md").exists());
 }
 
 #[test]
@@ -1525,22 +1538,16 @@ fn the_empty_query_lists_recent_notes_first() {
 }
 
 #[test]
-fn an_empty_switcher_offers_to_create_the_query() {
+fn an_empty_switcher_says_nothing_matched_and_keeps_the_query() {
     let mut rt = shell(None, (1500.0, 844.0));
     shortcut(&mut rt, Key::Command('o'));
     type_text(&mut rt, "zzz");
     assert!(texts(&rt).iter().any(|text| text == "No notes found."));
-    assert!(
-        texts(&rt)
-            .iter()
-            .any(|text| text == "Enter to create \"zzz\"")
-    );
+    assert!(rt.find("palette-create-hint").is_none());
     press(&mut rt, Key::Enter);
-    assert!(!rt.state.palette.is_open());
-    assert_eq!(
-        rt.state.notice.as_deref(),
-        Some(crate::i18n::t(crate::i18n::Msg::CreateNotice))
-    );
+    assert!(rt.state.palette.is_open());
+    assert_eq!(rt.state.palette.query.text, "zzz");
+    assert!(rt.state.notice.is_none());
 }
 
 #[test]
@@ -6250,4 +6257,275 @@ fn a_refresh_newer_than_a_save_is_not_overwritten_by_its_parse() {
     // A refresh that read the bytes the save replaced (or wrote) does not make it stale.
     assert!(state.install_built_note(built(2, "external\n", "mine again\n")));
     assert_eq!(state.index().note(&path).unwrap().source(), "mine again\n");
+}
+
+fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{key} is laid out"))
+        .rect
+}
+
+fn inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
+    inner[0] >= outer[0] - 0.5
+        && inner[1] >= outer[1] - 0.5
+        && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+        && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+}
+
+/// The two-pane scene at the smallest window, with the explorer open.
+fn narrow_split() -> Runtime<State> {
+    let mut state = State::open(vec![sample_root()], true);
+    let _ = state.open_sync(ACTIVE_PROJECTS_NOTE);
+    let _ = state.split_with_note(PITCH_NOTE);
+    let mut rt = runtime_live(state, (900.0, 600.0));
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn find_and_replace_stays_inside_a_narrow_pane() {
+    let mut rt = narrow_split();
+    for pane in [0, 1] {
+        rt.update(move |state, tx| {
+            state.set_active_pane(pane);
+            state.open_find(true, tx);
+        });
+        settle(&mut rt);
+        let bar = rect_of(&rt, &pane_key(pane, "find-bar"));
+        let pane_rect = rect_of(&rt, &format!("pane:{pane}"));
+        assert!(
+            inside(bar, pane_rect),
+            "the find bar {bar:?} stays inside pane {pane} {pane_rect:?}"
+        );
+        for key in ["find-replace", "find-replace-all", "find-close"] {
+            let control = rect_of(&rt, &pane_key(pane, key));
+            assert!(
+                inside(control, pane_rect),
+                "{key} {control:?} stays in its pane"
+            );
+        }
+        rt.update(|state, tx| state.close_find(tx));
+        rt.frame(0.0);
+    }
+}
+
+#[test]
+fn a_narrow_pane_keeps_its_note_title_in_the_header_and_a_usable_width() {
+    let mut state = State::open(vec![sample_root()], true);
+    let _ = state.open_sync(ACTIVE_PROJECTS_NOTE);
+    let _ = state.split_with_note(PITCH_NOTE);
+    // A ratio saved on a wide window, replayed on the smallest one.
+    state.panes[0].weight = 0.05;
+    state.panes[1].weight = 0.95;
+    let mut rt = runtime(state, (900.0, 600.0));
+    settle(&mut rt);
+    let left = rect_of(&rt, "pane:0");
+    assert!(
+        left[2] >= theme::PANE_USABLE_WIDTH - 0.5,
+        "the left pane keeps a usable width: {left:?}"
+    );
+    let header = rect_of(&rt, &pane_key(0, "view-header"));
+    let title = rt
+        .elements()
+        .into_iter()
+        .find(|e| {
+            e.text.as_deref() == Some("active-projects")
+                && inside(e.rect, header)
+                && e.rect[2] > 0.0
+        })
+        .expect("the header names the note");
+    assert!(
+        title.rect[2] >= 40.0,
+        "the title keeps readable room: {:?}",
+        title.rect
+    );
+}
+
+#[test]
+fn split_panes_stay_inside_the_workspace_when_the_window_shrinks() {
+    let mut state = State::open(vec![sample_root()], true);
+    let _ = state.open_sync(ACTIVE_PROJECTS_NOTE);
+    let _ = state.split_with_note(PITCH_NOTE);
+    state.sidebar_width = 330.0;
+    state.right.open = true;
+    state.right.width = 230.0;
+    let mut rt = runtime(state, (1500.0, 844.0));
+    settle(&mut rt);
+
+    rt.set_viewport((900.0, 600.0), 1.0);
+    settle(&mut rt);
+    let workspace = rect_of(&rt, "workspace");
+    for key in ["pane:0", "pane:1"] {
+        let pane = rect_of(&rt, key);
+        assert!(
+            inside(pane, workspace),
+            "{key} {pane:?} leaves {workspace:?}"
+        );
+    }
+}
+
+#[test]
+fn the_status_box_stays_inside_the_last_pane() {
+    let rt = narrow_split();
+    let status = rect_of(&rt, "status-bar");
+    let last = rect_of(&rt, "pane:1");
+    assert!(
+        inside(status, last),
+        "status {status:?} inside pane {last:?}"
+    );
+    assert!(
+        rt.find("status-backlinks").is_some(),
+        "its control always stays"
+    );
+}
+
+#[test]
+fn theme_studio_keeps_its_preview_readable_at_the_smallest_window() {
+    let mut state = State::open(vec![sample_root()], true);
+    settings::scene(&mut state, settings::SettingsScene::Studio);
+    let mut rt = runtime(state, (900.0, 600.0));
+    settle(&mut rt);
+    let preview = rect_of(&rt, "settings:theme:preview");
+    let reset = rect_of(&rt, "settings:theme:reset-all");
+    assert!(
+        preview[2] >= reset[2],
+        "the workspace preview {preview:?} is at least as wide as its reset action {reset:?}"
+    );
+}
+
+#[test]
+fn a_notice_is_named_by_its_text_fits_the_window_and_can_be_dismissed() {
+    let mut rt = narrow_split();
+    let message = "Could not rename \"A very long note name that goes on\": a note with that name already exists in this folder";
+    rt.update(|state, _| state.notice = Some(message.to_owned()));
+    settle(&mut rt);
+    let notice = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("note-notice"))
+        .expect("the notice");
+    assert_eq!(notice.label.as_deref(), Some(message));
+    assert!(notice.rect[2] >= 200.0, "{:?}", notice.rect);
+    assert!(notice.rect[0] >= 0.0 && notice.rect[0] + notice.rect[2] <= 900.0);
+    // It does not time out: an error waits until it is read.
+    for _ in 0..600 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("note-notice").is_some());
+    click(&mut rt, "note-notice-close");
+    assert!(rt.state.notice.is_none());
+    assert!(rt.find("note-notice").is_none());
+}
+
+#[test]
+fn graph_labels_paint_under_the_filter_card_and_its_switches_stay_reachable() {
+    let mut state = State::open(vec![sample_root()], true);
+    scene_graph(&mut state);
+    state.graph.toggle_local();
+    let mut rt = runtime(state, (900.0, 600.0));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let card = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some(&pane_key(0, "graph-filters")))
+        .expect("the filter card");
+    let last_label = elements
+        .iter()
+        .rposition(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|key| key.starts_with(&pane_key(0, "graph-label-")))
+        })
+        .expect("labels");
+    assert!(last_label < card, "every label paints before the card");
+    let pane = rect_of(&rt, "pane:0");
+    let card_rect = elements[card].rect;
+    assert!(card_rect[1] + card_rect[3] <= pane[1] + pane[3] + 0.5);
+    assert!(
+        elements[card].scroll_axes[1],
+        "a short pane scrolls the card"
+    );
+    rt.update(|_, tx| tx.focus(pane_key(0, "graph-color-by-folder"), true));
+    settle(&mut rt);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(pane_key(0, "graph-color-by-folder").as_str())
+    );
+}
+
+#[test]
+fn reading_view_property_links_open_and_add_property_starts_a_row() {
+    let vault = TempVault::new("property-links");
+    vault.write("A.md", "---\nrelated:\n  - \"[[B]]\"\n---\n\nBody\n");
+    vault.write("B.md", "# B\n");
+    let mut state = State::open(vec![vault.path()], true);
+    state.open_sync("A.md").expect("A opens");
+    let mut rt = runtime(state, (1200.0, 800.0));
+    settle(&mut rt);
+
+    click(&mut rt, &pane_key(0, "properties-add"));
+    settle(&mut rt);
+    assert!(
+        rt.find(&pane_key(0, "prop-1:name")).is_some(),
+        "the panel opens with a new row after the existing one"
+    );
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(pane_key(0, "prop-1:name").as_str())
+    );
+    click(&mut rt, &pane_key(0, "properties-edit"));
+    settle(&mut rt);
+    assert!(
+        rt.find(&pane_key(0, "prop-1:name")).is_none(),
+        "Done closes the panel"
+    );
+
+    let link = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.role == "link" && e.label.as_deref() == Some("B") && e.focusable)
+        .unwrap_or_else(|| {
+            let found: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.label.as_deref() == Some("B") || e.text.as_deref() == Some("B"))
+                .map(|e| (e.role, e.path))
+                .collect();
+            panic!(
+                "the property pill is a link: {found:?} editing={:?}",
+                rt.find(&pane_key(0, "prop-1:name"))
+            )
+        });
+    let (x, y) = (link.rect[0] + 4.0, link.rect[1] + 4.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(active_path(&rt), "B.md");
+}
+
+#[test]
+fn a_vault_that_fails_to_open_offers_another_one() {
+    let missing = std::env::temp_dir().join(format!("margen-missing-vault-{}", std::process::id()));
+    let state = State::open(vec![missing], true);
+    assert!(state.error.is_some());
+    let mut rt = runtime(state, (900.0, 600.0));
+    settle(&mut rt);
+    assert!(rt.find(&pane_key(0, "vault-error")).is_some());
+    click(&mut rt, &pane_key(0, "open-vault"));
+    assert!(
+        rt.state.vault_switcher.open,
+        "the button opens the vault switcher"
+    );
+}
+
+#[test]
+fn an_empty_vault_explorer_offers_a_first_note() {
+    let vault = TempVault::new("empty-explorer");
+    let state = State::open(vec![vault.path()], true);
+    let mut rt = runtime(state, (900.0, 600.0));
+    settle(&mut rt);
+    assert!(rt.find("file-tree-empty").is_some());
+    assert!(rt.find("file-tree-empty-new-note").is_some());
 }

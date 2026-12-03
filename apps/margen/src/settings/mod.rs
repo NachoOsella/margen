@@ -838,7 +838,7 @@ pub fn view(theme: &Theme, state: &State, system_dark: bool) -> El {
     if let Some(picker) = picker::view(theme, state, system_dark) {
         layer = layer.child(picker);
     }
-    crate::motion::popover(layer)
+    crate::motion::popover(layer, state)
 }
 
 fn modal(theme: &Theme, state: &State, system_dark: bool) -> El {
@@ -883,43 +883,51 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
     for page in Page::ALL {
         tabs = tabs.child(nav_item(theme, state, page, searching));
     }
-    let mut search = row()
-        .key("settings:search-row")
-        .w_full()
-        .px(12.0)
-        .pb(12.0)
-        .gap(4.0)
-        .items_center()
-        .child(
-            controls::text_field(
-                theme,
-                "settings:search",
-                t(Msg::SearchSettings),
-                &state.settings.search,
-                t(Msg::SearchSettings),
-                true,
-                |state| &mut state.settings.search,
-                |_| {},
-            )
-            .h(30.0)
-            .px(10.0)
-            .grow(1.0)
-            .min_w(0.0),
-        );
+    // The clear button sits inside the field's right edge, so the field keeps its width and
+    // lines up with the page tabs under it whether or not it holds a query.
+    let mut field = el().w_full().child(
+        controls::text_field(
+            theme,
+            "settings:search",
+            t(Msg::SearchSettings),
+            &state.settings.search,
+            t(Msg::SearchSettings),
+            true,
+            |state| &mut state.settings.search,
+            |_| {},
+        )
+        .h(30.0)
+        .pl(10.0)
+        .pr(if state.settings.search.text.is_empty() {
+            10.0
+        } else {
+            32.0
+        })
+        .w_full(),
+    );
     if !state.settings.search.text.is_empty() {
-        search = search.child(
+        field = field.child(
             widgets::icon_button(
                 theme,
                 "settings:search-clear",
                 t(Msg::ClearSearch),
                 &icons::CLOSE,
             )
+            .size(24.0, 24.0)
+            .pin(None, Some(3.0), Some(3.0), None)
             .on_press_tx(|state: &mut State, tx: &mut Tx| {
                 state.settings.search.replace_text("");
                 tx.focus("settings:search", true);
             }),
         );
     }
+    let search = row()
+        .key("settings:search-row")
+        .w_full()
+        .px(12.0)
+        .pb(12.0)
+        .items_center()
+        .child(field);
     col()
         .key("settings:nav-rail")
         .w(if compact {

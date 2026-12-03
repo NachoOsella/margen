@@ -5,6 +5,8 @@ type Request = IndexRequest extends infer R ? (R extends IndexRequest ? Omit<R, 
 
 let worker: Worker | null = null;
 let nextId = 1;
+// Set once the worker has answered a request, which it does only after building the index.
+let warm = false;
 const pending = new Map<number, { resolve: (value: IndexResponse) => void; reject: (error: Error) => void }>();
 
 function start(): Worker {
@@ -15,7 +17,10 @@ function start(): Worker {
     if (!entry) return;
     pending.delete(event.data.id);
     if (event.data.kind === 'error') entry.reject(new Error(event.data.message));
-    else entry.resolve(event.data);
+    else {
+      warm = true;
+      entry.resolve(event.data);
+    }
   };
   worker.onerror = (event) => {
     // A worker that fails to start rejects everything waiting, and the next request starts over.
@@ -23,6 +28,7 @@ function start(): Worker {
     pending.clear();
     worker?.terminate();
     worker = null;
+    warm = false;
   };
   return worker;
 }
@@ -51,6 +57,11 @@ export async function backlinks(path: string): Promise<BacklinkRow[]> {
 export async function search(query: string, limit: number): Promise<SearchResult> {
   const response = await ask({ kind: 'search', query, limit });
   return response.kind === 'search' ? response.result : { status: 'ok', hits: [] };
+}
+
+/** Whether the index is built, so a request answers in a few milliseconds. */
+export function indexWarm(): boolean {
+  return warm;
 }
 
 /** Starts the worker ahead of a likely request, such as a pointer resting on a trigger. */

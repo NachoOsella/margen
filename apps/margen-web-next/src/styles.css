@@ -9,8 +9,13 @@
   --border-strong: #d4d4d4;
   --text-normal: #222222;
   --text-muted: #5c5c5c;
-  --text-faint: #767676;
+  /* Faint text stays at 4.5:1 or more on the primary and secondary surfaces. */
+  --text-faint: #6b6b6b;
   --accent: #7852ee;
+  /* Accent as small text on its own tint (tags, backlink marks). */
+  --accent-ink: #6440d6;
+  /* How much of a callout's tone its title keeps; the rest is body text, for 4.5:1 on the tint. */
+  --callout-ink: 48%;
   --item-active: #e4e4e4;
   --item-hover: #efefef;
   --item-press: #dddddd;
@@ -21,6 +26,7 @@
   --scrim: rgba(0, 0, 0, 0.2);
   --shadow-sheet: 0 -1px 0 var(--border), 0 -12px 40px rgba(0, 0, 0, 0.12);
   --skeleton: #ececec;
+  --scroll-shadow: rgba(0, 0, 0, 0.16);
 
   --ui: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
@@ -53,12 +59,14 @@
   --m-close: 140ms;
 
   --rail-w: 44px;
-  --files-w: 280px;
-  --outline-w: 248px;
+  /* Side panels give way before the note does on a narrower desktop window. */
+  --files-w: clamp(220px, 21vw, 280px);
+  --outline-w: clamp(200px, 18vw, 248px);
   --tab-h: 40px;
   --context-h: 40px;
   --topbar-h: 52px;
   --dock-h: 60px;
+  --status-h: 26px;
   --line: 700px;
   --target: 44px;
   font-family: var(--ui);
@@ -85,18 +93,21 @@
     --border-strong: #444444;
     --text-normal: #dadada;
     --text-muted: #b3b3b3;
-    --text-faint: #858585;
+    --text-faint: #999999;
     --accent: #a88bfa;
+    --accent-ink: #bba5fc;
+    --callout-ink: 72%;
     --item-active: #363636;
     --item-hover: #2e2e2e;
     --item-press: #3d3d3d;
     --accent-soft: rgba(168, 139, 250, 0.16);
     --selection: rgba(168, 139, 250, 0.3);
     --tint: rgba(218, 218, 218, 0.05);
-    --mark: rgba(240, 198, 116, 0.3);
+    --mark: rgba(240, 198, 116, 0.22);
     --scrim: rgba(0, 0, 0, 0.45);
     --shadow-sheet: 0 -1px 0 var(--border), 0 -12px 40px rgba(0, 0, 0, 0.45);
     --skeleton: #2c2c2c;
+    --scroll-shadow: rgba(255, 255, 255, 0.14);
   }
 }
 
@@ -565,8 +576,15 @@ button.crumb:active,
 }
 
 /* A heading reached from the outline or a link flashes once, so the eye finds it. */
-.prose [data-flash] {
+.sheet [data-flash] {
   animation: flash 1.2s var(--ease);
+}
+
+/* Focus targets that are not controls: the reader, a sheet, a landed block. */
+.reader:focus,
+.panel:focus,
+.sheet [tabindex='-1']:focus {
+  outline: none;
 }
 
 @keyframes flash {
@@ -594,15 +612,44 @@ button.crumb:active,
 }
 
 .properties dt {
-  overflow: hidden;
   color: var(--text-muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .properties dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+/* On a phone a short value sits beside its key and a long one wraps below it, so long keys and
+   values read in full without pushing the note's text far down. */
+.narrow .properties div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--s-3);
+  padding: 4px 0;
+}
+
+.narrow .properties dt {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.narrow .properties dd {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.properties a {
+  color: var(--accent);
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  text-underline-offset: 0.2em;
+}
+
+.empty-note {
+  color: var(--text-muted);
 }
 
 .properties dd.empty {
@@ -748,12 +795,33 @@ button.crumb:active,
   color: var(--text-muted);
 }
 
+/* Tasks are read-only here, but their state must read as clearly as in the editor, not greyed out. */
 .prose input[type='checkbox'] {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
   width: 1rem;
   height: 1rem;
   margin: 0 var(--s-2) 0 0;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 3px;
   vertical-align: -0.14rem;
-  accent-color: var(--accent);
+  background: transparent;
+}
+
+.prose input[type='checkbox']:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.prose input[type='checkbox']:checked::after {
+  content: '';
+  width: 0.3rem;
+  height: 0.55rem;
+  margin-top: -0.12rem;
+  border-right: 2px solid var(--bg-primary);
+  border-bottom: 2px solid var(--bg-primary);
+  transform: rotate(45deg);
 }
 
 .prose blockquote {
@@ -788,9 +856,19 @@ button.crumb:active,
   padding: 0 0.5em;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
   font-size: 0.875em;
   line-height: 1.6;
+}
+
+/* A link that leaves the vault opens a new tab; a small arrow says so. */
+.prose a[target='_blank']::after {
+  content: '\2197';
+  content: '\2197' / ', opens in a new tab';
+  margin-left: 0.15em;
+  font-size: 0.8em;
+  text-decoration: none;
+  display: inline-block;
 }
 
 .prose code {
@@ -840,6 +918,12 @@ button.crumb:active,
 .prose .table-scroll {
   border: 1px solid var(--border);
   border-radius: var(--r-md);
+  /* Edge shadows appear only on a side with more table to scroll to. */
+  background:
+    linear-gradient(to right, var(--bg-primary) 30%, transparent) left / 24px 100% no-repeat local,
+    linear-gradient(to left, var(--bg-primary) 30%, transparent) right / 24px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--scroll-shadow), transparent) left / 10px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--scroll-shadow), transparent) right / 10px 100% no-repeat scroll;
 }
 
 .prose table {
@@ -938,7 +1022,7 @@ button.crumb:active,
   gap: var(--s-2);
   margin: 0;
   font-weight: 600;
-  color: color-mix(in srgb, var(--tone) 72%, var(--text-normal));
+  color: color-mix(in srgb, var(--tone) var(--callout-ink), var(--text-normal));
 }
 
 .prose .callout-title::before,
@@ -986,6 +1070,10 @@ button.crumb:active,
 
 .prose .callout summary:focus-visible {
   outline-offset: -2px;
+}
+
+.narrow .prose .callout summary {
+  min-height: var(--target);
 }
 
 .prose .callout-body {
@@ -1096,9 +1184,9 @@ button.crumb:active,
   grid-column: 2;
   grid-row: 1 / span 2;
   align-self: center;
-  width: 16px;
-  height: 16px;
-  color: var(--text-faint);
+  width: 18px;
+  height: 18px;
+  color: var(--text-muted);
 }
 
 .narrow .button {
@@ -1141,21 +1229,39 @@ button.crumb:active,
   border-top: 1px solid var(--border);
 }
 
+/* Icon above label, as a phone tab bar: every label fits at 320px without shrinking the icons. */
 .dock button {
+  position: relative;
   min-width: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--s-2);
+  gap: 2px;
   height: 48px;
+  padding: 0 var(--s-1);
   border: 0;
   border-radius: var(--r-md);
   background: transparent;
   color: var(--text-muted);
-  font-size: var(--t-ui-lg);
+  font-size: var(--t-label);
   font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
   touch-action: manipulation;
+}
+
+.dock svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+}
+
+.dock-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dock button[aria-expanded='true'] {
@@ -1164,14 +1270,19 @@ button.crumb:active,
 }
 
 .dock-count {
-  min-width: 22px;
-  padding: 0 6px;
+  position: absolute;
+  top: 2px;
+  left: calc(50% + 8px);
+  min-width: 20px;
+  padding: 0 5px;
   border-radius: 999px;
-  background: var(--tint);
-  box-shadow: inset 0 0 0 1px var(--border);
-  font-size: var(--t-label);
-  font-weight: 500;
-  line-height: 22px;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  color: var(--text-normal);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1232,22 +1343,19 @@ button.crumb:active,
 
 .narrow .panel-head {
   position: relative;
-  min-height: 56px;
-  padding-top: 6px;
+  min-height: 52px;
   border-bottom: 1px solid var(--border);
 }
 
-/* A grab bar marks the sheet's top edge. */
-.narrow .panel-head::before {
-  content: '';
-  position: absolute;
-  top: 6px;
-  left: 50%;
-  width: 36px;
-  height: 4px;
-  margin-left: -18px;
-  border-radius: 2px;
-  background: var(--border-strong);
+/* A short landscape screen gives the sheet the height the top bar would keep. */
+@media (max-height: 500px) {
+  .narrow .panel {
+    --sheet-max: calc(100dvh - var(--dock-h) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - var(--s-2));
+  }
+
+  .narrow .panel-head {
+    min-height: 48px;
+  }
 }
 
 .narrow .panel-head h2 {
@@ -1300,6 +1408,12 @@ button.crumb:active,
 
 .narrow .panel-foot {
   display: none;
+}
+
+.narrow .panel-empty {
+  padding: var(--s-4);
+  font-size: var(--t-body);
+  color: var(--text-muted);
 }
 
 /* Wide screens: the desktop shell. Rail, files sidebar, tab strip, context bar, outline. */
@@ -1416,10 +1530,12 @@ button.crumb:active,
 
   .context {
     display: grid;
-    grid-template-columns: 80px minmax(0, 1fr) 80px;
+    grid-template-columns: minmax(80px, auto) minmax(0, 1fr) minmax(80px, auto);
     align-items: center;
+    gap: var(--s-2);
     height: var(--context-h);
     padding: 0 var(--s-3);
+    container-type: inline-size;
   }
 
   .context-end {
@@ -1427,33 +1543,91 @@ button.crumb:active,
     justify-content: flex-end;
   }
 
+  .find-button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s-2);
+    height: 28px;
+    padding: 0 var(--s-1) 0 var(--s-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg-primary);
+    color: var(--text-muted);
+    font-size: var(--t-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--m-out) var(--ease),
+      color var(--m-out) var(--ease);
+  }
+
+  .find-button svg {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+  }
+
+  .find-button kbd {
+    padding: 0 5px;
+    border-radius: var(--r-sm);
+    background: var(--tint);
+    box-shadow: inset 0 0 0 1px var(--border);
+    font: inherit;
+    font-size: var(--t-label);
+    color: var(--text-faint);
+  }
+
+  .find-button:hover {
+    background: var(--item-hover);
+    color: var(--text-normal);
+  }
+
+  .find-button:active {
+    background: var(--item-press);
+  }
+
+  /* In a tight context bar the folders before the last fold away instead of shrinking to stubs. */
+  @container (max-width: 520px) {
+    .crumbs li:not(:last-child) {
+      display: none;
+    }
+
+    .find-button kbd {
+      display: none;
+    }
+  }
+
   .reader {
     flex: 1;
   }
 
+  .wide .sheet,
+  .wide .backlinks {
+    --pad-x: clamp(24px, 4vw, 48px);
+  }
+
   .wide .sheet {
-    --pad-x: 48px;
     padding-top: var(--s-4);
     padding-bottom: var(--s-7);
   }
 
   .wide .backlinks {
-    --pad-x: 48px;
-    padding-bottom: 96px;
+    padding-bottom: var(--s-7);
   }
 
+  /* The status bar is the main column's last row: it stays at the window's foot but never
+     covers the note, since nothing is laid out beneath it. */
   .status {
-    position: fixed;
-    right: 0;
+    position: sticky;
     bottom: 0;
     z-index: 5;
     display: flex;
-    gap: var(--s-3);
-    padding: 3px var(--s-3);
-    border: 1px solid var(--border);
-    border-right: 0;
-    border-bottom: 0;
-    border-radius: var(--r-md) 0 0 0;
+    justify-content: flex-end;
+    min-height: var(--status-h);
+    padding: 0 var(--s-3);
+    border-top: 1px solid var(--border);
     background: var(--bg-secondary);
     color: var(--text-muted);
     font-size: var(--t-label);
@@ -1462,11 +1636,12 @@ button.crumb:active,
 
   .status > div {
     display: flex;
+    align-items: center;
     gap: var(--s-3);
   }
 
-  .with-outline .status {
-    right: var(--outline-w);
+  html {
+    scroll-padding-bottom: var(--status-h);
   }
 }
 
@@ -1578,7 +1753,13 @@ button.crumb:active,
   padding: 0 0.1em;
   border-radius: 2px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.backlink-kind {
+  margin-right: var(--s-1);
+  font-size: var(--t-label);
+  color: var(--text-faint);
 }
 
 .backlink-head:focus-visible,
@@ -1727,6 +1908,16 @@ button.crumb:active,
   display: none;
 }
 
+.switcher-field .field-clear {
+  margin-right: calc(-1 * var(--s-2));
+}
+
+.switcher-field .field-clear svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+}
+
 .switcher-field input::placeholder {
   color: var(--text-faint);
 }
@@ -1753,6 +1944,17 @@ button.crumb:active,
 
 .switcher-list li[aria-selected='true'] {
   background: var(--item-active);
+}
+
+/* Paths stay readable on the selected row's darker tint. */
+.switcher-list li[aria-selected='true'] .option-path {
+  color: var(--text-muted);
+}
+
+/* The previous answer, while the next one is pending. */
+.switcher-list[data-stale] {
+  opacity: 0.6;
+  transition: opacity var(--m-in) var(--ease) 150ms;
 }
 
 .option-title {
@@ -1785,7 +1987,7 @@ button.crumb:active,
   padding: 0 0.1em;
   border-radius: 2px;
   background: var(--mark);
-  color: inherit;
+  color: var(--text-normal);
 }
 
 .switcher-note {
@@ -1793,10 +1995,11 @@ button.crumb:active,
   flex-wrap: wrap;
   align-items: center;
   gap: var(--s-3);
+  min-height: calc(var(--s-4) * 2 + 1.5em);
   margin: 0;
-  padding: var(--s-4) var(--s-4) var(--s-5);
+  padding: var(--s-4);
   font-size: var(--t-ui);
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .switcher-note.invalid {
@@ -1826,26 +2029,29 @@ button.crumb:active,
   text-align: center;
 }
 
-/* On a phone the dialog is a sheet over the dock's place, with the keyboard below it. */
+/* On a phone the dialog sits at the top of the visible area, above the on-screen keyboard, and is
+   only as tall as its results. `--vv-*` come from the visual viewport when the browser has it. */
 @media (max-width: 959px) {
   .switcher {
+    inset: var(--vv-top, 0px) 0 auto;
     width: 100%;
-    height: 100%;
+    height: var(--vv-height, 100dvh);
     margin: 0;
     padding: calc(var(--s-2) + env(safe-area-inset-top)) max(var(--s-2), env(safe-area-inset-right)) var(--s-2)
       max(var(--s-2), env(safe-area-inset-left));
   }
 
   .switcher-panel {
-    max-height: 100%;
-    height: min(100%, 640px);
+    max-height: min(100%, 640px);
   }
 
   .switcher-head .segments button {
-    min-height: 36px;
+    min-width: 64px;
+    min-height: var(--target);
   }
 
-  .switcher .switcher-close {
+  .switcher .switcher-close,
+  .switcher-field .field-clear {
     width: var(--target);
     height: var(--target);
   }
@@ -1864,6 +2070,34 @@ button.crumb:active,
   }
 }
 
+/* A short window, such as a phone on its side or with the keyboard up, keeps the list in view. */
+@media (max-width: 959px) and (max-height: 500px) {
+  .switcher {
+    padding-top: calc(var(--s-1) + env(safe-area-inset-top));
+    padding-bottom: var(--s-1);
+  }
+
+  .switcher-head {
+    padding-top: var(--s-1);
+  }
+
+  .switcher-field {
+    margin-top: var(--s-1);
+  }
+
+  .switcher-list {
+    margin-top: var(--s-1);
+  }
+
+  .switcher-list li {
+    min-height: 44px;
+  }
+
+  .option-snippet {
+    -webkit-line-clamp: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1876,6 +2110,8 @@ button.crumb:active,
   .icon-button:active:not(:disabled),
   .crumb:active,
   .where:active,
+  .row:active,
+  .outline-list a:active,
   .dock button:active,
   .button:active {
     transform: none;

@@ -16,6 +16,7 @@ use core_markdown::{
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, spacer, text, text_input};
 
 use crate::commands::Command;
+use crate::i18n::{Msg, fill, t};
 use crate::icons;
 use crate::reading::LinkSeq;
 use crate::theme::Theme;
@@ -82,18 +83,24 @@ pub fn commands() -> Vec<Command> {
         "Add file property",
         |state, tx| {
             let pane = state.active_pane;
-            if state.pane_note(pane).is_none() {
-                return;
-            }
-            state.begin_editing(pane);
-            if state.props.editing == Some(pane) {
-                state.add_row(pane, tx);
-            }
+            state.add_property(pane, tx);
         },
     )]
 }
 
 impl State {
+    /// Opens the panel on `pane` with a new, empty row focused: the command and the reading
+    /// view's "+ Add property" share it.
+    pub(crate) fn add_property(&mut self, pane: usize, tx: &mut Tx) {
+        if self.pane_note(pane).is_none() {
+            return;
+        }
+        self.begin_editing(pane);
+        if self.props.editing == Some(pane) {
+            self.add_row(pane, tx);
+        }
+    }
+
     fn begin_editing(&mut self, pane: usize) {
         let Some(note) = self.pane_note(pane) else {
             return;
@@ -263,7 +270,7 @@ impl State {
                 // Never overwrite: drop the new row and move to the value that is there.
                 self.props.drafts.remove(index);
                 let existing = existing - usize::from(existing > index);
-                self.notice = Some(format!("A property named \"{name}\" already exists"));
+                self.notice = Some(crate::i18n::fill(crate::i18n::Msg::PropertyExists, &name));
                 tx.focus(row_key(pane, existing, "value"), true);
                 return;
             }
@@ -271,7 +278,7 @@ impl State {
         } else if name.is_empty() {
             draft.name.replace_text(draft.key.clone());
             draft.committed_name = draft.key.clone();
-            self.notice = Some("A property needs a name".to_owned());
+            self.notice = Some(crate::i18n::t(crate::i18n::Msg::PropertyNeedsName).to_owned());
             return;
         } else {
             Change::Rename(draft.key.clone(), name)
@@ -512,7 +519,7 @@ fn read_only_heading(theme: &Theme) -> El {
         )
         .child(spacer())
         .child(
-            text("Read-only")
+            text(crate::notes_ops::localized("Read-only", "Solo lectura"))
                 .font(theme.ui(400.0))
                 .color(theme.text_faint),
         )
@@ -534,11 +541,14 @@ pub fn unparseable(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
         .gap(6.0)
         .child(read_only_heading(theme))
         .child(
-            text("This properties block is not valid YAML, so it cannot be edited here.")
-                .font(theme.ui(400.0))
-                .color(theme.warning)
-                .w_full()
-                .wrap(),
+            text(crate::notes_ops::localized(
+                "This properties block is not valid YAML, so it cannot be edited here.",
+                "Este bloque de propiedades no es YAML válido, así que no se puede editar aquí.",
+            ))
+            .font(theme.ui(400.0))
+            .color(theme.warning)
+            .w_full()
+            .wrap(),
         )
         .child(
             text(raw)
@@ -595,16 +605,25 @@ pub fn editor(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> E
         }
     }
     block.child(
-        text("+ Add property")
-            .key(pane_key(pane, "properties-add"))
-            .role("button")
-            .focusable(true)
-            .press_on_return()
-            .font(theme.ui(400.0))
-            .color(theme.text_faint)
-            .py(6.0)
+        add_button(theme, pane_key(pane, "properties-add"), t(Msg::AddProperty))
             .on_press_tx(move |state: &mut State, tx: &mut Tx| state.add_row(pane, tx)),
     )
+}
+
+/// A quiet text action under a list: "+ Add property", "+ Add item".
+pub(crate) fn add_button(theme: &Theme, key: String, label: &str) -> El {
+    text(label.to_owned())
+        .key(key)
+        .role("button")
+        .label(label.trim_start_matches('+').trim().to_owned())
+        .focusable(true)
+        .press_on_return()
+        .font(theme.ui(400.0))
+        .color(theme.text_muted)
+        .px(4.0)
+        .py(4.0)
+        .radius(crate::theme::CONTROL_RADIUS)
+        .hover_fill(theme.item_hover)
 }
 
 fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Draft) -> El {
@@ -618,7 +637,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
     let kind_button = el()
         .key(row_key(pane, index, "kind"))
         .role("button")
-        .label(format!("Property type: {}", draft.kind.label()))
+        .label(fill(Msg::PropertyTypeNamed, draft.kind.label()))
         .expanded(state.props.menu == Some(index))
         .focusable(true)
         .press_on_return()
@@ -636,12 +655,12 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         theme,
         &draft.name,
         row_key(pane, index, "name"),
-        "Property name",
+        t(Msg::PropertyName),
         move |state: &mut State| &mut state.props.drafts[index].name,
         move |state: &mut State, tx: &mut Tx| state.commit_name(pane, index, tx),
     )
-    .w(crate::theme::PROPERTY_KEY_WIDTH)
-    .placeholder("Name", theme.text_faint);
+    .w(crate::theme::property_key_width(state.pane_width(pane)))
+    .placeholder(t(Msg::PropertyNamePlaceholder), theme.text_faint);
     let name = if draft.key.is_empty() {
         name.autofocus()
     } else {
@@ -663,7 +682,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
             theme,
             &draft.value,
             row_key(pane, index, "value"),
-            "Property value",
+            t(Msg::PropertyValue),
             move |state: &mut State| &mut state.props.drafts[index].value,
             move |state: &mut State, tx: &mut Tx| state.commit_value(pane, index, tx),
         )
@@ -671,7 +690,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
             match kind {
                 PropertyKind::Date => "YYYY-MM-DD",
                 PropertyKind::List => "a, b, c",
-                _ => "Empty",
+                _ => t(Msg::Empty),
             },
             theme.text_faint,
         )
@@ -679,23 +698,33 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         .min_w(0.0),
     };
 
+    // Removing the whole property reads as a delete (a bin that warms to danger), apart from
+    // the small crosses that drop one list item.
     let remove = el()
         .key(row_key(pane, index, "remove"))
         .role("button")
-        .label("Remove property")
+        .label(fill(Msg::RemovePropertyNamed, &draft.name.text))
+        .help(t(Msg::RemoveProperty))
         .focusable(true)
         .press_on_return()
+        .hover_group_pointer()
         .size(24.0, 24.0)
+        .mt(1.0)
         .center()
         .radius(4.0)
-        .hover_fill(theme.item_hover)
+        .hover_fill(theme.danger.alpha(0.12))
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.remove_row(pane, index, tx))
-        .child(icon(&icons::CLOSE, 14.0).color(theme.text_faint));
+        .child(
+            icon(&icons::TRASH, 14.0)
+                .color(theme.text_faint)
+                .group_color(theme.danger),
+        );
 
+    // Rows align to their first line, so a list's name and bin sit beside its first item.
     row()
         .key(format!("pane:{pane}:property-{index}"))
         .w_full()
-        .items_center()
+        .items_start()
         .gap(8.0)
         .py(3.0)
         .child(kind_button)
@@ -711,17 +740,18 @@ fn list_items(theme: &Theme, pane: usize, index: usize, draft: &Draft) -> El {
             theme,
             &entry.edit,
             row_key(pane, index, &format!("item-{item}")),
-            "List item",
+            t(Msg::ListItem),
             move |state: &mut State| &mut state.props.drafts[index].items[item].edit,
             move |state: &mut State, tx: &mut Tx| state.commit_item(pane, index, item, false, tx),
         )
-        .placeholder("Item", theme.text_faint)
+        .placeholder(t(Msg::ListItemPlaceholder), theme.text_faint)
         .grow(1.0)
         .min_w(0.0);
         let remove = el()
             .key(row_key(pane, index, &format!("item-{item}-remove")))
             .role("button")
-            .label("Remove item")
+            .label(t(Msg::RemoveItem))
+            .help(t(Msg::RemoveItem))
             .focusable(true)
             .press_on_return()
             .size(22.0, 22.0)
@@ -742,13 +772,7 @@ fn list_items(theme: &Theme, pane: usize, index: usize, draft: &Draft) -> El {
         );
     }
     list.child(
-        text("+ Add item")
-            .key(row_key(pane, index, "item-add"))
-            .role("button")
-            .focusable(true)
-            .press_on_return()
-            .font(theme.ui(400.0))
-            .color(theme.text_faint)
+        add_button(theme, row_key(pane, index, "item-add"), t(Msg::AddItem))
             .on_press_tx(move |state: &mut State, tx: &mut Tx| state.add_item(pane, index, tx)),
     )
 }
@@ -771,8 +795,10 @@ fn field(
         .px(6.0)
         .py(2.0)
         .radius(4.0)
-        .fill(theme.code_bg)
+        .fill(theme.input_bg)
         .border(1.0, theme.border)
+        .hover_border(theme.text_faint)
+        .focus_border(theme.text_faint)
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .on_edit(on_edit)
@@ -789,7 +815,7 @@ fn checkbox(theme: &Theme, pane: usize, index: usize, draft: &Draft) -> El {
     let key = draft.key.clone();
     el().key(row_key(pane, index, "value"))
         .role("checkbox")
-        .label("Property value")
+        .label(t(Msg::PropertyValue))
         .checked(on)
         .focusable(true)
         .press_on_return()
@@ -814,7 +840,7 @@ fn kind_menu(theme: &Theme, pane: usize, index: usize, current: PropertyKind) ->
     let mut menu = row()
         .key(row_key(pane, index, "kind-menu"))
         .role("listbox")
-        .label("Property type")
+        .label(t(Msg::PropertyType))
         .gap(4.0)
         .py(2.0)
         .pl(32.0)

@@ -1,15 +1,17 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { quickSwitch, search } from './indexClient';
 import type { QuickRow, SearchHit } from './indexProtocol';
+import { clipSnippet } from './text';
 import { folderOf } from './vault';
 
 export type SwitcherMode = 'notes' | 'text';
 
 /**
- * Where to land inside the opened note: the first text match of a search hit, or the `nth` link
- * that points at `linkTo`, for a backlink.
+ * Where to land inside the opened note: the first text match of a search hit, with its line and
+ * the hit's other terms to tell apart blocks that share the word, or the `nth` link that points at
+ * `linkTo`, for a backlink.
  */
-export type OpenTarget = { text: string } | { linkTo: string; nth: number } | undefined;
+export type OpenTarget = { text: string; context?: string; others?: string[] } | { linkTo: string; nth: number } | undefined;
 
 // The desktop limits: 50 switcher candidates (`palette::SWITCHER_LIMIT`) and 100 search hits
 // (`search::RESULT_LIMIT`). Both lists stay short enough to render in full.
@@ -60,10 +62,15 @@ function withRecent(rows: QuickRow[], recent: string[]): Row[] {
   return [...first, ...rows.filter((row) => !seen.has(row.path))].slice(0, SWITCHER_LIMIT);
 }
 
+const MODES: SwitcherMode[] = ['notes', 'text'];
+// A pending query shows its status only when it takes longer than this, so fast answers do not flash.
+const SLOW = 300;
+
 export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLUListElement>(null);
+  const radios = useRef<(HTMLButtonElement | null)[]>([]);
   const [query, setQuery] = useState('');
   const [resolved, setResolved] = useState<{
     mode: SwitcherMode;
@@ -72,6 +79,11 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   }>();
   const [active, setActive] = useState(0);
   const [attempt, setAttempt] = useState(0);
+  const [slow, setSlow] = useState(false);
+  // A mode picked with the arrow keys keeps focus on the segment; a pressed one returns to the field.
+  const focusField = useRef(true);
+  // The last mouse position; a list that scrolls under a resting pointer must not move the selection.
+  const pointer = useRef<{ x: number; y: number } | null>(null);
   const listId = useId();
 
   useLayoutEffect(() => {
@@ -81,8 +93,28 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   }, []);
 
   useEffect(() => {
-    input.current?.focus();
+    if (focusField.current) input.current?.focus();
+    focusField.current = true;
   }, [mode]);
+
+  // On phones the on-screen keyboard covers the bottom of the layout viewport. Size the dialog to
+  // the visible part so the field and the list stay reachable; without the API it fills the screen.
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const el = dialog.current;
+    if (!viewport || !el) return;
+    const update = () => {
+      el.style.setProperty('--vv-height', `${viewport.height}px`);
+      el.style.setProperty('--vv-top', `${viewport.offsetTop}px`);
+    };
+    update();
+    viewport.addEventListener('resize', update);
+    viewport.addEventListener('scroll', update);
+    return () => {
+      viewport.removeEventListener('resize', update);
+      viewport.removeEventListener('scroll', update);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -117,23 +149,43 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
 
   // Enter must not open a hit from the previous query while the current one is pending.
   const state: State = resolved?.mode === mode && resolved.query === query ? resolved.state : { status: 'loading' };
-  const rows = state.status === 'ready' ? state.rows : [];
+  const loading = state.status === 'loading';
+  // While the next answer is pending, the previous rows of the same mode stay in place instead of
+  // collapsing the list on every keystroke.
+  const stale = loading && resolved?.mode === mode && resolved.state.status === 'ready' ? resolved.state.rows : null;
+  const rows = state.status === 'ready' ? state.rows : (stale ?? []);
+
+  useEffect(() => {
+    setSlow(false);
+    if (!loading) return;
+    const timer = window.setTimeout(() => setSlow(true), SLOW);
+    return () => window.clearTimeout(timer);
+  }, [loading, mode, query]);
 
   useLayoutEffect(() => {
     list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [active, rows]);
 
   const open = (row: Row | undefined) => {
-    if (!row) return;
+    if (state.status !== 'ready' || !row) return;
     const snippet = row.snippets?.[0];
     const range = snippet?.ranges[0];
-    onOpen(row.path, snippet && range ? { text: snippet.text.slice(range[0], range[1]) } : undefined);
+    onOpen(
+      row.path,
+      snippet && range
+        ? {
+            text: snippet.text.slice(range[0], range[1]),
+            context: snippet.text,
+            others: snippet.ranges.slice(1).map(([start, end]) => snippet.text.slice(start, end)),
+          }
+        : undefined,
+    );
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     switch (event.key) {
       case 'ArrowDown':
-        setActive((i) => Math.min(rows.length - 1, i + 1));
+        if (rows.length) setActive((i) => Math.min(rows.length - 1, i + 1));
         break;
       case 'ArrowUp':
         setActive((i) => Math.max(0, i - 1));
@@ -141,7 +193,7 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
       case 'Home':
       case 'End':
         if (!event.ctrlKey && !event.metaKey) return;
-        setActive(event.key === 'Home' ? 0 : rows.length - 1);
+        if (rows.length) setActive(event.key === 'Home' ? 0 : rows.length - 1);
         break;
       case 'Enter':
         open(rows[active]);
@@ -156,9 +208,32 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
     event.preventDefault();
   };
 
+  // The segments are a radio group: one tab stop, arrow keys move and select.
+  const onRadioKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const next = MODES[(MODES.indexOf(mode) + step + MODES.length) % MODES.length];
+    focusField.current = false;
+    onMode(next);
+    radios.current[MODES.indexOf(next)]?.focus();
+  };
+
+  const clear = () => {
+    setQuery('');
+    input.current?.focus();
+  };
+
   const optionId = (i: number) => `${listId}-${i}`;
+  const trimmed = query.trim();
   const empty =
-    mode === 'notes' ? 'No notes found.' : query.trim() ? 'No matches.' : 'Type to search the text of every note.';
+    mode === 'notes'
+      ? trimmed
+        ? `No notes match “${trimmed}”.`
+        : 'This vault has no notes.'
+      : trimmed
+        ? `No text matches “${trimmed}”.`
+        : 'Type to search the text of every note.';
 
   return (
     <dialog
@@ -177,13 +252,18 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
       <div className="switcher-panel">
         <div className="switcher-head">
           <div className="segments" role="radiogroup" aria-label="Search in">
-            {(['notes', 'text'] as const).map((value) => (
+            {MODES.map((value, i) => (
               <button
                 key={value}
+                ref={(el) => {
+                  radios.current[i] = el;
+                }}
                 type="button"
                 role="radio"
                 aria-checked={mode === value}
+                tabIndex={mode === value ? 0 : -1}
                 onClick={() => onMode(value)}
+                onKeyDown={onRadioKey}
               >
                 {value === 'notes' ? 'Notes' : 'Text'}
               </button>
@@ -218,6 +298,20 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={onKeyDown}
           />
+          {query && (
+            <button
+              type="button"
+              className="icon-button field-clear"
+              aria-label="Clear search"
+              // Keep focus, and the on-screen keyboard, in the field.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={clear}
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M6.5 6.5l7 7M13.5 6.5l-7 7" />
+              </svg>
+            </button>
+          )}
         </div>
         <ul
           ref={list}
@@ -225,8 +319,20 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
           role="listbox"
           aria-label={mode === 'notes' ? 'Notes' : 'Matches'}
           className="switcher-list"
-          aria-busy={state.status === 'loading'}
+          aria-busy={loading}
+          data-stale={stale ? '' : undefined}
           hidden={!rows.length}
+          onPointerMove={(event) => {
+            if (event.pointerType !== 'mouse') return;
+            const last = pointer.current;
+            pointer.current = { x: event.clientX, y: event.clientY };
+            // The first event only records where the pointer rests, such as when the dialog opens
+            // under it; only a real move picks a row.
+            if (!last || (last.x === event.clientX && last.y === event.clientY)) return;
+            const option = (event.target as Element).closest<HTMLElement>('[data-index]');
+            const i = Number(option?.dataset.index);
+            if (option && i !== active) setActive(i);
+          }}
         >
           {rows.map((row, i) => {
             const folder = folderOf(row.path);
@@ -236,24 +342,27 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
                 id={optionId(i)}
                 role="option"
                 aria-selected={i === active}
+                aria-disabled={stale ? true : undefined}
                 data-index={i}
-                onPointerMove={() => i !== active && setActive(i)}
                 onClick={() => open(row)}
               >
                 <span className="option-title">{row.title}</span>
                 {folder && <span className="option-path">{folder.split('/').join(' / ')}</span>}
-                {row.snippets?.slice(0, 2).map((snippet) => (
-                  <span key={snippet.line} className="option-snippet">
-                    {highlight(snippet.text, snippet.ranges)}
-                  </span>
-                ))}
+                {row.snippets?.slice(0, 2).map((snippet) => {
+                  const clipped = clipSnippet(snippet.text, snippet.ranges);
+                  return (
+                    <span key={snippet.line} className="option-snippet">
+                      {highlight(clipped.text, clipped.ranges)}
+                    </span>
+                  );
+                })}
               </li>
             );
           })}
         </ul>
-        {state.status === 'loading' && (
+        {loading && !stale && (
           <p className="switcher-note" role="status">
-            {query.trim() ? 'Searching...' : 'Loading the index...'}
+            {slow ? (resolved ? 'Searching...' : 'Loading the index...') : ''}
           </p>
         )}
         {state.status === 'ready' && !rows.length && (
@@ -281,18 +390,20 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
             </button>
           </div>
         )}
-        <p className="switcher-keys" aria-hidden="true">
-          <span>
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> navigate
-          </span>
-          <span>
-            <kbd>↵</kbd> open
-          </span>
-          <span>
-            <kbd>esc</kbd> dismiss
-          </span>
-        </p>
+        {rows.length > 0 && (
+          <p className="switcher-keys" aria-hidden="true">
+            <span>
+              <kbd>↑</kbd>
+              <kbd>↓</kbd> navigate
+            </span>
+            <span>
+              <kbd>↵</kbd> open
+            </span>
+            <span>
+              <kbd>esc</kbd> dismiss
+            </span>
+          </p>
+        )}
       </div>
     </dialog>
   );

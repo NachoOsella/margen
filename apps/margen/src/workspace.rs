@@ -19,12 +19,17 @@ use crate::widgets::{icon_button, icon_toggle};
 use crate::{Pane, State, pane_key, pane_viewport};
 
 pub fn view(theme: &Theme, state: &State) -> El {
+    let grips = state.panes.len().saturating_sub(1) as f32 * theme::DIVIDER_GRAB;
+    let floor = theme::pane_floor(
+        state.workspace_width.unwrap_or(0.0) - grips,
+        state.panes.len(),
+    );
     let mut panes = row().key("panes").w_full().grow(1.0).min_h(0.0);
     for (index, pane) in state.panes.iter().enumerate() {
         if index > 0 {
             panes = panes.child(pane_divider(theme, state, index));
         }
-        panes = panes.child(pane_view(theme, state, index, pane));
+        panes = panes.child(pane_view(theme, state, index, pane, floor));
     }
 
     let mut workspace = col()
@@ -33,6 +38,14 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .h_full()
         .min_w(0.0)
         .fill(theme.bg_primary)
+        .on_layout(|state: &mut State, [_, _, width, _]| {
+            if state
+                .workspace_width
+                .is_none_or(|last| (last - width).abs() > 0.5)
+            {
+                state.workspace_width = Some(width);
+            }
+        })
         .child(panes);
     if let (true, Some(note)) = (state.status_bar_open, state.active_note())
         && !state.zen.active
@@ -43,53 +56,78 @@ pub fn view(theme: &Theme, state: &State) -> El {
             Some(editor) if state.active_mode().is_editable() => Some(editor.counts()),
             _ => None,
         };
+        // The box sits over the last pane's corner, so that pane's width is all it may take.
+        let room = state.panes.last().map_or(0.0, |pane| pane.width);
         workspace = workspace.child(match counts {
-            Some((words, characters)) => statusbar::view_counts_with_sync(
+            Some((words, characters)) => statusbar::view_counts_fitted(
                 theme,
                 backlinks,
                 note.document.properties.len(),
                 words,
                 characters,
                 sync,
+                room,
             ),
-            None => statusbar::view_with_sync(theme, note, backlinks, sync),
+            None => statusbar::view_with_sync(theme, note, backlinks, sync, room),
         });
     }
     if let Some(notice) = &state.notice {
-        workspace = workspace.child(
-            row()
-                .key("note-notice")
-                .role("status")
-                .label(t(Msg::CouldNotOpenNote))
-                .pin(None, Some(52.0), Some(12.0), None)
-                .max_w(420.0)
-                .pl(12.0)
-                .pr(16.0)
-                .py(10.0)
-                .gap(10.0)
-                .items_start()
-                .fill(theme.bg_elevated)
-                .border(1.0, theme.modal_border)
-                .radius(8.0)
-                .box_shadow(theme.menu_shadow())
-                .child(
-                    el().size(6.0, 6.0)
-                        .mt((theme.ui(400.0).line_height - 6.0) / 2.0)
-                        .radius(3.0)
-                        .fill(theme.accent)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(notice)
-                        .font(theme.ui(400.0))
-                        .color(theme.text_normal)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                ),
-        );
+        workspace = workspace.child(notice_view(theme, state, notice));
     }
     workspace
+}
+
+/// The widest a notice grows, and the room it keeps from the workspace's edges.
+const NOTICE_MAX_WIDTH: f32 = 420.0;
+const NOTICE_MARGIN: f32 = 12.0;
+
+/// A notice floats at the workspace's top right until it is dismissed or the next note opens:
+/// an error never times out before it is read. Its accessible name is its own text.
+fn notice_view(theme: &Theme, state: &State, notice: &str) -> El {
+    let width = state.workspace_width.map_or(NOTICE_MAX_WIDTH, |room| {
+        (room - 2.0 * NOTICE_MARGIN).clamp(0.0, NOTICE_MAX_WIDTH)
+    });
+    row()
+        .key("note-notice")
+        .role("status")
+        .label(notice.to_owned())
+        .pin(None, Some(52.0), Some(NOTICE_MARGIN), None)
+        .w(width)
+        .pl(12.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_start()
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .radius(8.0)
+        .box_shadow(theme.menu_shadow())
+        .child(
+            el().size(6.0, 6.0)
+                .mt(4.0 + (theme.ui(400.0).line_height - 6.0) / 2.0)
+                .radius(3.0)
+                .fill(theme.accent)
+                .a11y_hidden(),
+        )
+        .child(
+            text(notice.to_owned())
+                .font(theme.ui(400.0))
+                .color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .py(4.0)
+                .wrap(),
+        )
+        .child(
+            icon_button(
+                theme,
+                "note-notice-close",
+                t(Msg::DismissNotice),
+                &icons::CLOSE,
+            )
+            .size(24.0, 24.0)
+            .on_press(|state: &mut State| state.notice = None),
+        )
 }
 
 /// The divider between pane `index - 1` and pane `index`: it sets how the pair shares its room.
@@ -113,12 +151,12 @@ fn pane_divider(theme: &Theme, state: &State, index: usize) -> El {
     )
 }
 
-fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
+fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane, floor: f32) -> El {
     let mut view = col()
         .key(format!("pane:{index}"))
         .grow(pane.weight)
         .h_full()
-        .min_w(0.0)
+        .min_w(floor)
         .fill(theme.bg_primary)
         .on_layout(move |state: &mut State, [_, _, width, _]| {
             state.set_pane_width(index, width);
@@ -138,14 +176,16 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane) -> El {
         view = view.child(bar);
     }
     if state.more_menu == Some(index) {
-        view = view.child(crate::motion::popover(crate::tab_menu::more_menu(
-            theme, state, index,
-        )));
+        view = view.child(crate::motion::popover(
+            crate::tab_menu::more_menu(theme, state, index),
+            state,
+        ));
     }
     if state.tab_menu == Some(index) {
-        view = view.child(crate::motion::popover(crate::tab_menu::tab_menu(
-            theme, index, pane,
-        )));
+        view = view.child(crate::motion::popover(
+            crate::tab_menu::tab_menu(theme, state, index, pane),
+            state,
+        ));
     }
     view
 }
@@ -387,8 +427,15 @@ fn tab_view(
         })
 }
 
+/// Below this pane width the header gives the note's title the room: folders collapse into
+/// the title's tooltip and the side groups shrink to their buttons.
+const HEADER_COMPACT_WIDTH: f32 = 520.0;
+/// The width of each side group in a roomy header, equal so the breadcrumb stays centered.
+const HEADER_SIDE_WIDTH: f32 = 110.0;
+
 fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
     let tab = pane.active_tab();
+    let compact = pane.width > 0.0 && pane.width < HEADER_COMPACT_WIDTH;
     let mut crumbs = row()
         .grow(1.0)
         .min_w(0.0)
@@ -403,7 +450,10 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 .nowrap(),
         );
     } else if let Some(path) = tab.file_path() {
-        let parts = breadcrumbs(path);
+        let mut parts = breadcrumbs(path);
+        if compact {
+            parts.drain(..parts.len().saturating_sub(1));
+        }
         let last = parts.len().saturating_sub(1);
         for (index, part) in parts.iter().enumerate() {
             if index > 0 {
@@ -422,7 +472,10 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                     theme.text_faint
                 })
                 .nowrap();
-            crumbs = crumbs.child(if index == last {
+            crumbs = crumbs.child(if index == last && compact {
+                // The folders are hidden, so the tooltip always names the full path.
+                crumb.truncate().help(path.to_owned())
+            } else if index == last {
                 crumb.truncate().help_when_truncated(path.to_owned())
             } else {
                 crumb
@@ -437,10 +490,7 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
         .fill(theme.bg_primary)
         .items_center()
         .child(
-            row()
-                .w(110.0)
-                .gap(2.0)
-                .items_center()
+            side_group(compact)
                 .child(nav_button(
                     theme,
                     pane_key(pane_index, "back"),
@@ -461,11 +511,11 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
                 )),
         )
         .child(crumbs);
-    if let Some(badge) = flashcards_badge(theme, pane_index, tab) {
+    if let Some(badge) = flashcards_badge(theme, pane_index, tab, compact) {
         header = header.child(badge);
     }
     header.child({
-        let mut actions = row().w(110.0).gap(2.0).items_center().justify_end();
+        let mut actions = side_group(compact).justify_end();
         if tab.pdf.is_none() {
             actions = actions.child(
                 icon_toggle(
@@ -519,6 +569,17 @@ fn view_header(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> 
     })
 }
 
+/// One side of the view header: a fixed width in a roomy pane, so the breadcrumb centers, and
+/// only its buttons' width in a narrow one.
+fn side_group(compact: bool) -> El {
+    let group = row().gap(2.0).items_center();
+    if compact {
+        group
+    } else {
+        group.w(HEADER_SIDE_WIDTH)
+    }
+}
+
 /// The cards the active note holds, read from the text the tab already has: no disk access.
 ///
 /// The tag check runs first because most notes hold no cards at all.
@@ -541,7 +602,12 @@ fn flashcard_count(tab: &crate::Tab) -> usize {
 }
 
 /// The note's flashcard count as a quiet header control; pressing it starts a review.
-fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Option<El> {
+fn flashcards_badge(
+    theme: &Theme,
+    pane_index: usize,
+    tab: &crate::Tab,
+    compact: bool,
+) -> Option<El> {
     let note = tab.note.as_ref()?;
     let count = flashcard_count(tab);
     if count == 0 {
@@ -587,7 +653,8 @@ fn flashcards_badge(theme: &Theme, pane_index: usize, tab: &crate::Tab) -> Optio
                     .group_color(theme.accent),
             )
             .child(
-                text(label)
+                // A narrow header keeps the count and drops the word; the label still has it.
+                text(if compact { count.to_string() } else { label })
                     .font(theme.ui_small(500.0))
                     .color(theme.text_muted)
                     .group_color(theme.text_normal)
@@ -691,12 +758,40 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
 
 fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
     if let Some(error) = &state.error {
-        return col().w_full().h_full().center().px(32.0).child(
-            text(error)
-                .font(theme.ui(400.0))
-                .color(theme.text_muted)
-                .wrap(),
-        );
+        // The vault did not open: say so plainly, keep the reason, and offer the way out.
+        return col()
+            .key(pane_key(pane_index, "vault-error"))
+            .role("alert")
+            .w_full()
+            .h_full()
+            .center()
+            .px(32.0)
+            .gap(10.0)
+            .child(
+                text(t(Msg::VaultCouldNotOpen))
+                    .font(theme.ui(600.0))
+                    .color(theme.text_normal)
+                    .align(rune::Align::Center)
+                    .wrap(),
+            )
+            .child(
+                text(error)
+                    .font(theme.ui(400.0))
+                    .color(theme.text_muted)
+                    .max_w(420.0)
+                    .align(rune::Align::Center)
+                    .wrap(),
+            )
+            .child(
+                crate::widgets::button(
+                    theme,
+                    &pane_key(pane_index, "open-vault"),
+                    t(Msg::OpenAnotherVault),
+                    crate::widgets::Tier::Primary,
+                )
+                .mt(6.0)
+                .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_vault_switcher(tx)),
+            );
     }
     if state.loading {
         return col().w_full().h_full().center().child(
@@ -707,7 +802,8 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
     }
     use core_config::commands as ids;
     let actions = col()
-        .w(300.0)
+        .w_full()
+        .max_w(300.0)
         .gap(2.0)
         .child(empty_action(
             theme,

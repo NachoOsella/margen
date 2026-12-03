@@ -1269,7 +1269,7 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
                             }),
                     ),
             )
-            .child(primary(
+            .child(secondary(
                 theme,
                 format!("study:deck-review:{}", deck.name),
                 i18n::t(Msg::StudyReview),
@@ -1351,7 +1351,7 @@ fn subject_section(theme: &Theme, planner: &Planner) -> El {
                 .autofocus()
                 .on_submit(|state: &mut State, _: &mut Tx| state.study_filter(Mode::Review)),
             )
-            .child(primary(
+            .child(secondary(
                 theme,
                 "study:filter-review",
                 i18n::t(Msg::StudyReview),
@@ -1749,30 +1749,43 @@ fn exam_form(theme: &Theme, planner: &Planner) -> El {
             row()
                 .w_full()
                 .gap(8.0)
-                .items_center()
-                .child(field(
-                    theme,
-                    "study:exam-name",
-                    i18n::t(Msg::StudyExamName),
-                    i18n::t(Msg::StudyExamName),
-                    &planner.name,
-                    |state| &mut state.study.planner.name,
-                ))
+                .items_start()
                 .child(
-                    field(
+                    labelled(
                         theme,
-                        "study:exam-date",
-                        i18n::t(Msg::StudyExamDate),
-                        "YYYY-MM-DD",
-                        &planner.date,
-                        |state| &mut state.study.planner.date,
+                        i18n::t(Msg::StudyExamName),
+                        field(
+                            theme,
+                            "study:exam-name",
+                            i18n::t(Msg::StudyExamName),
+                            i18n::t(Msg::StudyExamName),
+                            &planner.name,
+                            |state| &mut state.study.planner.name,
+                        ),
                     )
-                    .grow(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    labelled(
+                        theme,
+                        i18n::t(Msg::StudyExamDate),
+                        field(
+                            theme,
+                            "study:exam-date",
+                            i18n::t(Msg::StudyExamDate),
+                            "YYYY-MM-DD",
+                            &planner.date,
+                            |state| &mut state.study.planner.date,
+                        ),
+                    )
                     .w(132.0)
                     .min_w(132.0),
                 ),
         )
-        .child(
+        .child(labelled(
+            theme,
+            i18n::t(Msg::StudyExamScope),
             field(
                 theme,
                 "study:exam-scope",
@@ -1781,10 +1794,11 @@ fn exam_form(theme: &Theme, planner: &Planner) -> El {
                 &planner.subject,
                 |state| &mut state.study.planner.subject,
             )
-            .w_full()
             .on_submit(|state: &mut State, _: &mut Tx| state.add_exam()),
-        )
-        .child(
+        ))
+        .child(labelled(
+            theme,
+            strings::priority_notes_field(),
             field(
                 theme,
                 "study:exam-priority",
@@ -1793,9 +1807,8 @@ fn exam_form(theme: &Theme, planner: &Planner) -> El {
                 &planner.priority,
                 |state| &mut state.study.planner.priority,
             )
-            .w_full()
             .on_submit(|state: &mut State, _: &mut Tx| state.add_exam()),
-        )
+        ))
         .child(actions);
     if let Some(error) = &planner.error {
         form = form.child(warning_banner(theme, Some("study:planner-error"), error));
@@ -1931,7 +1944,7 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
         .w_full()
         .gap(6.0)
         .items_center()
-        .child(primary(
+        .child(secondary(
             theme,
             format!("study:exam-review:{}", exam.id),
             i18n::t(Msg::StudyReview),
@@ -2753,6 +2766,22 @@ fn secondary(
 ) -> El {
     let key = key.into();
     widgets::button_at(theme, &key, label, Tier::Secondary, height).on_press(press)
+}
+
+/// A form field under a short visible label, so what it expects stays on screen once typing
+/// replaces the placeholder.
+fn labelled(theme: &Theme, label: &str, field: El) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(label.to_owned())
+                .font(small(theme, 500.0))
+                .color(theme.text_muted)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(field.grow(0.0).w_full())
 }
 
 fn field(

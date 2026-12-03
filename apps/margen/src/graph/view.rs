@@ -20,7 +20,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
     let mut root = col()
         .key(pane_viewport(pane))
         .role("tabpanel")
-        .label("Graph view")
+        .label(t(Msg::GraphView))
         .labelled_by(format!("pane:{pane}:tab:{tab_id}"))
         .grow(1.0)
         .min_h(0.0)
@@ -31,18 +31,28 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
         .child(canvas_view(theme, state, pane, tab_id));
     let graph = &state.graph;
     let Some(data) = &graph.data else {
-        return root.child(empty(theme, "Loading graphs..."));
+        return root.child(empty(
+            theme,
+            localized("Loading graph...", "Cargando el grafo..."),
+        ));
     };
     if data.is_empty() {
-        return root.child(empty(theme, "No notes to graph yet"));
+        return root.child(empty(
+            theme,
+            localized("No notes to graph yet", "Aún no hay notas para el grafo"),
+        ));
     }
     if graph.positions.len() != data.len() {
-        return root.child(empty(theme, "Laying out the graph..."));
+        return root.child(empty(
+            theme,
+            localized("Laying out the graph...", "Distribuyendo el grafo..."),
+        ));
     }
-    root = root.child(filters(theme, state, pane));
+    // Later children paint on top: labels go first so the filter card covers them.
     for label in labels(theme, state, pane) {
         root = root.child(label);
     }
+    root = root.child(filters(theme, state, pane));
     if !graph.layout_done {
         root = root.child(progress(theme, graph.layout_percent()));
     }
@@ -61,20 +71,28 @@ fn empty(theme: &Theme, message: &str) -> El {
 /// Shown over the canvas while the task thread settles the layout, so the spiral that draws
 /// first reads as work in progress.
 fn progress(theme: &Theme, percent: usize) -> El {
-    text(format!("Laying out the graph... {percent}%"))
-        .key("graph-progress")
-        .inert()
-        .absolute(12.0, 12.0)
-        .font(label_style())
-        .color(theme.text_muted)
+    text(format!(
+        "{} {percent}%",
+        localized("Laying out the graph...", "Distribuyendo el grafo...")
+    ))
+    .key("graph-progress")
+    .inert()
+    .absolute(12.0, 12.0)
+    .font(label_style())
+    .color(theme.text_muted)
 }
 
 fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
     let data = state.graph.data.as_ref();
     let count = data.map_or(0, |data| data.len());
-    let description = format!(
-        "Graph of {count} notes. Arrow keys pan, plus and minus zoom, Enter opens the highlighted note."
-    );
+    let description = match crate::i18n::active() {
+        crate::i18n::Lang::Es => format!(
+            "Grafo de {count} notas. Las flechas desplazan, más y menos acercan, Intro abre la nota resaltada."
+        ),
+        crate::i18n::Lang::En => format!(
+            "Graph of {count} notes. Arrow keys pan, plus and minus zoom, Enter opens the highlighted note."
+        ),
+    };
     canvas(shape(theme, &state.graph, pane))
         .key(super::canvas_key(pane))
         .role("img")
@@ -241,7 +259,7 @@ fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
             .then_with(|| a.cmp(b))
     });
 
-    let panel_bottom = filters_bottom(graph, show_filter_lists(width));
+    let panel_bottom = filters_bottom(graph, show_filter_lists(graph, width));
     let mut placed: Vec<[f32; 4]> = Vec::new();
     let mut labels = Vec::new();
     for index in order {
@@ -329,8 +347,13 @@ const OPTION_ROW_HEIGHT: f32 = 24.0;
 /// Depths the local graph offers. `GraphState::set_scope` clamps deeper requests to two.
 const LOCAL_DEPTHS: [u8; 2] = [1, 2];
 
-fn show_filter_lists(width: f32) -> bool {
-    width <= 0.0 || width >= SHOW_LISTS_MIN_WIDTH
+/// A narrow pane hides the folder and tag lists, unless one of them holds the active filter:
+/// a filter that applies stays visible where it can be cleared.
+fn show_filter_lists(graph: &super::GraphState, width: f32) -> bool {
+    width <= 0.0
+        || width >= SHOW_LISTS_MIN_WIDTH
+        || graph.folder_filter.is_some()
+        || graph.tag_filter.is_some()
 }
 
 /// Where the filter card ends, from the controls it shows, so labels can stay clear of it
@@ -420,7 +443,8 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         card = card.child(depth_row(theme, depth, pane));
     }
 
-    let show_lists = show_filter_lists(graph.view_size_for(pane)[0]);
+    let view_size = graph.view_size_for(pane);
+    let show_lists = show_filter_lists(graph, view_size[0]);
     let folders = graph.available_folders();
     if show_lists && !folders.is_empty() {
         let options = folders
@@ -462,7 +486,8 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         ));
     }
 
-    card.child(hairline(theme))
+    card = card
+        .child(hairline(theme))
         .child(switch_row(
             theme,
             pane_key(pane, "graph-orphans"),
@@ -479,7 +504,14 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
             t(Msg::GraphColorByFolder),
             graph.color_by_folder,
             |state| state.graph.toggle_color_by_folder(),
-        ))
+        ));
+    // A short pane scrolls the card instead of cutting off its last switches.
+    if view_size[1] > 0.0 {
+        card = card
+            .max_h((view_size[1] - 24.0).max(120.0))
+            .scroll(ScrollSpec::default());
+    }
+    card
 }
 
 fn hairline(theme: &Theme) -> El {

@@ -41,14 +41,13 @@ pub fn root_with(el: El, pref: MotionPreference) -> El {
         .hover_motion_within(Anim::INSTANT, hover)
 }
 
-/// A short opacity fade for a menu, popover or palette. It keeps its own entrance and exit under
-/// the root's `instant_changes`.
-pub fn popover(el: El) -> El {
-    popover_with(el, MotionPreference::Full)
+/// A short opacity fade for a menu, popover or palette, at the intensity Appearance › Motion
+/// sets. It keeps its own entrance and exit under the root's `instant_changes`.
+pub fn popover(el: El, state: &crate::State) -> El {
+    popover_with(el, state.settings.config.appearance.motion)
 }
 
 /// Applies the configured motion intensity to a menu, popover or palette.
-#[allow(dead_code)]
 pub fn popover_with(el: El, pref: MotionPreference) -> El {
     match pref {
         MotionPreference::Full => el

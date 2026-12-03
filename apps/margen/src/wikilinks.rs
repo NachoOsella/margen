@@ -241,7 +241,10 @@ impl State {
             .pane_note(pane)
             .map(|note| crate::vault::note_title(&note.path))
             .unwrap_or_default();
-        self.show_notice(format!("Heading \"{heading}\" was not found in {note}"));
+        self.show_notice(match crate::i18n::active() {
+            crate::i18n::Lang::Es => format!("No se encontró el encabezado «{heading}» en {note}"),
+            crate::i18n::Lang::En => format!("Heading \"{heading}\" was not found in {note}"),
+        });
         tx.scroll_to_instant(crate::pane_viewport(pane), 0.0, 0.0);
     }
 
@@ -386,11 +389,14 @@ fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
     match &preview.note {
         None => {
             content = content.child(
-                text("Note not found. Click the link to create it.")
-                    .font(theme.ui(400.0))
-                    .color(theme.text_muted)
-                    .w_full()
-                    .wrap(),
+                text(crate::notes_ops::localized(
+                    "Note not found. Click the link to create it.",
+                    "No se encontró la nota. Haz clic en el enlace para crearla.",
+                ))
+                .font(theme.ui(400.0))
+                .color(theme.text_muted)
+                .w_full()
+                .wrap(),
             );
         }
         Some(note) => {
@@ -472,15 +478,24 @@ fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
 }
 
 fn create_view(theme: &Theme, target: &str) -> El {
-    let confirm = crate::widgets::button(theme, "wikilink-create-confirm", "Create", Tier::Primary)
-        .default_button()
-        .on_press_tx(|state: &mut State, tx: &mut Tx| state.create_linked_note(tx));
-    let cancel = dialog_button(theme, "wikilink-create-cancel", "Cancel")
-        .on_press(|state: &mut State| state.wikilinks.create = None);
+    let confirm = crate::widgets::button(
+        theme,
+        "wikilink-create-confirm",
+        crate::notes_ops::localized("Create", "Crear"),
+        Tier::Primary,
+    )
+    .default_button()
+    .on_press_tx(|state: &mut State, tx: &mut Tx| state.create_linked_note(tx));
+    let cancel = dialog_button(
+        theme,
+        "wikilink-create-cancel",
+        crate::i18n::t(crate::i18n::Msg::Cancel),
+    )
+    .on_press(|state: &mut State| state.wikilinks.create = None);
     let panel = col()
         .key("wikilink-create")
         .role("dialog")
-        .label("Create note")
+        .label(crate::notes_ops::localized("Create note", "Crear nota"))
         .modal(true, |state: &mut State| state.wikilinks.create = None)
         .w(420.0)
         .padding(16.0)
@@ -490,16 +505,22 @@ fn create_view(theme: &Theme, target: &str) -> El {
         .border(1.0, theme.modal_border)
         .box_shadow(theme.modal_shadow())
         .child(
-            text(format!("\"{target}\" does not exist."))
-                .font(theme.ui(600.0))
-                .color(theme.text_normal)
-                .w_full()
-                .wrap(),
+            text(match crate::i18n::active() {
+                crate::i18n::Lang::Es => format!("«{target}» no existe."),
+                crate::i18n::Lang::En => format!("\"{target}\" does not exist."),
+            })
+            .font(theme.ui(600.0))
+            .color(theme.text_normal)
+            .w_full()
+            .wrap(),
         )
         .child(
-            text("Create it as an empty note?")
-                .font(theme.ui(400.0))
-                .color(theme.text_muted),
+            text(crate::notes_ops::localized(
+                "Create it as an empty note?",
+                "¿Crearla como una nota vacía?",
+            ))
+            .font(theme.ui(400.0))
+            .color(theme.text_muted),
         )
         .child(
             row()

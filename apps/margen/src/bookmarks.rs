@@ -209,6 +209,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             Bookmark::Search { query, .. } => ("search", query.as_str(), &icons::SEARCH),
         };
         let key = format!("bookmarks:{kind}:{detail}");
+        let remove_key = format!("bookmarks:remove:{kind}:{detail}");
         let target = item.clone();
         let remove = item.clone();
         list = list.child(
@@ -264,13 +265,15 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .child(
                     icon_button(
                         theme,
-                        &format!("bookmarks:remove:{kind}:{detail}"),
+                        &remove_key,
                         localized("Remove bookmark", "Quitar marcador"),
                         &icons::CLOSE,
                     )
                     .size(24.0, 24.0)
                     .mr(4.0)
+                    // Hidden until the row is hovered, and shown while Tab is on it.
                     .group_opacity(0.0, 1.0)
+                    .group_focus_within(remove_key.clone())
                     .on_press_tx(move |state: &mut State, tx| {
                         change(state, BookmarkChange::Remove(remove.clone()));
                         tx.focus_when_shown("sidebar-bookmarks", true);

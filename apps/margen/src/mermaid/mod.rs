@@ -197,6 +197,8 @@ fn segment(
         .hover_fill(hover)
         .press_fill(theme.item_active)
         .press_scale(0.97)
+        // A clear stroke at rest, so keyboard focus has an edge to paint.
+        .border(1.0, Color::TRANSPARENT)
         .focus_border(theme.text_faint)
         .no_focus_ring()
         .cursor(Cursor::Pointer)

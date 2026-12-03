@@ -259,6 +259,30 @@ impl Theme {
         self.scaled(property_heading())
     }
 
+    /// Ink for an added line in a diff, the counterpart of `danger` for a removed one: a green
+    /// for each appearance, since the accent can be any hue (amber, purple) and reads as neither.
+    pub fn added(&self) -> Color {
+        if self.dark {
+            hex("#8ade96")
+        } else {
+            hex("#1a7334")
+        }
+    }
+
+    /// A row's hover and keyboard-focus fill on a raised surface (a menu, a dropdown). The
+    /// note's `item_hover` can match `bg_elevated` in some palettes, so this one is derived from
+    /// the surface it sits on and always shows.
+    pub fn menu_hover(&self) -> Color {
+        self.bg_elevated
+            .mix(self.text_normal, if self.dark { 0.09 } else { 0.07 })
+    }
+
+    /// The keyboard focus ring every control without its own focus style draws: a thin neutral
+    /// stroke, never the accent, so Tab shows where it is without a halo.
+    pub fn focus_ring_color(&self) -> Color {
+        self.text_muted.alpha(0.8)
+    }
+
     /// The shell's tooltips: an elevated card in the palette's own surface and ink, a hairline
     /// edge, a soft shadow and keycaps on a faint tint. Keyboard focus shows no tooltip, so
     /// tabbing through the ribbon stays quiet.
@@ -602,6 +626,19 @@ pub const SIDEBAR_COLLAPSE_BELOW: f32 = 140.0;
 pub const SIDEBAR_MAX_FRACTION: f32 = 0.5;
 /// The narrowest a pane can be dragged.
 pub const PANE_MIN_WIDTH: f32 = 300.0;
+/// The narrowest a pane gets from any cause (a saved ratio, a smaller window), so it keeps its
+/// tabs and a readable column. A workspace too narrow for every pane at this width shares its
+/// room evenly instead.
+pub const PANE_USABLE_WIDTH: f32 = 220.0;
+
+/// The floor for each of `panes` panes in a workspace `room` points wide: never more than an
+/// even share, so the floor can always be met.
+pub fn pane_floor(room: f32, panes: usize) -> f32 {
+    if room <= 0.0 || panes == 0 {
+        return 0.0;
+    }
+    PANE_USABLE_WIDTH.min(room / panes as f32)
+}
 /// The drawn rule between two panels.
 pub const DIVIDER_WIDTH: f32 = 1.0;
 /// The transparent grip centered on a divider rule, wide enough to grab.
@@ -628,6 +665,20 @@ pub const TAB_MIN_WIDTH: f32 = 90.0;
 pub const TAB_RADIUS: f32 = 6.0;
 /// The key column of the Properties block, wide enough for names such as `target_publication`.
 pub const PROPERTY_KEY_WIDTH: f32 = 180.0;
+/// The narrowest key column, in a pane too narrow for the full one.
+pub const PROPERTY_KEY_MIN_WIDTH: f32 = 88.0;
+
+/// The key column for a pane `pane_width` wide: the full column while the values keep most of
+/// the row, and a third of the note's width below that, so a narrow split still leaves its
+/// values room to read and edit. `0.0` (before the first layout) gives the full column.
+pub fn property_key_width(pane_width: f32) -> f32 {
+    if pane_width <= 0.0 {
+        return PROPERTY_KEY_WIDTH;
+    }
+    // The viewport's side padding.
+    let content = pane_width - 48.0;
+    (content * 0.32).clamp(PROPERTY_KEY_MIN_WIDTH, PROPERTY_KEY_WIDTH)
+}
 pub const STATUS_HEIGHT: f32 = 24.0;
 pub const STATUS_RADIUS: f32 = 6.0;
 
@@ -856,6 +907,52 @@ mod tests {
             (mono_width - sans_width).abs() > 1.0,
             "the alias shapes like the sans ({mono_width} vs {sans_width})"
         );
+    }
+
+    #[test]
+    fn added_diff_lines_read_at_aa_in_every_theme() {
+        for preset in core_config::Theme::presets() {
+            let palette = core_config::Theme::builtin(preset.id).expect("a built-in palette");
+            let mut config = Settings::default();
+            config.appearance.theme = preset.id.to_owned();
+            let theme = Theme::from_palette(&config, &palette);
+            let tint = theme.added().alpha(if theme.dark { 0.12 } else { 0.08 });
+            for surface in [theme.bg_primary, theme.bg_elevated] {
+                let row = surface.mix(tint.alpha(1.0), tint.a);
+                let ratio = contrast(theme.added(), row);
+                assert!(ratio >= 4.5, "{}: added line at {ratio:.2}:1", preset.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_focus_ring_is_neutral_and_visible_on_every_surface() {
+        for preset in core_config::Theme::presets() {
+            let palette = core_config::Theme::builtin(preset.id).expect("a built-in palette");
+            let mut config = Settings::default();
+            config.appearance.theme = preset.id.to_owned();
+            let theme = Theme::from_palette(&config, &palette);
+            let ring = theme.focus_ring_color();
+            assert_ne!(
+                ring, theme.accent,
+                "{}: the ring is not the accent",
+                preset.id
+            );
+            for (name, surface) in [
+                ("note", theme.bg_primary),
+                ("sidebar", theme.bg_secondary),
+                ("dialog", theme.bg_elevated),
+            ] {
+                // The ring is drawn translucent over the surface it sits on.
+                let drawn = surface.mix(ring.alpha(1.0), ring.a);
+                let ratio = contrast(drawn, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{}: ring on {name} at {ratio:.2}:1",
+                    preset.id
+                );
+            }
+        }
     }
 
     #[test]

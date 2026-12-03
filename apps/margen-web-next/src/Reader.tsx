@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { RenderedNote } from './markdown';
-import { baseName, loadNote } from './vault';
+import { noteHref } from './route';
+import { baseName, loadNote, resolveNote } from './vault';
 
 type State =
   | { status: 'loading'; path: string }
@@ -13,9 +14,29 @@ type Props = {
   onShown: (path: string) => void;
 };
 
-// Property values keep their Markdown source; show a wikilink as the name it points to.
-function propertyText(value: string): string {
-  return value.replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g, (_, target: string, label?: string) => label ?? target);
+// Property values keep their Markdown source. A wikilink shows as the name it points to and opens
+// that note through the same resolution as links in the text; one that resolves nowhere stays text.
+function propertyValue(value: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  const pattern = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g;
+  let at = 0;
+  for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
+    if (match.index > at) out.push(value.slice(at, match.index));
+    const label = (match[2] ?? match[1]).trim();
+    const path = resolveNote(match[1]);
+    out.push(
+      path ? (
+        <a key={match.index} className="internal" href={noteHref(path)}>
+          {label}
+        </a>
+      ) : (
+        label
+      ),
+    );
+    at = match.index + match[0].length;
+  }
+  if (at < value.length) out.push(value.slice(at));
+  return out;
 }
 
 // The parser is fetched in parallel with the first note instead of sitting in the startup bundle.
@@ -62,7 +83,7 @@ export function Reader({ path, onShown }: Props) {
             {ready.properties.map(([key, value]) => (
               <div key={key}>
                 <dt>{key}</dt>
-                <dd className={value ? undefined : 'empty'}>{value ? propertyText(value) : 'Empty'}</dd>
+                <dd className={value ? undefined : 'empty'}>{value ? propertyValue(value) : 'Empty'}</dd>
               </div>
             ))}
           </dl>
@@ -75,6 +96,10 @@ export function Reader({ path, onShown }: Props) {
             Try again
           </button>
         </div>
+      ) : ready && !ready.html.trim() ? (
+        <p key={state.path} className="prose empty-note">
+          {ready.properties.length ? 'This note has no text.' : 'This note is empty.'}
+        </p>
       ) : ready ? (
         <div
           key={state.path}

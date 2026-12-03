@@ -244,8 +244,9 @@ pub(crate) fn properties(
                     text(name)
                         .font(theme.ui(400.0))
                         .color(theme.text_muted)
-                        .w(crate::theme::PROPERTY_KEY_WIDTH)
-                        .truncate(),
+                        .w(crate::theme::property_key_width(state.pane_width(pane)))
+                        .truncate()
+                        .help_when_truncated(name.clone()),
                 )
                 .child(
                     el().grow(1.0)
@@ -255,11 +256,13 @@ pub(crate) fn properties(
         );
     }
     block.child(
-        text(crate::i18n::t(crate::i18n::Msg::AddProperty))
-            .font(theme.ui(400.0))
-            .color(theme.text_faint)
-            .px(4.0)
-            .py(6.0),
+        crate::properties::add_button(
+            theme,
+            pane_key(pane, "properties-add"),
+            crate::i18n::t(crate::i18n::Msg::AddProperty),
+        )
+        .mt(2.0)
+        .on_press_tx(move |state: &mut State, tx: &mut rune::Tx| state.add_property(pane, tx)),
     )
 }
 
@@ -313,25 +316,40 @@ fn property_list(
             .w_full()
             .flex_wrap()
             .gap(4.0)
-            .children(items.iter().map(|item| property_pill(theme, item)));
+            .children(items.iter().map(|item| property_pill(theme, pane, item)));
     }
     col().w_full().gap(4.0).children(items.iter().map(|item| {
         let item = item.trim();
         if whole_wikilink(item).is_some() || !item.contains("[[") {
-            property_pill(theme, item)
+            property_pill(theme, pane, item)
         } else {
             property_flow(theme, state, pane, source, item, links)
         }
     }))
 }
 
-fn property_pill(theme: &Theme, value: &str) -> El {
+/// One list value as a pill. A `[[link]]` pill is a link: Return or a click opens the note, as
+/// the same link in the note body would.
+fn property_pill(theme: &Theme, pane: usize, value: &str) -> El {
     let value = value.trim();
     let (label, is_link) = match whole_wikilink(value) {
         Some((target, _, alias)) => (alias.unwrap_or(target).to_owned(), !target.is_empty()),
         None => (value.to_owned(), false),
     };
-    el().fill(if is_link {
+    let mut pill = el();
+    if is_link && let Some((target, heading, _)) = whole_wikilink(value) {
+        let (target, heading) = (target.to_owned(), heading.map(str::to_owned));
+        pill = pill
+            .role("link")
+            .label(label.clone())
+            .focusable(true)
+            .press_on_return()
+            .hover_fill(theme.accent.alpha(0.22))
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                state.activate_wikilink(pane, &target, heading.as_deref(), tx);
+            });
+    }
+    pill.fill(if is_link {
         theme.accent_soft
     } else {
         theme.tint

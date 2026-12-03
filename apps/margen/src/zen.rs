@@ -16,6 +16,9 @@ use crate::{State, pane_viewport};
 /// The command that turns Zen mode on and off.
 pub const TOGGLE_ZEN: &str = "app:toggle-zen-mode";
 
+/// The floating button's distance from the window's right and bottom edges.
+const EDGE: f32 = 16.0;
+
 /// The floating button's height; its radius is half of it.
 const PILL_HEIGHT: f32 = 28.0;
 
@@ -96,7 +99,9 @@ impl State {
     }
 }
 
-/// The floating way out, pinned to the top-right corner while Zen mode is on.
+/// The floating way out while Zen mode is on. It sits at the bottom-right corner, where the
+/// hidden status box was, so it never covers the tab strip's controls or the header above the
+/// note.
 pub fn exit_pill(theme: &Theme) -> El {
     let label = label("Exit Zen", "Salir de Zen");
     el().key("zen-exit")
@@ -104,7 +109,7 @@ pub fn exit_pill(theme: &Theme) -> El {
         .label(label)
         .focusable(true)
         .press_on_return()
-        .pin(None, Some(12.0), Some(12.0), None)
+        .pin(None, None, Some(EDGE), Some(EDGE))
         .h(PILL_HEIGHT)
         .pl(10.0)
         .pr(12.0)
@@ -183,6 +188,38 @@ mod tests {
         assert!(rt.find("ribbon").is_some());
         assert!(rt.find("status-bar").is_some());
         assert!(rt.find("zen-exit").is_none());
+    }
+
+    #[test]
+    fn the_exit_pill_covers_no_control_at_the_smallest_window() {
+        for size in [(1500.0, 844.0), (900.0, 600.0)] {
+            let mut rt = shell();
+            rt.set_viewport(size, 1.0);
+            rt.frame(0.0);
+            click(&mut rt, "ribbon-zen");
+            let elements = rt.elements();
+            let pill = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("zen-exit"))
+                .expect("the pill")
+                .rect;
+            assert!(pill[0] + pill[2] <= size.0 && pill[1] + pill[3] <= size.1);
+            for element in &elements {
+                let key = element.key.as_deref().unwrap_or("");
+                if !element.focusable || key == "zen-exit" || key.ends_with("note-viewport") {
+                    continue;
+                }
+                if key.ends_with(":editor") {
+                    continue;
+                }
+                let r = element.rect;
+                let overlaps = r[0] < pill[0] + pill[2]
+                    && pill[0] < r[0] + r[2]
+                    && r[1] < pill[1] + pill[3]
+                    && pill[1] < r[1] + r[3];
+                assert!(!overlaps, "{key} lies under the Exit Zen pill at {size:?}");
+            }
+        }
     }
 
     #[test]

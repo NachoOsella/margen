@@ -47,6 +47,8 @@ const FIT_INSET: f32 = 96.0;
 const FIT_MAX_SCALE: f32 = 6.0;
 const FIT_MIN_SCALE: f32 = 0.2;
 const FIT_MIN_WIDTH: f32 = 240.0;
+/// Horizontal padding of the pane viewport around the viewer.
+const VIEWPORT_INSET: f32 = 48.0;
 /// Width a fitted page assumes before the first layout reports the pane's own.
 const FIT_FALLBACK_WIDTH: f32 = 700.0;
 /// Zoom stops the toolbar and the keyboard walk through.
@@ -884,10 +886,16 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab: &Tab) -> El {
     let dpi = bucket(scale, size);
     let drawn_width = (size[0] * scale).max(1.0);
     let drawn_height = (size[1] * scale).max(1.0);
-    col()
-        .key(pane_key(pane, "pdf-view"))
-        .w_full()
-        .gap(12.0)
+    // The viewport scrolls both ways, so `w_full` alone would size the view to its widest
+    // child, the untruncated title. Once the pane has reported its width the view takes the
+    // pane's room, or the zoomed page's width when that is wider.
+    let mut view = col().key(pane_key(pane, "pdf-view"));
+    view = if width > 0.0 {
+        view.w((width - VIEWPORT_INSET).max(drawn_width))
+    } else {
+        view.w_full()
+    };
+    view.gap(12.0)
         .items_center()
         .child(toolbar(theme, pane, doc, pages, page))
         .child(canvas(
@@ -912,13 +920,17 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
         .label(t(Msg::PdfViewer))
         .w_full()
         .items_center()
+        // A narrow pane moves the trailing controls to a second line instead of pushing them
+        // past its edge.
+        .flex_wrap()
         .gap(4.0)
         .px(4.0)
         .py(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(icon(&PDF, 16.0).color(theme.text_muted))
         .child(
-            row().grow(1.0).min_w(0.0).child(
+            // No width of its own: the title takes what the controls leave and truncates.
+            row().w(0.0).grow(1.0).min_w(0.0).child(
                 text(doc.title())
                     .font(theme.ui(500.0))
                     .color(theme.text_normal)
@@ -1085,6 +1097,9 @@ fn canvas(
                     .no_focus_ring()
                     .w(width)
                     .radius(3.0)
+                    // The page's own edge shows keyboard focus; at rest it stays clear.
+                    .border(1.0, rune::Color::TRANSPARENT)
+                    .focus_border(theme.text_muted)
                     .box_shadow(page_shadow(theme))
                     .pixels(image.pixels())
                     .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
@@ -1583,6 +1598,75 @@ PDF version:     1.7
         swapped.inline.clear();
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    fn within(inner: [f32; 4], outer: [f32; 4]) -> bool {
+        inner[0] >= outer[0] - 0.5 && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+    }
+
+    #[test]
+    fn the_toolbar_and_a_fitted_page_stay_inside_a_small_or_split_pane() {
+        if !poppler() {
+            return;
+        }
+        let root = vault("narrow");
+        // A long name: its untruncated title must not set the toolbar's width.
+        let name =
+            "Assets/a-long-reference-paper-about-colour-theory-fundamentals-and-contrast.pdf";
+        fs::write(root.join(name), sample_pdf(2)).unwrap();
+        fs::write(root.join("Other.md"), "# Other\n").unwrap();
+        let mut state = State::open(vec![root.clone()], true);
+        state.open_sync(name).expect("the pdf opens");
+        let mut rt = runtime(state);
+        let controls = [
+            "pdf-prev",
+            "pdf-page-count",
+            "pdf-next",
+            "pdf-zoom-out",
+            "pdf-zoom",
+            "pdf-zoom-in",
+            "pdf-external",
+        ];
+        let check = |rt: &Runtime<State>, case: &str| {
+            let pane = rect(rt, "pane:0").expect("the pane draws");
+            let bar = rect(rt, &pane_key(0, "pdf-toolbar")).expect("the toolbar draws");
+            assert!(
+                within(bar, pane),
+                "{case}: toolbar {bar:?} leaves pane {pane:?}"
+            );
+            for control in controls {
+                let at = rect(rt, &pane_key(0, control)).expect("every control draws");
+                assert!(within(at, pane), "{case}: {control} {at:?} leaves {pane:?}");
+            }
+            let page = rect(rt, &pane_key(0, "pdf-page")).expect("the page draws");
+            assert!(
+                within(page, pane),
+                "{case}: fitted page {page:?} leaves {pane:?}"
+            );
+        };
+        rt.set_viewport((900.0, 600.0), 1.0);
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        check(&rt, "900x600");
+        rt.state
+            .split_with_note("Other.md")
+            .expect("the split opens");
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        check(&rt, "900x600 split");
+
+        // Zoomed past the pane, the page keeps its zoom and its left edge stays reachable.
+        rt.update(|state, _| state.pdf_set_zoom(0, Zoom::Percent(300)));
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        let pane = rect(&rt, "pane:0").expect("the pane draws");
+        let page = rect(&rt, &pane_key(0, "pdf-page")).expect("the page draws");
+        assert!(page[2] > pane[2], "300% draws wider than the pane");
+        assert!(page[0] >= pane[0], "the zoomed page starts inside the pane");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

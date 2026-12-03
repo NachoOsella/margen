@@ -15,6 +15,7 @@ import { warmIndex } from './indexClient';
 import { Reader } from './Reader';
 import type { OpenTarget, SwitcherMode } from './Switcher';
 import { noteHref, readLastNote, readRouteNote, writeLastNote } from './route';
+import { pickBlock } from './text';
 import { baseName, buildTree, DEFAULT_NOTE, folderOf, hasNote, notePaths, resolveNote } from './vault';
 
 // Matches the desktop breakpoint in styles.css.
@@ -77,6 +78,8 @@ function useMedia(query: string): boolean {
 
 const numbers = new Intl.NumberFormat('en');
 
+const BLOCKS = 'p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote, dd';
+
 // The element an opened backlink or search hit points at inside the rendered note.
 function landing(target: OpenTarget): HTMLElement | null {
   const prose = document.querySelector<HTMLElement>('.sheet .prose');
@@ -88,16 +91,37 @@ function landing(target: OpenTarget): HTMLElement | null {
     );
     return links[target.nth] ?? links[0] ?? null;
   }
-  // The first block whose text holds the match; its words can differ from the line's Markdown.
+  // The innermost blocks that hold the match, properties included; the hit's line decides between
+  // them. Rendered words can differ from the line's Markdown, so a block never has to match it whole.
   const needle = target.text.toLowerCase();
-  const blocks = prose.querySelectorAll<HTMLElement>('p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote, dd');
-  for (const block of blocks) {
-    if (block.textContent?.toLowerCase().includes(needle)) {
-      const inner = [...block.querySelectorAll<HTMLElement>('p, li')].find((el) => el.textContent?.toLowerCase().includes(needle));
-      return inner ?? block;
-    }
+  const holds = (el: Element) => el.textContent?.toLowerCase().includes(needle) ?? false;
+  const blocks = [
+    ...document.querySelectorAll<HTMLElement>('.sheet .properties > div'),
+    ...[...prose.querySelectorAll<HTMLElement>(BLOCKS)].filter(
+      (block) => holds(block) && ![...block.querySelectorAll(BLOCKS)].some(holds),
+    ),
+  ];
+  const i = pickBlock(
+    blocks.map((block) => block.textContent ?? ''),
+    target.text,
+    target.context,
+    target.others,
+  );
+  return blocks[i] ?? null;
+}
+
+// Gives a landing element a focus target without adding a tab stop.
+function focusAt(el: HTMLElement) {
+  if (!el.matches('a, button, [tabindex]')) el.tabIndex = -1;
+  el.focus({ preventScroll: true });
+}
+
+// Code blocks and tables are tab stops only when they scroll sideways, so the keyboard can pan them.
+function syncScrollables() {
+  for (const el of document.querySelectorAll<HTMLElement>('.sheet .prose :is(pre, .table-scroll)')) {
+    if (el.scrollWidth > el.clientWidth + 1) el.tabIndex = 0;
+    else el.removeAttribute('tabindex');
   }
-  return null;
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -117,7 +141,7 @@ function flash(target: HTMLElement | null) {
 type OutlineProps = { headings: Heading[]; active: string | null; onJump: (id: string) => void };
 
 function Outline({ headings, active, onJump }: OutlineProps) {
-  if (!headings.length) return <p className="panel-empty">No headings in this note.</p>;
+  if (!headings.length) return <p className="panel-empty">This note has no headings.</p>;
   // Indent relative to the shallowest heading, so a note without an H1 does not start indented.
   const top = Math.min(...headings.map((heading) => heading.level));
   return (
@@ -164,12 +188,17 @@ const ICONS = {
 export function App() {
   const tree = useMemo(() => buildTree(notePaths), []);
   const wide = useMedia(WIDE_QUERY);
+  const roomy = useMedia(ROOMY_QUERY);
   const [note, setNote] = useState(initialNote);
+  // The note on screen, for handlers that outlive a render (history, links, panels).
+  const noteRef = useRef(note);
   // Narrow screens show one panel at a time as a sheet over the note.
   const [sheet, setSheet] = useState<Panel>(null);
   // Wide screens keep the files sidebar and the outline panel side by side with the note.
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [outlineOpen, setOutlineOpen] = useState(() => window.matchMedia(ROOMY_QUERY).matches);
+  // The outline follows the room available until the reader opens or closes it.
+  const [outlineChoice, setOutlineChoice] = useState<boolean | null>(null);
+  const outlineOpen = outlineChoice ?? roomy;
   const [activeHeading, setActiveHeading] = useState<string | null>(null);
   const [details, setDetails] = useState<NoteDetails | null>(null);
   const stats = details?.path === note ? details : null;
@@ -183,9 +212,26 @@ export function App() {
     return { idx, max: idx };
   });
   const sheetOpener = useRef<HTMLElement | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
   const revealing = useRef(false);
+  // The place a jump, a deep link or Back landed on, and the scroll position it left. It stays the
+  // outline's current heading until the reader scrolls away, even when the page cannot bring it
+  // up to the line the outline follows.
+  const jumped = useRef<{ id: string; y: number } | null>(null);
+  // Re-reads the outline's current heading; a jump that cannot scroll any further fires no scroll.
+  const repick = useRef<(() => void) | null>(null);
+  const pin = (id: string | undefined) => {
+    jumped.current = id ? { id, y: window.scrollY } : null;
+    repick.current?.();
+  };
   // What to do with the scroll position once the next note is rendered.
   const pendingScroll = useRef<{ restore?: number; focus: boolean; target?: OpenTarget }>({ focus: false });
+  // The scroll applied when a note appeared, repeated once the sections below the note (backlinks,
+  // statistics) are laid out, since a short page may have clamped it.
+  const settle = useRef<{ apply: () => void; y: number } | null>(null);
+  // Set when the outline sheet opens; focus waits for the current heading to be marked.
+  const focusOutline = useRef(false);
+  const headingCount = useRef(0);
 
   // Normalize the address to the note being shown, so a reload or a shared link reopens it, and
   // number the entry so the back and forward buttons know where they are.
@@ -203,17 +249,19 @@ export function App() {
       const path = routed && hasNote(routed) ? routed : DEFAULT_NOTE;
       setNav((prev) => ({ idx: state?.idx ?? 0, max: Math.max(prev.max, state?.idx ?? 0) }));
       setSheet(null);
+      setSwitcher(null);
+      if (path === noteRef.current) {
+        // Back or Forward between places in the same note: no render, only the reading position.
+        const target = anchorTarget(window.location.hash);
+        if (state?.scroll !== undefined) window.scrollTo(0, state.scroll);
+        else if (target) target.scrollIntoView();
+        else window.scrollTo(0, 0);
+        pin(target?.id);
+        return;
+      }
       pendingScroll.current = { restore: state?.scroll, focus: false };
-      setNote((prev) => {
-        if (prev === path) {
-          const target = anchorTarget(window.location.hash);
-          if (state?.scroll !== undefined) window.scrollTo(0, state.scroll);
-          else if (target) target.scrollIntoView();
-          else window.scrollTo(0, 0);
-          pendingScroll.current = { focus: false };
-        }
-        return path;
-      });
+      noteRef.current = path;
+      setNote(path);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -243,10 +291,38 @@ export function App() {
     setRecent((prev) => [note, ...prev.filter((path) => path !== note)].slice(0, RECENT_NOTES));
   }, [note]);
 
-  const navigate = useCallback((path: string, hash = '', target?: OpenTarget) => {
+  useEffect(() => {
+    if (!focusOutline.current || sheet !== 'outline' || !activeHeading) return;
+    focusOutline.current = false;
+    requestAnimationFrame(() => {
+      if (document.activeElement?.closest('#outline')) return;
+      document.querySelector<HTMLElement>('#outline [aria-current="location"]')?.focus({ preventScroll: true });
+    });
+  }, [activeHeading, sheet]);
+
+  // Code blocks and tables can start or stop overflowing when the width changes.
+  useEffect(() => {
+    let frame = 0;
+    const onResize = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(syncScrollables);
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  /**
+   * Opens a note, a place in it, or both, as a new history entry. Opening the note already on
+   * screen with no destination does nothing, so the reader keeps their place.
+   */
+  const navigate = useCallback((path: string, hash = '', target?: OpenTarget): boolean => {
+    const sameNote = path === noteRef.current;
+    if (sameNote && !hash && !target) return false;
     setSheet(null);
     saveScroll();
-    const sameNote = path === readRouteNote();
     const idx = (historyState()?.idx ?? 0) + 1;
     window.history.pushState({ idx } satisfies HistoryState, '', noteHref(path) + hash);
     setNav({ idx, max: idx });
@@ -256,15 +332,19 @@ export function App() {
       if (destination) {
         if (anchor) destination.scrollIntoView();
         else destination.scrollIntoView({ block: 'center' });
+        pin(anchor?.id);
         flash(destination);
         // Focus after the commit: the reader may still be behind a closing panel or dialog.
-        if (!destination.matches('a, [tabindex]')) destination.tabIndex = -1;
-        requestAnimationFrame(() => destination.focus({ preventScroll: true }));
+        requestAnimationFrame(() => focusAt(destination));
       } else window.scrollTo(0, 0);
-      return;
+      // The new entry starts with its own position, so Forward returns here.
+      saveScroll();
+      return true;
     }
     pendingScroll.current = { focus: true, target };
+    noteRef.current = path;
     setNote(path);
+    return true;
   }, []);
 
   const onShown = useCallback((path: string) => {
@@ -272,41 +352,58 @@ export function App() {
     pendingScroll.current = { focus: false };
     const target = anchorTarget(window.location.hash);
     const landed = landing(opened);
-    if (restore !== undefined) window.scrollTo(0, restore);
-    else if (target) {
-      target.scrollIntoView();
-      if (focus) flash(target);
-    } else if (landed) {
-      landed.scrollIntoView({ block: 'center' });
-      flash(landed);
-    } else if (focus) window.scrollTo(0, 0);
+    let apply: (() => void) | null = null;
+    if (restore !== undefined) apply = () => window.scrollTo(0, restore);
+    else if (target) apply = () => target.scrollIntoView();
+    else if (landed) apply = () => landed.scrollIntoView({ block: 'center' });
+    else if (focus) window.scrollTo(0, 0);
+    apply?.();
+    pin(target?.id);
+    settle.current = apply ? { apply, y: window.scrollY } : null;
+    if (focus && (target ?? landed)) flash(target ?? landed);
     if (focus && landed) {
       // Continue keyboard reading at the backlink or matched paragraph.
-      if (!landed.matches('a, [tabindex]')) landed.tabIndex = -1;
-      landed.focus({ preventScroll: true });
+      focusAt(landed);
     } else if (focus) {
       // Move focus into the new note so keyboard and screen reader users start reading there.
       const heading = document.querySelector<HTMLElement>('.sheet h1');
-      if (heading) {
-        heading.tabIndex = -1;
-        heading.focus({ preventScroll: true });
-      }
+      if (heading) focusAt(heading);
     }
+    syncScrollables();
     // The outline and the counts come from the note already in the DOM, read once per note.
     const prose = document.querySelector<HTMLElement>('.sheet .prose:not(.placeholder)');
     if (!prose) {
       setDetails(null);
       return;
     }
-    const headings = [...prose.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]')].map((el) => ({
-      id: el.id, text: el.textContent ?? '', level: Number(el.tagName[1]),
-    }));
-    const text = prose.textContent ?? '';
+    const empty = prose.classList.contains('empty-note');
+    // Headings only screen readers see, such as the footnotes label, and the H1 that already
+    // serves as the note's title stay out of the outline, so every note's outline starts alike.
+    const headings = empty
+      ? []
+      : [...prose.querySelectorAll<HTMLElement>(':is(h1, h2, h3, h4, h5, h6)[id]:not(.sr-only)')]
+          .filter((el) => !(el.tagName === 'H1' && el === prose.firstElementChild && prose.classList.contains('has-title')))
+          .map((el) => ({ id: el.id, text: el.textContent ?? '', level: Number(el.tagName[1]) }));
+    const text = empty ? '' : (prose.textContent ?? '');
     const words = text.match(/[\p{L}\p{N}][\p{L}\p{N}'’_-]*/gu)?.length ?? 0;
     const properties = document.querySelectorAll('.sheet .properties > div').length;
     setDetails({ path, headings, words, characters: text.replace(/\s+/g, ' ').trim().length, properties });
   }, []);
 
+  useEffect(() => {
+    const pending = settle.current;
+    settle.current = null;
+    if (!stats || !pending) return;
+    // Only when the reader has not scrolled since.
+    const frame = requestAnimationFrame(() => {
+      if (Math.abs(window.scrollY - pending.y) >= 2) return;
+      pending.apply();
+      if (jumped.current) jumped.current.y = window.scrollY;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [stats]);
+
+  headingCount.current = headings.length;
   const outlineVisible = wide ? outlineOpen : sheet === 'outline';
   // Only track the current heading while the outline is visible.
   useEffect(() => {
@@ -317,27 +414,66 @@ export function App() {
     const elements = headings
       .map((heading) => document.getElementById(heading.id))
       .filter((el): el is HTMLElement => el !== null);
+    let frame = 0;
     const pick = () => {
+      frame = 0;
       const limit = window.innerHeight * 0.3;
-      let current: string | null = elements[0]?.id ?? null;
-      for (const el of elements) {
-        if (el.getBoundingClientRect().top <= limit) current = el.id;
-        else break;
+      let index = 0;
+      elements.forEach((el, i) => {
+        if (el.getBoundingClientRect().top <= limit) index = i;
+      });
+      // The heading a jump landed on stays current until the reader scrolls; near the end of a
+      // note the page may stop before it reaches the line, or carry later headings past it.
+      const inView = (el: HTMLElement) => {
+        const top = el.getBoundingClientRect().top;
+        return top >= 0 && top < window.innerHeight;
+      };
+      const spot = jumped.current;
+      const pinned = spot && Math.abs(window.scrollY - spot.y) < 2 ? elements.findIndex((el) => el.id === spot.id) : -1;
+      if (pinned >= 0 && inView(elements[pinned])) index = pinned;
+      else {
+        jumped.current = null;
+        const atBottom = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+        if (atBottom) {
+          for (let i = elements.length - 1; i > index; i -= 1) {
+            if (inView(elements[i])) {
+              index = i;
+              break;
+            }
+          }
+        }
       }
-      setActiveHeading(current);
+      setActiveHeading(elements[index]?.id ?? null);
     };
-    const observer = new IntersectionObserver(pick, { rootMargin: '0px 0px -70% 0px' });
-    for (const el of elements) observer.observe(el);
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(pick);
+    };
+    window.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('resize', schedule);
+    repick.current = schedule;
     pick();
-    return () => observer.disconnect();
+    return () => {
+      repick.current = null;
+      window.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      cancelAnimationFrame(frame);
+    };
   }, [headings, outlineVisible]);
 
-  // Follow note links inside the reader without reloading the page.
+  // Follow note links and same-note anchors inside the reader without reloading the page, so
+  // each jump is a history entry that Back and Forward return to with its reading position.
   const onReaderClick = (event: MouseEvent<HTMLElement>) => {
     if (event.defaultPrevented || event.button !== 0) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const link = (event.target as Element).closest<HTMLAnchorElement>('a.internal');
-    if (!link) return;
+    const link = (event.target as Element).closest<HTMLAnchorElement>('a[href]');
+    if (!link || link.target) return;
+    const raw = link.getAttribute('href') ?? '';
+    if (raw.startsWith('#')) {
+      event.preventDefault();
+      if (raw.length > 1) navigate(noteRef.current, raw);
+      return;
+    }
+    if (!link.classList.contains('internal')) return;
     const url = new URL(link.href);
     const path = url.searchParams.get('n');
     if (!path) return;
@@ -347,26 +483,35 @@ export function App() {
     navigate(resolved, url.hash);
   };
 
-  const openSheet = (panel: Exclude<Panel, null>) => {
+  const closeSheet = useCallback(() => {
+    setSheet(null);
+    // The opener sits in the inert note area until this render commits, so focus it afterwards,
+    // without scrolling the note to it.
+    const opener = sheetOpener.current;
+    sheetOpener.current = null;
+    if (opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
+  }, []);
+
+  // `opener` is the control that asked for the panel. Safari does not focus a pressed button, so
+  // it is passed in rather than read from the focused element.
+  const openSheet = (panel: Exclude<Panel, null>, opener?: HTMLElement) => {
     if (sheet === panel) {
       closeSheet();
       return;
     }
-    if (!sheet) sheetOpener.current = document.activeElement as HTMLElement | null;
+    if (!sheet) {
+      const focused = document.activeElement;
+      sheetOpener.current = opener ?? (focused instanceof HTMLElement && focused !== document.body ? focused : null);
+    }
     setSheet(panel);
   };
 
-  const closeSheet = useCallback(() => {
-    setSheet(null);
-    // The opener sits in the inert note area until this render commits, so focus it afterwards.
-    const opener = sheetOpener.current;
-    sheetOpener.current = null;
-    if (opener) requestAnimationFrame(() => opener.focus());
-  }, []);
-
-  const openSwitcher = useCallback((mode: SwitcherMode) => {
+  const openSwitcher = useCallback((mode: SwitcherMode, opener?: HTMLElement) => {
     setSwitcher((current) => {
-      if (!current) switcherOpener.current = document.activeElement as HTMLElement | null;
+      if (!current) {
+        const focused = document.activeElement;
+        switcherOpener.current = opener ?? (focused instanceof HTMLElement && focused !== document.body ? focused : null);
+      }
       return mode;
     });
     setSheet(null);
@@ -376,7 +521,7 @@ export function App() {
     setSwitcher(null);
     const opener = switcherOpener.current;
     switcherOpener.current = null;
-    if (restoreFocus && opener?.isConnected) requestAnimationFrame(() => opener.focus());
+    if (restoreFocus && opener?.isConnected) requestAnimationFrame(() => opener.focus({ preventScroll: true }));
   }, []);
 
   // The desktop hotkeys: Mod+O for the quick switcher, Mod+Shift+F to search all files.
@@ -396,6 +541,11 @@ export function App() {
 
   const openFromSwitcher = useCallback(
     (path: string, target: OpenTarget) => {
+      if (path === noteRef.current && !target) {
+        // The note is already open: close the dialog and keep the reading position.
+        closeSwitcher(true);
+        return;
+      }
       // Focus moves into the opened note, not back to the trigger.
       closeSwitcher(false);
       navigate(path, '', target);
@@ -403,12 +553,19 @@ export function App() {
     [closeSwitcher, navigate],
   );
 
+  const openFromFiles = useCallback(
+    (path: string) => {
+      if (!navigate(path)) closeSheet();
+    },
+    [navigate, closeSheet],
+  );
+
   // A breadcrumb folder opens the files panel at that folder.
-  const showFolder = (path: string) => {
+  const showFolder = (path: string, opener: HTMLElement) => {
     revealing.current = true;
     setReveal({ path, nonce: Date.now() });
     if (wide) setSidebarOpen(true);
-    else openSheet('files');
+    else openSheet('files', opener);
   };
 
   useEffect(() => {
@@ -421,15 +578,21 @@ export function App() {
       if (event.key === 'Escape') closeSheet();
     };
     window.addEventListener('keydown', onKey);
+    focusOutline.current = sheet === 'outline' && headingCount.current > 0;
     const revealed = revealing.current;
     revealing.current = false;
-    // Start keyboard focus inside the sheet, on the open note or the heading being read.
+    // Start keyboard focus inside the sheet, on the open note or the heading being read; an empty
+    // outline focuses the sheet itself, so focus never falls back to the page.
     const frame = requestAnimationFrame(() => {
       // A breadcrumb reveal places focus on its folder inside the explorer.
       if (revealed || document.activeElement?.closest(`#${sheet}`)) return;
-      const selector =
-        sheet === 'files' ? '#files [role="treeitem"][tabindex="0"]' : '#outline [aria-current="location"], #outline a';
-      document.querySelector<HTMLElement>(selector)?.focus();
+      if (sheet === 'outline' && focusOutline.current) return;
+      const candidates =
+        sheet === 'files' ? ['#files [role="treeitem"][tabindex="0"]'] : ['#outline [aria-current="location"]', '#outline a'];
+      const target =
+        candidates.map((selector) => document.querySelector<HTMLElement>(selector)).find(Boolean) ??
+        document.getElementById(sheet);
+      target?.focus({ preventScroll: true });
     });
     return () => {
       window.removeEventListener('keydown', onKey);
@@ -442,24 +605,25 @@ export function App() {
   const title = baseName(note);
   const covered = !wide && sheet !== null ? true : undefined;
 
-  const crumbs = (
+  // The tab already names the note, so the breadcrumb only gives its folders.
+  const crumbs = segments.length > 0 && (
     <nav className="crumbs" aria-label="Note location">
       <ol>
         {segments.map((name, i) => {
           const path = segments.slice(0, i + 1).join('/');
           return (
             <li key={path}>
-              <button type="button" className="crumb" onClick={() => showFolder(path)}>
+              <button
+                type="button"
+                className="crumb"
+                title={i < segments.length - 1 ? path : undefined}
+                onClick={(event) => showFolder(path, event.currentTarget)}
+              >
                 {name}
               </button>
             </li>
           );
         })}
-        <li>
-          <span className="crumb current" aria-current="page">
-            {title}
-          </span>
-        </li>
       </ol>
     </nav>
   );
@@ -501,7 +665,16 @@ export function App() {
 
   return (
     <div className={appClass}>
-      <a className="skip" href="#note">
+      <a
+        className="skip"
+        href="#note"
+        inert={covered}
+        onClick={(event) => {
+          // Move focus without a fragment entry in the history or a jump away from the reading position.
+          event.preventDefault();
+          mainRef.current?.focus({ preventScroll: true });
+        }}
+      >
         Skip to note
       </a>
 
@@ -523,7 +696,7 @@ export function App() {
             className="icon-button"
             aria-pressed={outlineOpen}
             aria-controls="outline"
-            onClick={() => setOutlineOpen((open) => !open)}
+            onClick={() => setOutlineChoice(!outlineOpen)}
             title="Outline"
           >
             <Icon d={ICONS.outline} />
@@ -536,6 +709,7 @@ export function App() {
         id="files"
         className="panel files"
         aria-label="Files"
+        tabIndex={-1}
         hidden={wide ? !sidebarOpen : undefined}
         data-open={!wide && sheet === 'files' ? '' : undefined}
         inert={!wide && sheet !== 'files' ? true : undefined}
@@ -549,7 +723,7 @@ export function App() {
             </button>
           )}
         </div>
-        <Explorer tree={tree} current={note} onOpen={navigate} reveal={reveal} rowHeight={wide ? 28 : 44} />
+        <Explorer tree={tree} current={note} onOpen={openFromFiles} reveal={reveal} rowHeight={wide ? 28 : 44} />
         <div className="panel-foot">
           <Icon d={ICONS.vault} />
           <span className="vault-name">{VAULT_NAME}</span>
@@ -567,18 +741,18 @@ export function App() {
             </div>
             <div className="context">
               {historyButtons}
-              {crumbs}
+              {crumbs || <span />}
               <div className="context-end">
                 <button
                   type="button"
-                  className="icon-button"
-                  onClick={() => openSwitcher('notes')}
+                  className="find-button"
+                  onClick={(event) => openSwitcher('notes', event.currentTarget)}
                   onPointerEnter={warmIndex}
-                  aria-label="Find a note"
                   aria-keyshortcuts={isMac ? 'Meta+O' : 'Control+O'}
-                  title={`Find a note (${isMac ? '⌘O' : 'Ctrl+O'})`}
                 >
                   <Icon d={ICONS.search} />
+                  <span>Find</span>
+                  <kbd aria-hidden="true">{isMac ? '⌘O' : 'Ctrl+O'}</kbd>
                 </button>
               </div>
             </div>
@@ -591,17 +765,17 @@ export function App() {
               className="where"
               aria-controls="files"
               aria-expanded={sheet === 'files'}
-              onClick={() => openSheet('files')}
+              onClick={(event) => openSheet('files', event.currentTarget)}
               title={note}
             >
               <span className="sr-only">Show in files: </span>
               {folder && <span className="where-folder">{segments.join(' / ')}</span>}
               <span className="where-title">{title}</span>
-              <Icon d={ICONS.expand} />
+              <Icon d={ICONS.files} />
             </button>
           </header>
         )}
-        <main id="note" className="reader" onClick={onReaderClick}>
+        <main id="note" className="reader" ref={mainRef} tabIndex={-1} onClick={onReaderClick}>
           <Reader path={note} onShown={onShown} />
           {stats && <Backlinks key={note} path={note} onOpen={(source, target) => navigate(source, '', target)} />}
         </main>
@@ -620,6 +794,7 @@ export function App() {
         id="outline"
         className="panel outline"
         aria-label="Outline"
+        tabIndex={-1}
         hidden={wide ? !outlineOpen : undefined}
         data-open={!wide && sheet === 'outline' ? '' : undefined}
         inert={!wide && sheet !== 'outline' ? true : undefined}
@@ -649,30 +824,36 @@ export function App() {
               type="button"
               aria-expanded={sheet === 'files'}
               aria-controls="files"
-              onClick={() => openSheet('files')}
+              onClick={(event) => openSheet('files', event.currentTarget)}
             >
               <Icon d={ICONS.files} />
-              <span>Files</span>
+              <span className="dock-label">Files</span>
             </button>
             <button
               type="button"
               aria-expanded={sheet === 'outline'}
               aria-controls="outline"
-              onClick={() => openSheet('outline')}
+              onClick={(event) => openSheet('outline', event.currentTarget)}
             >
               <Icon d={ICONS.outline} />
-              <span>Outline</span>
-              {headings.length > 0 && <span className="dock-count">{headings.length}</span>}
+              <span className="dock-label">Outline</span>
+              {headings.length > 0 && (
+                <span className="dock-count">
+                  <span className="sr-only">, </span>
+                  {headings.length}
+                  <span className="sr-only"> headings</span>
+                </span>
+              )}
             </button>
             <button
               type="button"
               aria-haspopup="dialog"
               aria-expanded={switcher !== null}
-              onClick={() => openSwitcher('notes')}
+              onClick={(event) => openSwitcher('notes', event.currentTarget)}
               onPointerDown={warmIndex}
             >
               <Icon d={ICONS.search} />
-              <span>Find</span>
+              <span className="dock-label">Find</span>
             </button>
           </nav>
         </>

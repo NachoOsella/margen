@@ -82,7 +82,7 @@ pub fn view(theme: &Theme, state: &State) -> Option<El> {
         .center()
         .fill(theme.scrim())
         .child(modal(theme, state));
-    Some(crate::motion::popover(overlay))
+    Some(crate::motion::popover(overlay, state))
 }
 
 fn modal(theme: &Theme, state: &State) -> El {
@@ -276,7 +276,7 @@ fn syntax(theme: &Theme) -> El {
             "Una tarjeta a partir de una línea.",
         ),
         (
-            "Answer ::: Question",
+            "Question ::: Answer",
             "Two cards, one in each direction.",
             "Dos tarjetas, una en cada dirección.",
         ),

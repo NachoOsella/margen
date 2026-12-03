@@ -294,6 +294,8 @@ pub struct State {
     pub window_width: f32,
     /// The window height the last layout reported; zero until the first layout.
     window_height: f32,
+    /// The workspace's own width, independent of the widths its children request.
+    workspace_width: Option<f32>,
     /// Ratio of the left pane when the first pane splits, kept across launches.
     pub split_ratio: f32,
     /// The divider the pointer is over, and the one a drag holds.
@@ -396,6 +398,7 @@ impl State {
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
             window_height: 0.0,
+            workspace_width: None,
             split_ratio: 0.5,
             hovered_splitter: None,
             dragging_splitter: None,
@@ -479,6 +482,7 @@ impl State {
             sidebar_width: theme::SIDEBAR_WIDTH,
             window_width: 1500.0,
             window_height: 0.0,
+            workspace_width: None,
             split_ratio: 0.5,
             hovered_splitter: None,
             dragging_splitter: None,
@@ -770,6 +774,11 @@ impl State {
         }
     }
 
+    /// The width `pane` last reported, or `0.0` before its first layout.
+    pub fn pane_width(&self, pane: usize) -> f32 {
+        self.panes.get(pane).map_or(0.0, |pane| pane.width)
+    }
+
     pub fn set_pane_width(&mut self, pane: usize, width: f32) {
         if let Some(pane) = self.panes.get_mut(pane)
             && (pane.width - width).abs() > 0.5
@@ -790,7 +799,9 @@ impl State {
         if total <= 0.0 {
             return;
         }
-        let ratio = (left / total).clamp(0.05, 0.95);
+        let room: f32 = self.panes.iter().map(|pane| pane.width).sum();
+        let floor = (theme::pane_floor(room, self.panes.len()) / total).min(0.5);
+        let ratio = (left / total).clamp(floor.max(0.05), (1.0 - floor).min(0.95));
         let sum = self.panes[index - 1].weight + self.panes[index].weight;
         self.panes[index - 1].weight = sum * ratio;
         self.panes[index].weight = sum * (1.0 - ratio);
@@ -2442,10 +2453,20 @@ fn init() -> State {
     }
 }
 
+/// Width and offset of the shared keyboard focus ring.
+const FOCUS_RING_WIDTH: f32 = 1.5;
+const FOCUS_RING_OFFSET: f32 = 1.0;
+
 fn view(state: &State, cx: &mut Cx<State>) -> El {
     i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
-    cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
+    // One neutral ring for every control that has no focus style of its own; fields, menu rows
+    // and controls with `focus_fill` or `focus_border` keep theirs.
+    cx.focus_ring(
+        FOCUS_RING_WIDTH,
+        FOCUS_RING_OFFSET,
+        theme.focus_ring_color(),
+    );
     cx.help_look(theme.help_look());
     // Every pressable surface points: an element's own cursor (splitter resize, graph grab,
     // picker crosshair, text fields) still wins over this default.
@@ -2842,9 +2863,10 @@ fn scene_kitchen_sink_light(state: &mut State) {
 
 fn scene_source_mode(state: &mut State) {
     scene_kitchen_sink(state);
-    if let Some(tab) = state.active_tab_mut() {
-        tab.editor.mode = editor_view::Mode::Source;
-    }
+    // The same path the toolbar and the hotkey take, so the scene shows what a user sees.
+    let pane = state.active_pane;
+    state.set_editor_mode(pane, editor_view::Mode::Live);
+    state.set_editor_mode(pane, editor_view::Mode::Source);
 }
 
 fn scene_vault_switcher(state: &mut State) {

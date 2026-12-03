@@ -24,6 +24,48 @@ const SEED_MAX_CHARS: usize = 200;
 /// Most matches drawn as highlights, so a one-letter query in a long note stays cheap.
 const MAX_HIGHLIGHTS: usize = 1000;
 const FIELD_WIDTH: f32 = 200.0;
+/// The narrowest a field gets in a narrow pane before the bar stops shrinking.
+const FIELD_MIN_WIDTH: f32 = 72.0;
+/// The counter's width, and its narrower width in a narrow pane.
+const COUNTER_WIDTH: f32 = 64.0;
+const COUNTER_NARROW_WIDTH: f32 = 44.0;
+/// Everything on the find row but its field and counter: the toggle, the case switch, the
+/// previous, next and close buttons, the row's six gaps, the bar's padding and border.
+const ROW_CHROME: f32 = 5.0 * (theme::SEARCH_OPTION_SIZE + 2.0) + 6.0 * 4.0 + 2.0 * 6.0 + 2.0;
+/// The room the bar keeps from the pane's right edge, and from both edges in a narrow pane.
+const BAR_RIGHT: f32 = 16.0;
+const BAR_NARROW_MARGIN: f32 = 8.0;
+
+/// How the bar fits a pane `pane_width` wide (`0.0` before its first layout): its right
+/// margin, its widest extent, the field's width and the counter's.
+struct Fit {
+    right: f32,
+    max_width: Option<f32>,
+    field: f32,
+    counter: f32,
+}
+
+fn fit(pane_width: f32) -> Fit {
+    let roomy = ROW_CHROME + COUNTER_WIDTH + FIELD_WIDTH + BAR_RIGHT + 12.0;
+    if pane_width <= 0.0 || pane_width >= roomy {
+        return Fit {
+            right: BAR_RIGHT,
+            max_width: None,
+            field: FIELD_WIDTH,
+            counter: COUNTER_WIDTH,
+        };
+    }
+    // A narrow pane: thinner margins, and the field takes the first line beside the toggle so
+    // the other controls wrap below it, inside the pane rather than into its neighbour.
+    let room = pane_width - 2.0 * BAR_NARROW_MARGIN;
+    let beside_toggle = room - 2.0 * 6.0 - 2.0 - (theme::SEARCH_OPTION_SIZE + 2.0) - 4.0;
+    Fit {
+        right: BAR_NARROW_MARGIN,
+        max_width: Some(room),
+        field: beside_toggle.clamp(FIELD_MIN_WIDTH, FIELD_WIDTH + 80.0),
+        counter: COUNTER_NARROW_WIDTH,
+    }
+}
 const BAR_TOP: f32 = theme::TAB_STRIP_HEIGHT + theme::VIEW_HEADER_HEIGHT + 8.0;
 /// Room the bar covers at the top of the viewport; a match under it is scrolled down into view.
 const BAR_COVER: f32 = 84.0;
@@ -377,8 +419,11 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         format!("{} / {}", current.map_or(0, |index| index + 1), found.len())
     };
 
+    let fit = fit(state.pane_width(pane));
+    let width = fit.field;
     let find_field = field(
         theme,
+        width,
         &state.find.query,
         pane_key(pane, "find-input"),
         t(Msg::FindInNote),
@@ -436,14 +481,16 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         );
 
     let missing = found.is_empty() && !state.find.query.text.is_empty();
-    let find_row = row()
-        .gap(4.0)
-        .items_center()
-        .child(toggle)
-        .child(find_field)
+    // The controls after the field move as one group: in a narrow pane they wrap together onto
+    // a second line, starting under the field.
+    let mut controls = row().gap(4.0).items_center();
+    if fit.max_width.is_some() {
+        controls = controls.ml(theme::SEARCH_OPTION_SIZE + 2.0 + 4.0);
+    }
+    let controls = controls
         .child(case_toggle)
         .child(
-            row().min_w(64.0).justify_center().child(
+            row().min_w(fit.counter).justify_center().child(
                 text(counter)
                     .key(pane_key(pane, "find-counter"))
                     .role("status")
@@ -485,12 +532,19 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
                 .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_find(tx))
                 .child(icon(&icons::CLOSE, 14.0).color(theme.text_muted)),
         );
+    let find_row = row()
+        .gap(4.0)
+        .flex_wrap()
+        .items_center()
+        .child(toggle)
+        .child(find_field)
+        .child(controls);
 
     let mut bar = col()
         .key(pane_key(pane, "find-bar"))
         .role("search")
         .label(t(Msg::FindInNote))
-        .pin(None, Some(BAR_TOP), Some(16.0), None)
+        .pin(None, Some(BAR_TOP), Some(fit.right), None)
         .padding(6.0)
         .gap(6.0)
         .fill(theme.bg_elevated)
@@ -509,6 +563,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
     if state.find.replace {
         let replace_field = field(
             theme,
+            width,
             &state.find.replacement,
             pane_key(pane, "find-replace-input"),
             t(Msg::ReplaceWith),
@@ -516,36 +571,58 @@ pub fn view(theme: &Theme, state: &State, pane: usize) -> Option<El> {
         )
         .on_edit(|state: &mut State| &mut state.find.replacement)
         .on_input_key(replace_key);
+        let mut actions = row().gap(4.0).items_center();
+        if fit.max_width.is_some() {
+            actions = actions.ml(theme::SEARCH_OPTION_SIZE + 2.0 + 4.0);
+        }
+        let actions = actions
+            .child(
+                text_button(theme, pane_key(pane, "find-replace"), t(Msg::ReplaceOne))
+                    .on_press_tx(|state: &mut State, tx: &mut Tx| state.replace_current(tx)),
+            )
+            .child(
+                text_button(
+                    theme,
+                    pane_key(pane, "find-replace-all"),
+                    t(Msg::ReplaceAll),
+                )
+                .on_press_tx(|state: &mut State, tx: &mut Tx| state.replace_all_matches(tx)),
+            );
         bar = bar.child(
+            // The spacer matches the toggle above, so both fields start on one edge; in a
+            // narrow pane the two buttons wrap together under the field.
             row()
                 .gap(4.0)
+                .flex_wrap()
                 .items_center()
-                .child(el().size(theme::SEARCH_OPTION_SIZE, theme::SEARCH_OPTION_SIZE))
+                .child(el().size(
+                    theme::SEARCH_OPTION_SIZE + 2.0,
+                    theme::SEARCH_OPTION_SIZE + 2.0,
+                ))
                 .child(replace_field)
-                .child(
-                    text_button(theme, pane_key(pane, "find-replace"), t(Msg::ReplaceOne))
-                        .on_press_tx(|state: &mut State, tx: &mut Tx| state.replace_current(tx)),
-                )
-                .child(
-                    text_button(
-                        theme,
-                        pane_key(pane, "find-replace-all"),
-                        t(Msg::ReplaceAll),
-                    )
-                    .on_press_tx(|state: &mut State, tx: &mut Tx| state.replace_all_matches(tx)),
-                ),
+                .child(actions),
         );
     }
-    Some(crate::motion::popover(bar))
+    if let Some(max_width) = fit.max_width {
+        bar = bar.max_w(max_width);
+    }
+    Some(crate::motion::popover(bar, state))
 }
 
-fn field(theme: &Theme, edit: &TextEdit, key: String, label: &str, placeholder: &str) -> El {
+fn field(
+    theme: &Theme,
+    width: f32,
+    edit: &TextEdit,
+    key: String,
+    label: &str,
+    placeholder: &str,
+) -> El {
     text_input(edit, theme.ui(400.0))
         .key(key)
         .role("textbox")
         .label(label)
         .single_line()
-        .w(FIELD_WIDTH)
+        .w(width)
         .h(theme::SEARCH_FIELD_HEIGHT - 2.0)
         .px(9.0)
         .radius(theme::CONTROL_RADIUS)
@@ -562,6 +639,7 @@ fn small_button(theme: &Theme, key: String, label: &str) -> El {
     el().key(key)
         .role("button")
         .label(label)
+        .help(label)
         .focusable(true)
         .press_on_return()
         .size(
@@ -577,8 +655,15 @@ fn small_button(theme: &Theme, key: String, label: &str) -> El {
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
 }
 
+/// A text action as tall as the fields beside it.
 fn text_button(theme: &Theme, key: String, label: &str) -> El {
-    crate::widgets::button(theme, &key, label, crate::widgets::Tier::Secondary)
+    crate::widgets::button_at(
+        theme,
+        &key,
+        label,
+        crate::widgets::Tier::Secondary,
+        theme::SEARCH_FIELD_HEIGHT - 2.0,
+    )
 }
 
 /// `Mod+F` and `Mod+H`.

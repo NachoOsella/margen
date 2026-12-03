@@ -43,13 +43,25 @@ fn label(en: &'static str, es: &'static str) -> &'static str {
     text_in(i18n::active(), en, es)
 }
 
-pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
+/// The tallest a menu pinned `top` points down the window grows before it scrolls.
+fn menu_max_height(state: &State, top: f32) -> f32 {
+    if state.window_height <= 0.0 {
+        return f32::INFINITY;
+    }
+    (state.window_height - top - 12.0).max(120.0)
+}
+
+pub fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
+    const TOP: f32 = 44.0;
     let mut menu = col()
         .key(pane_key(pane_index, "tab-menu"))
         .role("menu")
         .label(t(Msg::OpenTabs))
-        .pin(None, Some(44.0), Some(8.0), None)
+        .pin(None, Some(TOP), Some(8.0), None)
         .w(240.0)
+        // Many open tabs scroll inside the menu instead of running off the window.
+        .max_h(menu_max_height(state, TOP))
+        .scroll(rune::ScrollSpec::default())
         .padding(4.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
@@ -68,6 +80,7 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
                 .label(title.clone())
                 .focusable(true)
                 .press_on_return()
+                .no_focus_ring()
                 .w_full()
                 .h(theme::MENU_ROW_HEIGHT + 2.0)
                 .px(8.0)
@@ -82,7 +95,12 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
                 .hover_fill(if active {
                     theme.item_active
                 } else {
-                    theme.item_hover
+                    theme.menu_hover()
+                })
+                .focus_fill(if active {
+                    theme.item_active
+                } else {
+                    theme.menu_hover()
                 })
                 .press_scale(0.98)
                 .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
@@ -122,12 +140,18 @@ pub fn tab_menu(theme: &Theme, pane_index: usize, pane: &Pane) -> El {
 pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
     let tab = state.panes[pane].active_tab();
     let note_path = tab.note.as_ref().map(|note| note.path.as_str());
+    const TOP: f32 = 84.0;
+    // The menu sizes to its longest action and keycaps, between a floor and a ceiling, so a
+    // Spanish label or a wide UI font is not cut short.
     let mut menu = col()
         .key(pane_key(pane, "more-menu"))
         .role("menu")
         .label(t(Msg::PaneOptions))
-        .pin(None, Some(84.0), Some(8.0), None)
-        .w(theme::MENU_WIDTH + 30.0)
+        .pin(None, Some(TOP), Some(8.0), None)
+        .min_w(theme::MENU_WIDTH + 30.0)
+        .max_w(360.0)
+        .max_h(menu_max_height(state, TOP))
+        .scroll(rune::ScrollSpec::default())
         .padding(4.0)
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
@@ -270,6 +294,9 @@ pub fn more_menu(theme: &Theme, state: &State, pane: usize) -> El {
     ))
 }
 
+/// The widest a more-menu label asks to be before it truncates.
+const LABEL_MAX_WIDTH: f32 = 220.0;
+
 /// One menu row: a leading glyph, the action and the keys bound to `command`, if any.
 #[allow(clippy::too_many_arguments)]
 fn item(
@@ -293,6 +320,7 @@ fn item(
         .label(label)
         .focusable(true)
         .press_on_return()
+        .no_focus_ring()
         .hover_group_pointer()
         .w_full()
         .h(theme::MENU_ROW_HEIGHT + 2.0)
@@ -301,7 +329,11 @@ fn item(
         .items_center()
         .radius(theme::CONTROL_RADIUS)
         .hover_fill(match tier {
-            Danger::No => theme.item_hover,
+            Danger::No => theme.menu_hover(),
+            Danger::Yes => theme.danger.alpha(0.12),
+        })
+        .focus_fill(match tier {
+            Danger::No => theme.menu_hover(),
             Danger::Yes => theme.danger.alpha(0.12),
         })
         .press_fill(theme.item_active)
@@ -317,12 +349,20 @@ fn item(
                 .group_color(ink),
         )
         .child(
+            // The label asks for its full width, so the menu grows to fit it up to its
+            // ceiling; only a label longer than that truncates.
             text(label.to_owned())
                 .font(theme.ui(400.0))
                 .color(ink)
                 .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+                .min_w(
+                    rune::text::measure(label, &[], theme.ui(400.0), None)
+                        .0
+                        .ceil()
+                        .min(LABEL_MAX_WIDTH),
+                )
+                .truncate()
+                .help_when_truncated(label.to_owned()),
         );
     if !command.is_empty() {
         for cap in crate::commands::hotkey(state, command) {

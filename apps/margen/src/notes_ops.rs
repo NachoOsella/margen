@@ -2045,12 +2045,34 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
     } else {
         menu.y
     };
+    // As wide as its longest action in the current language and UI font, and kept inside the
+    // window on the right.
+    let longest = [
+        i18n::t(Msg::NewNoteHere),
+        i18n::t(Msg::NewFolderHere),
+        i18n::t(Msg::OpenDailyNote),
+        i18n::t(Msg::Rename),
+        i18n::t(Msg::Delete),
+        localized("Remove bookmark", "Quitar marcador"),
+    ]
+    .into_iter()
+    .map(|label| rune::text::measure(label, &[], theme.ui(400.0), None).0)
+    .fold(0.0_f32, f32::max);
+    // Glyph, gap, the row's padding, the menu's padding and border.
+    let width = (longest + 15.0 + 10.0 + 16.0 + 2.0 * padding + 2.0)
+        .ceil()
+        .clamp(theme::MENU_WIDTH, MENU_MAX_WIDTH);
+    let x = if state.window_width > 0.0 {
+        menu.x.min((state.window_width - width - 4.0).max(0.0))
+    } else {
+        menu.x
+    };
     let mut menu_view = col()
         .key("notes-menu")
         .role("menu")
         .label(i18n::t(Msg::FileActions))
-        .absolute(menu.x, y)
-        .w(theme::MENU_WIDTH)
+        .absolute(x, y)
+        .w(width)
         .padding(padding)
         .radius(8.0)
         .fill(theme.bg_elevated)
@@ -2140,6 +2162,9 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
     menu_view
 }
 
+/// The widest the file menu grows for a long label.
+const MENU_MAX_WIDTH: f32 = 320.0;
+
 fn menu_row(
     theme: &Theme,
     key: &str,
@@ -2169,8 +2194,14 @@ fn menu_row(
         .hover_fill(if danger {
             theme.danger.alpha(0.12)
         } else {
-            theme.item_hover
+            theme.menu_hover()
         })
+        .focus_fill(if danger {
+            theme.danger.alpha(0.12)
+        } else {
+            theme.menu_hover()
+        })
+        .no_focus_ring()
         .press_fill(theme.item_active)
         .press_scale(0.98)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
@@ -2184,7 +2215,15 @@ fn menu_row(
                 })
                 .group_color(ink),
         )
-        .child(text(label).font(theme.ui(400.0)).color(ink))
+        .child(
+            text(label)
+                .font(theme.ui(400.0))
+                .color(ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(label.to_owned()),
+        )
 }
 
 #[cfg(test)]
