@@ -345,9 +345,27 @@ fn empty(t: Theme, glyph: &'static rune::Icon, label: &str) -> El {
 
 /// Hits a search pane shows at once.
 const SEARCH_LIMIT: usize = 60;
-/// How long typing has to pause before the search runs on web.
-#[cfg(target_arch = "wasm32")]
-const SEARCH_PAUSE_MS: i32 = 140;
+/// The pause before a settled query is searched on web: at least the short value, and long
+/// enough to cover the typist's rhythm while it stays under the cap.
+#[cfg(any(target_arch = "wasm32", test))]
+const SEARCH_PAUSE: (f64, f64) = (0.12, 0.32);
+/// A gap longer than this is a new thought, not a rhythm to match.
+const SEARCH_RHYTHM: f64 = 0.5;
+
+/// The wait after an edit before the query is worth searching, in seconds.
+///
+/// A typist's next key is due about as far away as the previous one was, so the wait covers the
+/// last interval plus a margin: a whole word lands in one search while typing, and a single key
+/// still answers after the shortest pause. Gaps past [`SEARCH_RHYTHM`] start over.
+#[cfg(any(target_arch = "wasm32", test))]
+fn search_pause(interval: Option<f64>) -> f64 {
+    match interval {
+        Some(seconds) if seconds < SEARCH_RHYTHM => {
+            (seconds + 0.04).clamp(SEARCH_PAUSE.0, SEARCH_PAUSE.1)
+        }
+        _ => SEARCH_PAUSE.0,
+    }
+}
 
 /// The list the pane is showing, for the query that produced it.
 struct SearchResults {
@@ -373,6 +391,8 @@ struct SearchView {
     pending: Option<String>,
     /// Bumped per edit, so a timer from an earlier key cannot settle a newer query.
     generation: u64,
+    /// When the last edit was typed, on the runtime clock, to match a typist's rhythm.
+    last_edit: Option<f64>,
     session: SearchSession,
 }
 
@@ -441,15 +461,20 @@ fn arm_search(s: &mut WebAppState, tx: &mut Tx) {
     if searched {
         return;
     }
-    let generation = SEARCH_VIEW.with_borrow_mut(|view| {
+    let now = tx.clock();
+    let rhythm = SEARCH_VIEW.with_borrow_mut(|view| {
+        let interval = view
+            .last_edit
+            .map(|last| (now - last).clamp(0.0, SEARCH_RHYTHM * 2.0));
+        view.last_edit = Some(now);
         view.pending = Some(text);
         view.generation = view.generation.wrapping_add(1);
-        view.generation
+        (view.generation, interval)
     });
     #[cfg(target_arch = "wasm32")]
     {
-        // The timer asks for a frame instead of finishing the edit for it.
-        let _ = tx;
+        let (generation, interval) = rhythm;
+        let pause = search_pause(interval);
         let Some(handle) = s.handle.clone() else {
             return;
         };
@@ -459,14 +484,14 @@ fn arm_search(s: &mut WebAppState, tx: &mut Tx) {
         if let Some(window) = web_sys::window() {
             let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
                 wasm_bindgen::JsCast::unchecked_ref(&callback),
-                SEARCH_PAUSE_MS,
+                (pause * 1000.0).round() as i32,
             );
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         // A native scan answers in a couple of milliseconds, so the view searches right away.
-        settle_search(generation, tx);
+        settle_search(rhythm.0, tx);
     }
 }
 
@@ -866,6 +891,18 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(has_text(&rt, "0 matches"), "the pending query settled");
         assert!(has_text(&rt, "No results"));
+    }
+
+    #[test]
+    fn the_pause_follows_the_typing_rhythm() {
+        assert_eq!(search_pause(None), 0.12, "a first key answers fast");
+        assert_eq!(search_pause(Some(0.05)), 0.12);
+        assert!(
+            (search_pause(Some(0.22)) - 0.26).abs() < 1e-9,
+            "a slow rhythm waits past the next key"
+        );
+        assert_eq!(search_pause(Some(0.45)), 0.32, "the wait is capped");
+        assert_eq!(search_pause(Some(0.8)), 0.12, "a new thought starts over");
     }
 
     #[test]
