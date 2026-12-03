@@ -22,7 +22,7 @@
 //! .expect("valid TOML");
 //!
 //! assert_eq!(loaded.value.editor.font_size, 18.0);
-//! assert_eq!(loaded.value.editor.line_width, 700.0);
+//! assert_eq!(loaded.value.editor.line_width, 760.0);
 //! assert_eq!(
 //!     loaded.value.hotkeys.bindings_for("switcher:open"),
 //!     [KeySequence::parse("Mod+K").unwrap()]
@@ -37,9 +37,9 @@
 //! language = "auto"             # auto | en | es
 //!
 //! [editor]
-//! font_size = 16.0              # note text, logical pixels
-//! line_height = 1.5             # multiple of the font size
-//! line_width = 700.0            # readable line length
+//! font_size = 17.0              # note text, logical pixels
+//! line_height = 1.6             # multiple of the font size
+//! line_width = 760.0            # readable line length
 //! readable_line_length = true
 //! view_mode = "live"            # source | live | reading
 //!
@@ -65,8 +65,8 @@
 //! ui_font = ""                  # empty means the platform font
 //! text_font = ""
 //! code_font = ""
-//! ui_font_size = 13.0
-//! code_font_size = 13.0
+//! ui_font_size = 14.0
+//! code_font_size = 14.5
 //! motion = "full"               # full | reduced | off
 //!
 //! [hotkeys]
@@ -96,8 +96,8 @@
 //!
 //! # Defaults
 //!
-//! The defaults mirror Obsidian: 16 px note text with a 1.5 line height, readable line length at
-//! 700 px, live preview, daily notes at the vault root with `YYYY-MM-DD`, new notes in the vault
+//! The defaults follow Obsidian's layout with a slightly larger scale: 17 px note text with a 1.6
+//! line height, readable line length at 760 px, 14 px interface text, live preview, daily notes at the vault root with `YYYY-MM-DD`, new notes in the vault
 //! root, wikilinks, Obsidian's dark palette and hotkeys such as `Mod+O` for the quick switcher.
 //! Study starts at 20 new cards a day with a 90% retention target, raised to 95% in the final week
 //! before an exam. `Mod` is Command on macOS and Control elsewhere. Themes, fonts and hotkeys are
@@ -128,7 +128,8 @@ pub use settings::{
     NewNoteLocation, Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{
-    ColorError, DEFAULT_THEME, Rgba, Theme, ThemePreset, load_theme, load_theme_with_base,
+    ColorError, DEFAULT_THEME, MarkdownColors, Rgba, Theme, ThemePreset, load_theme,
+    load_theme_with_base,
 };
 pub use warn::{Loaded, Warning, WarningKind};
 

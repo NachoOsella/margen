@@ -1109,7 +1109,7 @@ fn outgoing_row(
         .key(format!("right-outgoing:{ordinal}"))
         .role("listitem")
         .focusable(resolved)
-        .h(theme::TREE_ROW_HEIGHT)
+        .h(theme.tree_row_height())
         .px(6.0)
         .radius(theme::TREE_ROW_RADIUS)
         .items_center();
@@ -1336,7 +1336,7 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
         .focusable(true)
         .focus_selected(selected)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT + 2.0)
+        .h(theme.tree_row_height() + 2.0)
         .px(4.0)
         .radius(theme::TREE_ROW_RADIUS)
         .fill(if selected {
@@ -1502,7 +1502,7 @@ fn outline_row(theme: &Theme, row: &OutlineRow) -> El {
         .level(row.level as u32)
         .focusable(true)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT + 2.0)
+        .h(theme.tree_row_height() + 2.0)
         .pl(8.0)
         .pr(4.0)
         .radius(theme::TREE_ROW_RADIUS)

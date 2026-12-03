@@ -45,7 +45,11 @@ pub(crate) fn visit_inlines<'a>(inlines: &'a [Inline], visit: &mut impl FnMut(&'
     for inline in inlines {
         visit(inline);
         match inline {
-            Inline::Emphasis(children) | Inline::Strong(children) | Inline::Strike(children) => {
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strike(children)
+            | Inline::Highlight(children)
+            | Inline::Underline(children) => {
                 visit_inlines(children, visit);
             }
             Inline::Link { children, .. } => visit_inlines(children, visit),

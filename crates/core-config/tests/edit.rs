@@ -50,7 +50,10 @@ fn creates_the_section_and_key_when_missing() {
     let loaded = Settings::parse(&edited, Platform::Other).expect("the edited file parses");
     assert_eq!(loaded.value.appearance.mode, core_config::ThemeMode::Light);
     // The rest of the defaults survive because the loader fills them in.
-    assert_eq!(loaded.value.editor.font_size, 16.0);
+    assert_eq!(
+        loaded.value.editor.font_size,
+        core_config::Editor::default().font_size
+    );
 }
 
 #[test]
@@ -90,7 +93,10 @@ fn removes_a_key_so_the_default_applies_again() {
     assert!(edited.contains("line_width"));
 
     let loaded = Settings::parse(&edited, Platform::Other).expect("the edited file parses");
-    assert_eq!(loaded.value.editor.font_size, 16.0);
+    assert_eq!(
+        loaded.value.editor.font_size,
+        core_config::Editor::default().font_size
+    );
     assert_eq!(loaded.value.editor.line_width, 800.0);
 }
 

@@ -47,22 +47,11 @@ fn slot(
         .help_keys(keys)
         .help_side(Side::Right)
         .on_press_tx(on_press);
-    let mut row = el()
-        .w(theme::RIBBON_WIDTH)
+    // The toggle's own soft fill and accent icon mark it active; no edge bar repeats it.
+    el().w(theme::RIBBON_WIDTH)
         .h(theme::RIBBON_BUTTON)
         .center()
-        .child(button);
-    if active {
-        row = row.child(
-            el().absolute(0.0, (theme::RIBBON_BUTTON - 16.0) / 2.0)
-                .w(2.0)
-                .h(16.0)
-                .corners([0.0, 1.0, 1.0, 0.0])
-                .fill(theme.accent)
-                .a11y_hidden(),
-        );
-    }
-    row
+        .child(button)
 }
 
 /// Vault actions sit at the top; the utilities that open a panel or change the whole window sit

@@ -600,8 +600,8 @@ fn scope_switch(theme: &Theme, scope: GraphScope, pane: usize) -> El {
         ))
 }
 
-/// How many links out the local graph reaches: quiet figures, the chosen one in full ink and
-/// underlined in the accent.
+/// How many links out the local graph reaches: quiet figures, the chosen one on its pill in
+/// full ink, as the segmented controls mark theirs.
 fn depth_row(theme: &Theme, depth: u8, pane: usize) -> El {
     let mut choices = row()
         .role("radiogroup")
@@ -656,11 +656,6 @@ fn depth_row(theme: &Theme, depth: u8, pane: usize) -> El {
                         } else {
                             theme.text_muted
                         })
-                        .pb(1.0)
-                        .border_sides(
-                            [0.0, 0.0, if active { 1.0 } else { 0.0 }, 0.0],
-                            theme.accent,
-                        )
                         .nowrap(),
                 ),
         );

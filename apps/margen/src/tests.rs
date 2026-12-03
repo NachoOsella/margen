@@ -319,7 +319,14 @@ fn the_shell_loads_the_vault_and_opens_the_active_dashboard() {
         .iter()
         .find(|element| element.key.as_deref() == Some(&pane_key(0, "note-title")[..]))
         .expect("inline title");
-    assert_eq!(title.text_style.as_ref().expect("title style").size, 26.0);
+    let theme = rt.state.theme(true);
+    assert_eq!(
+        title.text_style.as_ref().expect("title style").size,
+        theme.note_title().size
+    );
+    // The title leads H1, which leads the body text.
+    assert!(theme.note_title().size > theme.heading(1).size);
+    assert!(theme.heading(4).size >= theme.note_size);
     let active_fill = rt.state.theme(true).item_active;
     assert!(
         elements.iter().any(|element| element.key.as_deref()
@@ -717,7 +724,8 @@ fn list_property_items_keep_mixed_inline_links() {
 
 #[test]
 fn heading_links_scroll_to_the_heading() {
-    let mut kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 844.0));
+    // Tall enough that the link, low in the note at the default 17 px text, is on screen.
+    let mut kitchen = shell(Some(KITCHEN_SINK_NOTE), (1500.0, 1100.0));
     assert!(
         kitchen
             .find(&vault_heading(0, 1, "Welcome", "Folders"))

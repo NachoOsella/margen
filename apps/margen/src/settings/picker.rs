@@ -11,14 +11,19 @@ use crate::i18n::{Msg, t};
 use crate::theme::{Theme, convert};
 
 use super::controls::{button, text_field};
-use super::palette::{active_token_color, contrast_pill, swatch, token_key, token_meta};
+use super::palette::{
+    active_token_color, contrast_pill, key_color, key_contrast, markdown_role, set_key_color,
+    swatch, token_key, token_meta,
+};
 
 const HEX_KEY: &str = "settings:picker:hex";
 const SV_KEY: &str = "settings:picker:sv";
 const HUE_KEY: &str = "settings:picker:hue";
 const PLANE_SIZE: f32 = 232.0;
+/// Two rows of four: the Obsidian accents, then the Gruvbox Material hues the Markdown roles
+/// use, so a heading or an emphasis can take a clean, readable color in one press.
 const QUICK_COLORS: &[&str] = &[
-    "#1e1e1e", "#faf7f0", "#a88bfa", "#d8a657", "#7daea3", "#a9b665", "#b86c65", "#7197bd",
+    "#a88bfa", "#7852ee", "#a9b665", "#7daea3", "#ea6962", "#e78a4e", "#d8a657", "#d3869b",
 ];
 
 pub(super) struct Picker {
@@ -86,7 +91,7 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
     let picker = state.settings.studio.picker.as_ref()?;
     let token = picker.token;
     let active = active_token_color(state, system_dark, token);
-    let (_, label, contrast) = token_meta(token);
+    let (_, label, _) = token_meta(token);
     let mode_base = state.settings.config.appearance.mode_theme_id(system_dark);
     let valid = parse_hex(state.settings.studio.hex.text.trim()).is_some();
     let header = row()
@@ -117,13 +122,15 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
         .items_center()
         .child(compare_chip(theme, Msg::ColorOriginal, picker.original))
         .child(compare_chip(theme, Msg::ColorCurrent, active));
-    let rating = contrast.then(|| {
-        contrast_pill(
-            theme,
-            active,
-            active_token_color(state, system_dark, "bg_primary"),
-        )
-    });
+    let mode_palette = state
+        .settings
+        .themes
+        .get(&state.settings.config.appearance.theme)
+        .map(|custom| custom.palette(mode_base).clone());
+    let rating = mode_palette
+        .as_ref()
+        .and_then(|palette| key_contrast(palette, token))
+        .map(|ratio| contrast_pill(theme, ratio));
     let mut details = col()
         .grow(1.0)
         .min_w(0.0)
@@ -296,9 +303,30 @@ fn reset(state: &mut State, mode_base: &'static str, token: &str) {
     else {
         return;
     };
-    if let Some(color) =
-        core_config::Theme::builtin(custom.base(mode_base)).and_then(|base| base.token(token))
-    {
+    let Some(base) = core_config::Theme::builtin(custom.base(mode_base)) else {
+        return;
+    };
+    if markdown_role(token).is_some() {
+        // A role resets to the base's own choice, which may be to follow the interface again.
+        let role = markdown_role(token).unwrap_or_default();
+        let own = base.markdown.get(role).flatten();
+        let Some(custom) = state
+            .settings
+            .themes
+            .get_mut(&state.settings.config.appearance.theme)
+        else {
+            return;
+        };
+        let palette = &mut custom.edit(mode_base).palette;
+        set_key_color(palette, token, own);
+        let shown = key_color(palette, token);
+        if let Some(picker) = &mut state.settings.studio.picker {
+            picker.hsv = Hsv::from_color(shown, picker.hsv.hue);
+        }
+        state.settings.studio.hex.replace_text(shown.to_hex());
+        return;
+    }
+    if let Some(color) = base.token(token) {
         set_color(state, mode_base, color, true);
     }
 }
@@ -319,12 +347,17 @@ fn apply_color(state: &mut State, mode_base: &'static str, color: Rgba, update_h
     let Some(custom) = settings.themes.get_mut(&settings.config.appearance.theme) else {
         return;
     };
-    if custom.palette(mode_base).token(picker.token) != Some(color) {
-        *custom
-            .edit(mode_base)
-            .palette
-            .token_mut(picker.token)
-            .expect("a palette token") = color;
+    let palette = custom.palette(mode_base);
+    // A role that follows its fallback is pinned once it is edited, even to the same color.
+    let follows = markdown_role(picker.token)
+        .and_then(|role| palette.markdown.get(role))
+        .is_some_and(|own| own.is_none());
+    if follows || key_color(palette, picker.token) != color {
+        set_key_color(
+            &mut custom.edit(mode_base).palette,
+            picker.token,
+            Some(color),
+        );
     }
     if update_hex {
         settings.studio.hex.replace_text(color.to_hex());

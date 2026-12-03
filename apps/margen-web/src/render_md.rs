@@ -465,6 +465,9 @@ impl Markdown<'_> {
                     flow.value.push_str(&format_math(text));
                     flow.spans.push(Span::new(start, flow.value.len()).mono());
                 }
+                // The parser's highlight and underline wrappers: this reader keeps their text
+                // without styling it.
+                Inline::Highlight(xs) | Inline::Underline(xs) => self.inline(flow, xs),
                 Inline::Emphasis(xs) | Inline::Strong(xs) | Inline::Strike(xs) => {
                     self.inline(flow, xs);
                     let end = flow.value.len();
@@ -596,9 +599,11 @@ fn inline_len(inlines: &[Inline]) -> usize {
         .map(|inline| match inline {
             Inline::Text(text) | Inline::Code(text) | Inline::Html(text) => text.chars().count(),
             Inline::LineBreak | Inline::SoftBreak => 1,
-            Inline::Emphasis(nested) | Inline::Strong(nested) | Inline::Strike(nested) => {
-                inline_len(nested)
-            }
+            Inline::Emphasis(nested)
+            | Inline::Strong(nested)
+            | Inline::Strike(nested)
+            | Inline::Highlight(nested)
+            | Inline::Underline(nested) => inline_len(nested),
             Inline::Link { children, .. } => inline_len(children),
             Inline::WikiLink {
                 target,

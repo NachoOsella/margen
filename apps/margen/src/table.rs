@@ -14,7 +14,10 @@ pub fn view(
     rows: Vec<Vec<El>>,
     weights: &[f32],
     row_keys: &[String],
+    narrow: bool,
 ) -> El {
+    // A narrow pane gives its columns the room the padding would take.
+    let pad_x = if narrow { 8.0 } else { 12.0 };
     let columns = headers
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
@@ -30,7 +33,14 @@ pub fn view(
 
     let mut head = row().w_full().fill(theme.tint);
     for (i, cell) in headers.into_iter().enumerate() {
-        head = head.child(cell_at(theme, shares[i], i + 1 != columns, true, cell));
+        head = head.child(cell_at(
+            theme,
+            shares[i],
+            pad_x,
+            i + 1 != columns,
+            true,
+            cell,
+        ));
     }
     table = table.child(head);
 
@@ -42,7 +52,14 @@ pub fn view(
             line = line.key(row_key.clone());
         }
         for (i, cell) in cells.into_iter().enumerate() {
-            line = line.child(cell_at(theme, shares[i], i + 1 != columns, !last, cell));
+            line = line.child(cell_at(
+                theme,
+                shares[i],
+                pad_x,
+                i + 1 != columns,
+                !last,
+                cell,
+            ));
         }
         table = table.child(line);
     }
@@ -67,10 +84,10 @@ fn shares(columns: usize, weights: &[f32]) -> Vec<f32> {
     weights.into_iter().map(|weight| weight / total).collect()
 }
 
-fn cell_at(theme: &Theme, share: f32, right: bool, bottom: bool, child: El) -> El {
+fn cell_at(theme: &Theme, share: f32, pad_x: f32, right: bool, bottom: bool, child: El) -> El {
     el().w_frac(share)
         .min_w(0.0)
-        .px(12.0)
+        .px(pad_x)
         .py(8.0)
         .border_sides(
             [

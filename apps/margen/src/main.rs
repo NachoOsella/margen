@@ -774,6 +774,11 @@ impl State {
         }
     }
 
+    /// The window height the last layout reported, or `0.0` before the first layout.
+    pub fn window_height(&self) -> f32 {
+        self.window_height
+    }
+
     /// The width `pane` last reported, or `0.0` before its first layout.
     pub fn pane_width(&self, pane: usize) -> f32 {
         self.panes.get(pane).map_or(0.0, |pane| pane.width)
@@ -2069,9 +2074,10 @@ impl State {
         let Some(tab) = self.panes[pane].tabs.get(active) else {
             return;
         };
+        // The frame, not the label: it holds the close button too, which must not be clipped.
         tx.scroll_into_view_in(
             format!("pane:{pane}:tab-list"),
-            format!("pane:{pane}:tab:{}", tab.id),
+            format!("pane:{pane}:tab-frame:{}", tab.id),
         );
     }
 
@@ -2447,10 +2453,35 @@ fn init() -> State {
             // Headless runs keep the default sizes, so a snapshot never depends on the machine
             // that rendered it; `attach_device` also refuses to run headless.
             state.attach_device(device::default_path());
+            // The window opens at the size it will draw at, so the first frame lays out for it
+            // instead of the 1500-point default: a capture's `--size`, or on native the size
+            // the window closed at. Rune reports the real size on the first layout, which
+            // corrects a window the system resized one frame later.
+            let saved = headless_size().or_else(|| {
+                (!rune::is_headless())
+                    .then(|| device::default_path().and_then(|path| device::window_size(&path)))
+                    .flatten()
+            });
+            if let Some((width, height)) = saved {
+                state.set_window_size(width, height);
+            }
             state
         }
         Err(error) => State::failed(error),
     }
+}
+
+/// The size a headless run renders at, from Rune's `--size WxH` flag. A capture lays out for the
+/// size it will draw at, so its first frame is not a 1500-point guess that overflows the image.
+fn headless_size() -> Option<(f32, f32)> {
+    let args: Vec<String> = std::env::args().collect();
+    let value = args
+        .iter()
+        .position(|arg| arg == "--size")
+        .and_then(|at| args.get(at + 1).map(String::as_str))
+        .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--size=")))?;
+    let (width, height) = value.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 /// Width and offset of the shared keyboard focus ring.

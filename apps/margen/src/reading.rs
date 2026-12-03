@@ -52,6 +52,8 @@ struct Scope {
     /// The hover preview draws links as text that cannot be followed: a preview never changes
     /// the pane under it, nor opens a preview of its own.
     preview: bool,
+    /// Inside a quote or a callout, whose wash would swallow the plain code surface.
+    quote: bool,
 }
 
 impl Scope {
@@ -60,6 +62,7 @@ impl Scope {
         depth: 0,
         indent: 0,
         preview: false,
+        quote: false,
     };
 
     fn nested(self, indent: bool) -> Self {
@@ -108,6 +111,18 @@ impl ScopeGuard {
     fn nested(indent: bool) -> Self {
         let previous = scope();
         SCOPE.with(|scope| scope.set(previous.nested(indent)));
+        Self(previous)
+    }
+
+    /// Draw a quote's or a callout's blocks.
+    fn quote() -> Self {
+        let previous = scope();
+        SCOPE.with(|scope| {
+            scope.set(Scope {
+                quote: true,
+                ..previous
+            })
+        });
         Self(previous)
     }
 }
@@ -200,7 +215,7 @@ pub(crate) fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
     text(vault::note_title(&note.path))
         .key(pane_key(pane, "note-title"))
         .font(theme.note_title())
-        .color(theme.text_normal)
+        .color(theme.md.title)
         .w_full()
         .wrap()
         .mb(8.0)
@@ -248,11 +263,15 @@ pub(crate) fn properties(
                         .truncate()
                         .help_when_truncated(name.clone()),
                 )
-                .child(
-                    el().grow(1.0)
-                        .min_w(0.0)
-                        .child(property_value(theme, state, pane, &note.path, value, links)),
-                ),
+                .child(el().grow(1.0).min_w(0.0).child(property_value(
+                    theme,
+                    state,
+                    pane,
+                    &note.path,
+                    value,
+                    name.eq_ignore_ascii_case("tags"),
+                    links,
+                ))),
         );
     }
     block.child(
@@ -283,6 +302,7 @@ fn property_value(
     pane: usize,
     source: &str,
     value: &PropertyValue,
+    tags: bool,
     links: &LinkSeq,
 ) -> El {
     match value {
@@ -294,6 +314,11 @@ fn property_value(
                 .font(theme.ui(400.0))
                 .color(theme.text_faint)
         }
+        PropertyValue::List(items) if tags => row().w_full().flex_wrap().gap(4.0).children(
+            items
+                .iter()
+                .map(|item| tag_pill(theme, item.trim().trim_start_matches('#'))),
+        ),
         PropertyValue::List(items) => property_list(theme, state, pane, source, items, links),
         _ => property_flow(theme, state, pane, source, &value.text(), links),
     }
@@ -326,6 +351,20 @@ fn property_list(
             property_flow(theme, state, pane, source, item, links)
         }
     }))
+}
+
+/// One value of the `tags` property, drawn as the body draws a `#tag`.
+fn tag_pill(theme: &Theme, name: &str) -> El {
+    el().fill(theme.md.tag_bg)
+        .radius(10.0)
+        .px(8.0)
+        .py(1.0)
+        .child(
+            text(name.to_owned())
+                .font(theme.ui(400.0))
+                .color(theme.md.tag)
+                .nowrap(),
+        )
 }
 
 /// One list value as a pill. A `[[link]]` pill is a link: Return or a click opens the note, as
@@ -488,7 +527,7 @@ pub(crate) fn block_view(
         ),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
         BlockKind::Html(html) => text(html.clone())
-            .font(theme.code())
+            .font(theme.note_code())
             .color(theme.text_faint)
             .w_full()
             .wrap(),
@@ -542,7 +581,11 @@ fn heading_view(
         size * 0.85,
         links,
     )
-    .into_el(theme, font, theme.text_normal)
+    .into_el(
+        theme,
+        font,
+        theme.md.headings[usize::from(heading.level.clamp(1, 6)) - 1],
+    )
     .key(pane_key(pane, &format!("heading-{}", heading.id)))
     .w_full()
     .mt(margin)
@@ -608,10 +651,18 @@ fn paragraph(
             _ => {}
         }
     }
-    flow(theme, state, path, pane, inlines, 14.0, links)
-        .into_el(theme, theme.note(400.0), theme.text_normal)
-        .w_full()
-        .key(format!("pane:{pane}:paragraph-{start}"))
+    flow(
+        theme,
+        state,
+        path,
+        pane,
+        inlines,
+        theme.note_code().size,
+        links,
+    )
+    .into_el(theme, theme.note(400.0), theme.text_normal)
+    .w_full()
+    .key(format!("pane:{pane}:paragraph-{start}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,12 +679,17 @@ fn quote_view(
     let mut quote = col().key(key).w_full();
     if scope().indent < MAX_INDENT_DEPTH {
         quote = quote
-            .border_sides([0.0, 0.0, 0.0, 3.0], theme.accent.alpha(0.6))
-            .fill(theme.accent.alpha(0.04))
+            .border_sides([0.0, 0.0, 0.0, 3.0], theme.md.quote)
+            .fill(
+                theme
+                    .text_normal
+                    .alpha(if theme.dark { 0.035 } else { 0.03 }),
+            )
             .corners([0.0, 4.0, 4.0, 0.0])
             .pl(16.0)
             .py(4.0);
     }
+    let _quote = ScopeGuard::quote();
     quote.child(blocks_view(
         theme,
         state,
@@ -671,7 +727,7 @@ fn callout_view(
         .gap(10.0)
         .px(14.0)
         .py(10.0)
-        .fill(tint.alpha(if theme.dark { 0.06 } else { 0.05 }))
+        .fill(callout_wash(theme, tint))
         .corners([CALLOUT_RADIUS, CALLOUT_RADIUS, 0.0, 0.0]);
     if callout.folded.is_some() {
         header = header
@@ -681,11 +737,19 @@ fn callout_view(
             .hover_fill(tint.alpha(if theme.dark { 0.11 } else { 0.09 }))
             .on_press(move |s: &mut State| s.toggle_callout(fold_key.clone()));
     }
-    let title_view = flow(theme, state, path, pane, &callout.title, 13.0, links).into_el(
+    // The title takes the callout's tone, as Live Preview draws it; the tone reads at AA on
+    // the header's wash in both appearances.
+    let title_font = theme.heading(4);
+    let title_view = flow(
         theme,
-        theme.heading(4),
-        theme.text_normal,
-    );
+        state,
+        path,
+        pane,
+        &callout.title,
+        title_font.size * 0.85,
+        links,
+    )
+    .into_el(theme, title_font, tint);
     header = header
         .child(
             el().size(24.0, 24.0)
@@ -718,6 +782,7 @@ fn callout_view(
         .clip_rounded(CALLOUT_RADIUS)
         .child(header);
     if !folded {
+        let _quote = ScopeGuard::quote();
         container = container.child(col().w_full().px(16.0).pt(8.0).pb(13.0).gap(6.0).child(
             blocks_view(
                 theme,
@@ -734,19 +799,39 @@ fn callout_view(
     container
 }
 
+/// A callout's tone and icon. Each appearance has its own set of tones, and every tone is
+/// lifted to AA on the callout's own wash, so its title and badge read in a light theme and on
+/// a custom surface as well as on the dark default.
 pub(crate) fn callout_style(theme: &Theme, kind: &str) -> (Color, &'static rune::Icon) {
-    match kind {
-        "warning" | "caution" | "attention" => (tone("#e0b341"), &icons::CALLOUT_WARNING),
-        "danger" | "error" | "failure" | "fail" | "bug" | "missing" => {
-            (tone("#e05252"), &icons::CALLOUT_DANGER)
+    let pick = |dark: &str, light: &str| tone(if theme.dark { dark } else { light });
+    let (color, glyph) = match kind {
+        "warning" | "caution" | "attention" => {
+            (pick("#d8a657", "#9a5b00"), &icons::CALLOUT_WARNING)
         }
-        "success" | "check" | "done" => (tone("#4caf7d"), &icons::CALLOUT_SUCCESS),
-        "tip" | "hint" | "important" => (tone("#4cc2a5"), &icons::CALLOUT_TIP),
+        "danger" | "error" | "failure" | "fail" | "bug" | "missing" => {
+            (pick("#f28b82", "#c62828"), &icons::CALLOUT_DANGER)
+        }
+        "success" | "check" | "done" => (pick("#a9b665", "#15803d"), &icons::CALLOUT_SUCCESS),
+        "tip" | "hint" | "important" => (pick("#89b482", "#0f766e"), &icons::CALLOUT_TIP),
         "quote" | "cite" => (theme.text_muted, &icons::CALLOUT_QUOTE),
         "example" => (theme.accent, &icons::CALLOUT_INFO),
-        "abstract" | "summary" | "tldr" => (tone("#54c2c2"), &icons::CALLOUT_INFO),
-        _ => (tone("#7aa2f7"), &icons::CALLOUT_INFO),
-    }
+        "abstract" | "summary" | "tldr" => (pick("#7dc4c4", "#0e7490"), &icons::CALLOUT_INFO),
+        _ => (pick("#8ab4f8", "#2563eb"), &icons::CALLOUT_INFO),
+    };
+    (callout_ink(theme, color), glyph)
+}
+
+/// The header wash a callout of `tone` sits on.
+pub(crate) fn callout_wash(theme: &Theme, tone: Color) -> Color {
+    tone.alpha(if theme.dark { 0.06 } else { 0.05 })
+}
+
+/// `color` lifted toward the body text until it reads at AA on its callout's header wash.
+fn callout_ink(theme: &Theme, color: Color) -> Color {
+    let wash = theme
+        .bg_primary
+        .mix(color, if theme.dark { 0.06 } else { 0.05 });
+    crate::theme::legible(color, wash, theme.text_normal, 4.5)
 }
 
 fn tone(value: &str) -> Color {
@@ -792,12 +877,14 @@ fn list_view(
             Some(task) => task_marker(theme, task, format!("pane:{pane}:task-{start}-{index}")),
             None if list.ordered => text(format!("{}.", list.start + index as u64))
                 .font(theme.note(400.0))
-                .color(theme.text_muted)
+                .color(theme.md.list_marker)
                 .nowrap(),
-            None => el()
-                .size(BULLET_DOT, BULLET_DOT)
-                .radius(BULLET_DOT / 2.0)
-                .fill(theme.text_muted),
+            None => {
+                let dot = theme.bullet_dot();
+                el().size(dot, dot)
+                    .radius(dot / 2.0)
+                    .fill(theme.md.list_marker)
+            }
         };
         let mut content = col().gap(4.0);
         let container = if item_scope.indent <= MAX_INDENT_DEPTH {
@@ -838,9 +925,6 @@ fn list_view(
     block
 }
 
-/// A bullet's dot, in points.
-const BULLET_DOT: f32 = 5.0;
-
 fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
     let checked = task == TaskState::Checked;
     el().key(key)
@@ -848,8 +932,8 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         .label(crate::i18n::t(crate::i18n::Msg::Task))
         .checked(checked)
         .disabled(true)
-        .size(15.0, 15.0)
-        .radius(4.0)
+        .size(theme.task_marker(), theme.task_marker())
+        .radius((theme.task_marker() * 0.27).round())
         .fill(if checked {
             theme.accent
         } else {
@@ -865,7 +949,7 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         )
         .center()
         .child(if checked {
-            icon(&icons::CHECK, 11.0).color(theme.on_accent)
+            icon(&icons::CHECK, (theme.task_marker() * 0.72).round()).color(theme.on_accent)
         } else {
             el()
         })
@@ -890,7 +974,7 @@ fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, star
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.7))
                 .child(
                     text(lang.to_owned())
-                        .font(theme.mono_at(theme.code_size - 2.0).tracking(0.3))
+                        .font(theme.mono_at(theme.note_code().size - 2.0).tracking(0.3))
                         .color(theme.text_faint)
                         .nowrap(),
                 ),
@@ -899,7 +983,7 @@ fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, star
     block.child(
         el().w_full().px(16.0).py(12.0).child(
             rich(source.to_owned(), code_spans(theme, lang, source, 0))
-                .font(theme.code())
+                .font(theme.note_code())
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
@@ -912,20 +996,17 @@ fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, star
 /// contrast on `code_bg` in both palettes without reading as neon.
 pub(crate) fn code_ink(theme: &Theme, kind: core_markdown::TokenKind) -> Color {
     use core_markdown::TokenKind;
-    let calm = |color: Color, amount: f32| color.mix(theme.text_normal, amount);
+    // Keywords, strings and numbers take separate hues, so a highlighted block reads as code
+    // instead of one wash of the accent. A neutral preset keeps the accent-and-amber pairing.
     match kind {
         TokenKind::Plain => theme.text_normal,
-        TokenKind::Keyword | TokenKind::Macro | TokenKind::Tag => {
-            calm(theme.accent, if theme.dark { 0.18 } else { 0.10 })
-        }
-        TokenKind::Type | TokenKind::Function => {
-            calm(theme.link, if theme.dark { 0.48 } else { 0.38 })
-        }
-        TokenKind::String => calm(theme.warning, if theme.dark { 0.30 } else { 0.12 }),
-        TokenKind::Number => calm(theme.warning, if theme.dark { 0.08 } else { 0.0 }),
+        TokenKind::Keyword | TokenKind::Macro | TokenKind::Tag => theme.syntax.keyword,
+        TokenKind::Type | TokenKind::Function => theme.syntax.function,
+        TokenKind::String => theme.syntax.string,
+        TokenKind::Number => theme.syntax.number,
         TokenKind::Comment => theme.text_muted.mix(theme.text_faint, 0.5),
         TokenKind::Operator | TokenKind::Punctuation => theme.text_muted,
-        TokenKind::Property => calm(theme.text_muted, 0.4),
+        TokenKind::Property => theme.syntax.property,
     }
 }
 
@@ -984,7 +1065,8 @@ fn table_block(
     let columns = table.header.len();
     let weights = table_weights(table);
     let render_cell = |inlines: &[Inline], font: rune::TextStyle, color: Color| {
-        flow(theme, state, path, pane, inlines, 11.5, links)
+        let code = font.size * 0.9;
+        flow(theme, state, path, pane, inlines, code, links)
             .into_el(theme, font, color)
             .w_full()
             .wrap()
@@ -1000,13 +1082,9 @@ fn table_block(
     for row in &table.rows {
         let mut cells = Vec::with_capacity(columns);
         for (index, cell) in row.iter().enumerate() {
-            let color = if index == 0 || index + 1 == columns {
-                theme.text_normal
-            } else {
-                theme.text_muted
-            };
+            // Every column is data: none fades to muted ink.
             cells.push(
-                render_cell(cell, theme.table_text(400.0), color)
+                render_cell(cell, theme.table_text(400.0), theme.text_normal)
                     .align(alignment(table.alignments.get(index).copied())),
             );
         }
@@ -1032,8 +1110,12 @@ fn table_block(
         rows,
         &weights,
         &row_keys,
+        (1.0..NARROW_TABLE_PANE).contains(&state.pane_width(pane)),
     )
 }
+
+/// Below this pane width a table's cells pad less, so its columns keep their words.
+const NARROW_TABLE_PANE: f32 = 480.0;
 
 fn alignment(value: Option<Alignment>) -> Align {
     match value {
@@ -1488,25 +1570,64 @@ impl Flow {
                     self.spans.push(
                         Span::new(start, self.len())
                             .mono()
-                            .size(cx.theme.code_size)
-                            .color(cx.theme.text_normal)
-                            .bg(cx.theme.code_bg, cx.theme.code_size * 0.1),
+                            .size(code_size)
+                            .color(cx.theme.md.code)
+                            .bg(
+                                crate::editor_view::inline_code_bg(cx.theme, scope().quote),
+                                code_size * 0.1,
+                            ),
                     );
                 }
+                // A role's color goes on before its children, so a nested role (a link or
+                // code inside bold text) keeps its own ink.
                 Inline::Emphasis(children) => {
                     let start = self.len();
+                    let at = self.spans.len();
                     self.push_inlines(cx, children, code_size);
-                    self.spans.push(Span::new(start, self.len()).italic());
+                    self.spans.insert(
+                        at,
+                        Span::new(start, self.len())
+                            .italic()
+                            .color(cx.theme.md.italic),
+                    );
                 }
                 Inline::Strong(children) => {
                     let start = self.len();
+                    let at = self.spans.len();
                     self.push_inlines(cx, children, code_size);
-                    self.spans.push(Span::new(start, self.len()).weight(600.0));
+                    self.spans.insert(
+                        at,
+                        Span::new(start, self.len())
+                            .weight(600.0)
+                            .color(cx.theme.md.bold),
+                    );
                 }
                 Inline::Strike(children) => {
                     let start = self.len();
+                    let at = self.spans.len();
                     self.push_inlines(cx, children, code_size);
+                    self.spans
+                        .insert(at, Span::new(start, self.len()).color(cx.theme.md.strike));
                     self.strikes.push((start, self.len()));
+                }
+                Inline::Highlight(children) => {
+                    let start = self.len();
+                    self.push_inlines(cx, children, code_size);
+                    self.spans.insert(
+                        0,
+                        Span::new(start, self.len()).bg(cx.theme.md.highlight_bg, 2.0),
+                    );
+                }
+                Inline::Underline(children) => {
+                    let start = self.len();
+                    let at = self.spans.len();
+                    self.push_inlines(cx, children, code_size);
+                    self.spans.insert(
+                        at,
+                        Span::new(start, self.len())
+                            .color(cx.theme.md.underline)
+                            .underline(cx.theme.md.underline),
+                    );
                 }
                 Inline::Link { url, children } => {
                     let start = self.len();
@@ -1523,8 +1644,13 @@ impl Flow {
                     } else {
                         cx.theme.link
                     };
+                    let stroke = if missing {
+                        color
+                    } else {
+                        cx.theme.md.link_underline
+                    };
                     self.spans
-                        .push(Span::new(start, end).color(color).underline(color));
+                        .push(Span::new(start, end).color(color).underline(stroke));
                     if let Some(destination) = destination {
                         let id = match destination {
                             MarkdownDestination::External(url) => self.link_id("url", &url, None),
@@ -1552,15 +1678,12 @@ impl Flow {
                     let range = start..self.len();
                     self.spans.push(
                         Span::new(range.start, range.end)
-                            .color(cx.theme.accent)
-                            .size(11.5),
+                            .color(cx.theme.md.tag)
+                            .size(cx.theme.tag_size()),
                     );
                     self.boxes.push((
                         range,
-                        SpanBox::new()
-                            .bg(cx.theme.accent.alpha(0.10))
-                            .radius(999.0)
-                            .pad(5.0),
+                        SpanBox::new().bg(cx.theme.md.tag_bg).radius(999.0).pad(5.0),
                     ));
                 }
                 Inline::LineBreak => self.text.push('\n'),
@@ -1632,7 +1755,7 @@ impl Flow {
             self.spans.push(
                 Span::new(start, end)
                     .color(cx.theme.link)
-                    .underline(cx.theme.link),
+                    .underline(cx.theme.md.link_underline),
             );
             if !same_note || heading.is_some() {
                 let id = self.link_id("vault", target, heading);

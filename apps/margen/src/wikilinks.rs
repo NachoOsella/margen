@@ -14,9 +14,29 @@ use crate::widgets::Tier;
 use crate::{OpenKind, State};
 
 /// Widest the preview card gets, in points.
-const PREVIEW_WIDTH: f32 = 400.0;
+const PREVIEW_WIDTH: f32 = 460.0;
 /// Tallest the preview body gets before it scrolls, in points.
-const PREVIEW_MAX_HEIGHT: f32 = 420.0;
+const PREVIEW_MAX_HEIGHT: f32 = 480.0;
+const PREVIEW_MIN_HEIGHT: f32 = 240.0;
+
+/// The card's width: its full width, or what a small window leaves inside a 16-point margin.
+fn preview_width(state: &State) -> f32 {
+    if state.window_width > 0.0 {
+        (state.window_width - 32.0).min(PREVIEW_WIDTH)
+    } else {
+        PREVIEW_WIDTH
+    }
+}
+
+/// The body's tallest: most of a short window, up to [`PREVIEW_MAX_HEIGHT`].
+fn preview_max_height(state: &State) -> f32 {
+    let height = state.window_height();
+    if height > 0.0 {
+        (height * 0.62).clamp(PREVIEW_MIN_HEIGHT, PREVIEW_MAX_HEIGHT)
+    } else {
+        PREVIEW_MAX_HEIGHT
+    }
+}
 /// Points between the card and the link it belongs to.
 const PREVIEW_GAP: f32 = 6.0;
 /// How long a preview outlives the pointer leaving its link, so the pointer can reach the card.
@@ -372,7 +392,7 @@ pub fn overlay(theme: &Theme, state: &State) -> Option<El> {
         layer = Some(preview_view(theme, state, preview));
     }
     if let Some(target) = &state.wikilinks.create {
-        layer = Some(create_view(theme, target));
+        layer = Some(create_view(theme, state, target));
     }
     layer
 }
@@ -423,7 +443,7 @@ fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
         .key(body_key.clone())
         .w_full()
         .min_h(0.0)
-        .max_h(PREVIEW_MAX_HEIGHT)
+        .max_h(preview_max_height(state))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(18.0)
         .child(content);
@@ -444,8 +464,11 @@ fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
     let card = col()
         .key("wikilink-preview")
         .role("tooltip")
-        .label(format!("Preview of {}", preview.title))
-        .w(PREVIEW_WIDTH)
+        .label(match crate::i18n::active() {
+            crate::i18n::Lang::Es => format!("Vista previa de {}", preview.title),
+            crate::i18n::Lang::En => format!("Preview of {}", preview.title),
+        })
+        .w(preview_width(state))
         .fill(theme.bg_elevated)
         .border(1.0, theme.modal_border)
         .radius(PREVIEW_RADIUS)
@@ -477,7 +500,7 @@ fn preview_view(theme: &Theme, state: &State, preview: &Preview) -> El {
         .child(card)
 }
 
-fn create_view(theme: &Theme, target: &str) -> El {
+fn create_view(theme: &Theme, state: &State, target: &str) -> El {
     let confirm = crate::widgets::button(
         theme,
         "wikilink-create-confirm",
@@ -535,7 +558,7 @@ fn create_view(theme: &Theme, target: &str) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(theme.scrim())
         .items_center()
-        .pt(theme::PALETTE_TOP)
+        .pt(theme::palette_top(state.window_height()))
         .child(panel)
 }
 
@@ -793,7 +816,7 @@ mod ui_tests {
             .expect("preview content")
             .0;
         assert!(
-            body[3] <= PREVIEW_MAX_HEIGHT + 0.5,
+            body[3] <= preview_max_height(&rt.state) + 0.5,
             "the preview body is bounded: {body:?}"
         );
         assert!(

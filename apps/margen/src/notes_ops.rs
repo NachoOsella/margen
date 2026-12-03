@@ -2039,7 +2039,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
     let menu_rows = if bookmark.is_some() { 6.0 } else { 5.0 };
     let padding = 4.0;
     let divider_margin = 4.0;
-    let menu_height = menu_rows * theme::MENU_ROW_HEIGHT + 2.0 * (padding + divider_margin) + 1.0;
+    let menu_height = menu_rows * theme.menu_row_height() + 2.0 * (padding + divider_margin) + 1.0;
     let y = if state.window_height > 0.0 {
         menu.y.min((state.window_height - menu_height).max(0.0))
     } else {
@@ -2186,7 +2186,7 @@ fn menu_row(
         .press_on_return()
         .hover_group_pointer()
         .w_full()
-        .h(theme::MENU_ROW_HEIGHT)
+        .h(theme.menu_row_height())
         .px(8.0)
         .gap(10.0)
         .radius(theme::CONTROL_RADIUS)

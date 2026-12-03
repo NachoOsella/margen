@@ -611,14 +611,14 @@ fn back_body(theme: &Theme, state: &State, note: &str, back: &str) -> El {
     rich::render_back(theme, state, note, back, "study:back")
 }
 
-/// The rule between the question and the answer: an accent tick, micro-label, and hairline.
+/// The rule between the question and the answer: a micro-label between two hairlines.
 fn reveal_rule(theme: &Theme) -> El {
     row()
         .key("study:reveal-rule")
         .w_full()
         .items_center()
         .gap(10.0)
-        .child(el().w(18.0).h(2.0).radius(1.0).fill(theme.accent))
+        .child(el().w(18.0).h(1.0).fill(theme.border))
         .child(
             text(strings::answer_label())
                 .font(eyebrow(theme))

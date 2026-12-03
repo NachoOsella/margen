@@ -152,6 +152,102 @@ impl fmt::Display for ColorError {
 
 impl std::error::Error for ColorError {}
 
+/// Colors of the Markdown roles a note draws: the title, headings, emphasis and the inline marks.
+///
+/// A role left `None` follows the interface token [`MarkdownColors::fallback`] names, so a theme
+/// that only sets `[colors]`, an older theme file and the Obsidian presets keep their neutral
+/// ink while a preset such as Gruvbox Material gives every role a hue of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarkdownColors {
+    /// The note's own title above its text.
+    pub title: Option<Rgba>,
+    pub h1: Option<Rgba>,
+    pub h2: Option<Rgba>,
+    pub h3: Option<Rgba>,
+    pub h4: Option<Rgba>,
+    pub h5: Option<Rgba>,
+    pub h6: Option<Rgba>,
+    pub bold: Option<Rgba>,
+    pub italic: Option<Rgba>,
+    /// Text inside `<u>...</u>`.
+    pub underline: Option<Rgba>,
+    /// Text inside `~~...~~`.
+    pub strike: Option<Rgba>,
+    /// Text of inline code; it sits on `code_bg`.
+    pub code_text: Option<Rgba>,
+    /// Surface behind `==highlighted==` text, which keeps `text_normal` ink.
+    pub highlight_bg: Option<Rgba>,
+    /// Ink of a `#tag`.
+    pub tag_text: Option<Rgba>,
+    /// The stroke under a link, which may differ from the link's own ink.
+    pub link_underline: Option<Rgba>,
+    /// The rail beside a quote.
+    pub quote_border: Option<Rgba>,
+    /// Bullets and list numbers.
+    pub list_marker: Option<Rgba>,
+}
+
+/// The highlight surface a theme gets when it names none: a warm wash that keeps the theme's
+/// body text readable, never the accent.
+const HIGHLIGHT_DARK: Rgba = Rgba::rgb(0x46, 0x3b, 0x1f);
+const HIGHLIGHT_LIGHT: Rgba = Rgba::rgb(0xfd, 0xe8, 0x9a);
+
+macro_rules! markdown_roles {
+    ($($role:ident => $fallback:literal),+ $(,)?) => {
+        impl MarkdownColors {
+            /// Every Markdown role's TOML key, in editor order.
+            pub const fn roles() -> &'static [&'static str] {
+                &[$(stringify!($role)),+]
+            }
+
+            /// The role's own color, or `None` when it follows its fallback.
+            pub fn get(&self, role: &str) -> Option<Option<Rgba>> {
+                match role {
+                    $(stringify!($role) => Some(self.$role),)+
+                    _ => None,
+                }
+            }
+
+            /// The slot of one role by its TOML key.
+            pub fn get_mut(&mut self, role: &str) -> Option<&mut Option<Rgba>> {
+                match role {
+                    $(stringify!($role) => Some(&mut self.$role),)+
+                    _ => None,
+                }
+            }
+
+            /// The interface token a role follows while it has no color of its own. `highlight_bg`
+            /// names none: it falls back to a warm wash chosen by the theme's brightness.
+            pub fn fallback(role: &str) -> Option<&'static str> {
+                match role {
+                    $(stringify!($role) => Some($fallback).filter(|token: &&str| !token.is_empty()),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+markdown_roles!(
+    title => "text_normal",
+    h1 => "text_normal",
+    h2 => "text_normal",
+    h3 => "text_normal",
+    h4 => "text_normal",
+    h5 => "text_normal",
+    h6 => "text_muted",
+    bold => "text_normal",
+    italic => "text_normal",
+    underline => "text_normal",
+    strike => "text_faint",
+    code_text => "text_normal",
+    highlight_bg => "",
+    tag_text => "accent",
+    link_underline => "link",
+    quote_border => "accent",
+    list_marker => "text_faint",
+);
+
 /// Everything the shell paints, named as Obsidian names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -172,6 +268,8 @@ pub struct Theme {
     pub item_active: Rgba,
     pub item_hover: Rgba,
     pub tab_active: Rgba,
+    /// The Markdown roles, read from the optional `[markdown]` table.
+    pub markdown: MarkdownColors,
 }
 
 impl Default for Theme {
@@ -245,6 +343,7 @@ impl Theme {
             item_active: Rgba::rgb(0x36, 0x36, 0x36),
             item_hover: Rgba::rgb(0x2a, 0x2a, 0x2a),
             tab_active: Rgba::rgb(0x1e, 0x1e, 0x1e),
+            markdown: MarkdownColors::default(),
         }
     }
 
@@ -268,10 +367,13 @@ impl Theme {
             item_active: Rgba::rgb(0xe4, 0xe4, 0xe4),
             item_hover: Rgba::rgb(0xef, 0xef, 0xef),
             tab_active: Rgba::rgb(0xff, 0xff, 0xff),
+            markdown: MarkdownColors::default(),
         }
     }
 
-    /// Gruvbox Material's hard dark surfaces and material foregrounds.
+    /// Gruvbox Material's hard dark surfaces and material foregrounds. The material green is
+    /// the interactive accent; the note's roles take the rest of the material hues, so a heading,
+    /// a bold run and a link each read at a glance without tinting everything green.
     pub fn gruvbox_material_dark_hard() -> Self {
         Self {
             bg_primary: Rgba::rgb(0x1d, 0x20, 0x21),
@@ -282,11 +384,26 @@ impl Theme {
             text_muted: Rgba::rgb(0xa8, 0x99, 0x84),
             // Material gray #928374 is 4.47:1 on hard dark; lift it slightly for AA.
             text_faint: Rgba::rgb(0x94, 0x85, 0x76),
-            accent: Rgba::rgb(0xd8, 0xa6, 0x57),
+            accent: Rgba::rgb(0xa9, 0xb6, 0x65),
             link: Rgba::rgb(0x7d, 0xae, 0xa3),
             item_active: Rgba::rgb(0x3c, 0x38, 0x36),
             item_hover: Rgba::rgb(0x28, 0x28, 0x28),
             tab_active: Rgba::rgb(0x1d, 0x20, 0x21),
+            markdown: MarkdownColors {
+                title: Some(Rgba::rgb(0xea, 0x69, 0x62)),
+                h1: Some(Rgba::rgb(0xea, 0x69, 0x62)),
+                h2: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
+                h3: Some(Rgba::rgb(0xd8, 0xa6, 0x57)),
+                h4: Some(Rgba::rgb(0xa9, 0xb6, 0x65)),
+                h5: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                h6: Some(Rgba::rgb(0xd3, 0x86, 0x9b)),
+                bold: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
+                italic: Some(Rgba::rgb(0xa9, 0xb6, 0x65)),
+                code_text: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                highlight_bg: Some(Rgba::rgb(0x45, 0x3a, 0x22)),
+                quote_border: Some(Rgba::rgb(0x7c, 0x6f, 0x64)),
+                ..MarkdownColors::default()
+            },
         }
     }
 
@@ -320,6 +437,21 @@ impl Theme {
         }
     }
 
+    /// The color a Markdown role draws with: its own, or the token it falls back to.
+    pub fn markdown_color(&self, role: &str) -> Option<Rgba> {
+        let own = self.markdown.get(role)?;
+        Some(own.unwrap_or_else(|| self.markdown_fallback(role)))
+    }
+
+    /// What a role draws with while it has no color of its own.
+    pub fn markdown_fallback(&self, role: &str) -> Rgba {
+        match MarkdownColors::fallback(role).and_then(|token| self.token(token)) {
+            Some(color) => color,
+            None if self.is_dark() => HIGHLIGHT_DARK,
+            None => HIGHLIGHT_LIGHT,
+        }
+    }
+
     /// Picks dark chrome when white has more contrast on the main surface than black.
     pub fn is_dark(&self) -> bool {
         self.bg_primary.luminance() < 0.179
@@ -343,6 +475,20 @@ impl Theme {
                 let _ = writeln!(source, "{key} = \"{value}\"");
             }
         }
+        // A role is written when it has a color of its own that the base does not share.
+        let mut roles = String::new();
+        for role in MarkdownColors::roles() {
+            let Some(Some(value)) = self.markdown.get(role) else {
+                continue;
+            };
+            if base.as_ref().and_then(|palette| palette.markdown.get(role)) != Some(Some(value)) {
+                let _ = writeln!(roles, "{role} = \"{value}\"");
+            }
+        }
+        if !roles.is_empty() {
+            source.push_str("\n[markdown]\n");
+            source.push_str(&roles);
+        }
         source
     }
 }
@@ -356,6 +502,9 @@ impl Theme {
 ///
 /// [colors]
 /// accent = "#ff7b72"
+///
+/// [markdown]
+/// h1 = "#ea6962"
 /// ```
 ///
 /// A `base` naming a built-in palette wins over `fallback`. Without one, the caller's selection
@@ -401,6 +550,29 @@ pub fn load_theme_with_base(
         };
         match value.as_str().map(Rgba::parse) {
             Some(Ok(color)) => *token = color,
+            Some(Err(error)) => {
+                warnings.invalid(key, format!("{error}; keeping the fallback value"))
+            }
+            None => warnings.invalid(
+                key,
+                format!(
+                    "expected a hex color string, found {}; keeping the fallback value",
+                    value.type_str()
+                ),
+            ),
+        }
+    }
+
+    // `[markdown]` is optional: a theme written before it existed keeps its base's roles.
+    let mut markdown = reader::table(&mut warnings, "", &mut root, "markdown");
+    for (name, value) in std::mem::take(&mut markdown) {
+        let key = reader::path("markdown", &name);
+        let Some(slot) = theme.markdown.get_mut(&name) else {
+            warnings.unknown(key);
+            continue;
+        };
+        match value.as_str().map(Rgba::parse) {
+            Some(Ok(color)) => *slot = Some(color),
             Some(Err(error)) => {
                 warnings.invalid(key, format!("{error}; keeping the fallback value"))
             }

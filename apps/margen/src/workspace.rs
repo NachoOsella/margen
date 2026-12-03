@@ -336,20 +336,9 @@ fn tab_view(
                 .a11y_hidden(),
         );
     }
-    if active {
-        frame = frame.child(
-            el().absolute(theme::TAB_RADIUS, 0.0)
-                .w(width - 2.0 * theme::TAB_RADIUS)
-                .h(2.0)
-                .radius(1.0)
-                .fill(if state.active_pane == pane_index {
-                    theme.accent.alpha(0.85)
-                } else {
-                    theme.text_faint.alpha(0.5)
-                })
-                .a11y_hidden(),
-        );
-    }
+    // The active tab joins the note surface under it and needs no bar on top. In a split, the
+    // active pane's tab keeps full ink and the other pane's active tab steps back to muted.
+    let pane_focused = state.active_pane == pane_index;
     frame
         .child(
             row()
@@ -371,7 +360,7 @@ fn tab_view(
                 .child(
                     text(title.clone())
                         .font(theme.ui(if active { 500.0 } else { 400.0 }))
-                        .color(if active {
+                        .color(if active && pane_focused {
                             theme.text_normal
                         } else {
                             theme.text_muted

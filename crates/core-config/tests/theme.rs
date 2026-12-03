@@ -243,3 +243,136 @@ fn a_colors_table_of_the_wrong_type_keeps_the_fallback() {
 fn text_that_is_not_toml_is_an_error() {
     assert!(load_theme("[colors\naccent = ", &Theme::obsidian_dark()).is_err());
 }
+
+#[test]
+fn gruvbox_material_draws_its_roles_in_material_hues_over_a_green_accent() {
+    let theme = Theme::gruvbox_material_dark_hard();
+    assert_eq!(theme.bg_primary, color("#1d2021"));
+    assert_eq!(theme.bg_secondary, color("#181a1b"));
+    assert_eq!(theme.code_bg, color("#282828"));
+    assert_eq!(theme.accent, color("#a9b665"));
+    assert_eq!(theme.link, color("#7daea3"));
+    assert_eq!(theme.text_normal, color("#d4be98"));
+    for (role, hex) in [
+        ("title", "#ea6962"),
+        ("h1", "#ea6962"),
+        ("h2", "#e78a4e"),
+        ("bold", "#e78a4e"),
+        ("h3", "#d8a657"),
+        ("h4", "#a9b665"),
+        ("italic", "#a9b665"),
+        ("h5", "#89b482"),
+        ("code_text", "#89b482"),
+        ("h6", "#d3869b"),
+        ("tag_text", "#a9b665"),
+        ("link_underline", "#7daea3"),
+    ] {
+        assert_eq!(theme.markdown_color(role), Some(color(hex)), "{role}");
+    }
+}
+
+#[test]
+fn every_markdown_role_of_every_preset_reads_at_aa() {
+    for preset in Theme::presets() {
+        let theme = Theme::builtin(preset.id).unwrap();
+        let ink = |role: &str| theme.markdown_color(role).unwrap();
+        for role in core_config::MarkdownColors::roles() {
+            let surface = match *role {
+                "code_text" => theme.code_bg,
+                "highlight_bg" | "quote_border" | "link_underline" => continue,
+                _ => theme.bg_primary,
+            };
+            let ratio = ink(role).contrast_ratio(surface);
+            assert!(ratio >= 4.5, "{}: {role} has {ratio}:1", preset.id);
+        }
+        let ratio = theme.text_normal.contrast_ratio(ink("highlight_bg"));
+        assert!(
+            ratio >= 4.5,
+            "{}: highlighted text has {ratio}:1",
+            preset.id
+        );
+        // The quote rail is a graphic, so 3:1 is enough.
+        let ratio = ink("quote_border").contrast_ratio(theme.bg_primary);
+        assert!(ratio >= 3.0, "{}: quote rail has {ratio}:1", preset.id);
+    }
+}
+
+#[test]
+fn the_obsidian_presets_keep_their_neutral_roles() {
+    for theme in [Theme::obsidian_dark(), Theme::obsidian_light()] {
+        assert_eq!(theme.markdown, core_config::MarkdownColors::default());
+        assert_eq!(theme.markdown_color("h1"), Some(theme.text_normal));
+        assert_eq!(theme.markdown_color("h6"), Some(theme.text_muted));
+        assert_eq!(theme.markdown_color("tag_text"), Some(theme.accent));
+        assert_eq!(theme.markdown_color("link_underline"), Some(theme.link));
+        assert_eq!(theme.markdown_color("made_up"), None);
+    }
+}
+
+#[test]
+fn a_theme_without_a_markdown_table_inherits_its_base_roles_without_warnings() {
+    let loaded = load_theme(
+        "base = \"gruvbox-material-dark-hard\"\n\n[colors]\naccent = \"#ff0000\"\n",
+        &Theme::obsidian_light(),
+    )
+    .expect("valid TOML");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(
+        loaded.value.markdown,
+        Theme::gruvbox_material_dark_hard().markdown
+    );
+    // A role that follows a token follows the theme's own value of it.
+    assert_eq!(
+        loaded.value.markdown_color("tag_text"),
+        Some(color("#ff0000"))
+    );
+}
+
+#[test]
+fn markdown_roles_round_trip_and_write_only_what_differs() {
+    let mut theme = Theme::gruvbox_material_dark_hard();
+    *theme.markdown.get_mut("h1").unwrap() = Some(color("#ff8800"));
+    *theme.markdown.get_mut("underline").unwrap() = Some(color("#89b482"));
+    let source = theme.to_toml(Some("gruvbox-material-dark-hard"));
+    assert!(source.contains("[markdown]"), "{source}");
+    assert!(source.contains("h1 = \"#ff8800\""), "{source}");
+    assert!(source.contains("underline = \"#89b482\""), "{source}");
+    assert!(
+        !source.contains("h2 ="),
+        "unchanged roles are omitted: {source}"
+    );
+    let (loaded, base) =
+        core_config::load_theme_with_base(&source, &Theme::obsidian_dark()).unwrap();
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.value, theme);
+    assert_eq!(base.as_deref(), Some("gruvbox-material-dark-hard"));
+
+    // Without a base every role of its own is written.
+    let source = theme.to_toml(None);
+    let loaded = load_theme(&source, &Theme::obsidian_dark()).unwrap();
+    assert_eq!(loaded.value, theme);
+    // An unchanged Obsidian theme writes no markdown table at all.
+    assert!(
+        !Theme::obsidian_dark()
+            .to_toml(Some("obsidian-dark"))
+            .contains("markdown")
+    );
+}
+
+#[test]
+fn unknown_or_malformed_markdown_roles_are_warnings() {
+    let fallback = Theme::obsidian_dark();
+    let loaded = load_theme(
+        "[markdown]\nh1 = \"nope\"\nh9 = \"#ffffff\"\nbold = 3\nh2 = \"#123456\"\n",
+        &fallback,
+    )
+    .expect("valid TOML");
+    assert_eq!(loaded.value.markdown.h1, None);
+    assert_eq!(loaded.value.markdown.h2, Some(color("#123456")));
+    for key in ["markdown.h1", "markdown.h9", "markdown.bold"] {
+        assert!(
+            loaded.warnings.iter().any(|warning| warning.key == key),
+            "no warning for `{key}`"
+        );
+    }
+}

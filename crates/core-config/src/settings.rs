@@ -128,7 +128,7 @@ impl General {
 pub struct Editor {
     /// Note text size in logical pixels.
     pub font_size: f32,
-    /// Line height as a multiple of the font size. Obsidian's 16/24 pair is 1.5.
+    /// Line height as a multiple of the font size. The default 1.6 gives 17 px text a 27 px line.
     pub line_height: f32,
     /// Widest a line of note text may get, in logical pixels.
     pub line_width: f32,
@@ -141,9 +141,9 @@ pub struct Editor {
 impl Default for Editor {
     fn default() -> Self {
         Self {
-            font_size: 16.0,
-            line_height: 1.5,
-            line_width: 700.0,
+            font_size: 17.0,
+            line_height: 1.6,
+            line_width: 760.0,
             readable_line_length: true,
             view_mode: ViewMode::Live,
         }
@@ -430,8 +430,8 @@ impl Default for Appearance {
             ui_font: String::new(),
             text_font: String::new(),
             code_font: String::new(),
-            ui_font_size: 13.0,
-            code_font_size: 13.0,
+            ui_font_size: 14.0,
+            code_font_size: 14.5,
             motion: MotionPreference::Full,
         }
     }

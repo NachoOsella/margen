@@ -32,6 +32,8 @@ The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`t
 
 `[appearance].theme` in `.app/settings.toml` names a built-in palette or a file at `.app/themes/<name>.toml`. Empty names and the Obsidian names follow `[appearance].mode`. Other built-in palettes use their own colors. A custom theme can declare a built-in `base` and override tokens under `[colors]`. Without a base, missing colors follow the Obsidian mode. The palette editor fixes the base to the one shown when the first edit is made, so saved edits look the same when reopened.
 
+The colors of the note itself live in an optional `[markdown]` table: `title`, `h1` to `h6`, `bold`, `italic`, `underline`, `strike`, `code_text`, `highlight_bg`, `tag_text`, `link_underline`, `quote_border` and `list_marker`. A role a theme does not name follows the interface token it belongs to: the Obsidian presets keep their neutral ink, a custom theme inherits its base's roles, and a file written before the table existed loads without warnings. `to_toml` writes only the roles that differ from the base. The note text roles a reader draws pass through a contrast floor of 4.5:1 against the surface they sit on, so a dim custom pick still reads; surfaces, rails and link strokes are drawn as chosen.
+
 Theme names use lowercase ASCII letters, numbers, hyphens, and underscores. Palette edits preview in memory until **Save theme** writes the file. A save refuses to overwrite a file changed since it was loaded. Deleting a theme moves its file to the vault trash. Font preferences store family names or comma-separated fallback lists, not font files. The fonts need to be installed on each device.
 
 ## Dependency evaluation

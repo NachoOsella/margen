@@ -192,6 +192,18 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
             "settings:theme:create",
             "theme, palette, custom, tema, paleta, personalizado",
         ),
+        // The Markdown colors live in a custom theme's studio; the row leads to creating one.
+        Hit {
+            id: "theme:markdown-colors".to_owned(),
+            ..themes(
+                Page::Appearance,
+                Msg::CustomThemes,
+                Msg::MarkdownColors,
+                "settings:theme:create",
+                "markdown, heading, title, bold, italic, underline, highlight, tag, code, quote, \
+                 encabezado, titulo, negrita, cursiva, subrayado, resaltado, etiqueta, codigo, cita",
+            )
+        },
         // Motion sits under both Appearance tabs; the jump opens the gallery, never the studio.
         themes(
             Page::Appearance,

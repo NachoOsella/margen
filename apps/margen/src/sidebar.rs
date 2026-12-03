@@ -297,7 +297,7 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            theme::TREE_ROW_HEIGHT,
+            theme.tree_row_height(),
             move |_: &State, index| Cow::Owned(format!("tree:{}", key_rows[index].path)),
             move |state: &State, index| entry_row(&style, state, &build_rows[index]),
         )
@@ -392,9 +392,10 @@ struct RowStyle {
     item_active: Color,
     item_hover: Color,
     border: Color,
-    accent: Color,
     tint: Color,
     dark: bool,
+    /// One row's height, from the interface text size.
+    row_height: f32,
 }
 
 impl RowStyle {
@@ -408,9 +409,9 @@ impl RowStyle {
             item_active: theme.item_active,
             item_hover: theme.item_hover,
             border: theme.border,
-            accent: theme.accent,
             tint: theme.tint,
             dark: theme.dark,
+            row_height: theme.tree_row_height(),
         }
     }
 
@@ -554,7 +555,7 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
         .focusable(true)
         .level(node.depth as u32 + 1)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT)
+        .h(style.row_height)
         .pl(TREE_PAD)
         .radius(theme::TREE_ROW_RADIUS)
         .fill(if selected {
@@ -595,14 +596,8 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
     }
 
     if selected {
-        row = row.current(Current::Page).focus_selected(true).child(
-            el().absolute(0.0, 5.0)
-                .w(2.0)
-                .h(theme::TREE_ROW_HEIGHT - 10.0)
-                .radius(1.0)
-                .fill(style.accent)
-                .a11y_hidden(),
-        );
+        // The open note's row is marked by its pill and weight, as in Obsidian: no accent bar.
+        row = row.current(Current::Page).focus_selected(true);
     }
     for level in 0..node.depth {
         row = row.child(

@@ -433,14 +433,14 @@ impl<'a> Builder<'a> {
             match event {
                 Event::End(tag_end) if same_tag(tag_end, &end) => {
                     self.position += 1;
-                    return inlines;
+                    return pair_highlights(inlines);
                 }
-                Event::End(tag_end) if is_block_end(tag_end) => return inlines,
-                Event::Start(tag) if is_block_start(tag) => return inlines,
+                Event::End(tag_end) if is_block_end(tag_end) => return pair_highlights(inlines),
+                Event::Start(tag) if is_block_start(tag) => return pair_highlights(inlines),
                 _ => self.inline_event(&mut inlines),
             }
         }
-        inlines
+        pair_highlights(inlines)
     }
 
     fn inline_run(&mut self) -> Vec<Inline> {
@@ -452,7 +452,26 @@ impl<'a> Builder<'a> {
                 _ => self.inline_event(&mut inlines),
             }
         }
-        inlines
+        pair_highlights(inlines)
+    }
+
+    /// The closing tag of a nonempty, non-nested underline in the same inline container.
+    fn underline_close(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for (index, (event, _)) in self.events.iter().enumerate().skip(open + 1) {
+            match event {
+                Event::InlineHtml(html) if html.eq_ignore_ascii_case("<u>") => return None,
+                Event::InlineHtml(html) if depth == 0 && html.eq_ignore_ascii_case("</u>") => {
+                    return (index > open + 1).then_some(index);
+                }
+                Event::Start(tag) if is_block_start(tag) => return None,
+                Event::End(tag_end) if is_block_end(tag_end) => return None,
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        None
     }
 
     fn inline_event(&mut self, out: &mut Vec<Inline>) {
@@ -464,7 +483,7 @@ impl<'a> Builder<'a> {
                 let span = range.clone();
                 self.position += 1;
                 if self.source.get(span.clone()) == Some(&**text) {
-                    crate::tags::push_text(out, text, escaped(self.source, span.start));
+                    push_marked_text(out, text, escaped(self.source, span.start));
                 } else {
                     // An entity or a decoded escape: never a tag, whatever it decodes to.
                     crate::tags::push_decoded(out, text);
@@ -476,8 +495,26 @@ impl<'a> Builder<'a> {
                 self.position += 1;
             }
             Event::InlineHtml(html) => {
-                out.push(Inline::Html(html.to_string()));
-                self.position += 1;
+                let open = self.position;
+                match html
+                    .eq_ignore_ascii_case("<u>")
+                    .then(|| self.underline_close(open))
+                    .flatten()
+                {
+                    Some(close) => {
+                        self.position += 1;
+                        let mut children = Vec::new();
+                        while self.position < close {
+                            self.inline_event(&mut children);
+                        }
+                        self.position = close + 1;
+                        out.push(Inline::Underline(pair_highlights(children)));
+                    }
+                    None => {
+                        out.push(Inline::Html(html.to_string()));
+                        self.position += 1;
+                    }
+                }
             }
             Event::InlineMath(math) => {
                 self.verbatim.push(self.range());
@@ -831,6 +868,113 @@ fn is_block_end(tag_end: &TagEnd) -> bool {
             | TagEnd::DefinitionListTitle
             | TagEnd::DefinitionListDefinition
     )
+}
+
+/// Stands for one `==` delimiter between parsing a run and pairing its delimiters. It never
+/// leaves the parser: [`pair_highlights`] turns every one into a highlight or back into text.
+const HIGHLIGHT_MARK: &str = "\u{0}==";
+
+fn is_mark(inline: &Inline) -> bool {
+    matches!(inline, Inline::Html(html) if html == HIGHLIGHT_MARK)
+}
+
+/// Push a literal text run, keeping every `==` (exactly two equals signs) as a delimiter mark.
+/// An escaped first character cannot open one, as a `\=` arrives as its own decoded run.
+fn push_marked_text(out: &mut Vec<Inline>, text: &str, escaped_first: bool) {
+    let bytes = text.as_bytes();
+    let mut rest = 0;
+    let mut index = 0;
+    let mut first = escaped_first;
+    while index < bytes.len() {
+        if bytes[index] != b'=' {
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        while index < bytes.len() && bytes[index] == b'=' {
+            index += 1;
+        }
+        let after_escape = run_start == 0 && escaped_first;
+        if index - run_start == 2 && !after_escape {
+            crate::tags::push_text(out, &text[rest..run_start], first);
+            first = false;
+            out.push(Inline::Html(HIGHLIGHT_MARK.to_owned()));
+            rest = index;
+        }
+    }
+    crate::tags::push_text(out, &text[rest..], first && rest == 0);
+}
+
+/// Pairs the `==` marks of one inline container into highlights. An opening mark needs text
+/// right after it and a closing one text right before it, as in Obsidian; any mark left over
+/// is the text `==` again.
+fn pair_highlights(inlines: Vec<Inline>) -> Vec<Inline> {
+    if !inlines.iter().any(is_mark) {
+        return inlines;
+    }
+    let opens = |next: Option<&Inline>| match next {
+        Some(Inline::Text(text)) => text.chars().next().is_some_and(|c| !c.is_whitespace()),
+        Some(inline) => !is_mark(inline),
+        None => false,
+    };
+    let closes = |previous: Option<&Inline>| match previous {
+        Some(Inline::Text(text)) => text.chars().next_back().is_some_and(|c| !c.is_whitespace()),
+        Some(inline) => !is_mark(inline),
+        None => false,
+    };
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    // Where the open highlight's content starts in `out`.
+    let mut open: Option<usize> = None;
+    let mut items = inlines.into_iter().peekable();
+    while let Some(inline) = items.next() {
+        if !is_mark(&inline) {
+            push_inline(&mut out, inline);
+            continue;
+        }
+        match open {
+            Some(start) if out.len() > start && closes(out.last()) => {
+                let children = out.split_off(start);
+                // Drop the opening mark, which held its place.
+                out.pop();
+                push_inline(&mut out, Inline::Highlight(children));
+                open = None;
+            }
+            _ if opens(items.peek()) => {
+                if let Some(start) = open.take() {
+                    // An earlier opener that never closed is plain text.
+                    out[start - 1] = Inline::Text("==".to_owned());
+                }
+                // The mark stays in place, so text after it never joins the text before.
+                out.push(inline);
+                open = Some(out.len());
+            }
+            _ => push_inline(&mut out, Inline::Text("==".to_owned())),
+        }
+    }
+    if let Some(start) = open {
+        out[start - 1] = Inline::Text("==".to_owned());
+    }
+    merge_text(out)
+}
+
+/// Appends `inline`, joining it to a text run it continues.
+fn push_inline(out: &mut Vec<Inline>, inline: Inline) {
+    match (out.last_mut(), inline) {
+        (Some(Inline::Text(previous)), Inline::Text(text)) => previous.push_str(&text),
+        (_, inline) => out.push(inline),
+    }
+}
+
+/// Joins adjacent text runs and drops empty ones.
+fn merge_text(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::with_capacity(inlines.len());
+    for inline in inlines {
+        if matches!(&inline, Inline::Text(text) if text.is_empty()) {
+            continue;
+        }
+        push_inline(&mut out, inline);
+    }
+    out
 }
 
 /// Whether the character at `offset` was backslash-escaped. `pulldown-cmark` leaves the backslash

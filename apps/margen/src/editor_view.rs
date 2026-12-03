@@ -39,7 +39,7 @@ use crate::i18n::{self, Msg};
 use crate::icons;
 use crate::reading;
 use crate::save::{self, SaveJob, SaveMessage, SaveResult};
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::vault::{self, LoadedNote};
 use crate::{PendingAction, State, Tab, pane_key, pane_viewport};
 
@@ -1459,15 +1459,38 @@ fn rich_palette() -> RichStyle {
     style
 }
 
-fn heading_size(level: u8) -> f32 {
-    match level {
-        1 => theme::h1().size,
-        2 => theme::h2().size,
-        3 => theme::h3().size,
-        4 => theme::h4().size,
-        5 => theme::h5().size,
-        _ => theme::h6().size,
+/// The ranges of `<u>...</u>` pairs on one line, outside inline code: the two tags and the
+/// text between them. Only the bare tags count, with no attributes and not escaped, the same
+/// bounded form the reading view underlines; anything else stays text.
+fn underline_runs(
+    text: &str,
+    code: &[std::ops::Range<usize>],
+) -> Vec<(
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+)> {
+    let lower = text.to_ascii_lowercase();
+    let free = |at: usize, len: usize| {
+        !text[..at].ends_with('\\')
+            && !code
+                .iter()
+                .any(|range| range.start < at + len && at < range.end)
+    };
+    let mut runs = Vec::new();
+    let mut open = None;
+    for (at, _) in lower.match_indices('<') {
+        if lower[at..].starts_with("<u>") && free(at, 3) {
+            open = Some(at);
+        } else if lower[at..].starts_with("</u>")
+            && free(at, 4)
+            && let Some(start) = open.take()
+            && at > start + 3
+        {
+            runs.push((start..start + 3, start + 3..at, at..at + 4));
+        }
     }
+    runs
 }
 
 /// Styled spans, strike ranges and line fills for one editor.
@@ -1579,6 +1602,10 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         {
             callout_tone = None;
         }
+        let in_quote = line
+            .spans
+            .iter()
+            .any(|styled| matches!(styled.syntax, Syntax::Quote));
         if line.in_code {
             if end > base {
                 fills.push(LineFill::new(base, end).bg(theme.code_bg).radius(0.0));
@@ -1586,7 +1613,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             spans.push(
                 Span::new(base, end)
                     .mono()
-                    .size(theme.code_size)
+                    .size(theme.note_code().size)
                     .color(theme.text_normal),
             );
         } else if line
@@ -1607,7 +1634,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     theme
                         .text_normal
                         .alpha(if theme.dark { 0.035 } else { 0.03 }),
-                    Some((2.0, theme.accent.alpha(0.6))),
+                    Some((2.0, theme.md.quote)),
                 ),
             };
             // Consecutive quote lines share one fill, so the wash runs unbroken through the
@@ -1642,42 +1669,50 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                 continue;
             }
             let span = match styled.syntax {
-                Syntax::Heading(level) => Span::new(start, stop)
-                    .size(heading_size(level))
-                    .weight(600.0),
-                Syntax::Bold => Span::new(start, stop).weight(600.0),
-                Syntax::Italic => Span::new(start, stop).italic(),
+                Syntax::Heading(level) => {
+                    let index = usize::from(level.clamp(1, 6)) - 1;
+                    Span::new(start, stop)
+                        .size(theme.heading(level).size)
+                        .weight(600.0)
+                        .color(theme.md.headings[index])
+                }
+                Syntax::Bold => Span::new(start, stop).weight(600.0).color(theme.md.bold),
+                Syntax::Italic => Span::new(start, stop).italic().color(theme.md.italic),
                 Syntax::Strike => {
                     strikes.push((start, stop, Some(theme.text_muted)));
-                    continue;
+                    Span::new(start, stop).color(theme.md.strike)
                 }
                 Syntax::InlineCode => Span::new(start, stop)
                     .mono()
-                    .size(theme.code_size)
-                    .color(theme.text_normal)
-                    .bg(theme.code_bg, 2.0),
-                Syntax::Highlight => Span::new(start, stop).bg(theme.accent.alpha(0.18), 2.0),
+                    .size(theme.note_code().size)
+                    .color(theme.md.code)
+                    .bg(inline_code_bg(theme, in_quote), 2.0),
+                Syntax::Highlight => Span::new(start, stop).bg(theme.md.highlight_bg, 2.0),
                 Syntax::Link => Span::new(start, stop)
                     .color(theme.link)
-                    .underline(theme.link),
+                    .underline(theme.md.link_underline),
                 Syntax::Tag => Span::new(start, stop)
-                    .color(theme.accent)
-                    .bg(theme.accent.alpha(0.10), 3.0),
+                    .color(theme.md.tag)
+                    .bg(theme.md.tag_bg, 3.0),
                 Syntax::WikiLink => {
                     let target = editor.buffer.slice(start..stop);
                     let resolved = state.resolve_link(&note.path, &target).is_some();
-                    let color = if resolved {
-                        theme.link
+                    if resolved {
+                        Span::new(start, stop)
+                            .color(theme.link)
+                            .underline(theme.md.link_underline)
                     } else {
-                        theme.text_muted
-                    };
-                    Span::new(start, stop).color(color).underline(color)
+                        Span::new(start, stop)
+                            .color(theme.text_muted)
+                            .underline(theme.text_muted)
+                    }
                 }
-                Syntax::ListMarker => Span::new(start, stop).color(theme.text_muted),
-                // Off the caret's line the rail stands for the `>` markers, so they keep their
-                // room as the rail's gutter and draw nothing.
+                Syntax::ListMarker => Span::new(start, stop).color(theme.md.list_marker),
+                // Off the caret's line the rail stands for the `>` markers. The quote block's
+                // indent is the rail's gutter, so the markers take no room: a kept `> ` would
+                // push the first line right of the lines that wrap under it.
                 Syntax::Quote if !active.contains(&line.line) => {
-                    Span::new(start, stop).color(Color::TRANSPARENT)
+                    Span::new(start, stop).size(CONCEALED_SIZE)
                 }
                 Syntax::Quote => Span::new(start, stop).color(theme.text_faint),
                 Syntax::Task { .. }
@@ -1694,6 +1729,33 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                 Syntax::Task { .. } => Span::new(start, stop).color(theme.text_faint),
             };
             spans.push(span);
+        }
+        if !line.in_code && editor.mode == Mode::Live {
+            let text = editor.buffer.slice(base..end);
+            if text.contains('<') {
+                let code: Vec<_> = line
+                    .spans
+                    .iter()
+                    .filter(|styled| matches!(styled.syntax, Syntax::InlineCode))
+                    .map(|styled| styled.range.clone())
+                    .collect();
+                let revealed = active.contains(&line.line);
+                for (open, body, close) in underline_runs(&text, &code) {
+                    spans.push(
+                        Span::new(base + body.start, base + body.end)
+                            .color(theme.md.underline)
+                            .underline(theme.md.underline),
+                    );
+                    for tag in [open, close] {
+                        let tag = Span::new(base + tag.start, base + tag.end);
+                        spans.push(if revealed {
+                            tag.color(theme.text_faint)
+                        } else {
+                            tag.size(CONCEALED_SIZE)
+                        });
+                    }
+                }
+            }
         }
         for range in &line.conceal {
             let start = base + range.start;
@@ -1725,6 +1787,18 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         }
     }
     (spans, strikes, fills)
+}
+
+/// The surface behind inline code. Inside a quote or callout wash the plain code surface
+/// nearly vanishes, so it steps toward the text there to keep its edge.
+pub(crate) fn inline_code_bg(theme: &Theme, in_quote: bool) -> Color {
+    if in_quote {
+        theme
+            .code_bg
+            .mix(theme.text_normal, if theme.dark { 0.07 } else { 0.05 })
+    } else {
+        theme.code_bg
+    }
 }
 
 /// Whether `line` is a row of a pipe table.
@@ -1892,9 +1966,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
                 spans.push(Span::new(range.start, range.end).bg(fill, 2.0));
             }
         }
+        // Source mode is the note's own text, so it grows with the note text like the
+        // other two views instead of falling back to the code size.
+        let source_font = theme.note_code();
         let field = text_input(
             &editor.text,
-            theme.code().lh((theme.code_size * 1.55).round()),
+            source_font.lh((source_font.size * 1.55).round()),
         )
         .key(key)
         .role("textbox")
@@ -1946,7 +2023,8 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         move |id: &str| task_pill_line(id).is_some_and(|line| checked_lines.contains(&line));
     let note_size = theme.note_size;
     let box_edge = theme.text_faint.mix(theme.text_muted, 0.4);
-    let bullet_ink = theme.text_muted;
+    let bullet_ink = theme.md.list_marker;
+    let task_side = theme.task_marker();
     // The note face is monospace, so a dot as wide as one character keeps the item text where
     // the `- ` source would put it.
     let marker_advance = (theme.note_size * 0.6).round();
@@ -1976,7 +2054,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
             Some(crate::list_marks::image(
                 note_size,
                 crate::list_marks::Look {
-                    side: (note_size * 0.86).round(),
+                    side: task_side,
                     checked: task_checked(id),
                     edge: box_edge,
                     fill: accent,

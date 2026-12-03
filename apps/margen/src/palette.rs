@@ -14,7 +14,7 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rune::{
     AutoComplete, Color, El, HasPopup, Key, KeyEvent, Mods, ScrollSpec, Span, TextEdit, Tx, col,
-    el, icon, rich, row, spacer, text, text_input,
+    icon, rich, row, spacer, text, text_input,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -280,7 +280,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .role("dialog")
         .label(mode.title())
         .modal(true, |state: &mut State| state.dismiss_palette())
-        .w(theme::PALETTE_WIDTH)
+        .w(theme::palette_width(state.window_width))
         .radius(theme::PALETTE_RADIUS)
         .clip_rounded(theme::PALETTE_RADIUS)
         .fill(theme.bg_elevated)
@@ -296,7 +296,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(theme.scrim())
             .items_center()
-            .pt(theme::PALETTE_TOP)
+            .pt(theme::palette_top(state.window_height()))
             .child(panel),
         state,
     )
@@ -411,16 +411,7 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
             theme.item_hover
         })
         .items_center();
-    if selected {
-        row = row.child(
-            el().absolute(0.0, 8.0)
-                .w(3.0)
-                .h(theme::PALETTE_ROW_HEIGHT - 16.0)
-                .radius(1.5)
-                .fill(theme.accent)
-                .a11y_hidden(),
-        );
-    }
+    // The selected row is its pill, as in the other lists; no accent bar.
     row = row.child(content);
     match entry {
         Entry::Note(note) => {

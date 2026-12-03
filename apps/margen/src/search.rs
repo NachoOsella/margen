@@ -532,7 +532,7 @@ fn file_row(theme: &Theme, state: &State, hit: &SearchHit) -> El {
         .level(1)
         .focusable(true)
         .w_full()
-        .h(theme::TREE_ROW_HEIGHT + 2.0)
+        .h(theme.tree_row_height() + 2.0)
         .px(4.0)
         .gap(4.0)
         .radius(theme::TREE_ROW_RADIUS)

@@ -322,7 +322,7 @@ fn rule(theme: &Theme) -> El {
 fn shortcut(theme: &Theme, name: &str, caps: &[String]) -> El {
     let mut line = row()
         .w_full()
-        .min_h(theme::MENU_ROW_HEIGHT - 4.0)
+        .min_h(theme.menu_row_height() - 4.0)
         .py(1.0)
         .gap(8.0)
         .items_center()

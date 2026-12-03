@@ -66,7 +66,8 @@ fn pixels(side: f32, look: Look) -> Pixels {
 /// A bullet: a `color` dot as wide as the `-` it stands for in monospace text of `note_size`
 /// points (`advance` points), centred on the lowercase letters.
 pub fn bullet(note_size: f32, advance: f32, color: Color) -> InlineImage {
-    let dot = (note_size * 0.34).clamp(4.0, 7.0).round();
+    // The same dot the reading view draws (`Theme::bullet_dot`).
+    let dot = (note_size * 0.32).clamp(5.0, 8.0).round();
     let height = dot + 2.0;
     let middle = note_size * 0.32;
     let key = ((advance * 10.0) as u32, None, rgba8(color), [0; 4], [0; 4]);

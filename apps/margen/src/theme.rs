@@ -77,6 +77,60 @@ pub struct Theme {
     pub raised: Color,
     /// Destructive actions.
     pub danger: Color,
+    /// The Markdown roles a note draws with, resolved against their fallbacks.
+    pub md: MarkdownInk,
+    /// Inks of highlighted code tokens, each at AA on `code_bg`.
+    pub syntax: SyntaxInk,
+}
+
+/// The note's Markdown roles as Rune colors. Text roles are lifted to AA on the surface they
+/// sit on, so a custom theme with a dim choice still reads.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkdownInk {
+    pub title: Color,
+    /// H1 to H6.
+    pub headings: [Color; 6],
+    pub bold: Color,
+    pub italic: Color,
+    pub underline: Color,
+    pub strike: Color,
+    /// Inline code ink and the surface behind it.
+    pub code: Color,
+    pub highlight_bg: Color,
+    /// A `#tag`: its ink and its pill, the ink lifted to AA on the composited pill.
+    pub tag: Color,
+    pub tag_bg: Color,
+    pub link_underline: Color,
+    pub quote: Color,
+    pub list_marker: Color,
+}
+
+/// One color per class of highlighted code token.
+#[derive(Clone, Copy, Debug)]
+pub struct SyntaxInk {
+    pub keyword: Color,
+    pub function: Color,
+    pub string: Color,
+    pub number: Color,
+    pub property: Color,
+}
+
+/// WCAG contrast of two opaque colors, in the linear light Rune composites in.
+pub(crate) fn contrast_ratio(foreground: Color, background: Color) -> f32 {
+    let (a, b) = (foreground.luminance(), background.luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `ink`, moved toward `toward` in small steps until it reaches `min` contrast on `surface`.
+/// A color that already reads is returned unchanged, so a preset's chosen hue is kept.
+pub(crate) fn legible(ink: Color, surface: Color, toward: Color, min: f32) -> Color {
+    let mut color = ink;
+    let mut step = 0.0;
+    while contrast_ratio(color, surface) < min && step < 1.0 {
+        step += 0.05;
+        color = ink.mix(toward, step);
+    }
+    color
 }
 
 fn hex(value: &str) -> Color {
@@ -117,6 +171,9 @@ impl Theme {
         } else {
             bg_primary
         };
+        let code_bg = convert(palette.code_bg);
+        let md = markdown_ink(palette, bg_primary, code_bg, text_normal);
+        let syntax = syntax_ink(palette, dark, code_bg, text_normal);
         Self {
             bg_primary,
             bg_secondary,
@@ -129,7 +186,7 @@ impl Theme {
             item_active: convert(palette.item_active),
             item_hover: convert(palette.item_hover),
             tab_active: convert(palette.tab_active),
-            code_bg: convert(palette.code_bg),
+            code_bg,
             warning: if dark { hex("#e0b252") } else { hex("#8f6400") },
             dark,
             ui_size: config.appearance.ui_font_size,
@@ -175,6 +232,8 @@ impl Theme {
                 bg_primary
             },
             danger: text_error,
+            md,
+            syntax,
         }
     }
 
@@ -344,24 +403,77 @@ impl Theme {
             .lh(self.note_line)
     }
 
+    /// A heading, sized from the note text so a larger note keeps `title > h1 > ... > h4 >=
+    /// body` and the levels stay apart at any size.
     pub fn heading(&self, level: u8) -> TextStyle {
-        match level {
-            1 => h1(),
-            2 => h2(),
-            3 => h3(),
-            4 => h4(),
-            5 => h5(),
-            _ => h6(),
-        }
-        .family(self.note_family)
+        let index = usize::from(level.clamp(1, 6)) - 1;
+        let size = half_round(self.note_size * HEADING_SCALE[index]);
+        TextStyle::new(size, 600.0)
+            .family(self.note_family)
+            .lh((size * HEADING_LINE[index]).round())
     }
 
+    /// The inline note title above the document, a step above H1.
     pub fn note_title(&self) -> TextStyle {
-        inline_title().family(self.note_family)
+        let size = half_round(self.note_size * TITLE_SCALE);
+        TextStyle::new(size, 600.0)
+            .family(self.note_family)
+            .lh((size * 1.22).round())
     }
 
+    /// Table cells, a little under the note text so a row of columns still fits.
     pub fn table_text(&self, weight: f32) -> TextStyle {
-        table(weight).family(self.note_family)
+        let size = half_round((self.note_size * 0.92).clamp(13.5, 28.0));
+        TextStyle::new(size, weight)
+            .family(self.note_family)
+            .lh((size * 1.45).round())
+    }
+
+    /// Code inside a note: the configured code size, scaled with the note text so code keeps
+    /// its ratio to the prose around it when the note grows or shrinks.
+    pub fn note_code(&self) -> TextStyle {
+        let factor = self.note_size / core_config::Editor::default().font_size;
+        self.mono_at(half_round(self.code_size * factor).max(8.0))
+    }
+
+    /// A body `#tag` pill's text.
+    pub fn tag_size(&self) -> f32 {
+        (self.note_size * 0.85).round()
+    }
+
+    /// The side of a task checkbox in a note, in both Live Preview and Reading view.
+    pub fn task_marker(&self) -> f32 {
+        (self.note_size * 0.92).clamp(14.0, 24.0).round()
+    }
+
+    /// The diameter of a bullet dot.
+    pub fn bullet_dot(&self) -> f32 {
+        (self.note_size * 0.32).clamp(5.0, 8.0).round()
+    }
+
+    /// The line height of interface text at the configured size.
+    fn ui_line(&self) -> f32 {
+        (self.ui_size * UI_LINE / UI_SIZE).round()
+    }
+
+    /// One row of the file tree and the other sidebar lists: the interface line plus room.
+    pub fn tree_row_height(&self) -> f32 {
+        (self.ui_line() + 8.0).max(TREE_ROW_HEIGHT)
+    }
+
+    /// The status box's height.
+    pub fn status_height(&self) -> f32 {
+        (self.status().line_height + 10.0).max(STATUS_HEIGHT)
+    }
+
+    /// One row of a menu.
+    pub fn menu_row_height(&self) -> f32 {
+        (self.ui_line() + 10.0).max(MENU_ROW_HEIGHT)
+    }
+
+    /// How much larger the interface is than the 13 px it was laid out at.
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_size / UI_SIZE
     }
 
     pub fn code(&self) -> TextStyle {
@@ -375,6 +487,63 @@ impl Theme {
     /// The scroll-away scrim under a modal.
     pub fn scrim(&self) -> Color {
         Color::BLACK.alpha(if self.dark { 0.6 } else { 0.32 })
+    }
+}
+
+/// Sizes of H1 to H6 and the note title as multiples of the note text.
+const HEADING_SCALE: [f32; 6] = [1.70, 1.42, 1.22, 1.08, 1.00, 0.94];
+const HEADING_LINE: [f32; 6] = [1.25, 1.30, 1.35, 1.40, 1.45, 1.45];
+const TITLE_SCALE: f32 = 1.85;
+
+fn half_round(size: f32) -> f32 {
+    (size * 2.0).round() / 2.0
+}
+
+fn markdown_ink(palette: &Palette, bg: Color, code_bg: Color, text: Color) -> MarkdownInk {
+    let role = |name: &str| {
+        convert(
+            palette
+                .markdown_color(name)
+                .expect("every Markdown role resolves"),
+        )
+    };
+    let read = |name: &str| legible(role(name), bg, text, 4.5);
+    let tag = role("tag_text");
+    let tag_bg = bg.mix(tag, 0.10);
+    let highlight_bg = role("highlight_bg");
+    MarkdownInk {
+        title: read("title"),
+        headings: ["h1", "h2", "h3", "h4", "h5", "h6"].map(read),
+        bold: read("bold"),
+        italic: read("italic"),
+        underline: read("underline"),
+        strike: read("strike"),
+        code: legible(role("code_text"), code_bg, text, 4.5),
+        highlight_bg,
+        tag: legible(tag, tag_bg, text, 4.5),
+        tag_bg,
+        link_underline: role("link_underline"),
+        quote: role("quote_border"),
+        list_marker: read("list_marker"),
+    }
+}
+
+fn syntax_ink(palette: &Palette, dark: bool, code_bg: Color, text: Color) -> SyntaxInk {
+    // A preset that gives its headings hues of their own lends them to code, so keywords,
+    // strings and numbers read apart; a neutral preset keeps the accent and amber pairing.
+    let own = |name: &str| palette.markdown.get(name).flatten().map(convert);
+    let calm = |color: Color, amount: f32| color.mix(text, amount);
+    let accent = convert(palette.accent);
+    let link = convert(palette.link);
+    let amber = if dark { hex("#e0b252") } else { hex("#8f6400") };
+    let muted = convert(palette.text_muted);
+    let read = |color: Color| legible(color, code_bg, text, 4.5);
+    SyntaxInk {
+        keyword: read(own("h1").unwrap_or_else(|| calm(accent, if dark { 0.18 } else { 0.10 }))),
+        function: read(calm(link, if dark { 0.48 } else { 0.38 })),
+        string: read(own("italic").unwrap_or_else(|| calm(amber, if dark { 0.30 } else { 0.12 }))),
+        number: read(own("h6").unwrap_or_else(|| calm(amber, if dark { 0.08 } else { 0.0 }))),
+        property: read(own("h5").unwrap_or_else(|| calm(muted, 0.4))),
     }
 }
 
@@ -727,6 +896,26 @@ pub const SYNC_CODE_SIZE: f32 = 22.0;
 // The quick switcher and the command palette share one modal.
 pub const PALETTE_WIDTH: f32 = 700.0;
 pub const PALETTE_TOP: f32 = 100.0;
+
+/// The palette's width in a window `window_width` wide: its full width, or what the window
+/// leaves inside a 16-point margin on each side.
+pub fn palette_width(window_width: f32) -> f32 {
+    if window_width > 0.0 {
+        (window_width - 32.0).min(PALETTE_WIDTH)
+    } else {
+        PALETTE_WIDTH
+    }
+}
+
+/// How far below the window's top a modal sits: 100 points, as Obsidian places it, or an
+/// eighth of a window too short for that.
+pub fn palette_top(window_height: f32) -> f32 {
+    if window_height > 0.0 {
+        (window_height * 0.12).clamp(32.0, PALETTE_TOP)
+    } else {
+        PALETTE_TOP
+    }
+}
 pub const PALETTE_RADIUS: f32 = 8.0;
 pub const PALETTE_INPUT_HEIGHT: f32 = 52.0;
 pub const PALETTE_ROW_HEIGHT: f32 = 36.0;
@@ -752,48 +941,9 @@ pub const UI_LINE: f32 = 18.0;
 /// Small UI labels: panel headers, count badges and graph labels.
 pub const UI_SMALL_SIZE: f32 = 11.0;
 pub const UI_SMALL_LINE: f32 = 15.0;
-pub const H1_SIZE: f32 = 26.0;
-pub const H2_SIZE: f32 = 22.0;
-pub const TABLE_SIZE: f32 = 13.0;
-pub const TABLE_LINE: f32 = 18.0;
-
 /// Small UI text: panel headers and graph labels.
 pub fn ui_small(weight: f32) -> TextStyle {
     TextStyle::new(UI_SMALL_SIZE, weight).lh(UI_SMALL_LINE)
-}
-
-/// The inline note title above the document.
-pub fn inline_title() -> TextStyle {
-    TextStyle::new(26.0, 600.0).lh(33.0)
-}
-
-/// Headings use Inter SemiBold, the heaviest face Rune bundles.
-pub fn h1() -> TextStyle {
-    TextStyle::new(H1_SIZE, 600.0).lh(32.0)
-}
-
-pub fn h2() -> TextStyle {
-    TextStyle::new(H2_SIZE, 600.0).lh(28.0)
-}
-
-pub fn h3() -> TextStyle {
-    TextStyle::new(18.0, 600.0).lh(24.0)
-}
-
-pub fn h4() -> TextStyle {
-    TextStyle::new(16.0, 600.0).lh(22.0)
-}
-
-pub fn h5() -> TextStyle {
-    TextStyle::new(14.0, 600.0).lh(20.0)
-}
-
-pub fn h6() -> TextStyle {
-    TextStyle::new(13.0, 600.0).lh(18.0)
-}
-
-pub fn table(weight: f32) -> TextStyle {
-    TextStyle::new(TABLE_SIZE, weight).lh(TABLE_LINE)
 }
 
 pub fn mono(size: f32) -> TextStyle {

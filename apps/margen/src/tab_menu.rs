@@ -82,7 +82,7 @@ pub fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) ->
                 .press_on_return()
                 .no_focus_ring()
                 .w_full()
-                .h(theme::MENU_ROW_HEIGHT + 2.0)
+                .h(theme.menu_row_height() + 2.0)
                 .px(8.0)
                 .gap(8.0)
                 .items_center()
@@ -110,14 +110,15 @@ pub fn tab_menu(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) ->
                     tx.focus(active_tab_key(state, pane_index), true);
                 })
                 .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(if active {
-                            theme.accent
+                    // A check marks the active tab, as the dropdowns mark their choice.
+                    el().size(14.0, 14.0)
+                        .center()
+                        .a11y_hidden()
+                        .child(if active {
+                            icon(&icons::CHECK, 14.0).color(theme.accent)
                         } else {
-                            Color::TRANSPARENT
-                        })
-                        .a11y_hidden(),
+                            el()
+                        }),
                 )
                 .child(
                     text(title)
@@ -323,7 +324,7 @@ fn item(
         .no_focus_ring()
         .hover_group_pointer()
         .w_full()
-        .h(theme::MENU_ROW_HEIGHT + 2.0)
+        .h(theme.menu_row_height() + 2.0)
         .px(8.0)
         .gap(10.0)
         .items_center()

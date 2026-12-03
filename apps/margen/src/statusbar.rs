@@ -94,13 +94,15 @@ pub fn view_counts_fitted(
     sync: crate::sync::SyncStatus,
     room: f32,
 ) -> El {
-    let fits = |min: f32| room <= 0.0 || room >= min;
+    // The thresholds were measured at 13 px interface text; larger text needs more room.
+    let scale = theme.ui_scale().max(1.0);
+    let fits = |min: f32| room <= 0.0 || room >= min * scale;
     let mut bar = row()
         .key("status-bar")
         .role("status")
         .label(i18n::t(Msg::DocumentStatistics))
         .pin(None, None, Some(0.0), Some(0.0))
-        .h(theme::STATUS_HEIGHT)
+        .h(theme.status_height())
         .pl(4.0)
         .pr(12.0)
         .gap(8.0)
@@ -146,7 +148,7 @@ fn backlink_count(theme: &Theme, backlinks: usize) -> El {
         .help_above()
         .focusable(true)
         .press_on_return()
-        .h(theme::STATUS_HEIGHT - 4.0)
+        .h(theme.status_height() - 4.0)
         .px(5.0)
         .center()
         .radius(4.0)
@@ -188,7 +190,7 @@ fn sync_status(theme: &Theme, sync: crate::sync::SyncStatus) -> El {
         .help_above()
         .focusable(true)
         .press_on_return()
-        .h(theme::STATUS_HEIGHT - 4.0)
+        .h(theme.status_height() - 4.0)
         .px(5.0)
         .gap(6.0)
         .items_center()

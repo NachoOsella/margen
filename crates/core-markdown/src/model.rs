@@ -258,6 +258,12 @@ pub enum Inline {
     Emphasis(Vec<Inline>),
     Strong(Vec<Inline>),
     Strike(Vec<Inline>),
+    /// `==highlighted==` text, Obsidian's extension. Escaped `\==`, code and math keep their
+    /// equals signs as text.
+    Highlight(Vec<Inline>),
+    /// Text between a bare `<u>` and `</u>`, Obsidian's underline. Only those two tags count: a
+    /// tag with attributes or any other HTML stays [`Inline::Html`], so no raw HTML is rendered.
+    Underline(Vec<Inline>),
     /// A Markdown link: `[text](url)`.
     Link {
         url: String,

@@ -31,9 +31,9 @@ fn reads_defaults_from_an_empty_file() {
     let settings = loaded.value;
     assert_eq!(settings, Settings::default());
 
-    assert_eq!(settings.editor.font_size, 16.0);
-    assert_eq!(settings.editor.line_height, 1.5);
-    assert_eq!(settings.editor.line_width, 700.0);
+    assert_eq!(settings.editor.font_size, 17.0);
+    assert_eq!(settings.editor.line_height, 1.6);
+    assert_eq!(settings.editor.line_width, 760.0);
     assert!(settings.editor.readable_line_length);
     assert_eq!(settings.editor.view_mode, ViewMode::Live);
 
@@ -47,8 +47,8 @@ fn reads_defaults_from_an_empty_file() {
 
     assert_eq!(settings.appearance.theme, "obsidian-dark");
     assert_eq!(settings.appearance.mode, ThemeMode::Dark);
-    assert_eq!(settings.appearance.ui_font_size, 13.0);
-    assert_eq!(settings.appearance.code_font_size, 13.0);
+    assert_eq!(settings.appearance.ui_font_size, 14.0);
+    assert_eq!(settings.appearance.code_font_size, 14.5);
 }
 
 #[test]
@@ -129,8 +129,8 @@ code_font_size = 12.5
     assert_eq!(settings.editor.view_mode, ViewMode::Reading);
     assert!(!settings.editor.readable_line_length);
     // Untouched keys keep their defaults.
-    assert_eq!(settings.editor.line_width, 700.0);
-    assert_eq!(settings.editor.line_height, 1.5);
+    assert_eq!(settings.editor.line_width, 760.0);
+    assert_eq!(settings.editor.line_height, 1.6);
 
     assert_eq!(settings.daily_notes.folder, "Journal");
     assert_eq!(settings.daily_notes.date_format, "DD.MM.YYYY");
@@ -190,9 +190,9 @@ link_format = "html"
     );
 
     let settings = &loaded.value;
-    assert_eq!(settings.editor.font_size, 16.0);
-    assert_eq!(settings.editor.line_height, 1.5);
-    assert_eq!(settings.editor.line_width, 700.0);
+    assert_eq!(settings.editor.font_size, 17.0);
+    assert_eq!(settings.editor.line_height, 1.6);
+    assert_eq!(settings.editor.line_width, 760.0);
     assert_eq!(settings.appearance.mode, ThemeMode::Dark);
     assert_eq!(settings.files.link_format, LinkFormat::Wikilink);
     assert_eq!(
@@ -252,7 +252,7 @@ anything = 1
         );
         assert_eq!(warning(&loaded.warnings, key).kind, WarningKind::UnknownKey);
     }
-    assert_eq!(loaded.value.editor.font_size, 16.0);
+    assert_eq!(loaded.value.editor.font_size, 17.0);
     assert_eq!(loaded.value.appearance.mode, ThemeMode::Dark);
 }
 

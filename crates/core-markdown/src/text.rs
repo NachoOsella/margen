@@ -61,7 +61,11 @@ impl Inline {
     pub fn write_text(&self, out: &mut String) {
         match self {
             Inline::Text(text) | Inline::Code(text) | Inline::Html(text) => out.push_str(text),
-            Inline::Emphasis(children) | Inline::Strong(children) | Inline::Strike(children) => {
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strike(children)
+            | Inline::Highlight(children)
+            | Inline::Underline(children) => {
                 for child in children {
                     child.write_text(out);
                 }

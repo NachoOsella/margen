@@ -382,7 +382,7 @@ impl SettingsUi {
                     match (saved, result) {
                         (Some((draft, source)), Ok(())) => {
                             if let Some(theme) = self.themes.get_mut(&id) {
-                                theme.saved(draft, source);
+                                theme.saved(*draft, source);
                             }
                             if self.config.appearance.theme == id {
                                 self.persist(&["appearance", "theme"], id.into());
@@ -454,7 +454,8 @@ enum SaveResult {
     Setting(Result<(), String>),
     Theme {
         id: String,
-        saved: Option<(themes::Draft, String)>,
+        /// The saved draft, boxed: a palette is wide, and this message crosses a channel.
+        saved: Option<(Box<themes::Draft>, String)>,
         result: Result<(), String>,
     },
 }
@@ -486,7 +487,7 @@ impl Saver {
                     let result = themes::save(&root, &id, expected.as_deref(), &source);
                     SaveResult::Theme {
                         id,
-                        saved: Some((draft, source)),
+                        saved: Some((Box::new(draft), source)),
                         result,
                     }
                 }
@@ -789,7 +790,6 @@ impl State {
         self.settings.open_menu = None;
         self.settings.search = TextEdit::default();
         self.settings.pending_focus = None;
-        self.settings.pending_focus = None;
         self.settings.studio.close_picker();
         let target = self
             .settings
@@ -803,7 +803,6 @@ impl State {
         self.settings.page = page;
         self.settings.open_menu = None;
         self.settings.search = TextEdit::default();
-        self.settings.pending_focus = None;
         self.settings.pending_focus = None;
         self.settings.studio.close_picker();
         let key = page.focus_key();
@@ -1333,8 +1332,9 @@ mod tests {
         click(&mut rt, "settings");
         click(&mut rt, "settings:nav:editor");
         let (readable, _) = rt.presented("pane:0:note-content").expect("the note");
+        let line_width = core_config::Editor::default().line_width;
         assert!(
-            (readable[2] - 700.0).abs() < 1.0,
+            (readable[2] - line_width).abs() < 1.0,
             "readable line length caps the note: {readable:?}"
         );
 
@@ -1346,14 +1346,15 @@ mod tests {
         rt.frame(0.0);
         let dragged = rt.state.settings.config.editor.line_width;
         assert!(
-            (400.0..=1200.0).contains(&dragged) && dragged != 700.0,
+            (400.0..=1200.0).contains(&dragged) && dragged != line_width,
             "the drag sets a step on the track: {dragged}"
         );
 
         rt.update(|_, tx| tx.focus("settings:slider:font-size", true));
         rt.frame(0.0);
         press(&mut rt, Key::Right);
-        assert_eq!(rt.state.settings.config.editor.font_size, 17.0);
+        let raised = core_config::Editor::default().font_size + 1.0;
+        assert_eq!(rt.state.settings.config.editor.font_size, raised);
         let paragraph = rt
             .elements()
             .into_iter()
@@ -1366,7 +1367,7 @@ mod tests {
             .expect("the pitch body");
         assert_eq!(
             paragraph.text_style.expect("body style").size,
-            17.0,
+            raised,
             "the note repaints at the new size"
         );
 
@@ -1550,6 +1551,52 @@ mod tests {
     }
 
     #[test]
+    fn a_markdown_role_edits_in_its_own_tab_and_saves_only_what_changed() {
+        let (root, mut rt) = appearance("markdown-roles");
+        click(&mut rt, "settings:preset:gruvbox-material-dark-hard");
+        click(&mut rt, "settings:theme:create");
+        click(&mut rt, "settings:theme:name");
+        press(&mut rt, Key::Text("role-notes".to_owned()));
+        press(&mut rt, Key::Enter);
+        let file = root.join(".app/themes/role-notes.toml");
+        // The role list is its own tab, so a heading hue is never mistaken for the accent.
+        assert!(!rt.state.settings.studio.markdown);
+        click(&mut rt, "settings:theme:scope-markdown");
+        assert!(rt.state.settings.studio.markdown);
+        click(&mut rt, "settings:token:markdown.h1");
+        click(&mut rt, "settings:picker:hex");
+        command(&mut rt, 'a');
+        press(&mut rt, Key::Text("#ff8800".to_owned()));
+        assert_eq!(rt.state.theme(true).md.headings[0].hex(), "#ff8800ff");
+        press(&mut rt, Key::Escape);
+        assert_eq!(rt.presented_focus_key(), Some("settings:token:markdown.h1"));
+        click(&mut rt, "settings:theme:scope-interface");
+        assert!(!rt.state.settings.studio.markdown);
+        click(&mut rt, "settings:theme:save");
+        wait_for(&mut rt, |_| file.exists());
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            source.contains("base = \"gruvbox-material-dark-hard\""),
+            "{source}"
+        );
+        assert!(source.contains("h1 = \"#ff8800\""), "{source}");
+        assert!(
+            !source.contains("h2 ="),
+            "only the edited role is written: {source}"
+        );
+        // The saved role is the one the reading view draws after a reopen; the rest still
+        // follow the preset.
+        let reopened = State::open(vec![root.clone()], true);
+        let theme = reopened.theme(false);
+        assert_eq!(theme.md.headings[0].hex(), "#ff8800ff");
+        assert_eq!(
+            theme.md.headings[1].hex(),
+            rt.state.theme(true).md.headings[1].hex()
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn theme_writes_preserve_conflicting_edits() {
         let root = temp_vault("palette-conflict");
         let original = Palette::obsidian_dark().to_toml(Some(core_config::DEFAULT_THEME));
@@ -1634,9 +1681,11 @@ mod tests {
             .unwrap()
             .text_style
             .unwrap();
-        assert_eq!(code.size, 14.0);
+        let raised = rt.state.settings.config.appearance.code_font_size;
+        assert!(raised > core_config::Appearance::default().code_font_size);
+        assert_eq!(code.size, raised);
         wait_for(&mut rt, |_| {
-            settings_on_disk(&root).is_some_and(|s| s.appearance.code_font_size == 14.0)
+            settings_on_disk(&root).is_some_and(|s| s.appearance.code_font_size == raised)
         });
         let loaded = settings_on_disk(&root).unwrap();
         assert_eq!(loaded.appearance.ui_font, "Inter");

@@ -443,7 +443,7 @@ fn table_block(cx: &Ctx, table: &Table, key: &str) -> El {
                 .collect()
         })
         .collect();
-    table::view(theme, key.to_owned(), headers, rows, &weights, &[])
+    table::view(theme, key.to_owned(), headers, rows, &weights, &[], false)
 }
 
 fn alignment(value: Option<Alignment>) -> Align {
@@ -746,6 +746,35 @@ impl Flow {
                     let start = self.len();
                     self.push_inlines(cx, ink, children);
                     self.strikes.push((start, self.len()));
+                }
+                // A plain `==answer==` is a cloze: the card's own markers draw it as a blank or
+                // an answer pill, as before the parser knew highlights.
+                Inline::Highlight(children)
+                    if children
+                        .iter()
+                        .all(|child| matches!(child, Inline::Text(_))) =>
+                {
+                    let answer = core_markdown::inlines_text(children);
+                    self.push_text(cx.theme, &format!("=={answer}=="));
+                }
+                Inline::Highlight(children) => {
+                    let start = self.len();
+                    self.push_inlines(cx, ink, children);
+                    self.spans.insert(
+                        0,
+                        Span::new(start, self.len()).bg(cx.theme.md.highlight_bg, 2.0),
+                    );
+                }
+                Inline::Underline(children) => {
+                    let start = self.len();
+                    let at = self.spans.len();
+                    self.push_inlines(cx, ink, children);
+                    self.spans.insert(
+                        at,
+                        Span::new(start, self.len())
+                            .color(cx.theme.md.underline)
+                            .underline(cx.theme.md.underline),
+                    );
                 }
                 Inline::Link { url, children } => {
                     let start = self.len();
@@ -1131,7 +1160,10 @@ mod tests {
             .into_iter()
             .find(|element| element.text.as_deref() == Some("fn main() {}"))
             .expect("the code text");
-        assert_eq!(inner.text_style.expect("code style").size, 14.0);
+        assert_eq!(
+            inner.text_style.expect("code style").size,
+            theme.code_size + 1.0
+        );
         assert!(
             texts(&rt).iter().any(|text| text == "rust"),
             "the fence's language names the block"

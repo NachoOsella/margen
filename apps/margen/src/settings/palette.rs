@@ -31,6 +31,8 @@ pub(super) struct StudioDraft {
     name: TextEdit,
     naming: Option<Draft>,
     confirming_delete: bool,
+    /// The studio lists the note's Markdown roles instead of the interface tokens.
+    pub markdown: bool,
 }
 
 impl StudioDraft {
@@ -278,6 +280,7 @@ fn preview(palette: &Palette, height: f32, full: bool) -> El {
     let active = convert(palette.item_active);
     let tab = convert(palette.tab_active);
     let hover = convert(palette.item_hover);
+    let md = |role: &str| convert(palette.markdown_color(role).unwrap_or(palette.text_normal));
 
     let line = |width: f32, height: f32, color: Color| {
         el().w_frac(width)
@@ -329,7 +332,7 @@ fn preview(palette: &Palette, height: f32, full: bool) -> El {
         .w_full()
         .gap(3.0)
         .items_center()
-        .child(line(0.46, if full { 8.0 } else { 6.0 }, ink))
+        .child(line(0.46, if full { 8.0 } else { 6.0 }, md("title")))
         .child(
             el().w(1.5)
                 .h(if full { 10.0 } else { 8.0 })
@@ -344,7 +347,7 @@ fn preview(palette: &Palette, height: f32, full: bool) -> El {
         .radius(3.0)
         .fill(code)
         .child(line(0.62, 2.5, ink.alpha(0.5)))
-        .child(line(0.4, 2.5, accent.alpha(0.85)));
+        .child(line(0.4, 2.5, md("code_text")));
     let callout = row()
         .w_full()
         .gap(5.0)
@@ -353,7 +356,7 @@ fn preview(palette: &Palette, height: f32, full: bool) -> El {
             el().w(2.0)
                 .h(if full { 18.0 } else { 10.0 })
                 .radius(1.0)
-                .fill(accent),
+                .fill(md("quote_border")),
         )
         .child(
             col()
@@ -370,10 +373,41 @@ fn preview(palette: &Palette, height: f32, full: bool) -> El {
         .child(tabs)
         .child(title);
     if full {
+        // One line of prose with a bold run, an italic run, a tag pill and a highlight, so each
+        // Markdown role shows in its own color as it is edited.
+        let run = |width: f32, color: Color| el().w(width).h(2.5).radius(1.25).fill(color);
+        let tag = md("tag_text");
+        let prose = row()
+            .w_full()
+            .gap(3.0)
+            .items_center()
+            .child(run(22.0, ink.alpha(0.4)))
+            .child(run(14.0, md("bold")))
+            .child(run(10.0, ink.alpha(0.4)))
+            .child(run(14.0, md("italic")))
+            .child(
+                el().w(16.0)
+                    .h(6.0)
+                    .radius(3.0)
+                    .fill(bg.mix(tag, 0.10))
+                    .center()
+                    .child(run(10.0, tag)),
+            )
+            .child(
+                el().w(18.0)
+                    .h(6.0)
+                    .radius(1.0)
+                    .fill(md("highlight_bg"))
+                    .center()
+                    .child(run(12.0, ink.alpha(0.6))),
+            );
+        let heading = |role: &str, width: f32, height: f32| line(width, height, md(role));
         note = note
             .child(line(0.86, 2.5, ink.alpha(0.4)))
-            .child(line(0.78, 2.5, ink.alpha(0.4)))
+            .child(heading("h2", 0.36, 4.5))
+            .child(prose)
             .child(line(0.58, 2.5, ink.alpha(0.4)))
+            .child(heading("h3", 0.28, 3.5))
             .child(callout)
             .child(line(0.9, 2.5, ink.alpha(0.4)))
             .child(line(0.52, 2.5, ink.alpha(0.4)))
@@ -543,21 +577,39 @@ fn studio_body(
                 )
                 .child(delete_controls(theme, state, custom, can_write)),
         );
-    let groups = [
-        [Msg::PaletteSurfaces, Msg::PaletteText],
-        [Msg::PaletteAccents, Msg::PaletteInteractive],
-    ];
-    let groups = groups.into_iter().fold(
-        col().grow(1.0).shrink().min_w(0.0).gap(20.0),
-        |column, groups| {
-            column.child(
-                groups
-                    .into_iter()
-                    .fold(col().w_full().min_w(0.0).gap(20.0), |inner, group| {
-                        inner.child(token_group(theme, active, group, system_dark))
-                    }),
-            )
+    // Interface tokens and Markdown roles are separate lists, so a heading hue is never
+    // mistaken for the brand accent and neither list runs off a small window.
+    let markdown = state.settings.studio.markdown;
+    let groups: &[Msg] = if markdown {
+        &[
+            Msg::PaletteHeadings,
+            Msg::PaletteEmphasis,
+            Msg::PaletteStructure,
+        ]
+    } else {
+        &[
+            Msg::PaletteSurfaces,
+            Msg::PaletteText,
+            Msg::PaletteAccents,
+            Msg::PaletteInteractive,
+        ]
+    };
+    let scope = controls::segments(
+        theme,
+        t(Msg::PaletteColorScope),
+        [
+            ("settings:theme:scope-interface", t(Msg::PaletteInterface)),
+            ("settings:theme:scope-markdown", t(Msg::PaletteMarkdown)),
+        ],
+        Some(usize::from(markdown)),
+        |state, index| {
+            state.settings.studio.markdown = index == 1;
+            state.settings.studio.close_picker();
         },
+    );
+    let groups = groups.iter().fold(
+        col().grow(1.0).shrink().min_w(0.0).gap(20.0).child(scope),
+        |column, group| column.child(token_group(theme, active, *group, system_dark)),
     );
     if wide {
         row()
@@ -573,20 +625,30 @@ fn studio_body(
 
 fn token_group(theme: &Theme, active: &Palette, group: Msg, system_dark: bool) -> El {
     let mut section = controls::section(theme, t(group));
-    for token in Palette::tokens() {
-        let (next, label, contrast) = token_meta(token);
+    for token in Palette::tokens().iter().chain(MARKDOWN_KEYS) {
+        let token: &'static str = token;
+        let (next, label, _) = token_meta(token);
         if next != group {
             continue;
         }
-        let color = active.token(token).unwrap();
+        let color = key_color(active, token);
         let hex = color.to_hex();
-        let rating = contrast.then(|| contrast_pill(theme, color, active.bg_primary));
+        let rating = key_contrast(active, token).map(|ratio| contrast_pill(theme, ratio));
+        // A role without a color of its own says so: it changes with the interface token.
+        let follows = markdown_role(token)
+            .and_then(|role| active.markdown.get(role))
+            .is_some_and(|own| own.is_none());
+        let name = if follows {
+            format!("{} {hex}, {}", t(label), t(Msg::FollowsInterface))
+        } else {
+            format!("{} {hex}", t(label))
+        };
         section = section.row(
             theme,
             row()
                 .key(token_key(token))
                 .role("button")
-                .label(format!("{} {hex}", t(label)))
+                .label(name)
                 .focusable(true)
                 .press_on_return()
                 .min_h(36.0)
@@ -618,13 +680,22 @@ fn token_group(theme: &Theme, active: &Palette, group: Msg, system_dark: bool) -
                         .truncate(),
                 )
                 .child(rating.unwrap_or_else(el))
-                .child(
-                    text(hex)
+                .child({
+                    let hex = text(hex)
                         .font(theme.mono_at(11.0))
-                        .color(theme.text_muted)
+                        .color(if follows {
+                            theme.text_faint
+                        } else {
+                            theme.text_muted
+                        })
                         .nowrap()
-                        .align(rune::Align::End),
-                )
+                        .align(rune::Align::End);
+                    if follows {
+                        hex.help(t(Msg::FollowsInterface))
+                    } else {
+                        hex
+                    }
+                })
                 .child(icon(&icons::CHEVRON_RIGHT, 11.0).color(theme.text_faint)),
         );
     }
@@ -754,29 +825,125 @@ pub(super) fn active_token_color(state: &State, system_dark: bool, token: &str) 
     settings
         .themes
         .get(&settings.config.appearance.theme)
-        .and_then(|custom| custom.palette(mode_base).token(token))
-        .unwrap_or(Rgba::rgb(0, 0, 0))
+        .map_or(Rgba::rgb(0, 0, 0), |custom| {
+            key_color(custom.palette(mode_base), token)
+        })
+}
+
+/// The Markdown roles as studio keys. An interface token is its own key.
+pub(super) const MARKDOWN_KEYS: &[&str] = &[
+    "markdown.title",
+    "markdown.h1",
+    "markdown.h2",
+    "markdown.h3",
+    "markdown.h4",
+    "markdown.h5",
+    "markdown.h6",
+    "markdown.bold",
+    "markdown.italic",
+    "markdown.underline",
+    "markdown.strike",
+    "markdown.code_text",
+    "markdown.highlight_bg",
+    "markdown.tag_text",
+    "markdown.link_underline",
+    "markdown.quote_border",
+    "markdown.list_marker",
+];
+
+/// The Markdown role a studio key names, if it names one.
+pub(super) fn markdown_role(key: &str) -> Option<&str> {
+    key.strip_prefix("markdown.")
+}
+
+/// The color a studio key draws with: a token, or a role resolved against its fallback.
+pub(super) fn key_color(palette: &Palette, key: &str) -> Rgba {
+    match markdown_role(key) {
+        Some(role) => palette.markdown_color(role),
+        None => palette.token(key),
+    }
+    .unwrap_or(Rgba::rgb(0, 0, 0))
+}
+
+/// Sets a studio key. A role set to `None` follows its fallback again.
+pub(super) fn set_key_color(palette: &mut Palette, key: &str, color: Option<Rgba>) {
+    match markdown_role(key) {
+        Some(role) => {
+            if let Some(slot) = palette.markdown.get_mut(role) {
+                *slot = color;
+            }
+        }
+        None => {
+            if let (Some(slot), Some(color)) = (palette.token_mut(key), color) {
+                *slot = color;
+            }
+        }
+    }
+}
+
+/// What a key's color is read against, in Rune's linear light: text on the note, inline code
+/// on its surface, a tag on its pill, body text on a highlight. Surfaces and rules have none.
+pub(super) fn key_contrast(palette: &Palette, key: &str) -> Option<f32> {
+    let (_, _, against) = token_meta(key);
+    let color = convert(key_color(palette, key));
+    let bg = convert(palette.bg_primary);
+    Some(match against {
+        Against::None => return None,
+        Against::Note => theme::contrast_ratio(color, bg),
+        Against::Code => theme::contrast_ratio(color, convert(palette.code_bg)),
+        Against::Pill => theme::contrast_ratio(color, bg.mix(color, 0.10)),
+        Against::BodyText => theme::contrast_ratio(convert(palette.text_normal), color),
+    })
+}
+
+/// The surface a key's contrast pill measures against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Against {
+    None,
+    Note,
+    Code,
+    Pill,
+    BodyText,
 }
 
 pub(super) fn token_key(token: &str) -> String {
     format!("settings:token:{token}")
 }
 
-pub(super) fn token_meta(token: &str) -> (Msg, Msg, bool) {
+pub(super) fn token_meta(token: &str) -> (Msg, Msg, Against) {
+    use Against::{BodyText, Code, Note, Pill};
     use Msg::*;
+    let none = Against::None;
     match token {
-        "bg_primary" => (PaletteSurfaces, PalettePrimary, false),
-        "bg_secondary" => (PaletteSurfaces, PaletteSecondary, false),
-        "code_bg" => (PaletteSurfaces, PaletteCode, false),
-        "tab_active" => (PaletteSurfaces, PaletteTab, false),
-        "text_normal" => (PaletteText, PaletteNormal, true),
-        "text_muted" => (PaletteText, PaletteMuted, true),
-        "text_faint" => (PaletteText, PaletteFaint, true),
-        "accent" => (PaletteAccents, PaletteAccent, true),
-        "link" => (PaletteAccents, PaletteLink, true),
-        "border" => (PaletteInteractive, PaletteBorder, false),
-        "item_hover" => (PaletteInteractive, PaletteHover, false),
-        "item_active" => (PaletteInteractive, PaletteActive, false),
+        "bg_primary" => (PaletteSurfaces, PalettePrimary, none),
+        "bg_secondary" => (PaletteSurfaces, PaletteSecondary, none),
+        "code_bg" => (PaletteSurfaces, PaletteCode, none),
+        "tab_active" => (PaletteSurfaces, PaletteTab, none),
+        "text_normal" => (PaletteText, PaletteNormal, Note),
+        "text_muted" => (PaletteText, PaletteMuted, Note),
+        "text_faint" => (PaletteText, PaletteFaint, Note),
+        "accent" => (PaletteAccents, PaletteAccent, Note),
+        "link" => (PaletteAccents, PaletteLink, Note),
+        "border" => (PaletteInteractive, PaletteBorder, none),
+        "item_hover" => (PaletteInteractive, PaletteHover, none),
+        "item_active" => (PaletteInteractive, PaletteActive, none),
+        "markdown.title" => (PaletteHeadings, MdTitle, Note),
+        "markdown.h1" => (PaletteHeadings, MdH1, Note),
+        "markdown.h2" => (PaletteHeadings, MdH2, Note),
+        "markdown.h3" => (PaletteHeadings, MdH3, Note),
+        "markdown.h4" => (PaletteHeadings, MdH4, Note),
+        "markdown.h5" => (PaletteHeadings, MdH5, Note),
+        "markdown.h6" => (PaletteHeadings, MdH6, Note),
+        "markdown.bold" => (PaletteEmphasis, MdBold, Note),
+        "markdown.italic" => (PaletteEmphasis, MdItalic, Note),
+        "markdown.underline" => (PaletteEmphasis, MdUnderline, Note),
+        "markdown.strike" => (PaletteEmphasis, MdStrike, Note),
+        "markdown.code_text" => (PaletteEmphasis, MdCode, Code),
+        "markdown.highlight_bg" => (PaletteEmphasis, MdHighlight, BodyText),
+        "markdown.tag_text" => (PaletteEmphasis, MdTag, Pill),
+        "markdown.link_underline" => (PaletteStructure, MdLinkUnderline, none),
+        "markdown.quote_border" => (PaletteStructure, MdQuote, none),
+        "markdown.list_marker" => (PaletteStructure, MdListMarker, Note),
         _ => unreachable!("unregistered palette token {token}"),
     }
 }
@@ -791,8 +958,7 @@ pub(super) fn swatch(theme: &Theme, color: Rgba, size: f32) -> El {
         .a11y_hidden()
 }
 
-pub(super) fn contrast_pill(theme: &Theme, foreground: Rgba, background: Rgba) -> El {
-    let ratio = foreground.contrast_ratio(background);
+pub(super) fn contrast_pill(theme: &Theme, ratio: f32) -> El {
     let passes = ratio >= 4.5;
     let color = if passes {
         theme.text_muted

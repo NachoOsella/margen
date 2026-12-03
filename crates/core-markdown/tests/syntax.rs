@@ -1137,3 +1137,150 @@ fn a_display_formula_span_covers_its_fences() {
 
     assert_eq!(slices, ["$$\na::b\n$$"]);
 }
+
+#[test]
+fn highlights_pair_their_delimiters_and_leave_code_and_escapes_alone() {
+    let inlines = |source: &str| match core_markdown::parse(source).blocks.into_iter().next() {
+        Some(block) => match block.kind {
+            core_markdown::BlockKind::Paragraph(inlines) => inlines,
+            other => panic!("not a paragraph: {other:?}"),
+        },
+        None => panic!("no block"),
+    };
+    let text = |value: &str| Inline::Text(value.to_owned());
+    assert_eq!(
+        inlines("a ==marked== b"),
+        vec![
+            text("a "),
+            Inline::Highlight(vec![text("marked")]),
+            text(" b")
+        ]
+    );
+    assert_eq!(
+        inlines("==a **b** c=="),
+        vec![Inline::Highlight(vec![
+            text("a "),
+            Inline::Strong(vec![text("b")]),
+            text(" c")
+        ])]
+    );
+    // Code, escapes, a lone delimiter, longer runs and spaced delimiters stay text.
+    assert_eq!(
+        inlines("`==code==` x"),
+        vec![Inline::Code("==code==".into()), text(" x")]
+    );
+    assert_eq!(inlines("\\==not== a"), vec![text("==not== a")]);
+    assert_eq!(inlines("a == b"), vec![text("a == b")]);
+    assert_eq!(inlines("x === y ==="), vec![text("x === y ===")]);
+    assert_eq!(inlines("== spaced =="), vec![text("== spaced ==")]);
+    assert_eq!(inlines("==open only"), vec![text("==open only")]);
+    // A tag inside a highlight is still a tag.
+    assert_eq!(
+        inlines("==see #topic=="),
+        vec![Inline::Highlight(vec![
+            text("see "),
+            Inline::Tag {
+                name: "topic".into()
+            }
+        ])]
+    );
+}
+
+#[test]
+fn underline_is_only_a_bare_u_pair_and_other_html_stays_raw() {
+    let inlines = |source: &str| match core_markdown::parse(source).blocks.into_iter().next() {
+        Some(block) => match block.kind {
+            core_markdown::BlockKind::Paragraph(inlines) => inlines,
+            other => panic!("not a paragraph: {other:?}"),
+        },
+        None => panic!("no block"),
+    };
+    let text = |value: &str| Inline::Text(value.to_owned());
+    assert_eq!(
+        inlines("a <u>under *it*</u> b"),
+        vec![
+            text("a "),
+            Inline::Underline(vec![text("under "), Inline::Emphasis(vec![text("it")])]),
+            text(" b")
+        ]
+    );
+    // Attributes, other tags, a lone tag, an escape and code are not underline.
+    for source in [
+        "a <u class=\"x\">b</u>",
+        "a <b>b</b>",
+        "a <u>open",
+        "a \\<u>b</u>",
+        "`<u>b</u>`",
+    ] {
+        let parsed = inlines(source);
+        assert!(
+            !parsed
+                .iter()
+                .any(|inline| matches!(inline, Inline::Underline(_))),
+            "{source}: {parsed:?}"
+        );
+    }
+    assert!(
+        inlines("a <u class=\"x\">b</u>").contains(&Inline::Html("<u class=\"x\">".into())),
+        "raw HTML is kept as written"
+    );
+    // A pair that spans an emphasis boundary is not a pair.
+    assert!(
+        !inlines("*a <u>b* c</u>")
+            .iter()
+            .any(|inline| matches!(inline, Inline::Underline(_)))
+    );
+    assert_eq!(
+        inlines("a <u>outer <u>inner</u> end</u>"),
+        vec![
+            text("a "),
+            Inline::Html("<u>".to_owned()),
+            text("outer "),
+            Inline::Underline(vec![text("inner")]),
+            text(" end"),
+            Inline::Html("</u>".to_owned()),
+        ],
+    );
+    assert_eq!(
+        core_markdown::inlines_text(&inlines("x <u>y</u> ==z==")),
+        "x y z"
+    );
+}
+
+#[test]
+fn highlights_pair_inside_every_inline_container_and_leave_no_mark() {
+    // A list item, a table cell and a quote are separate inline containers: each pairs its
+    // own `==` and none keeps the parser's internal delimiter.
+    let source = "- ==item==\n\n| a | b |\n|---|---|\n| ==cell== | plain |\n\n> ==quoted==\n";
+    let document = core_markdown::parse(source);
+    let text = document.plain_text();
+    assert_eq!(text.matches("==").count(), 0, "{text:?}");
+    for expected in ["item", "cell", "quoted"] {
+        assert!(text.contains(expected), "{expected} survives: {text:?}");
+    }
+    assert!(!text.contains('\u{0}'), "no delimiter mark leaks: {text:?}");
+    let highlighted = |inlines: &[Inline]| {
+        inlines
+            .iter()
+            .filter(|inline| matches!(inline, Inline::Highlight(_)))
+            .count()
+    };
+    let core_markdown::BlockKind::List(list) = &document.blocks[0].kind else {
+        panic!("not a list");
+    };
+    let core_markdown::BlockKind::Paragraph(item) = &list.items[0].blocks[0].kind else {
+        panic!("not an item");
+    };
+    assert_eq!(highlighted(item), 1);
+    let core_markdown::BlockKind::Table(table) = &document.blocks[1].kind else {
+        panic!("not a table");
+    };
+    assert_eq!(highlighted(&table.rows[0][0]), 1);
+    let core_markdown::BlockKind::Quote(quote) = &document.blocks[2].kind else {
+        panic!("not a quote");
+    };
+    let core_markdown::BlockKind::Paragraph(quoted) = &quote[0].kind else {
+        panic!("not a paragraph");
+    };
+    assert_eq!(highlighted(quoted), 1);
+}
