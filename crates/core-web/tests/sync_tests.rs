@@ -885,3 +885,246 @@ fn a_failed_pull_retries_without_sending_the_unapplied_etag() {
         changed
     );
 }
+
+/// The derived views a full reload builds from the same bytes.
+fn assert_same_derived_views(
+    left: &WebVaultStore<MemoryCache>,
+    right: &WebVaultStore<MemoryCache>,
+) {
+    assert_eq!(left.files, right.files, "the file map matches");
+    assert_eq!(left.tree, right.tree, "the explorer tree matches");
+    assert_eq!(
+        left.vault_cards.all(),
+        right.vault_cards.all(),
+        "the cards match"
+    );
+    assert_eq!(
+        left.review_records, right.review_records,
+        "the review records match"
+    );
+    assert_eq!(left.exams, right.exams, "the exams match");
+    assert_eq!(
+        left.index
+            .notes()
+            .map(|note| format!("{note:?}"))
+            .collect::<Vec<_>>(),
+        right
+            .index
+            .notes()
+            .map(|note| format!("{note:?}"))
+            .collect::<Vec<_>>(),
+        "the index records match"
+    );
+}
+
+fn reloaded_store(
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> WebVaultStore<MemoryCache> {
+    let cache = MemoryCache::new();
+    pollster::block_on(async {
+        for (raw, bytes) in files {
+            cache.put_file(raw, bytes).await.unwrap();
+        }
+    });
+    let mut store = WebVaultStore::new(cache);
+    pollster::block_on(store.load_from_cache()).unwrap();
+    store
+}
+
+#[test]
+fn a_remote_edit_updates_only_its_note_and_matches_a_rebuild() {
+    let welcome = b"# Welcome\n";
+    let note = b"# One\n\nSee [[Welcome]].\n";
+    let changed = b"# One\n\nSee [[Welcome]] and [[Notes/Gone]].\n";
+    let welcome_sha = blob_sha(welcome);
+    let note_sha = blob_sha(note);
+    let changed_sha = blob_sha(changed);
+
+    let mut script = vec![
+        repo_info(),
+        user(),
+        ref_response("c1", Some("\"et-1\"")),
+        commit_info("c1", "t1"),
+        tree_recursive(
+            "t1",
+            &[("Welcome.md", &welcome_sha), ("Notes/One.md", &note_sha)],
+        ),
+        blob(&note_sha, note),
+        blob(&welcome_sha, welcome),
+    ];
+    let mock = Mock::new(std::mem::take(&mut script));
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    pollster::block_on(initial_pull(&mut store, &mock));
+
+    let welcome_source = store
+        .index
+        .note(&path("Welcome.md"))
+        .unwrap()
+        .source()
+        .as_ptr() as usize;
+    let revision = store.content_revision();
+    *mock.script.borrow_mut() = vec![
+        ref_response("c2", Some("\"et-2\"")),
+        commit_info("c2", "t2"),
+        tree_recursive(
+            "t2",
+            &[("Welcome.md", &welcome_sha), ("Notes/One.md", &changed_sha)],
+        ),
+        blob(&changed_sha, changed),
+    ]
+    .into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(
+        store
+            .index
+            .note(&path("Welcome.md"))
+            .unwrap()
+            .source()
+            .as_ptr() as usize,
+        welcome_source,
+        "the untouched note keeps its parsed record"
+    );
+    assert_eq!(
+        store.index.note(&path("Notes/One.md")).unwrap().links.len(),
+        2,
+        "the pulled note is re-indexed"
+    );
+    assert_eq!(store.content_revision(), revision + 1, "one view batch");
+    assert_same_derived_views(&store, &reloaded_store(&store.files));
+}
+
+#[test]
+fn a_remote_note_without_card_ids_is_annotated_alone() {
+    let welcome = b"# Welcome\n";
+    let welcome_sha = blob_sha(welcome);
+    let cards = b"#flashcards\n\nRemote question :: Remote answer\n";
+    let cards_sha = blob_sha(cards);
+
+    let mock = Mock::new(vec![
+        repo_info(),
+        user(),
+        ref_response("c1", Some("\"et-1\"")),
+        commit_info("c1", "t1"),
+        tree_recursive("t1", &[("Welcome.md", &welcome_sha)]),
+        blob(&welcome_sha, welcome),
+    ]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    pollster::block_on(initial_pull(&mut store, &mock));
+
+    *mock.script.borrow_mut() = vec![
+        ref_response("c2", Some("\"et-2\"")),
+        commit_info("c2", "t2"),
+        tree_recursive(
+            "t2",
+            &[("Welcome.md", &welcome_sha), ("Notes/New.md", &cards_sha)],
+        ),
+        blob(&cards_sha, cards),
+        // The freshly annotated note is pushed in the same sync.
+        commit_info("c2", "t2"),
+        blob_created("b-new"),
+        tree_created("t3"),
+        commit_created("c3"),
+        ref_updated("c3"),
+    ]
+    .into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(report.uploaded, 1);
+    let saved = store
+        .read_note("Notes/New.md")
+        .expect("the new note is cached");
+    assert!(
+        saved.contains("Remote answer ^c-"),
+        "the pulled card got an id: {saved}"
+    );
+    assert!(
+        !store.dirty_paths().contains("Welcome.md"),
+        "the other note is not queued"
+    );
+    assert_eq!(
+        store.meta.sync_state.blob(&path("Notes/New.md")),
+        Some("b-new"),
+        "the annotated note reached the remote"
+    );
+    assert_eq!(store.vault_cards.in_note(&path("Notes/New.md")).len(), 1);
+    assert_same_derived_views(&store, &reloaded_store(&store.files));
+}
+
+#[test]
+fn a_save_and_a_304_poll_rewrite_only_the_pending_record() {
+    fn read(cache: &MemoryCache, key: &str) -> Vec<u8> {
+        pollster::block_on(cache.get_meta(key))
+            .unwrap()
+            .expect("the split record exists")
+    }
+
+    let (mut store, mock) = connected_store();
+    let state = read(&store.cache, "sync:state");
+    let bases = read(&store.cache, "sync:bases");
+    let pending = read(&store.cache, "sync:pending");
+
+    *mock.script.borrow_mut() = vec![ref_not_modified("\"et-1\"")].into();
+    pollster::block_on(store.sync(&mock, NOW + 60)).unwrap();
+    assert_eq!(
+        read(&store.cache, "sync:state"),
+        state,
+        "a poll does not rewrite the state"
+    );
+    assert_eq!(
+        read(&store.cache, "sync:bases"),
+        bases,
+        "a poll does not rewrite the bases"
+    );
+    assert_ne!(
+        read(&store.cache, "sync:pending"),
+        pending,
+        "the poll persists the new sync time in the pending record"
+    );
+
+    pollster::block_on(store.save_note(&path("Welcome.md"), "# Welcome\n\nEdited.\n")).unwrap();
+    assert_eq!(
+        read(&store.cache, "sync:state"),
+        state,
+        "a save does not rewrite the state"
+    );
+    assert_eq!(
+        read(&store.cache, "sync:bases"),
+        bases,
+        "a save does not rewrite the bases"
+    );
+    assert!(
+        String::from_utf8(read(&store.cache, "sync:pending"))
+            .unwrap()
+            .contains("Welcome.md"),
+        "the queued path is in the pending record"
+    );
+}
+
+#[test]
+fn a_legacy_meta_record_is_split_on_load() {
+    let mut store = WebVaultStore::new(seeded_cache());
+    pollster::block_on(store.load_from_cache()).unwrap();
+    for key in ["sync:state", "sync:bases", "sync:pending"] {
+        assert!(
+            pollster::block_on(store.cache.get_meta(key))
+                .unwrap()
+                .is_some(),
+            "{key} was written"
+        );
+    }
+
+    // The split records alone restore the same session, queue and bases.
+    pollster::block_on(store.cache.delete_meta("sync")).unwrap();
+    let dirty = store.dirty_paths().clone();
+    let mut reopened = WebVaultStore::new(store.cache.clone());
+    pollster::block_on(reopened.load_from_cache()).unwrap();
+    assert_eq!(reopened.dirty_paths(), &dirty);
+    assert_eq!(reopened.meta.last_commit.as_deref(), Some("c1"));
+    assert_eq!(
+        reopened.bases.get("Welcome.md").map(Vec::as_slice),
+        Some(b"# Welcome\n".as_slice())
+    );
+}
