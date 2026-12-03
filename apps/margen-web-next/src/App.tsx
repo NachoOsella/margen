@@ -9,13 +9,13 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { Backlinks } from './Backlinks';
 import { Explorer, type Reveal } from './Explorer';
-import { warmIndex } from './indexClient';
 import { useMedia } from './media';
 import { readPreferences, savePreferences, type Preferences } from './preferences';
 import { Reader } from './Reader';
-import type { OpenTarget, SwitcherMode } from './Switcher';
+import Switcher, { type OpenTarget, type SwitcherMode } from './Switcher';
 import { noteHref, readLastNote, readRouteNote, writeLastNote } from './route';
 import { pickBlock } from './text';
 import { baseName, buildTree, DEFAULT_NOTE, folderOf, hasNote, notePaths, resolveNote } from './vault';
@@ -28,9 +28,6 @@ const VAULT_NAME = 'sample-vault';
 // The desktop lists this many recent notes first in the empty switcher (`RECENT_NOTES`).
 const RECENT_NOTES = 20;
 
-// The switcher and search dialog, with the index client behind it, and the reader's Settings
-// dialog load on first use.
-const Switcher = lazy(() => import('./Switcher'));
 const Settings = lazy(() => import('./Settings'));
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -512,9 +509,12 @@ export function App() {
 
   const openSwitcher = useCallback((mode: SwitcherMode, opener?: HTMLElement) => {
     if (!dialogOpener.current) dialogOpener.current = takeOpener(opener);
-    setSwitcher(mode);
-    setSettings(false);
-    setSheet(null);
+    // Keep the field focus inside the gesture that opens the on-screen keyboard.
+    flushSync(() => {
+      setSwitcher(mode);
+      setSettings(false);
+      setSheet(null);
+    });
   }, []);
 
   const closeSwitcher = useCallback((restoreFocus = true) => {
@@ -782,7 +782,6 @@ export function App() {
                   type="button"
                   className="find-button"
                   onClick={(event) => openSwitcher('notes', event.currentTarget)}
-                  onPointerEnter={warmIndex}
                   aria-keyshortcuts={isMac ? 'Meta+O' : 'Control+O'}
                 >
                   <Icon d={ICONS.search} />
@@ -859,9 +858,7 @@ export function App() {
       </aside>
 
       {switcher && (
-        <Suspense fallback={null}>
-          <Switcher mode={switcher} onMode={setSwitcher} recent={recent} onOpen={openFromSwitcher} onClose={closeSwitcher} />
-        </Suspense>
+        <Switcher mode={switcher} onMode={setSwitcher} recent={recent} onOpen={openFromSwitcher} onClose={closeSwitcher} />
       )}
 
       {settings && (
@@ -904,7 +901,6 @@ export function App() {
               aria-haspopup="dialog"
               aria-expanded={switcher !== null}
               onClick={(event) => openSwitcher('notes', event.currentTarget)}
-              onPointerDown={warmIndex}
             >
               <Icon d={ICONS.search} />
               <span className="dock-label">Find</span>

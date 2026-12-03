@@ -19,7 +19,7 @@ The tests run on Node's built-in test runner without a build step. `tests/text.t
 
 ## Find, search and backlinks
 
-Find (`Mod+O`, or the Find button) opens the quick switcher; its Text tab, or `Mod+Shift+F`, searches the text of every note with the desktop's query syntax. Notes show their backlinks under the text. All three come from `core-index`, the desktop's index, compiled to WebAssembly in `index-wasm/` and run in a Web Worker. The worker and the 1.6 MB module (about 500 KB gzipped) load only when Find opens or the backlinks section has been on screen for a moment, so opening a note never waits for them. Once the index is built, later notes ask for their backlinks right away.
+Find (`Mod+O`, or the Find button) opens the quick switcher; its Text tab, or `Mod+Shift+F`, searches the text of every note with the desktop's query syntax. Notes show their backlinks under the text. All three come from `core-index`, the desktop's index, compiled to WebAssembly in `index-wasm/` and run in a Web Worker. Opening Find shows recent notes and file names without the index, so it can focus the field during the tap. The worker and the 1.6 MB module (about 500 KB gzipped) load when you enter a query or the backlinks section has been on screen for a moment. Once the index is built, later notes ask for their backlinks right away.
 
 The generated files in `src/index-wasm/` are ignored by Git. Run `npm run build:index` after cloning and whenever the adapter or the core crates it uses change.
 
@@ -52,7 +52,7 @@ Preferences live in `localStorage` under one key, `margen-web-next:reader-prefer
 
 `theme` is `system`, `light`, `dark` or `gruvbox-material-dark-hard`; `font` is `jetbrains-mono`, `system-sans` or `system-serif`; `textSize` is `regular`, `large` or `extra-large`; `lineSpacing` is `regular` or `relaxed`; `colors` maps a preset id to the role tokens in `src/theme.ts` and `#rrggbb` values. Anything else (an unknown theme, a named color, a token outside the list, a non-boolean toggle) is dropped in favour of the default, so a corrupt or hand-edited entry cannot break the page. A theme id from before the reader published `light` and `dark` (`obsidian-light`, `obsidian-dark`) still opens with its palette. Overrides belong to their preset, so switching themes never loses them.
 
-The build inlines the same function the dialog uses into `<head>` (`preferencesBoot` in [vite.config.ts](vite.config.ts)). It applies the saved theme, font choice, size, spacing, colors and browser-bar color before the stylesheet and the app bundle load. The dialog loads on demand, and the index worker and its Wasm module stay unloaded until Find or the backlinks need them.
+The build inlines the same function the dialog uses into `<head>` (`preferencesBoot` in [vite.config.ts](vite.config.ts)). It applies the saved theme, font choice, size, spacing, colors and browser-bar color before the stylesheet and the app bundle load. Settings loads on demand. The index worker and its Wasm module stay unloaded until a query or the backlinks need them.
 
 The installed app's splash and toolbar colours come from `public/manifest.webmanifest`, which is static. The reader updates the browser's `theme-color` for the current theme, but a manifest cannot follow a runtime choice; the manifest keeps its light colour as a platform limit.
 

@@ -63,12 +63,3 @@ export async function search(query: string, limit: number): Promise<SearchResult
 export function indexWarm(): boolean {
   return warm;
 }
-
-/** Starts the worker ahead of a likely request, such as a pointer resting on a trigger. */
-export function warmIndex(): void {
-  try {
-    start();
-  } catch {
-    // The actual request will surface a worker startup failure in its view.
-  }
-}

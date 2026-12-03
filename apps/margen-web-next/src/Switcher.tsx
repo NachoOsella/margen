@@ -1,10 +1,10 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { quickSwitch, search } from './indexClient';
-import type { QuickRow, SearchHit } from './indexProtocol';
+import type { SearchHit } from './indexProtocol';
 import { Modal, Segmented, type Segment } from './Dialog';
 import { useMedia } from './media';
 import { clipSnippet, readableSnippet } from './text';
-import { folderOf } from './vault';
+import { baseName, folderOf, notePaths } from './vault';
 
 export type SwitcherMode = 'notes' | 'text';
 
@@ -51,17 +51,16 @@ function highlight(text: string, ranges: [number, number][]): ReactNode[] {
   return out;
 }
 
-// Mirrors `State::quick_switch` on the desktop: recent notes first for an empty query.
-function withRecent(rows: QuickRow[], recent: string[]): Row[] {
-  if (!recent.length) return rows;
-  const byPath = new Map(rows.map((row) => [row.path, row]));
-  const first: Row[] = [];
-  for (const path of recent) {
-    const name = path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
-    first.push(byPath.get(path) ?? { path, title: name });
-  }
+// The empty query only needs file names. Do not start the index while the keyboard is opening.
+const EMPTY_ROWS: Row[] = [];
+const titles = new Intl.Collator(undefined, { sensitivity: 'base' });
+
+function initialRows(recent: string[]): Row[] {
+  const row = (path: string) => ({ path, title: baseName(path) });
   const seen = new Set(recent);
-  return [...first, ...rows.filter((row) => !seen.has(row.path))].slice(0, SWITCHER_LIMIT);
+  const rest = notePaths.filter((path) => !seen.has(path)).map(row);
+  rest.sort((a, b) => titles.compare(a.title, b.title));
+  return [...recent.map(row), ...rest].slice(0, SWITCHER_LIMIT);
 }
 
 // Where a snippet shows one short line (a phone, or any short window), less text comes before the
@@ -96,20 +95,11 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const listId = useId();
   const lead = useMedia(TIGHT_QUERY) ? TIGHT_LEAD : LEAD;
+  const trimmed = query.trim();
+  const suggested = useMemo(() => initialRows(recent), [recent]);
 
-  // Modal opens the dialog in its own layout effect, which runs before this one.
+  // Some browsers only shrink the visual viewport when the keyboard opens.
   useLayoutEffect(() => {
-    input.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    if (focusField.current) input.current?.focus();
-    focusField.current = true;
-  }, [mode]);
-
-  // On phones the on-screen keyboard covers the bottom of the layout viewport. Size the dialog to
-  // the visible part so the field and the list stay reachable; without the API it fills the screen.
-  useEffect(() => {
     const viewport = window.visualViewport;
     const el = dialog.current;
     if (!viewport || !el) return;
@@ -126,7 +116,14 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
     };
   }, []);
 
+  // Modal opens in its own layout effect. Focus before paint and leave the note's scroll alone.
+  useLayoutEffect(() => {
+    if (focusField.current) input.current?.focus({ preventScroll: true });
+    focusField.current = true;
+  }, [mode]);
+
   useEffect(() => {
+    if (!trimmed) return;
     let cancelled = false;
     const complete = (state: SettledState) => {
       if (cancelled) return;
@@ -136,11 +133,8 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
     const run = async () => {
       try {
         if (mode === 'notes') {
-          const rows = await quickSwitch(query, SWITCHER_LIMIT + recent.length);
-          const shown = query.trim() ? rows.slice(0, SWITCHER_LIMIT) : withRecent(rows, recent);
-          complete({ status: 'ready', rows: shown });
-        } else if (!query.trim()) {
-          complete({ status: 'ready', rows: [] });
+          const rows = await quickSwitch(query, SWITCHER_LIMIT);
+          complete({ status: 'ready', rows });
         } else {
           const result = await search(query, SEARCH_LIMIT);
           complete(result.status === 'ok' ? { status: 'ready', rows: result.hits } : result);
@@ -150,20 +144,24 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
       }
     };
     // The switcher answers each keystroke; text search waits for a short pause in typing.
-    const timer = window.setTimeout(run, mode === 'text' && query.trim() ? SEARCH_DELAY : 0);
+    const timer = window.setTimeout(run, mode === 'text' ? SEARCH_DELAY : 0);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [mode, query, recent, attempt]);
+  }, [mode, query, trimmed, attempt]);
 
   // Enter must not open a hit from the previous query while the current one is pending.
-  const state: State = resolved?.mode === mode && resolved.query === query ? resolved.state : { status: 'loading' };
+  const state: State = !trimmed
+    ? { status: 'ready', rows: mode === 'notes' ? suggested : EMPTY_ROWS }
+    : resolved?.mode === mode && resolved.query === query
+      ? resolved.state
+      : { status: 'loading' };
   const loading = state.status === 'loading';
   // While the next answer is pending, the previous rows of the same mode stay in place instead of
   // collapsing the list on every keystroke.
   const stale = loading && resolved?.mode === mode && resolved.state.status === 'ready' ? resolved.state.rows : null;
-  const rows = state.status === 'ready' ? state.rows : (stale ?? []);
+  const rows = state.status === 'ready' ? state.rows : (stale ?? EMPTY_ROWS);
 
   useEffect(() => {
     setSlow(false);
@@ -173,7 +171,14 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   }, [loading, mode, query]);
 
   useLayoutEffect(() => {
-    list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
+    const scroller = list.current;
+    const option = scroller?.querySelector(`[data-index="${active}"]`);
+    if (!scroller || !option) return;
+    // Scroll the results, not the page or the visual viewport around the focused input.
+    const bounds = scroller.getBoundingClientRect();
+    const row = option.getBoundingClientRect();
+    if (row.top < bounds.top) scroller.scrollTop += row.top - bounds.top;
+    else if (row.bottom > bounds.bottom) scroller.scrollTop += row.bottom - bounds.bottom;
   }, [active, rows]);
 
   const open = (row: Row | undefined) => {
@@ -193,6 +198,7 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
     switch (event.key) {
       case 'ArrowDown':
         if (rows.length) setActive((i) => Math.min(rows.length - 1, i + 1));
@@ -218,13 +224,16 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
     event.preventDefault();
   };
 
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    if (!value.trim()) setActive(0);
+  };
   const clear = () => {
-    setQuery('');
-    input.current?.focus();
+    changeQuery('');
+    input.current?.focus({ preventScroll: true });
   };
 
   const optionId = (i: number) => `${listId}-${i}`;
-  const trimmed = query.trim();
   const empty =
     mode === 'notes'
       ? trimmed
@@ -279,7 +288,7 @@ export default function Switcher({ mode, onMode, recent, onOpen, onClose }: Prop
             spellCheck={false}
             enterKeyHint="go"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => changeQuery(event.target.value)}
             onKeyDown={onKeyDown}
           />
           {query && (

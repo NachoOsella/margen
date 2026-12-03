@@ -2449,14 +2449,20 @@ button.crumb:active,
   .switcher {
     inset: var(--vv-top, 0px) 0 auto;
     width: 100%;
-    height: var(--vv-height, 100dvh);
+    height: min(100dvh, var(--vv-height, 100dvh));
     margin: 0;
     padding: calc(var(--s-2) + env(safe-area-inset-top)) max(var(--s-2), env(safe-area-inset-right)) var(--s-2)
       max(var(--s-2), env(safe-area-inset-left));
   }
 
+  .switcher::backdrop,
+  .switcher-panel {
+    animation: none;
+  }
+
   .switcher-panel {
     max-height: min(100%, 640px);
+    box-shadow: none;
   }
 
   .switcher-head .segments button {
