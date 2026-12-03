@@ -63,7 +63,11 @@ impl FileRows {
         // row for a title that did not move.
         let unchanged = slot.as_ref().is_some_and(|cache| {
             cache.rows.len() == rows.len()
-                && cache.rows.iter().zip(&rows).all(|(old, new)| old.same_as(new))
+                && cache
+                    .rows
+                    .iter()
+                    .zip(&rows)
+                    .all(|(old, new)| old.same_as(new))
         });
         let (rows, version) = match slot.as_ref() {
             Some(cache) if unchanged => (Rc::clone(&cache.rows), cache.version),
@@ -666,20 +670,25 @@ mod tests {
         let (again, again_version) = FileRows::get(&state);
         assert_eq!(version, again_version);
         assert_eq!(rows.len(), again.len());
-        assert!(Rc::ptr_eq(&rows, &again), "rows rebuilt for a revision change");
+        assert!(
+            Rc::ptr_eq(&rows, &again),
+            "rows rebuilt for a revision change"
+        );
     }
 
     #[test]
     fn collapsing_a_folder_renumbers_the_rows() {
         let mut state = state(3, 12);
         let (rows, version) = FileRows::get(&state);
-        state
-            .collapsed
-            .insert(VaultPath::new("Folder 01").unwrap());
+        state.collapsed.insert(VaultPath::new("Folder 01").unwrap());
         let (folded, folded_version) = FileRows::get(&state);
         assert_ne!(version, folded_version);
         assert_eq!(rows.len() - folded.len(), 12, "the folder's notes");
-        assert!(!folded.iter().any(|row| row.path.as_str().starts_with("Folder 01/")));
+        assert!(
+            !folded
+                .iter()
+                .any(|row| row.path.as_str().starts_with("Folder 01/"))
+        );
     }
 
     #[test]
@@ -697,7 +706,10 @@ mod tests {
     fn a_short_list_builds_every_row() {
         let keys = keys(state(2, 4));
         for folder in 0..2 {
-            assert!(keys.iter().any(|key| key == &format!("folder:Folder {folder:02}")));
+            assert!(
+                keys.iter()
+                    .any(|key| key == &format!("folder:Folder {folder:02}"))
+            );
             for note in 0..4 {
                 assert!(
                     keys.iter()
