@@ -1128,3 +1128,62 @@ fn a_legacy_meta_record_is_split_on_load() {
         Some(b"# Welcome\n".as_slice())
     );
 }
+
+#[test]
+fn a_remote_deletion_removes_only_its_views() {
+    let welcome = b"# Welcome\n";
+    let note = b"#flashcards\n\nGone question :: Gone answer ^c-aaaa\n";
+    let welcome_sha = blob_sha(welcome);
+    let note_sha = blob_sha(note);
+
+    let mock = Mock::new(vec![
+        repo_info(),
+        user(),
+        ref_response("c1", Some("\"et-1\"")),
+        commit_info("c1", "t1"),
+        tree_recursive(
+            "t1",
+            &[("Welcome.md", &welcome_sha), ("Notes/One.md", &note_sha)],
+        ),
+        blob(&note_sha, note),
+        blob(&welcome_sha, welcome),
+    ]);
+    let mut store = WebVaultStore::new(MemoryCache::new());
+    pollster::block_on(initial_pull(&mut store, &mock));
+    assert_eq!(store.vault_cards.len(), 1);
+    let welcome_source = store
+        .index
+        .note(&path("Welcome.md"))
+        .unwrap()
+        .source()
+        .as_ptr() as usize;
+    let revision = store.content_revision();
+
+    *mock.script.borrow_mut() = vec![
+        ref_response("c2", Some("\"et-2\"")),
+        commit_info("c2", "t2"),
+        tree_recursive("t2", &[("Welcome.md", &welcome_sha)]),
+    ]
+    .into();
+    let report = pollster::block_on(store.sync(&mock, NOW + 60)).unwrap();
+
+    assert_eq!(report.downloaded, 0);
+    assert!(!store.files.contains_key("Notes/One.md"));
+    assert!(!store.index.contains(&path("Notes/One.md")));
+    assert!(store.vault_cards.in_note(&path("Notes/One.md")).is_empty());
+    assert_eq!(store.vault_cards.len(), 0, "its cards left with it");
+    assert_eq!(
+        store.index.note(&path("Welcome.md")).unwrap().source().as_ptr() as usize,
+        welcome_source,
+        "the other note is untouched"
+    );
+    assert_eq!(store.content_revision(), revision + 1);
+    assert!(store.meta.sync_state.blob(&path("Notes/One.md")).is_none());
+    assert!(
+        pollster::block_on(store.cache.get_meta("base:Notes/One.md"))
+            .unwrap()
+            .is_none(),
+        "the dropped note's base leaves the cache"
+    );
+    assert_same_derived_views(&store, &reloaded_store(&store.files));
+}
