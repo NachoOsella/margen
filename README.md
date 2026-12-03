@@ -2,7 +2,7 @@
 
 Margen is a desktop app built with Rust and Rune for writing Markdown notes, syncing them to a private GitHub repository, and reviewing them with flashcards. Notes live in a regular folder. You can open them in Obsidian or any text editor without importing or converting them.
 
-The desktop app is designed to work offline. [Margen on GitHub Pages](https://nachoosella.github.io/margen/) opens a read-only React reader with sample notes. Choose **My vault** to open the Rune app for private notes, editing, and reviews. GitHub Pages does not host private notes.
+The desktop app is designed to work offline. [Margen on GitHub Pages](https://nachoosella.github.io/margen/) is a read-only React reader with sample notes. Private vaults, editing, sync, and study are not available on Pages.
 
 ## Status
 
@@ -74,4 +74,4 @@ cargo run -p gen-vault -- /tmp/vault-500 --notes 500 --seed 7 --check
 - `wasm`: checks every package under `crates/core-*` plus `core-github --features fetch` and `margen-web --lib` for `wasm32-unknown-unknown`. The core list comes from `cargo metadata`, so a new core crate joins automatically.
 - `app`: `cargo build -p margen --locked`.
 
-The [Pages workflow](.github/workflows/pages.yml) publishes the React sample reader and the Rune vault app together on relevant pushes to `main` or by manual dispatch. See [Margen Web](docs/web.md#build-and-verification).
+The [Pages workflow](.github/workflows/pages.yml) publishes only the React sample reader on relevant pushes to `main` or by manual dispatch. See [Margen Web](docs/web.md#build-and-verification).

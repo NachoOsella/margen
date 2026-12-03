@@ -206,7 +206,7 @@ In both cases the browser stores the token, and signing out removes it. The desk
 
 ### Limitations
 
-- The initial target requires a browser with WebGPU. Show a clear unsupported-browser notice. See the [web guide](web.md#initial-scope) for upstream fallback options to evaluate.
+- The initial target requires a browser with WebGPU. Show a clear unsupported-browser notice. See the [Rune web development guide](web.md#rune-web-app-development) for the graphics fallback used by this design.
 - The web app does not open local folders or have a system keyring or global shortcuts.
 - The first load downloads the full app.
 

@@ -8,9 +8,6 @@ export function noteHref(path: string): string {
   return `?n=${encodeURIComponent(path).replace(/%2F/g, '/')}`;
 }
 
-// Only the Pages build ships the Rune vault app beside the sample reader.
-export const VAULT_HREF = import.meta.env.VITE_PAGES_VAULT === 'true' ? './vault/' : undefined;
-
 const LAST_NOTE_KEY = 'margen-web-next:last-note';
 
 export function readLastNote(): string | null {

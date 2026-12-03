@@ -14,7 +14,7 @@ import { Explorer, type Reveal } from './Explorer';
 import { warmIndex } from './indexClient';
 import { Reader } from './Reader';
 import type { OpenTarget, SwitcherMode } from './Switcher';
-import { noteHref, readLastNote, readRouteNote, VAULT_HREF, writeLastNote } from './route';
+import { noteHref, readLastNote, readRouteNote, writeLastNote } from './route';
 import { baseName, buildTree, DEFAULT_NOTE, folderOf, hasNote, notePaths, resolveNote } from './vault';
 
 // Matches the desktop breakpoint in styles.css.
@@ -489,8 +489,6 @@ export function App() {
     </div>
   );
 
-  const vaultLink = VAULT_HREF && <a className="button vault-link" href={VAULT_HREF}>My vault</a>;
-
   const appClass = [
     'app',
     wide ? 'wide' : 'narrow',
@@ -571,7 +569,6 @@ export function App() {
               {historyButtons}
               {crumbs}
               <div className="context-end">
-                {vaultLink}
                 <button
                   type="button"
                   className="icon-button"
@@ -602,7 +599,6 @@ export function App() {
               <span className="where-title">{title}</span>
               <Icon d={ICONS.expand} />
             </button>
-            {vaultLink}
           </header>
         )}
         <main id="note" className="reader" onClick={onReaderClick}>

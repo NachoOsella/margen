@@ -1031,18 +1031,6 @@ button.crumb:active,
   font-variant-numeric: tabular-nums;
 }
 
-.vault-link {
-  flex: none;
-  min-height: 28px;
-  padding-inline: var(--s-2);
-  text-decoration: none;
-  white-space: nowrap;
-}
-
-.narrow .vault-link {
-  min-height: var(--target);
-}
-
 /* Narrow screens: a context bar on top, a labelled dock at the bottom, panels as sheets. */
 
 .narrow .topbar {

@@ -1,17 +1,14 @@
 name: Pages
 
-# Publish the React reader at the site root and the Rune app at /vault/.
+# Publish the React sample reader to GitHub Pages.
 on:
   push:
     branches: [main]
     paths:
       - "crates/**"
-      - "apps/margen-web/**"
       - "apps/margen-web-next/**"
       - "fixtures/sample-vault/**"
-      - "scripts/web-build.sh"
       - "Cargo.toml"
-      - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -45,23 +42,16 @@ jobs:
         with:
           cache-on-failure: true
 
-      # Both builds need a CLI that matches their locked wasm-bindgen dependency.
-      - name: Read the wasm-bindgen version from both lockfiles
+      - name: Read the index worker's wasm-bindgen version
         id: bindgen
         run: |
           version=$(python3 - <<'PY'
           import tomllib
-          locks = ("Cargo.lock", "apps/margen-web-next/index-wasm/Cargo.lock")
-          versions = set()
-          for lock in locks:
-              with open(lock, "rb") as file:
-                  packages = tomllib.load(file)["package"]
-              pinned = {p["version"] for p in packages if p["name"] == "wasm-bindgen"}
-              if len(pinned) != 1:
-                  raise SystemExit(f"expected one wasm-bindgen version in {lock}, found {sorted(pinned)}")
-              versions.update(pinned)
+          with open("apps/margen-web-next/index-wasm/Cargo.lock", "rb") as lock:
+              packages = tomllib.load(lock)["package"]
+          versions = {p["version"] for p in packages if p["name"] == "wasm-bindgen"}
           if len(versions) != 1:
-              raise SystemExit(f"wasm-bindgen pins must agree, found {sorted(versions)}")
+              raise SystemExit(f"expected one wasm-bindgen version, found {sorted(versions)}")
           print(versions.pop())
           PY
           )
@@ -85,31 +75,24 @@ jobs:
 
       - name: Build the React reader
         working-directory: apps/margen-web-next
-        env:
-          VITE_PAGES_VAULT: 'true'
         run: |
           npm ci
           npm run build:index
           npm run build -- --outDir ../../dist/web --emptyOutDir
           printf '%s\n' '# no Jekyll: these files are already static' > ../../dist/web/.nojekyll
 
-      - name: Build the Rune vault app
-        run: ./scripts/web-build.sh --out dist/web/vault
-
       - name: Check the static output
         working-directory: dist/web
         run: |
           set -euo pipefail
-          for file in index.html .nojekyll assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm \
-                      vault/index.html vault/app.js vault/app_bg.wasm vault/Inter-Regular.ttf; do
+          for file in index.html .nojekyll assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm; do
             if [[ ! -s "$file" ]]; then
               echo "missing or empty: $file" >&2
               exit 1
             fi
           done
-          # Neither shell should load a third-party script, font or stylesheet.
-          if grep -qE 'https?://' index.html vault/index.html; then
-            echo "a Pages shell references a remote URL" >&2
+          if [[ -e vault ]] || grep -qE 'https?://' index.html; then
+            echo "Pages must ship only the React reader and its local assets" >&2
             exit 1
           fi
 

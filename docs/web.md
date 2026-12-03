@@ -1,8 +1,6 @@
 # Margen Web
 
-GitHub Pages serves the [React sample reader](https://nachoosella.github.io/margen/) by default. **My vault** opens the [Rune app](https://nachoosella.github.io/margen/vault/) for private notes, editing, and study. The new path uses the same origin, so the Rune app keeps its IndexedDB session and cached vault. Existing Pages pairing links forward to the Rune app without moving the token out of the URL fragment.
-
-The Rune app reads and writes notes and progress directly in the user's private repository through GitHub's REST API via browser `fetch` (`core-github` `FetchHttp`). Pages hosts only static assets and the synthetic sample vault, not private notes. IndexedDB (`margen-web-v1`, implemented in `core-web::IndexedDbCache`) caches vault state and files locally and queues offline edits and card reviews.
+GitHub Pages serves only the [React sample reader](https://nachoosella.github.io/margen/). The former `/vault/` route is no longer published. Pages contains only static assets and the synthetic sample vault. It does not support private vaults, editing, sync, study, or pairing.
 
 ## Mobile reader experiment
 
@@ -28,7 +26,9 @@ Find opens the quick switcher or full-text search. Backlinks appear below the no
 
 Proposed follow-up: move reader Markdown parsing into a Rune-free worker and evaluate the same approach for FSRS. Private notes, editing, sync, and study stay in the Rune app.
 
-## Architecture and initial scope
+## Rune web app development
+
+The previous Rune web app remains available for local development. It connects to a private GitHub repository through the REST API and caches the vault in IndexedDB. It is not part of the Pages artifact.
 
 - `crates/core-web` provides the Rune-free browser engine: platform clock helpers (`js_sys::Date` on `wasm32` rather than panicking `SystemTime`), the `!Send` `CacheBackend` trait with an IndexedDB backend and in-memory test backend, ETag `304`-aware sync with `core_sync` three-way note merges (`merge3`) and lossless `.app/study/*.jsonl` merges (`merge_jsonl`), conflict copies, and FSRS review scheduling (`core-study` + `core-review`).
 - `apps/margen-web` is a dedicated sibling Rune shell alongside desktop `apps/margen` rather than gating desktop-only `tokio`, `reqwest`, `notify`, `rustix`, and `LocalFs` modules across `apps/margen`. Both shells share 100% of the Rune-free `core-*` workspace crates while isolating platform I/O and desktop vs. mobile navigation cleanly.
@@ -40,7 +40,7 @@ An unchanged ref poll and an upload-only sync update the sync status without reb
 
 ## Pairing
 
-Pages is not an OAuth backend. The [GitHub REST API supports CORS](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests), but that does not mean the browser can finish the desktop OAuth exchange at the authentication endpoint.
+Pairing applies only to the Rune web app when served separately. The React reader discards pairing fragments from old links to the Pages root. The [GitHub REST API supports CORS](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests), but that does not mean the browser can finish the desktop OAuth exchange at the authentication endpoint.
 
 - **From desktop:** `core_github::PairingPayload` encodes `#token=<encoded>&repo=<owner/name>&branch=<branch>` purely in the URL fragment (never in query parameters, `Debug`, or error strings), and `core_github::QrMatrix` renders a quiet-zone QR code on desktop in `apps/margen` (`sync:pair-browser`). Pairing is enabled strictly when `GithubClient::check_pairing_scope` confirms `PairingScopeReport::SafeSingleRepo` (fine-grained token with push access to a private repository); broad classic OAuth tokens, read-only tokens, and public repositories cannot open pairing. On boot, `apps/margen-web` reads and removes `#...` via `core_web::read_and_clear_location_fragment` (`history.replaceState`) before external requests or sync run.
 - **Manual token:** the sign-in screen lets users enter `owner/name`, branch, and a masked fine-grained personal access token scoped to the vault repository with Contents read/write access (with a direct link to GitHub token creation). Credentials are never sent to Pages, logged, or formatted into errors.
@@ -52,6 +52,6 @@ In the repository's **Settings > Pages**, set **Build and deployment > Source** 
 
 ## Build and verification
 
-The [Pages workflow](../.github/workflows/pages.yml) verifies that both lockfiles use the same `wasm-bindgen` version. It builds the React index and Vite bundle into `dist/web` with `VITE_PAGES_VAULT=true` to enable the vault link and pairing redirect. It then runs `./scripts/web-build.sh --out dist/web/vault` to add the Rune application to the same artifact.
+The [Pages workflow](../.github/workflows/pages.yml) builds the React index with the `wasm-bindgen` version in `apps/margen-web-next/index-wasm/Cargo.lock` and publishes the Vite bundle from `dist/web`. On a phone, test note links, heading anchors, search, and scrolling under the Pages project subpath `/margen/`.
 
-For Rune development, see the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes). On a phone, test the Pages project subpath `/margen/` with a synthetic vault: check search in React, follow **My vault**, pair Rune and confirm the fragment clears, and check that review sync and sign-out still work.
+To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. See the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes).
