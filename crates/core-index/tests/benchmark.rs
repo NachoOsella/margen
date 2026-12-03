@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use core_index::Index;
+use core_index::{Index, SearchSession};
 use core_vault::VaultPath;
 
 const NOTES: usize = 10_000;
@@ -112,6 +112,25 @@ fn quick_switch_and_search_stay_under_fifty_milliseconds() {
     eprintln!("plain words: median {words_median:?}, p95 {words_p95:?}");
     eprintln!("exact phrase: median {phrase_median:?}, p95 {phrase_p95:?}");
     eprintln!("tag filter: median {tag_median:?}, p95 {tag_p95:?}");
+
+    // Typing one word in a search box: the first query scans the vault, the next ones only the
+    // notes it accepted. Each step still has to answer inside the same budget.
+    let mut session = SearchSession::default();
+    let mut typing = Vec::new();
+    for query in ["p", "pr", "pri", "priv", "priva", "privac", "privacy"] {
+        let start = Instant::now();
+        let hits = session.search(&index, query, 50).expect("valid query");
+        typing.push((query, start.elapsed(), hits.len()));
+    }
+    assert!(typing.iter().all(|(_, elapsed, _)| *elapsed < TARGET));
+    eprintln!(
+        "session typing: {}",
+        typing
+            .iter()
+            .map(|(query, elapsed, hits)| format!("{query} {elapsed:?} ({hits})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     eprintln!(
         "platform: {} {}",
         std::env::consts::OS,
