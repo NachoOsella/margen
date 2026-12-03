@@ -1,12 +1,14 @@
 # Margen Web
 
-In Phase 3, GitHub Actions (`.github/workflows/pages.yml` running `./scripts/web-build.sh`) compiles the Rune web app (`apps/margen-web`) to WebAssembly and publishes the static bundle to GitHub Pages. The app reads and writes notes and progress directly in the user's private repository through GitHub's REST API via browser `fetch` (`core-github` `FetchHttp`). Pages hosts only the static assets, not user notes. IndexedDB (`margen-web-v1`, implemented in `core-web::IndexedDbCache`) caches vault state and files locally to start warm and queue offline edits and card reviews.
+GitHub Pages serves the [React sample reader](https://nachoosella.github.io/margen/) by default. **My vault** opens the [Rune app](https://nachoosella.github.io/margen/vault/) for private notes, editing, and study. The new path uses the same origin, so the Rune app keeps its IndexedDB session and cached vault. Existing Pages pairing links forward to the Rune app without moving the token out of the URL fragment.
+
+The Rune app reads and writes notes and progress directly in the user's private repository through GitHub's REST API via browser `fetch` (`core-github` `FetchHttp`). Pages hosts only static assets and the synthetic sample vault, not private notes. IndexedDB (`margen-web-v1`, implemented in `core-web::IndexedDbCache`) caches vault state and files locally and queues offline edits and card reviews.
 
 ## Mobile reader experiment
 
-`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the current Rune web app. Its light and dark palettes, file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection.
+`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its light and dark palettes, file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection.
 
-The prototype reads the synthetic vault in `fixtures/sample-vault`. It does not connect to GitHub or open private notes. The desktop app, Rust workspace, and production Pages deployment still use their existing builds.
+The prototype reads the synthetic vault in `fixtures/sample-vault`. It does not connect to GitHub or open private notes. The desktop app and Rust workspace are unchanged.
 
 Use Node.js 22.12 or newer, the repository's Rust toolchain with the wasm target, and the `wasm-bindgen` CLI pinned in [`index-wasm/Cargo.toml`](../apps/margen-web-next/index-wasm/Cargo.toml). The generated Wasm and bindings are not tracked.
 
@@ -24,7 +26,7 @@ In a local Chromium baseline run at 412 × 839 CSS pixels with 4× CPU throttlin
 
 Find opens the quick switcher or full-text search. Backlinks appear below the note. These features use desktop `core-index` through a Rune-free Wasm adapter in a worker. The worker and its note requests start on demand, not on the reader's startup path.
 
-Proposed follow-up: move reader Markdown parsing into a Rune-free worker and evaluate the same approach for FSRS. Reopening a private note from IndexedDB, editing, and sync are outside this experiment. Do not replace the deployed app with this build before those workflows have a migration path.
+Proposed follow-up: move reader Markdown parsing into a Rune-free worker and evaluate the same approach for FSRS. Private notes, editing, sync, and study stay in the Rune app.
 
 ## Architecture and initial scope
 
@@ -50,6 +52,6 @@ In the repository's **Settings > Pages**, set **Build and deployment > Source** 
 
 ## Build and verification
 
-Follow the [web guide for the workspace's pinned Rune revision](../.agents/skills/margen-rune/SKILL.md#verify-changes). `./scripts/web-build.sh` reads the pinned `wasm-bindgen` version from `Cargo.lock` (`0.2.130`), compiles `margen-web` for `wasm32-unknown-unknown`, generates JS bindings (including `snippets/`), copies Rune's full Inter font faces, writes `.nojekyll` and a subpath-safe `index.html` using relative `./app.js` and `./app_bg.wasm`, and is invoked by `.github/workflows/pages.yml` on pushes to `main`.
+The [Pages workflow](../.github/workflows/pages.yml) verifies that both lockfiles use the same `wasm-bindgen` version. It builds the React index and Vite bundle into `dist/web` with `VITE_PAGES_VAULT=true` to enable the vault link and pairing redirect. It then runs `./scripts/web-build.sh --out dist/web/vault` to add the Rune application to the same artifact.
 
-Real browser verification still required before release: pair a synthetic test vault on a real phone browser (and GitHub Pages project subpath `/Margen/`), open a note, search, review offline and online, confirm the review reaches desktop, verify `#token=...` disappears immediately from the address bar, and confirm cached notes and remote access are gone after sign-out.
+For Rune development, see the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes). On a phone, test the Pages project subpath `/margen/` with a synthetic vault: check search in React, follow **My vault**, pair Rune and confirm the fragment clears, and check that review sync and sign-out still work.

@@ -1,16 +1,18 @@
 name: Pages
 
-# Build Margen Web for wasm and publish the static folder to GitHub Pages. The desktop app and
-# the workspace checks live in ci.yml; this workflow only runs for files the web build reads.
+# Publish the React reader at the site root and the Rune app at /vault/.
 on:
   push:
     branches: [main]
     paths:
       - "crates/**"
       - "apps/margen-web/**"
+      - "apps/margen-web-next/**"
+      - "fixtures/sample-vault/**"
       - "scripts/web-build.sh"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -30,6 +32,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/margen-web-next/package-lock.json
       - name: Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Add the wasm32 target
@@ -38,19 +45,24 @@ jobs:
         with:
           cache-on-failure: true
 
-      # The CLI must match the wasm-bindgen build dependency exactly, and Cargo.lock is the only
-      # place that version is written down.
-      - name: Read the wasm-bindgen version from Cargo.lock
+      # Both builds need a CLI that matches their locked wasm-bindgen dependency.
+      - name: Read the wasm-bindgen version from both lockfiles
         id: bindgen
         run: |
           version=$(python3 - <<'PY'
           import tomllib
-          with open("Cargo.lock", "rb") as lock:
-              packages = tomllib.load(lock).get("package", [])
-          versions = sorted({p["version"] for p in packages if p.get("name") == "wasm-bindgen"})
+          locks = ("Cargo.lock", "apps/margen-web-next/index-wasm/Cargo.lock")
+          versions = set()
+          for lock in locks:
+              with open(lock, "rb") as file:
+                  packages = tomllib.load(file)["package"]
+              pinned = {p["version"] for p in packages if p["name"] == "wasm-bindgen"}
+              if len(pinned) != 1:
+                  raise SystemExit(f"expected one wasm-bindgen version in {lock}, found {sorted(pinned)}")
+              versions.update(pinned)
           if len(versions) != 1:
-              raise SystemExit(f"expected one wasm-bindgen package in Cargo.lock, found {len(versions)}")
-          print(versions[0])
+              raise SystemExit(f"wasm-bindgen pins must agree, found {sorted(versions)}")
+          print(versions.pop())
           PY
           )
           echo "wasm-bindgen $version"
@@ -71,28 +83,35 @@ jobs:
           fi
           cargo install --locked wasm-bindgen-cli --version "$version"
 
-      - name: Build the web app
-        run: ./scripts/web-build.sh --out dist/web
+      - name: Build the React reader
+        working-directory: apps/margen-web-next
+        env:
+          VITE_PAGES_VAULT: 'true'
+        run: |
+          npm ci
+          npm run build:index
+          npm run build -- --outDir ../../dist/web --emptyOutDir
+          printf '%s\n' '# no Jekyll: these files are already static' > ../../dist/web/.nojekyll
+
+      - name: Build the Rune vault app
+        run: ./scripts/web-build.sh --out dist/web/vault
 
       - name: Check the static output
+        working-directory: dist/web
         run: |
           set -euo pipefail
-          for file in index.html app.js app_bg.wasm .nojekyll Inter-Regular.ttf; do
-            if [[ ! -s "dist/web/$file" ]]; then
-              echo "missing or empty: dist/web/$file" >&2
+          for file in index.html .nojekyll assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm \
+                      vault/index.html vault/app.js vault/app_bg.wasm vault/Inter-Regular.ttf; do
+            if [[ ! -s "$file" ]]; then
+              echo "missing or empty: $file" >&2
               exit 1
             fi
           done
-          if [[ -d dist/web/snippets ]]; then
-            echo "wasm-bindgen snippets:"
-            find dist/web/snippets -type f
-          fi
-          # The page must never load a third-party script, font or stylesheet.
-          if grep -qE 'https?://' dist/web/index.html; then
-            echo "dist/web/index.html references a remote URL" >&2
+          # Neither shell should load a third-party script, font or stylesheet.
+          if grep -qE 'https?://' index.html vault/index.html; then
+            echo "a Pages shell references a remote URL" >&2
             exit 1
           fi
-          du -h dist/web/app.js dist/web/app_bg.wasm
 
       - uses: actions/upload-pages-artifact@v3
         with:

@@ -20,4 +20,6 @@ Find (`Mod+O`, or the Find button) opens the quick switcher; its Text tab, or `M
 
 The generated files in `src/index-wasm/` are ignored by Git. Run `npm run build:index` after cloning and whenever the adapter or the core crates it uses change.
 
+The [Pages workflow](../../.github/workflows/pages.yml) publishes this reader at the site root. Its build sets `VITE_PAGES_VAULT=true` to link to the Rune app at `./vault/` and forward existing Pages pairing links. Standalone builds leave that link out.
+
 The bundle uses relative asset URLs and query-string routes (`?n=<vault path>`), so it works from a GitHub Pages project subpath without rewrites. Heading anchors stay in the URL fragment. Each note is a separate lazy chunk; the startup bundle only holds the list of paths. The last opened note is kept in `localStorage`.
