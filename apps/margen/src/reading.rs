@@ -179,7 +179,7 @@ pub(crate) fn properties(
                     text(name)
                         .font(theme.ui(400.0))
                         .color(theme.text_muted)
-                        .w(150.0)
+                        .w(crate::theme::PROPERTY_KEY_WIDTH)
                         .truncate(),
                 )
                 .child(

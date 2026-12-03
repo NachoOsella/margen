@@ -94,7 +94,7 @@ pub fn button_at(theme: &Theme, key: &str, label: &str, tier: Tier, height: f32)
         .press_fill(press)
         .press_scale(0.97)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(
             text(label.to_owned())
                 .font(theme.ui(500.0))

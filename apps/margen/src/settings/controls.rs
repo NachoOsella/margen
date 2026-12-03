@@ -44,7 +44,7 @@ pub fn toggle(
         .size(theme::TOGGLE_WIDTH, theme::TOGGLE_HEIGHT)
         .radius(theme::TOGGLE_HEIGHT / 2.0)
         .border(1.0, if on { theme.accent } else { theme.modal_border })
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .fill(if on { theme.accent } else { theme.border })
         .hover_fill(if on {
             theme.accent_hover
@@ -98,7 +98,7 @@ pub fn dropdown_trigger(
         .fill(theme.input_bg)
         .border(1.0, if expanded { theme.accent } else { theme.border })
         .hover_border(theme.text_faint)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(
             text(current)
                 .font(theme.ui(400.0))
@@ -127,7 +127,7 @@ pub fn dropdown_chevron(theme: &Theme, key: &str, label: &str, expanded: bool) -
         .press_fill(theme.control_press)
         .press_scale(0.97)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_faint))
 }
 
@@ -300,7 +300,7 @@ pub fn slider(
         .range_step(f64::from(step))
         .size(theme::SLIDER_WIDTH, theme::SLIDER_HIT_HEIGHT)
         .radius(6.0)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(
             el().size(theme::SLIDER_WIDTH, theme::SLIDER_BAR)
                 .absolute(0.0, (theme::SLIDER_HIT_HEIGHT - theme::SLIDER_BAR) / 2.0)
@@ -484,7 +484,7 @@ fn build_text_field(
             theme.bg_primary
         })
         .border(1.0, theme.border)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .hover_border(theme.modal_border)
         .color(if enabled {
             theme.text_normal
@@ -681,7 +681,7 @@ pub fn segments<const N: usize>(
                 theme.item_hover
             })
             .press_scale(0.97)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .on_press(move |state: &mut State| pick(state, index))
             .on_key(
                 move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {

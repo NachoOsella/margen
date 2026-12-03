@@ -902,7 +902,7 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
                 |_| {},
             )
             .h(30.0)
-            .px(8.0)
+            .px(10.0)
             .grow(1.0)
             .min_w(0.0),
         );
@@ -987,7 +987,7 @@ fn nav_item(theme: &Theme, state: &State, page: Page, searching: bool) -> El {
         .hover_fill(hover)
         .press_fill(theme.item_active)
         .press_scale(0.99)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.select_page(page, tx))
         .child(
             icon(page.icon(), 14.0)
@@ -1060,7 +1060,7 @@ fn close_button(theme: &Theme) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.92)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_settings(tx))
         .child(icon(&icons::CLOSE, 15.0).color(theme.text_muted))
 }

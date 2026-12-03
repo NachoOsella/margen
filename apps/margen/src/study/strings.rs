@@ -510,16 +510,6 @@ pub fn maturity_count(count: usize, maturity: CardMaturity) -> String {
     format!("{} {word}", number(count))
 }
 
-/// The weekday initials beside the heatmap rows, Monday first.
-pub fn weekday_initial(index: usize) -> &'static str {
-    const EN: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
-    const ES: [&str; 7] = ["L", "M", "X", "J", "V", "S", "D"];
-    match i18n::active() {
-        Lang::Es => ES[index % 7],
-        Lang::En => EN[index % 7],
-    }
-}
-
 /// The pill an exam shows inside its final week, with the retention the sessions aim for.
 pub fn final_week(retention: f64) -> String {
     match i18n::active() {

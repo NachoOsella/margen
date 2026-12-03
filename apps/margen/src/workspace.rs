@@ -231,16 +231,14 @@ fn tab_view(
 ) -> El {
     let active = pane.active == index;
     let title = tab.title();
-    let natural = (title.chars().count() as f32 * 5.8 + 48.0)
-        .clamp(theme::TAB_NATURAL_MIN_WIDTH, theme::TAB_WIDTH);
-    let available = if pane.tab_list_width > 0.0 {
-        pane.tab_list_width
+    // Tabs share the strip evenly up to their full width, as Obsidian's do, so one open note
+    // keeps its whole title. Before the strip has reported its width, a tab sizes to its title.
+    let width = if pane.tab_list_width > 0.0 {
+        pane.tab_list_width / pane.tabs.len().max(1) as f32
     } else {
-        theme::TAB_WIDTH * pane.tabs.len().max(1) as f32
-    };
-    let fitted =
-        (available / pane.tabs.len().max(1) as f32).clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
-    let width = natural.min(fitted);
+        title.chars().count() as f32 * 7.5 + 56.0
+    }
+    .clamp(theme::TAB_MIN_WIDTH, theme::TAB_WIDTH);
     let dirty = tab.editor.dirty;
     let mut frame = row()
         .key(format!("pane:{pane_index}:tab-frame:{}", tab.id))
@@ -354,7 +352,7 @@ fn tab_view(
                 close.child(
                     icon(&icons::CLOSE, 14.0)
                         .color(theme.text_faint)
-                        .group_opacity(if active { 1.0 } else { 0.55 }, 1.0)
+                        .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
                         .group_color(theme.text_normal),
                 )
             }
@@ -619,7 +617,7 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
         .label(label)
         .labelled_by(format!("pane:{pane_index}:tab:{}", tab.id))
         .focusable(true)
-        .focus_ring(1.0, -1.0, theme.accent)
+        .no_focus_ring()
         .grow(1.0)
         .min_h(0.0)
         .w_full()

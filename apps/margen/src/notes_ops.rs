@@ -1844,7 +1844,7 @@ fn rename_body(theme: &Theme, state: &State, _target: &str) -> El {
             .fill(theme.input_bg)
             .border(1.0, theme.border)
             .hover_border(theme.text_faint)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .color(theme.text_normal)
             .caret(theme.accent, theme.accent.alpha(0.24))
             .on_edit(|state: &mut State| &mut state.notes.rename_text)

@@ -551,28 +551,28 @@ fn appearance(theme: &Theme, state: &State, system_dark: bool, studio: Option<El
 /// How much the interface animates, under both Appearance tabs.
 fn motion(theme: &Theme, state: &State) -> El {
     let current = state.settings.config.appearance.motion;
-    controls::section(theme, t(Msg::SettingsMotion))
-        .row(
+    // One row needs no eyebrow repeating its own name: a hairline sets it off the gallery.
+    col()
+        .w_full()
+        .min_w(0.0)
+        .child(controls::divider(theme))
+        .child(controls::setting_row(
             theme,
-            controls::setting_row(
+            "motion",
+            t(Msg::SettingsMotion),
+            t(Msg::SettingsMotionSummary),
+            controls::segments(
                 theme,
-                "motion",
                 t(Msg::SettingsMotion),
-                t(Msg::SettingsMotionSummary),
-                controls::segments(
-                    theme,
-                    t(Msg::SettingsMotion),
-                    [
-                        ("settings:motion:full", t(Msg::MotionFull)),
-                        ("settings:motion:reduced", t(Msg::MotionReduced)),
-                        ("settings:motion:off", t(Msg::MotionOff)),
-                    ],
-                    MOTIONS.iter().position(|motion| *motion == current),
-                    |state, index| state.set_motion_preference(MOTIONS[index]),
-                ),
+                [
+                    ("settings:motion:full", t(Msg::MotionFull)),
+                    ("settings:motion:reduced", t(Msg::MotionReduced)),
+                    ("settings:motion:off", t(Msg::MotionOff)),
+                ],
+                MOTIONS.iter().position(|motion| *motion == current),
+                |state, index| state.set_motion_preference(MOTIONS[index]),
             ),
-        )
-        .build()
+        ))
 }
 
 fn hotkeys_actions(theme: &Theme, state: &State) -> El {
@@ -931,7 +931,7 @@ fn cap(theme: &Theme, key: &str, binding: &str, unbound: bool) -> El {
         .hover_border(theme.text_faint)
         .press_scale(0.96)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(
             text(binding.to_owned())
                 .font(if unbound {
@@ -982,7 +982,7 @@ fn quiet_action(theme: &Theme, key: &str, label: &str, glyph: &'static rune::Ico
         .press_fill(theme.item_active)
         .press_scale(0.92)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(icon(glyph, 12.0).color(theme.text_faint))
 }
 

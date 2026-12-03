@@ -448,3 +448,73 @@ fn new_tabs_stay_editable_by_default() {
     assert_eq!(rt.state.active_mode(), editor_view::Mode::Live);
     assert!(rt.find(&pane_key(0, "editor")).is_some());
 }
+
+/// The window point at the middle of byte `at` in the first pane's editor.
+fn byte_point(rt: &Runtime<State>, at: usize) -> (f32, f32) {
+    let key = pane_key(0, "editor");
+    let line = rt.text_line(&key, at).expect("the line is laid out");
+    let y = line.rect[1] + line.rect[3] / 2.0;
+    let mut x = line.rect[0];
+    while x < line.rect[0] + line.rect[2] {
+        if rt
+            .text_offset_at(&key, x, y)
+            .is_some_and(|offset| offset > at)
+        {
+            return (x - 2.0, y);
+        }
+        x += 1.0;
+    }
+    panic!("byte {at} has no point")
+}
+
+#[test]
+fn clicking_a_task_box_off_the_caret_line_ticks_it_and_keeps_the_caret() {
+    let vault = Vault::new(&[("Tasks.md", "Intro\n\n- [ ] Write the draft\n")]);
+    let mut rt = open(&vault, "Tasks.md");
+    focus_editor_at(&mut rt, 0);
+    let task = |rt: &Runtime<State>| {
+        rt.state.panes[0].tabs[0]
+            .editor
+            .text
+            .pills()
+            .any(|(_, id)| id == "task:2")
+    };
+    assert!(
+        task(&rt),
+        "the task box draws as a checkbox off the caret's line"
+    );
+    let inner = body(&rt).find("[ ]").expect("the box") + 1;
+    // The brackets take no room, so the chip sits just after the list marker's space.
+    let (x, y) = byte_point(&rt, inner - 2);
+    let (x, y) = (x + 9.0, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(body(&rt).contains("- [x] Write the draft"), "{}", body(&rt));
+    assert_eq!(selection(&rt), (0, 0), "the caret stays where it was");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(
+        body(&rt).contains("- [ ] Write the draft"),
+        "a second click clears it"
+    );
+
+    // On the caret's line the box is source again, so it can be edited as text.
+    rt.update(|state, _| state.panes[0].tabs[0].editor.text.set_caret(inner));
+    rt.frame(0.0);
+    assert!(!task(&rt));
+}
+
+#[test]
+fn an_open_fold_chevron_shows_only_on_the_hovered_line() {
+    let vault = Vault::new(&[("Fold.md", "# One\n\nbody\n\n# Two\n\ntext\n")]);
+    let mut rt = open(&vault, "Fold.md");
+    assert_eq!(rt.state.panes[0].tabs[0].editor.hover_line, None);
+    let at = body(&rt).find("Two").expect("the heading");
+    let (x, y) = byte_point(&rt, at + 1);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.panes[0].tabs[0].editor.hover_line, Some(4));
+}

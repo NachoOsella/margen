@@ -426,7 +426,7 @@ fn result_row(theme: &Theme, hit: &Hit) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.995)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| open(state, tx, &opened))
         .child(
             col()

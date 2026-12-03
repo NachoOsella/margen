@@ -231,34 +231,36 @@ fn theme_tile(theme: &Theme, id: &str, name: &str, palette: &Palette, selected: 
             theme.text_faint
         })
         .press_scale(0.995)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press(move |state: &mut State| state.select_theme(&id))
-        .child(preview(palette, 76.0, false))
-        .child(
-            row()
-                .w_full()
-                .h(32.0)
-                .gap(6.0)
-                .items_center()
-                .child(
-                    text(name.to_owned())
-                        .font(theme.ui_at(12.0, 600.0).lh(16.0))
-                        .color(theme.text_normal)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .help(name),
-                )
-                .child(if selected {
-                    el().size(16.0, 16.0)
-                        .radius(8.0)
+        .child({
+            // The check sits in the preview's corner, so a long name keeps the whole row.
+            let thumb = el().w_full().child(preview(palette, 76.0, false));
+            if selected {
+                thumb.child(
+                    el().pin(None, Some(6.0), Some(6.0), None)
+                        .size(18.0, 18.0)
+                        .radius(9.0)
                         .center()
                         .fill(theme.accent)
+                        .border(1.5, theme.bg_elevated)
                         .child(icon(&icons::CHECK, 11.0).color(theme.on_accent))
-                        .a11y_hidden()
-                } else {
-                    el().size(16.0, 16.0)
-                }),
+                        .a11y_hidden(),
+                )
+            } else {
+                thumb
+            }
+        })
+        .child(
+            row().w_full().h(32.0).items_center().child(
+                text(name.to_owned())
+                    .font(theme.ui_at(12.0, 600.0).lh(16.0))
+                    .color(theme.text_normal)
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .help(name),
+            ),
         )
 }
 
@@ -593,7 +595,7 @@ fn token_group(theme: &Theme, active: &Palette, group: Msg, system_dark: bool) -
                 .hover_fill(theme.item_hover)
                 .press_fill(theme.item_active)
                 .press_scale(0.997)
-                .focus_border(theme.accent)
+                .focus_border(theme.text_faint)
                 .on_press_tx(move |state: &mut State, tx: &mut Tx| {
                     Picker::open(
                         state,
@@ -642,7 +644,7 @@ fn back_button(theme: &Theme) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.97)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .child(icon(&icons::ARROW_LEFT, 13.0).color(theme.text_muted))
         .child(
             text(t(Msg::Themes))

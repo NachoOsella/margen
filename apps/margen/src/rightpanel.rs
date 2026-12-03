@@ -826,7 +826,7 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
                 .hover_group_pointer()
                 .hover_fill(theme.item_active)
                 .press_scale(0.97)
-                .focus_border(theme.accent)
+                .focus_border(theme.text_faint)
                 .on_press(move |state: &mut State| {
                     state.link_unlinked_mention(link_source.clone(), line, link_needle.clone());
                 })

@@ -552,7 +552,7 @@ fn field(theme: &Theme, edit: &TextEdit, key: String, label: &str, placeholder: 
         .fill(theme.input_bg)
         .border(1.0, theme.border)
         .hover_border(theme.text_faint)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .placeholder(placeholder, theme.text_faint)

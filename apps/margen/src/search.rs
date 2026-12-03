@@ -372,7 +372,7 @@ fn field(theme: &Theme, state: &State) -> El {
         .radius(theme::CONTROL_RADIUS)
         .border(1.0, theme.border)
         .hover_border(theme.text_faint)
-        .focus_within_ring(1.5, 0.0, theme.accent)
+        .no_focus_ring()
         .child(icon(&icons::SEARCH, 14.0).color(theme.text_faint))
         .child(
             text_input(&state.search.edit, theme.ui(400.0))

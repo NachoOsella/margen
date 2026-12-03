@@ -51,7 +51,6 @@ const CARD_FOOTER_HEIGHT: f32 = 120.0;
 /// Most of the failed notes the hub lists.
 const FAILED_SHOWN: usize = 5;
 /// The 12-week activity grid: one square per day, seven rows a week.
-const HEATMAP_WEEKS: usize = 12;
 const HEATMAP_CELL: f32 = 16.0;
 const HEATMAP_GAP: f32 = 4.0;
 /// The workload forecast's plot and the room the bars grow in.
@@ -264,7 +263,7 @@ fn close_icon(theme: &Theme) -> El {
         .press_fill(theme.item_active)
         .press_scale(0.94)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press(|state: &mut State| state.close_study())
         .child(icon(&icons::CLOSE, 14.0).color(theme.text_muted))
 }
@@ -559,7 +558,7 @@ fn source_link(theme: &Theme, note: &str) -> El {
         .hover_fill(theme.item_hover)
         .press_scale(0.98)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_card_note(tx))
         .child(
             text(note.to_owned())
@@ -591,7 +590,7 @@ fn skip_button(theme: &Theme) -> El {
         .press_fill(theme.item_active)
         .press_scale(0.97)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press_tx(State::skip_card_from_input)
         .child(
             text(strings::skip_card())
@@ -771,7 +770,7 @@ fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
         .press_fill(theme.bg_elevated.mix(tone, press))
         .press_scale(0.97)
         .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
-        .focus_border(tone)
+        .focus_border(tone.alpha(if theme.dark { 0.62 } else { 0.50 }))
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.rate_card(rating, tx.clock()))
         .child(caption)
 }
@@ -1254,11 +1253,14 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
                             .items_center()
                             .child(counts)
                             .child(spacer())
-                            .child(
+                            .child(if deck.mature > 0 {
                                 meter(theme, mastery, rating_tone(theme, Rating::Good), 3.0)
                                     .w(DECK_METER)
-                                    .label(strings::mature_share(f64::from(mastery))),
-                            ),
+                                    .label(strings::mature_share(f64::from(mastery)))
+                            } else {
+                                // An empty track reads as a stray line: the slot keeps its width.
+                                el().w(DECK_METER)
+                            }),
                     ),
             )
             .child(primary(
@@ -1413,7 +1415,7 @@ fn exams_view_toggle(theme: &Theme, calendar: bool) -> El {
             .radius(theme::CONTROL_RADIUS)
             .hover_fill(theme.item_hover)
             .press_fill(theme.item_active)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .on_press(move |state: &mut State| {
                 if !active {
                     state.study.toggle_calendar();
@@ -1510,7 +1512,7 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
             .radius(theme::CONTROL_RADIUS)
             .hover_fill(theme.item_hover)
             .press_fill(theme.item_active)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .on_press(move |state: &mut State| state.study.shift_calendar_month(delta))
             .child(icon(glyph, 13.0).color(theme.text_muted))
     };
@@ -1653,7 +1655,7 @@ fn calendar_day(
             .radius(3.0)
             .hover_fill(theme.item_hover)
             .press_fill(theme.item_active)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .help(exam.name.clone())
             .child(
                 text(exam.name.clone())
@@ -2140,10 +2142,12 @@ fn activity_section(theme: &Theme, days: &[ActivityDay]) -> El {
 
 fn activity_grid(theme: &Theme, days: &[ActivityDay]) -> El {
     let total: usize = days.iter().map(|day| day.reviews).sum();
-    // The rows start on the first day's weekday, so the initials follow the data.
-    let first = days.first().map_or(0, |day| {
+    // Rows are fixed to Monday through Sunday, as a calendar's are: the first column starts
+    // with blank slots up to the first day's weekday, so the margin labels always name their row.
+    let lead = days.first().map_or(0, |day| {
         day.date.weekday().number_days_from_monday() as usize
     });
+    let weeks = (lead + days.len()).div_ceil(7);
     let mut labels = col().gap(HEATMAP_GAP).a11y_hidden();
     let mut grid = col()
         .key("study:heatmap")
@@ -2152,15 +2156,12 @@ fn activity_grid(theme: &Theme, days: &[ActivityDay]) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(HEATMAP_GAP);
-    // A column is one week and a row is the same day of each week, so the grid reads as a
-    // calendar.
-    for line_index in 0..7 {
-        let weekday = (first + line_index) % 7;
+    for weekday in 0..7 {
         labels = labels.child(
-            el().w(12.0).h(HEATMAP_CELL).center_y().child(
+            el().h(HEATMAP_CELL).center_y().child(
                 // Monday, Wednesday and Friday, as a calendar's margin reads.
                 text(if matches!(weekday, 0 | 2 | 4) {
-                    strings::weekday_initial(weekday)
+                    weekday_short(weekday)
                 } else {
                     ""
                 })
@@ -2170,11 +2171,12 @@ fn activity_grid(theme: &Theme, days: &[ActivityDay]) -> El {
             ),
         );
         let mut line = row().w_full().gap(HEATMAP_GAP);
-        for week in 0..HEATMAP_WEEKS {
-            let Some(day) = days.get(week * 7 + line_index) else {
-                continue;
-            };
-            line = line.child(heatmap_cell(theme, *day));
+        for week in 0..weeks {
+            let slot = (week * 7 + weekday).checked_sub(lead);
+            line = line.child(match slot.and_then(|index| days.get(index)) {
+                Some(day) => heatmap_cell(theme, *day),
+                None => el().grow(1.0).h(HEATMAP_CELL),
+            });
         }
         grid = grid.child(line);
     }
@@ -2768,11 +2770,7 @@ fn field(
         .fill(theme.bg_primary)
         .border(1.0, theme.border)
         .hover_border(theme.text_faint)
-        .focus_ring(
-            2.0,
-            1.0,
-            theme.accent.alpha(if theme.dark { 0.45 } else { 0.35 }),
-        )
+        .no_focus_ring()
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .placeholder(placeholder, theme.text_faint)

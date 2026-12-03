@@ -197,8 +197,8 @@ fn segment(
         .hover_fill(hover)
         .press_fill(theme.item_active)
         .press_scale(0.97)
-        .focus_border(theme.accent)
-        .focus_ring(2.0, 1.0, theme.accent)
+        .focus_border(theme.text_faint)
+        .no_focus_ring()
         .cursor(Cursor::Pointer)
         .on_press(move |state: &mut State| {
             if source {

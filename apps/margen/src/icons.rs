@@ -143,6 +143,13 @@ pub static CHEVRON_DOWN: Icon = Icon {
     body: r#"<path d="m4 6 4 4 4-4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Draws nothing in an icon's room: a hidden chevron that must keep its place.
+pub static BLANK: Icon = Icon {
+    name: "margen-blank",
+    view: 16.0,
+    body: "",
+};
+
 pub static PLUS: Icon = Icon {
     name: "margen-plus",
     view: 16.0,

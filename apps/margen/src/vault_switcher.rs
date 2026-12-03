@@ -139,7 +139,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             },
         )
         .hover_border(theme.text_faint)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .placeholder(t(Msg::OpenFolderPlaceholder), theme.text_faint)

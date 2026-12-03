@@ -81,7 +81,7 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
         .label(description)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .focusable(true)
-        .focus_ring(2.0, -2.0, theme.accent)
+        .no_focus_ring()
         .cursor(state.graph.canvas_cursor(tab))
         .on_layout_tx(move |state: &mut State, [_, _, width, height], _tx| {
             let is_active = state.active_pane == pane;
@@ -387,7 +387,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .fill(theme.input_bg)
         .border(1.0, theme.border)
         .hover_border(theme.text_faint)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .radius(theme::CONTROL_RADIUS)
         .on_edit(|state: &mut State| {
             state.graph.reset_hover();
@@ -516,7 +516,7 @@ fn scope_switch(theme: &Theme, scope: GraphScope, pane: usize) -> El {
                 theme.item_hover
             })
             .press_scale(0.97)
-            .focus_border(theme.accent)
+            .focus_border(theme.text_faint)
             .on_press(move |state: &mut State| {
                 // Pressing the active half keeps the current depth.
                 if !active {
@@ -581,7 +581,7 @@ fn depth_row(theme: &Theme, depth: u8, pane: usize) -> El {
                 .radius(theme::CONTROL_RADIUS)
                 .hover_fill(theme.item_hover)
                 .press_fill(theme.item_active)
-                .focus_border(theme.accent)
+                .focus_border(theme.text_faint)
                 .on_press(move |state: &mut State| state.graph.set_local_depth(value))
                 .child(
                     text(value.to_string())
@@ -698,7 +698,7 @@ fn option_row(
         .radius(theme::CONTROL_RADIUS)
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press(move |state: &mut State| pick(state, value.clone()))
         .child(
             text(name.to_owned())
@@ -737,7 +737,7 @@ fn switch_row(theme: &Theme, key: String, label: &str, on: bool, toggle: fn(&mut
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.99)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .on_press(toggle)
         .child(
             text(label.to_owned())

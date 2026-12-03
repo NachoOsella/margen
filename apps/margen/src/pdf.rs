@@ -1072,7 +1072,7 @@ fn canvas(
                     .role("img")
                     .label(format!("{} {}", t(Msg::PdfPage), counter(page, pages)))
                     .focusable(true)
-                    .focus_ring(1.0, 2.0, theme.accent)
+                    .no_focus_ring()
                     .w(width)
                     .radius(3.0)
                     .box_shadow(page_shadow(theme))

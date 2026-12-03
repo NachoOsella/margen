@@ -6,11 +6,14 @@
 //! `Decorator` reports per-line style spans and the markers to conceal, and `Command` implements
 //! list continuation, indentation, inline toggles and line moves.
 //!
-//! Syntax markers cannot be hidden in a Rune text field (a `Span` can restyle but not remove
-//! bytes), so a marker that is concealed on every other line draws in `text_faint`. The same
-//! limit applies to folding: `core_editor::fold` reports the foldable blocks and `FoldState`
-//! remembers the ones the user collapsed, but a collapsed body keeps its lines. They fade, the
-//! start line takes a tint, and a chevron pill on the block's marker folds and unfolds it. A jump
+//! Syntax markers cannot be removed from a Rune text field, so a marker concealed off the caret's
+//! line shapes at a size too small to take room or draw ink, and its bytes stay editable. A task's
+//! box draws as a checkbox pill that ticks on a press, and a quote's `>` gives way to its rail.
+//!
+//! The field cannot elide lines, which limits folding: `core_editor::fold` reports the foldable
+//! blocks and `FoldState` remembers the ones the user collapsed, but a collapsed body keeps its
+//! lines. They fade, the start line takes a tint, and a chevron pill on the block's marker folds
+//! and unfolds it; an open block's chevron shows only while the pointer is on its line. A jump
 //! or a caret move into a collapsed block opens it first, so the caret never edits text the fold
 //! claims to hide.
 //!
@@ -28,8 +31,8 @@ use core_editor::{
 };
 use core_markdown::{char_count, parse, word_count};
 use rune::{
-    Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle, PointerPress,
-    Span, TextEdit, Tx, col, text_input,
+    Caret, Color, El, Key, KeyEvent, LineFill, Mark, MarkRange, Mods, PillStyle, PointerEvent,
+    PointerPress, Span, TextEdit, Tx, col, text_input,
 };
 
 use crate::i18n::{self, Msg};
@@ -58,6 +61,11 @@ pub const FOLD_ALL: &str = "editor:fold-all";
 pub const UNFOLD_ALL: &str = "editor:unfold-all";
 /// The id prefix of a fold chevron's pill: `fold:<line>`.
 const FOLD_PILL: &str = "fold:";
+/// The id prefix of a task box's pill: `task:<line>`.
+const TASK_PILL: &str = "task:";
+/// The point size a concealed Markdown marker shapes at: below Rune's hidden-run threshold, so
+/// the bytes stay in the field for editing and copy but take no width and draw nothing.
+const CONCEALED_SIZE: f32 = 0.0005;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -116,6 +124,13 @@ pub struct EditorTab {
     /// The blocks the user collapsed, and the ranges that place their chevrons.
     folds: FoldState,
     fold_ranges: Vec<FoldRange>,
+    /// The line under the pointer, whose fold chevron shows while it is open.
+    pub(crate) hover_line: Option<usize>,
+    /// The caret line the task pills were placed around: that line shows its box as source.
+    task_line: Option<usize>,
+    /// The top and bottom of the visual line under the pointer in the field's own points, so
+    /// moves along one line skip the hit test.
+    hover_band: Option<(f32, f32)>,
 }
 
 impl EditorTab {
@@ -146,6 +161,9 @@ impl EditorTab {
             pending_edit: Cell::new(None),
             folds: FoldState::new(),
             fold_ranges: Vec::new(),
+            hover_line: None,
+            hover_band: None,
+            task_line: None,
         }
     }
 
@@ -255,6 +273,7 @@ impl EditorTab {
     /// Mirrors the field's text into the decoration buffer and marks the tab dirty when it
     /// diverged from the saved bytes. Runs for native edits, commands and undo alike.
     fn on_change(&mut self, now: f64) {
+        self.hover_band = None;
         let changed = self.mirror();
         if changed {
             self.revision += 1;
@@ -509,7 +528,62 @@ impl EditorTab {
                 Mark::Pill(format!("{FOLD_PILL}{line}")),
             ));
         }
+        // A task's box draws as a checkbox pill on every line but the caret's, which keeps its
+        // `[ ]` source editable. Only the character inside the brackets is the pill.
+        let caret_line = self.buffer.byte_to_line(self.text.focus);
+        self.task_line = Some(caret_line);
+        if self.mode == Mode::Live {
+            let mut in_fence = false;
+            for line in 0..self.buffer.line_count() {
+                let text = self.buffer.line(line);
+                let trimmed = text.trim_start();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence || line == caret_line {
+                    continue;
+                }
+                if let Some(task) = task_box(&text) {
+                    let inner = self.buffer.line_start(line) + task.start + 1;
+                    marks.push(MarkRange::new(
+                        inner..inner + 1,
+                        Mark::Pill(format!("{TASK_PILL}{line}")),
+                    ));
+                }
+            }
+        }
         self.text.set_marks(marks);
+    }
+
+    /// Moves the task boxes' source line along with the caret.
+    fn sync_task_marks(&mut self) -> bool {
+        if self.path.is_empty() || self.task_line == Some(self.buffer.byte_to_line(self.text.focus))
+        {
+            return false;
+        }
+        self.refresh_fold_marks();
+        true
+    }
+
+    /// Ticks or clears the task on `line`. The caret stays where it was.
+    pub fn toggle_task_line(&mut self, line: usize) -> bool {
+        if line >= self.buffer.line_count() {
+            return false;
+        }
+        let text = self.buffer.line(line);
+        let Some(task) = task_box(&text) else {
+            return false;
+        };
+        let inner = self.buffer.line_start(line) + task.start + 1;
+        let checked = matches!(text.as_bytes().get(task.start + 1), Some(b'x' | b'X'));
+        let (anchor, focus) = (self.text.anchor, self.text.focus);
+        self.text.undo_group(|text| {
+            text.set_selection(inner, inner + 1);
+            text.insert(if checked { " " } else { "x" });
+            text.set_selection(anchor, focus);
+        });
+        true
     }
 
     /// The marker a fold chevron sits on: the `#` run of a heading, the digits and delimiter of
@@ -703,9 +777,22 @@ impl State {
         true
     }
 
+    /// Ticks or clears the task on `line` of tab `id`. Returns whether the press was taken.
+    pub fn toggle_editor_task(&mut self, id: u64, line: usize, tx: &mut Tx) -> bool {
+        let Some(tab) = self.tab_with_id_mut(id) else {
+            return false;
+        };
+        if tab.editor.mode != Mode::Live || !tab.editor.toggle_task_line(line) {
+            return false;
+        }
+        self.editor_changed(id, tx);
+        true
+    }
+
     /// Opens every fold the caret moved into, after a click, an arrow key or a command.
     pub fn editor_caret_changed(&mut self, id: u64) {
         if let Some(tab) = self.tab_with_id_mut(id) {
+            tab.editor.sync_task_marks();
             tab.editor.sync_folds_to_caret();
         }
     }
@@ -810,6 +897,8 @@ impl State {
             note.document = parse(&note.source);
         }
         tab.editor.mode = mode;
+        // Task checkboxes exist only in Live Preview; Source shows every box as text.
+        tab.editor.refresh_fold_marks();
     }
 
     pub fn toggle_editor_mode(&mut self, pane: usize, tx: &mut Tx) {
@@ -1304,6 +1393,8 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         Some(edit) => decorator.decorate_after_edit(&editor.buffer, &active, edit),
         None => decorator.decorate_active(&editor.buffer, &active),
     };
+    // The table the caret is in shows its pipes as source; every other table's rules fade.
+    let active_table = table_lines_around(&editor.buffer, active.first().copied());
     // The open fence's language and the byte its body starts at, while walking a code block.
     let mut fence: Option<(Option<String>, usize)> = None;
     let highlight = |spans: &mut Vec<Span>, lang: Option<String>, start: usize, stop: usize| {
@@ -1334,6 +1425,9 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                 }
             }
         }
+        if !line.in_code && !active_table.contains(&line.line) {
+            table_spans(theme, &editor.buffer.slice(base..end), base, &mut spans);
+        }
         let folded = editor.folds.is_folded(line.line);
         let hidden = visible
             .as_ref()
@@ -1362,7 +1456,16 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             .any(|styled| matches!(styled.syntax, Syntax::Quote))
             && end > base
         {
-            fills.push(LineFill::new(base, end).left_bar(2.0, theme.text_faint));
+            // A soft tint carries the quote's wrapped lines, which start at the field's edge
+            // under the rail, so they still read as part of the block.
+            fills.push(
+                LineFill::new(base, end)
+                    .bg(theme
+                        .text_normal
+                        .alpha(if theme.dark { 0.035 } else { 0.03 }))
+                    .radius(0.0)
+                    .left_bar(2.0, theme.accent.alpha(0.6)),
+            );
         }
         for styled in &line.spans {
             let start = base + styled.range.start;
@@ -1403,7 +1506,28 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     Span::new(start, stop).color(color).underline(color)
                 }
                 Syntax::ListMarker => Span::new(start, stop).color(theme.text_muted),
+                // Off the caret's line the rail stands for the `>` markers, so they keep their
+                // room as the rail's gutter and draw nothing.
+                Syntax::Quote if !active.contains(&line.line) => {
+                    Span::new(start, stop).color(Color::TRANSPARENT)
+                }
                 Syntax::Quote => Span::new(start, stop).color(theme.text_faint),
+                Syntax::Task { .. }
+                    if stop == start + 3
+                        && editor.mode == Mode::Live
+                        && editor.task_line != Some(line.line) =>
+                {
+                    // The box draws as a checkbox pill over its inner character: the brackets
+                    // take no room and the character's own glyph is clear, so only the chip shows.
+                    spans.push(Span::new(start, start + 1).size(CONCEALED_SIZE));
+                    spans.push(Span::new(stop - 1, stop).size(CONCEALED_SIZE));
+                    if matches!(styled.syntax, Syntax::Task { checked: false }) {
+                        spans.push(Span::new(start + 1, stop - 1).color(Color::TRANSPARENT));
+                    } else {
+                        spans.push(Span::new(start + 1, stop - 1).weight(700.0));
+                    }
+                    continue;
+                }
                 Syntax::Task { .. } => Span::new(start, stop).color(theme.text_faint),
             };
             spans.push(span);
@@ -1412,9 +1536,9 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
             let start = base + range.start;
             let stop = base + range.end;
             if start < stop {
-                // Rune cannot remove bytes from an editable field, so a hidden marker keeps its
-                // space and turns faint; the active line reveals it at normal weight.
-                spans.push(Span::new(start, stop).color(theme.text_faint));
+                // Rune cannot remove bytes from an editable field, so a concealed marker shapes
+                // at a size too small to take room or draw ink; the caret's line reveals it.
+                spans.push(Span::new(start, stop).size(CONCEALED_SIZE));
             }
         }
         if hidden && end > base {
@@ -1438,6 +1562,52 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
         }
     }
     (spans, strikes, fills)
+}
+
+/// Whether `line` is a row of a pipe table.
+fn is_table_row(line: &str) -> bool {
+    let line = line.trim();
+    line.len() > 1 && line.starts_with('|')
+}
+
+/// Every line of the pipe table that holds `line`, or none when it is not in one.
+fn table_lines_around(buffer: &Buffer, line: Option<usize>) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    let Some(line) = line.filter(|&line| is_table_row(&buffer.line(line))) else {
+        return lines;
+    };
+    let mut first = line;
+    while first > 0 && is_table_row(&buffer.line(first - 1)) {
+        first -= 1;
+    }
+    let mut last = line;
+    while last + 1 < buffer.line_count() && is_table_row(&buffer.line(last + 1)) {
+        last += 1;
+    }
+    lines.extend(first..=last);
+    lines
+}
+
+/// A table row's pipes, and its whole delimiter row, in the hairline color: the cells lead and
+/// the rules recede, while every byte stays editable source.
+fn table_spans(theme: &Theme, text: &str, base: usize, spans: &mut Vec<Span>) {
+    if !is_table_row(text) {
+        return;
+    }
+    let rule = theme.text_faint.alpha(0.45);
+    let delimiter = text
+        .trim()
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+    if delimiter {
+        spans.push(Span::new(base, base + text.len()).color(rule));
+        return;
+    }
+    for (at, c) in text.char_indices() {
+        if c == '|' && !text[..at].ends_with('\\') {
+            spans.push(Span::new(base + at, base + at + 1).color(rule));
+        }
+    }
 }
 
 /// The language a fence's opening marker names, such as `rust` in "```rust".
@@ -1546,6 +1716,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let key = pane_key(pane, "editor");
     let tab_id = tab.id;
     let press_key = key.clone();
+    let hover_key = key.clone();
     if source_mode {
         let mut spans = source_spans(theme, tab);
         if let Some((found, current)) = crate::find::highlights(state, tab.id) {
@@ -1596,12 +1767,39 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let folded: Vec<usize> = editor.folds.folded_lines().collect();
     let pill_folded = folded.clone();
     let style_folded = folded;
-    let (accent, faint, chip, soft) = (
+    let icon_hover_line = editor.hover_line;
+    // A quote's chevron sits on its `>`, which the rail replaces off the caret's line: the label
+    // shows only with the chevron, under the pointer or on the caret's line.
+    let caret_line = editor.buffer.byte_to_line(editor.text.focus);
+    let quote_lines: BTreeSet<usize> = editor
+        .fold_ranges
+        .iter()
+        .filter(|range| range.kind == core_editor::FoldKind::Quote)
+        .map(|range| range.start_line)
+        .filter(|line| Some(*line) != icon_hover_line && *line != caret_line)
+        .collect();
+    let (accent, faint, chip, soft, on_accent) = (
         theme.accent,
         theme.text_faint,
         theme.control_bg,
         theme.accent_soft,
+        theme.on_accent,
     );
+    // A task pill's id names its line; whether it is ticked is read from the text it covers.
+    let checked_lines: BTreeSet<usize> = editor
+        .text
+        .pills()
+        .filter_map(|(range, id)| {
+            let line = task_pill_line(id)?;
+            matches!(
+                editor.text.text.as_bytes().get(range.start),
+                Some(b'x' | b'X')
+            )
+            .then_some(line)
+        })
+        .collect();
+    let task_checked =
+        move |id: &str| task_pill_line(id).is_some_and(|line| checked_lines.contains(&line));
     let field = text_input(&editor.text, theme.note(400.0))
         .key(key)
         .role("textbox")
@@ -1614,15 +1812,42 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .strikes(strikes)
         .line_fills(fills)
         .pill_icon(move |id| {
-            fold_pill_line(id).map(|line| {
-                if pill_folded.contains(&line) {
-                    &icons::CHEVRON_RIGHT
-                } else {
+            if task_pill_line(id).is_some() {
+                return None;
+            }
+            // An open block's chevron shows only under the pointer, as Obsidian's does, so it
+            // never crowds the marker or a quote's rail; a collapsed one always shows.
+            let line = fold_pill_line(id)?;
+            if pill_folded.contains(&line) {
+                Some(&icons::CHEVRON_RIGHT)
+            } else {
+                // A blank glyph keeps the chevron's room, so the line never shifts on hover.
+                Some(if icon_hover_line == Some(line) {
                     &icons::CHEVRON_DOWN
-                }
-            })
+                } else {
+                    &icons::BLANK
+                })
+            }
         })
         .pill_style(move |id| {
+            if task_pill_line(id).is_some() {
+                return if task_checked(id) {
+                    // A ticked box shows its own `x` on the accent, the size of an empty one.
+                    PillStyle::new()
+                        .bg(accent)
+                        .fg(on_accent)
+                        .radius(4.0)
+                        .pad_x(4.0)
+                        .margin_x(1.0)
+                } else {
+                    PillStyle::new()
+                        .bg(chip.alpha(0.0))
+                        .ring(faint, 1.5)
+                        .radius(4.0)
+                        .pad_x(4.0)
+                        .margin_x(1.0)
+                };
+            }
             let folded = fold_pill_line(id).is_some_and(|line| style_folded.contains(&line));
             if folded {
                 PillStyle::new()
@@ -1632,17 +1857,29 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
                     .pad_x(3.0)
                     .margin_x(2.0)
             } else {
-                // Unfolded chevrons keep no chip: only the small glyph marks the foldable lines.
+                // An open block's chevron keeps no chip: only the glyph marks the line.
+                let quiet = fold_pill_line(id).is_some_and(|line| quote_lines.contains(&line));
                 PillStyle::new()
                     .bg(chip.alpha(0.0))
-                    .fg(faint)
+                    .fg(if quiet { faint.alpha(0.0) } else { faint })
                     .radius(5.0)
                     .pad_x(3.0)
                     .margin_x(2.0)
             }
         })
+        .on_pointer_move_local(move |state: &mut State, event: PointerEvent, tx: &mut Tx| {
+            hover_fold_line(state, tab_id, &hover_key, event, tx);
+        })
+        .on_hover_change(move |state: &mut State, inside, _: &mut Tx| {
+            if !inside {
+                set_hover_line(state, tab_id, None);
+            }
+        })
         .on_pill_press(
             move |state: &mut State, id, _press: PointerPress, tx: &mut Tx| {
+                if let Some(line) = task_pill_line(id) {
+                    return state.toggle_editor_task(tab_id, line, tx);
+                }
                 let Some(line) = fold_pill_line(id) else {
                     return false;
                 };
@@ -1742,6 +1979,94 @@ fn press(_state: &mut State, tab_id: u64, key: &str, tx: &mut Tx) -> bool {
     true
 }
 
+/// The `[ ]` or `[x]` box of a task item, brackets included, after any quote markers, the
+/// indentation and the list marker.
+fn task_box(line: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'>') {
+        at += 1;
+    }
+    match bytes.get(at)? {
+        b'-' | b'*' | b'+' => at += 1,
+        b'0'..=b'9' => {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+            if !matches!(bytes.get(at)?, b'.' | b')') {
+                return None;
+            }
+            at += 1;
+        }
+        _ => return None,
+    }
+    if !matches!(bytes.get(at)?, b' ' | b'\t') {
+        return None;
+    }
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let inner = *bytes.get(at + 1)?;
+    (bytes.get(at) == Some(&b'[')
+        && matches!(inner, b' ' | b'x' | b'X')
+        && bytes.get(at + 2) == Some(&b']')
+        && bytes
+            .get(at + 3)
+            .is_none_or(|next| matches!(next, b' ' | b'\t')))
+    .then_some(at..at + 3)
+}
+
+/// The line a task box's pill id names.
+fn task_pill_line(id: &str) -> Option<usize> {
+    id.strip_prefix(TASK_PILL)?.parse().ok()
+}
+
+/// Tracks the line under the pointer so only its fold chevron shows. Moves along the same
+/// visual line change nothing and skip both the hit test and the view.
+fn hover_fold_line(state: &mut State, tab_id: u64, key: &str, event: PointerEvent, tx: &mut Tx) {
+    let (x, y) = (event.window_x, event.window_y);
+    // The band is kept in the field's own points, which scroll with it, so it stays valid when
+    // the note scrolls under a still pointer.
+    let local = event.y;
+    let origin = y - local;
+    let band = state
+        .tab_with_id(tab_id)
+        .and_then(|tab| tab.editor.hover_band);
+    if band.is_some_and(|(top, bottom)| local >= top && local < bottom) {
+        tx.live_only();
+        return;
+    }
+    let key = key.to_owned();
+    tx.text_offset_at(key.clone(), x, y, move |state: &mut State, at, tx| {
+        let line = state.tab_with_id(tab_id).and_then(|tab| {
+            let at = at?;
+            let buffer = &tab.editor.buffer;
+            (at <= buffer.len_bytes()).then(|| buffer.byte_to_line(at))
+        });
+        set_hover_line(state, tab_id, line);
+        if let Some(at) = at {
+            tx.text_line(key, at, move |state: &mut State, line, _| {
+                if let Some(tab) = state.tab_with_id_mut(tab_id) {
+                    tab.editor.hover_band = line.map(|line| {
+                        let top = line.rect[1] - origin;
+                        (top, top + line.rect[3])
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// Records the hovered line and forgets the cached band when the pointer leaves.
+fn set_hover_line(state: &mut State, tab_id: u64, line: Option<usize>) {
+    if let Some(tab) = state.tab_with_id_mut(tab_id) {
+        if line.is_none() {
+            tab.editor.hover_band = None;
+        }
+        tab.editor.hover_line = line;
+    }
+}
+
 fn follow_wikilink(state: &mut State, tab_id: u64, at: usize, tx: &mut Tx) {
     let Some((pane, target, heading)) = wikilink_at(state, tab_id, at) else {
         return;
@@ -1795,6 +2120,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= apply_save_message(state, message, now, Some(tx));
     }
     changed |= state.sync_editors();
+    // A caret a command or a jump moved without a selection event still moves the task boxes'
+    // source line with it.
+    for pane in &mut state.panes {
+        for tab in &mut pane.tabs {
+            changed |= tab.editor.sync_task_marks();
+        }
+    }
     for built in state.saver().take_notes() {
         changed |= state.install_built_note(built);
     }

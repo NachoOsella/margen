@@ -2434,7 +2434,7 @@ fn init() -> State {
 fn view(state: &State, cx: &mut Cx<State>) -> El {
     i18n::set(state.settings.config.general.language);
     let theme = state.theme(cx.system_dark());
-    cx.focus_ring(2.0, 2.0, theme.accent);
+    cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
     // Every pressable surface points: an element's own cursor (splitter resize, graph grab,
     // picker crosshair, text fields) still wins over this default.
     cx.press_cursor(Cursor::Pointer);
@@ -3158,11 +3158,11 @@ fn scene_study_planner(state: &mut State) {
     let root = std::env::temp_dir().join(format!("margen-planner-scene-{}", std::process::id()));
     let note = "#flashcards\n\nWhat does FSRS stand for? :: Free Spaced Repetition Scheduler\n\
                 The TCP handshake has ==3== steps\n";
+    let today = time::OffsetDateTime::now_utc().date();
     let exam = core_review::Exam {
         id: "scene".to_owned(),
         name: "Networks midterm".to_owned(),
-        date: time::Date::from_calendar_date(2999, time::Month::January, 1)
-            .unwrap_or(time::Date::MAX),
+        date: today.checked_add(time::Duration::days(12)).unwrap_or(today),
         subject: core_review::Subject::parse("Networks.md"),
         priority_notes: Vec::new(),
     };

@@ -587,10 +587,11 @@ pub const TREE_ICON: f32 = 12.0;
 pub const TREE_INDENT: f32 = 16.0;
 pub const TAB_STRIP_HEIGHT: f32 = 40.0;
 pub const VIEW_HEADER_HEIGHT: f32 = 40.0;
-pub const TAB_WIDTH: f32 = 200.0;
+pub const TAB_WIDTH: f32 = 250.0;
 pub const TAB_MIN_WIDTH: f32 = 90.0;
-pub const TAB_NATURAL_MIN_WIDTH: f32 = 130.0;
 pub const TAB_RADIUS: f32 = 6.0;
+/// The key column of the Properties block, wide enough for names such as `target_publication`.
+pub const PROPERTY_KEY_WIDTH: f32 = 180.0;
 pub const STATUS_HEIGHT: f32 = 24.0;
 pub const STATUS_RADIUS: f32 = 6.0;
 

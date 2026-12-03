@@ -640,7 +640,7 @@ fn draft_row(theme: &Theme, state: &State, pane: usize, index: usize, draft: &Dr
         move |state: &mut State| &mut state.props.drafts[index].name,
         move |state: &mut State, tx: &mut Tx| state.commit_name(pane, index, tx),
     )
-    .w(150.0)
+    .w(crate::theme::PROPERTY_KEY_WIDTH)
     .placeholder("Name", theme.text_faint);
     let name = if draft.key.is_empty() {
         name.autofocus()

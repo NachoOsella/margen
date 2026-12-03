@@ -206,7 +206,7 @@ pub(super) fn view(theme: &Theme, state: &State, system_dark: bool) -> Option<El
                             theme.modal_border
                         },
                     )
-                    .focus_border(theme.accent)
+                    .focus_border(theme.text_faint)
                     .hover_border(theme.text_normal)
                     .on_press(move |state: &mut State| set_color(state, mode_base, color, true)),
             );
@@ -403,7 +403,7 @@ fn sv_plane(theme: &Theme, hsv: Hsv, mode_base: &'static str) -> El {
         .radius(8.0)
         .clip_rounded(8.0)
         .border(1.0, theme.modal_border)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .linear_gradient(std::f32::consts::FRAC_PI_2, horizontal)
         .child(
             el().absolute(0.0, 0.0)
@@ -484,7 +484,7 @@ fn hue_bar(theme: &Theme, hsv: Hsv, mode_base: &'static str) -> El {
         .radius(6.0)
         .clip_rounded(6.0)
         .border(1.0, theme.modal_border)
-        .focus_border(theme.accent)
+        .focus_border(theme.text_faint)
         .linear_gradient(std::f32::consts::FRAC_PI_2, stops)
         .child(
             canvas_with(move |[w, h], _| {
