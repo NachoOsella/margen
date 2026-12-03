@@ -5,6 +5,7 @@ use std::{
 };
 
 use core_github::{PairingPayload, Repo, Token};
+use core_index::Backlink;
 use core_review::Rating;
 use core_vault::VaultPath;
 use core_web::WebCardPrompt;
@@ -28,6 +29,14 @@ pub(crate) struct NoteMarkdown {
     path: VaultPath,
     revision: u64,
     document: Rc<ReaderDocument>,
+}
+
+/// The backlinks the reader last rendered, with the snippets the index builds for them: a commit
+/// only looks them up instead of clipping one context line per occurrence.
+pub(crate) struct NoteBacklinks {
+    path: VaultPath,
+    revision: u64,
+    links: Rc<Vec<Backlink>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -245,6 +254,7 @@ pub struct WebAppState {
     pub(crate) menu_open: bool,
     pub(crate) pending_reveal: Option<HeadingReveal>,
     pub(crate) markdown: RefCell<Option<NoteMarkdown>>,
+    pub(crate) backlinks: RefCell<Option<NoteBacklinks>>,
     pub(crate) file_rows: RefCell<Option<FileRows>>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) handle: Option<rune::AppHandle<Self>>,
@@ -282,6 +292,7 @@ impl Default for WebAppState {
             menu_open: false,
             pending_reveal: None,
             markdown: RefCell::new(None),
+            backlinks: RefCell::new(None),
             file_rows: RefCell::new(None),
             #[cfg(target_arch = "wasm32")]
             handle: None,
@@ -502,6 +513,24 @@ impl WebAppState {
             document: Rc::clone(&document),
         });
         document
+    }
+
+    /// The note's backlinks, sharing the last lookup while the note and the vault are unchanged.
+    pub(crate) fn note_backlinks(&self, path: &VaultPath) -> Rc<Vec<Backlink>> {
+        let mut slot = self.backlinks.borrow_mut();
+        if let Some(cache) = slot.as_ref()
+            && cache.path == *path
+            && cache.revision == self.vault.revision
+        {
+            return Rc::clone(&cache.links);
+        }
+        let links = Rc::new(self.vault.index.backlinks(path));
+        *slot = Some(NoteBacklinks {
+            path: path.clone(),
+            revision: self.vault.revision,
+            links: Rc::clone(&links),
+        });
+        links
     }
 
     pub(crate) fn edit(&mut self, tx: &mut Tx) {
