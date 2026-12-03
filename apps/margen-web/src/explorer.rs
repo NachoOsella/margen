@@ -1,9 +1,10 @@
-use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc};
 
+use core_index::{SearchHit, SearchSession};
 use core_vault::{Node, VaultPath};
 use rune::{
-    Color, El, GrowthSpec, Key, Span, TextStyle, col, el, icon, memo, rich, row, text, text_input,
-    tok::motion,
+    Color, El, GrowthSpec, Key, Span, TextStyle, Tx, col, el, icon, memo, rich, row, text,
+    text_input, tok::motion,
 };
 
 use crate::{
@@ -342,71 +343,139 @@ fn empty(t: Theme, glyph: &'static rune::Icon, label: &str) -> El {
         )
 }
 
+/// Hits a search pane shows at once.
+const SEARCH_LIMIT: usize = 60;
+/// How long typing has to pause before the search runs on web.
+#[cfg(target_arch = "wasm32")]
+const SEARCH_PAUSE_MS: i32 = 140;
+
+/// The list the pane is showing, for the query that produced it.
+struct SearchResults {
+    query: String,
+    /// Index revision and note count, so a rebuild of the vault never shows old hits.
+    revision: u64,
+    notes: usize,
+    hits: Rc<[SearchHit]>,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct SearchView {
+    results: Option<Rc<SearchResults>>,
+    /// The text typed but not searched yet, so the pane keeps the previous rows.
+    pending: Option<String>,
+    /// Bumped per edit, so a timer from an earlier key cannot settle a newer query.
+    generation: u64,
+    session: SearchSession,
+}
+
+thread_local! {
+    /// One vault is open per page, so the search cache lives with the window state on this thread.
+    static SEARCH_VIEW: RefCell<SearchView> = RefCell::new(SearchView::default());
+}
+
+/// The rows the pane should show for `s`, running the search when the query has settled.
+///
+/// On web a pending query keeps the previous rows while the debounce runs; the timer clears
+/// `pending` and asks for the frame that searches. On native there is no pause: the view runs the
+/// search on the first frame after an edit.
+fn shown_results(s: &WebAppState) -> Rc<SearchResults> {
+    let revision = s.vault.index.revision();
+    let notes = s.vault.index.len();
+    let text = s.query.text.as_str();
+    SEARCH_VIEW.with_borrow_mut(|view| {
+        if let Some(current) = &view.results
+            && current.revision == revision
+            && current.notes == notes
+            && current.query == text
+        {
+            return Rc::clone(current);
+        }
+        if view.pending.as_deref() == Some(text)
+            && let Some(last) = &view.results
+        {
+            return Rc::clone(last);
+        }
+        let (hits, failed) = match view.session.search(&s.vault.index, text, SEARCH_LIMIT) {
+            Ok(hits) => (Rc::from(hits), false),
+            Err(_) => (Rc::from(Vec::new()), true),
+        };
+        let results = Rc::new(SearchResults {
+            query: text.to_owned(),
+            revision,
+            notes,
+            hits,
+            failed,
+        });
+        view.results = Some(Rc::clone(&results));
+        results
+    })
+}
+
+/// Start (or restart) the pause before the query is searched.
+fn arm_search(s: &mut WebAppState, tx: &mut Tx) {
+    let revision = s.vault.index.revision();
+    let notes = s.vault.index.len();
+    let text = s.query.text.clone();
+    let searched = SEARCH_VIEW.with_borrow(|view| {
+        view.results.as_ref().is_some_and(|results| {
+            results.revision == revision && results.notes == notes && results.query == text
+        })
+    });
+    if searched {
+        return;
+    }
+    let generation = SEARCH_VIEW.with_borrow_mut(|view| {
+        view.pending = Some(text);
+        view.generation = view.generation.wrapping_add(1);
+        view.generation
+    });
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The timer asks for a frame instead of finishing the edit for it.
+        let _ = tx;
+        let Some(handle) = s.handle.clone() else {
+            return;
+        };
+        let callback = wasm_bindgen::closure::Closure::once_into_js(move || {
+            handle.update(move |_: &mut WebAppState, tx| settle_search(generation, tx));
+        });
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                wasm_bindgen::JsCast::unchecked_ref(&callback),
+                SEARCH_PAUSE_MS,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // A native scan answers in a couple of milliseconds, so the view searches right away.
+        settle_search(generation, tx);
+    }
+}
+
+/// The pause ended: the next frame searches the query typed since.
+fn settle_search(generation: u64, tx: &mut Tx) {
+    let current = SEARCH_VIEW.with_borrow(|view| view.generation == generation);
+    if !current {
+        return;
+    }
+    SEARCH_VIEW.with_borrow_mut(|view| view.pending = None);
+    tx.instant();
+}
+
 pub(crate) fn search(s: &WebAppState, t: Theme, narrow: bool) -> El {
-    // A search scans every note in the index and shapes a row per hit. The pane is only rebuilt
-    // when the query, the vault or the theme changes, so a sync status or a focus change no
-    // longer pays for it again.
-    let key = (
-        &s.query,
-        s.vault.revision,
-        narrow,
-        t.light,
-        s.spanish,
-        s.draft.is_some(),
-        s.note.as_ref().map_or("", VaultPath::as_str),
-    );
-    memo("search-pane-content", key, || search_pane(s, t, narrow))
+    // The input row is rebuilt every frame so typing shows immediately; the result rows are
+    // memoized by the query they were computed for, which only changes once a pause settles.
+    // A search scans every note and shapes up to 60 rows, so paying for it on each key is what
+    // made the box feel heavy on a phone.
+    search_pane(s, t, narrow)
 }
 
 fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
     let title = s.t("Search", "Buscar");
-    let mut results = col().w_full().pb(16.0);
-    let query = s.query.text.trim();
-    let mut count = None;
-    if query.is_empty() {
-        results = results.child(empty(
-            t,
-            &icons::SEARCH,
-            s.t("Search titles and text", "Busca títulos y texto"),
-        ));
-    } else {
-        match s.vault.index.search(&s.query.text, 60) {
-            Ok(hits) if hits.is_empty() => {
-                count = Some(0);
-                results = results.child(empty(
-                    t,
-                    &icons::SEARCH,
-                    s.t("No results", "No hay resultados"),
-                ));
-            }
-            Ok(hits) => {
-                count = Some(hits.len());
-                for hit in hits {
-                    let (snippet, ranges) = hit
-                        .snippets
-                        .into_iter()
-                        .next()
-                        .map_or_else(Default::default, |line| (line.text, line.ranges));
-                    results = results.child(note_result(
-                        s,
-                        t,
-                        format!("result:{}", hit.path),
-                        hit.path,
-                        Some(hit.title),
-                        snippet,
-                        ranges,
-                    ));
-                }
-            }
-            Err(_) => {
-                results = results.child(
-                    t.caption(s.t("Invalid search query", "Búsqueda no válida"))
-                        .py(16.0)
-                        .role("alert"),
-                )
-            }
-        }
-    }
+    let results = shown_results(s);
+    let count = (!results.query.trim().is_empty() && !results.failed).then_some(results.hits.len());
     let mut input_row = t.field_frame(
         Some(&icons::SEARCH),
         text_input(&s.query, TextStyle::new(15.0, 400.0))
@@ -420,8 +489,9 @@ fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
             .caret(t.accent, t.accent_soft)
             .no_focus_ring()
             .on_edit(|s: &mut WebAppState| &mut s.query)
-            .on_input_change(|_: &mut WebAppState, tx| {
-                tx.scroll_to_instant("search-results", 0.0, 0.0)
+            .on_input_change(|s: &mut WebAppState, tx| {
+                arm_search(s, tx);
+                tx.scroll_to_instant("search-results", 0.0, 0.0);
             }),
         44.0,
     );
@@ -458,6 +528,20 @@ fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
                 .role("status"),
         );
     }
+    // The rows only change when the settled query, the vault or the theme changes, so a
+    // keystroke or a sync status reuses the built subtree instead of reshaping it.
+    let rows_key = (
+        results.query.clone(),
+        results.revision,
+        results.failed,
+        t.light,
+        s.spanish,
+        s.draft.is_some(),
+        s.note.as_ref().map_or("", VaultPath::as_str),
+    );
+    let rows = memo("search-result-rows", rows_key, || {
+        result_rows(s, t, &results)
+    });
     let pane = col()
         .key("search-pane")
         .role("search")
@@ -465,7 +549,7 @@ fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
         .shrink()
         .min_h(0.0)
         .child(head)
-        .child(scroll("search-results").child(results));
+        .child(scroll("search-results").child(rows));
     if narrow {
         column(true)
             .grow(1.0)
@@ -476,6 +560,43 @@ fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
     } else {
         pane.w_full().px(12.0)
     }
+}
+
+fn result_rows(s: &WebAppState, t: Theme, results: &SearchResults) -> El {
+    let mut out = col().w_full().pb(16.0);
+    if results.failed {
+        return out.child(
+            t.caption(s.t("Invalid search query", "Búsqueda no válida"))
+                .py(16.0)
+                .role("alert"),
+        );
+    }
+    if results.hits.is_empty() {
+        return out.child(empty(
+            t,
+            &icons::SEARCH,
+            if results.query.trim().is_empty() {
+                s.t("Search titles and text", "Busca títulos y texto")
+            } else {
+                s.t("No results", "No hay resultados")
+            },
+        ));
+    }
+    for hit in results.hits.iter() {
+        let (snippet, ranges) = hit.snippets.first().map_or_else(Default::default, |line| {
+            (line.text.clone(), line.ranges.clone())
+        });
+        out = out.child(note_result(
+            s,
+            t,
+            format!("result:{}", hit.path),
+            hit.path.clone(),
+            Some(hit.title.clone()),
+            snippet,
+            ranges,
+        ));
+    }
+    out
 }
 
 /// A note row with its folder and a line of context; `ranges` in `detail` are emphasised.
@@ -689,6 +810,68 @@ mod tests {
                 .iter()
                 .any(|row| row.path.as_str().starts_with("Folder 01/"))
         );
+    }
+
+    #[test]
+    fn a_pending_query_keeps_the_rows_of_the_settled_one() {
+        let mut state = state(2, 4);
+        state.pane = Pane::Search;
+        state.query = rune::TextEdit::new("Note 00");
+        let settled = state.vault.index.search("Note 00", 60).unwrap().len();
+        let mut rt = Runtime::new(state, crate::app_view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.on_key = Some(crate::key);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_text(&rt, &format!("{settled} matches")),
+            "the settled query searched"
+        );
+
+        // What a web keystroke does: the text moves on while the pause keeps the old rows.
+        rt.update(|s, _| {
+            s.query = rune::TextEdit::new("zzzz");
+            SEARCH_VIEW.with_borrow_mut(|view| {
+                view.pending = Some("zzzz".to_owned());
+                view.generation = view.generation.wrapping_add(1);
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_text(&rt, &format!("{settled} matches")),
+            "rows follow the settled query"
+        );
+        assert!(
+            !has_text(&rt, "No results"),
+            "the pending text was searched"
+        );
+
+        // The pause ends: the next frame searches what was typed.
+        let generation = SEARCH_VIEW.with_borrow(|view| view.generation);
+        rt.update(|_, tx| settle_search(generation, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(has_text(&rt, "0 matches"), "the pending query settled");
+        assert!(has_text(&rt, "No results"));
+    }
+
+    #[test]
+    fn an_invalid_query_shows_the_error_without_a_count() {
+        let mut state = state(1, 3);
+        state.pane = Pane::Search;
+        state.query = rune::TextEdit::new("\"open");
+        let mut rt = Runtime::new(state, crate::app_view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert!(has_text(&rt, "Invalid search query"));
+        assert!(!has_text(&rt, "matches"));
+    }
+
+    fn has_text(rt: &Runtime<WebAppState>, expected: &str) -> bool {
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(expected))
+        })
     }
 
     #[test]
