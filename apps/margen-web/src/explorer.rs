@@ -804,9 +804,9 @@ mod tests {
             ..WebAppState::default()
         };
         state.vault = Vault {
-            files,
-            tree: VaultTree::build(&entries),
-            index: Index::from_sources(sources),
+            files: files.into(),
+            tree: VaultTree::build(&entries).into(),
+            index: Index::from_sources(sources).into(),
             revision: 1,
             ..Vault::default()
         };
