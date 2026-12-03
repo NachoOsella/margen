@@ -18,6 +18,10 @@ Pages is not an OAuth backend. The [GitHub REST API supports CORS](https://docs.
 - **Manual token:** the sign-in screen lets users enter `owner/name`, branch, and a masked fine-grained personal access token scoped to the vault repository with Contents read/write access (with a direct link to GitHub token creation). Credentials are never sent to Pages, logged, or formatted into errors.
 - `WebVaultStore::sign_out` clears both the stored `WebSession` credential and all cached vault files from IndexedDB so shared devices cannot reopen notes without reauthenticating. Theme and language preferences live separately in `localStorage` without credentials.
 
+## Enable GitHub Pages
+
+In the repository's **Settings > Pages**, set **Build and deployment > Source** to **GitHub Actions**. The `Pages` workflow already exists; do not add a starter workflow. Then open **Actions > Pages**, select **Run workflow**, and choose `main`. The build can succeed before Pages is enabled, but the deploy step will fail with HTTP 404 until GitHub has a Pages site for the repository.
+
 ## Build and verification
 
 Follow the [web guide for the workspace's pinned Rune revision](../.agents/skills/margen-rune/SKILL.md#verify-changes). `./scripts/web-build.sh` reads the pinned `wasm-bindgen` version from `Cargo.lock` (`0.2.130`), compiles `margen-web` for `wasm32-unknown-unknown`, generates JS bindings (including `snippets/`), copies Rune's full Inter font faces, writes `.nojekyll` and a subpath-safe `index.html` using relative `./app.js` and `./app_bg.wasm`, and is invoked by `.github/workflows/pages.yml` on pushes to `main`.

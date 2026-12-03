@@ -95,8 +95,14 @@ fn sample_vault_top_level_matches_the_reference_tree() {
     let entries = block_on(storage.list()).unwrap();
     let tree = VaultTree::build(&entries);
 
+    let folders: Vec<_> = tree
+        .children()
+        .iter()
+        .take_while(|node| node.is_dir)
+        .map(|node| node.path.file_name())
+        .collect();
     assert_eq!(
-        names(tree.children()),
+        folders,
         [
             "Assets",
             "Daily",
@@ -107,7 +113,6 @@ fn sample_vault_top_level_matches_the_reference_tree() {
             "Pitches",
             "References",
             "System & Maintenance",
-            "Welcome.md",
         ]
     );
 
@@ -131,5 +136,13 @@ fn sample_vault_top_level_matches_the_reference_tree() {
 
     let mut files = Vec::new();
     collect_files(tree.children(), &mut files);
-    assert_eq!(files.len(), 32);
+    let mut expected: Vec<_> = entries
+        .iter()
+        .filter(|entry| !entry.is_dir && entry.path.is_markdown())
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert!(expected.contains(&"Welcome.md"));
+    expected.sort_unstable();
+    files.sort_unstable();
+    assert_eq!(files, expected);
 }

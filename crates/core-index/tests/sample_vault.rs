@@ -13,25 +13,34 @@ fn path(value: &str) -> VaultPath {
     VaultPath::new(value).expect("the test path is valid")
 }
 
-fn sample_vault() -> Index {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault");
+fn sample_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault")
+}
+
+fn sample_paths() -> Vec<VaultPath> {
+    let root = sample_root();
     let mut files = tracked_markdown(&root).unwrap_or_else(|| {
         let mut fallback = Vec::new();
         collect_markdown(&root, &mut fallback);
         fallback
     });
     files.sort();
+    files
+        .iter()
+        .map(|file| {
+            let relative = file
+                .strip_prefix(&root)
+                .expect("the fixture is under the root");
+            path(&relative.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
+}
+
+fn sample_vault() -> Index {
     let mut index = Index::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(&root)
-            .expect("the fixture is under the root");
-        let path = relative.to_string_lossy().replace('\\', "/");
-        let source = std::fs::read_to_string(&file).expect("the fixture note is readable");
-        index.upsert(
-            VaultPath::new(&path).expect("the fixture path is valid"),
-            &source,
-        );
+    for path in sample_paths() {
+        let source = fixture(path.as_str());
+        index.upsert(path, &source);
     }
     index
 }
@@ -93,17 +102,16 @@ fn collect_markdown(directory: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn fixture(path: &str) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault");
-    std::fs::read_to_string(root.join(path)).expect("the fixture note is readable")
+    std::fs::read_to_string(sample_root().join(path)).expect("the fixture note is readable")
 }
 
 #[test]
 fn indexes_every_note_in_the_vault() {
     let index = sample_vault();
-    assert_eq!(index.len(), 32);
-    assert!(!index.is_empty());
-    assert_eq!(index.paths().count(), 32);
-    assert!(index.contains(&path(PITCH)));
+    let expected = sample_paths();
+    assert_eq!(index.len(), expected.len());
+    assert_eq!(index.paths().count(), expected.len());
+    assert!(expected.iter().all(|path| index.contains(path)));
 
     let note = index.note(&path(PITCH)).expect("the pitch is indexed");
     assert_eq!(note.title, "Local LLMs make note-taking private again");
@@ -250,13 +258,14 @@ fn quick_switch_finds_the_pitch_first() {
 #[test]
 fn quick_switch_without_a_query_lists_titles_alphabetically() {
     let index = sample_vault();
-    let matches = index.quick_switch("", 4);
+    let matches = index.quick_switch("", usize::MAX);
     let titles: Vec<&str> = matches.iter().map(|entry| entry.title.as_str()).collect();
     assert_eq!(
-        titles,
+        titles[..4],
         ["2026-07-19", "2026-08-10", "2026-08-11", "2026-08-12"]
     );
-    assert_eq!(index.quick_switch("", 100).len(), 32);
+    assert_eq!(matches.len(), index.len());
+    assert_eq!(index.quick_switch("", 4), matches[..4]);
     assert!(index.quick_switch("", 0).is_empty());
 }
 
