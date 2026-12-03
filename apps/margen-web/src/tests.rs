@@ -243,7 +243,7 @@ fn using_a_conflict_copy_updates_the_original_and_closes_the_list() {
     assert!(has_text(&rt, "Remote welcome"));
     click(&mut rt, &format!("use:{COPY}"));
     assert!(!rt.state.conflicts_open);
-    assert!(rt.state.vault.conflicts.is_empty());
+    assert!(rt.state.sync_status.conflicts.is_empty());
     assert!(has_text(&rt, "Remote welcome"));
     assert!(
         ready(rt.state.preview.cache.get_file(COPY))

@@ -17,6 +17,7 @@ struct WebEngine {
     commands: VecDeque<Command>,
     running: bool,
     sync_requested: bool,
+    snapshot: Option<(time::Date, u64)>,
 }
 
 thread_local! {
@@ -59,11 +60,17 @@ async fn drain(handle: AppHandle<WebAppState>) {
         if matches!(command, Command::Sync) {
             handle.update(|state, _| state.syncing = true);
         }
-        let event = execute(&mut store, command, &FetchHttp, now_utc()).await;
+        let snapshot = WEB_ENGINE.with_borrow(|e| e.snapshot);
+        let event = execute(&mut store, command, &FetchHttp, now_utc(), snapshot).await;
+        if let Some(vault) = &event.vault {
+            WEB_ENGINE
+                .with_borrow_mut(|e| e.snapshot = vault.today.map(|date| (date, vault.revision)));
+        }
         if event.action == Action::SignOut && event.result.is_ok() {
             WEB_ENGINE.with_borrow_mut(|e| {
                 e.commands.clear();
                 e.sync_requested = false;
+                e.snapshot = None;
             });
         }
         if event.should_sync() || (restored && event.connected) {

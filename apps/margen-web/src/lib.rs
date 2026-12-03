@@ -96,6 +96,7 @@ pub fn scene(name: &str, state: &mut WebAppState) {
             None,
         ));
         state.vault = engine::Vault::from_store(&state.preview, date);
+        state.sync_status = engine::SyncStatus::from_store(&state.preview);
         state.connected = true;
         state.note = Some(VaultPath::new("Welcome.md").expect("fixture path"));
         state.pane = if name.starts_with("mobile-search") {

@@ -61,6 +61,26 @@ pub trait CacheBackend {
     async fn delete_file(&self, path: &str) -> Result<(), CacheError>;
     /// Lists every cached vault path, sorted.
     async fn list_files(&self) -> Result<Vec<String>, CacheError>;
+    /// Reads cached files in bulk; backends can avoid a transaction per file.
+    async fn read_files(&self) -> Result<BTreeMap<String, Vec<u8>>, CacheError> {
+        let mut files = BTreeMap::new();
+        for path in self.list_files().await? {
+            if let Some(bytes) = self.get_file(&path).await? {
+                files.insert(path, bytes);
+            }
+        }
+        Ok(files)
+    }
+    /// Reads selected meta records in bulk, omitting missing keys.
+    async fn read_meta(&self, keys: &[String]) -> Result<BTreeMap<String, Vec<u8>>, CacheError> {
+        let mut records = BTreeMap::new();
+        for key in keys {
+            if let Some(bytes) = self.get_meta(key).await? {
+                records.insert(key.clone(), bytes);
+            }
+        }
+        Ok(records)
+    }
     /// Removes every meta record and every cached file. Sign-out relies on this.
     async fn clear_all(&self) -> Result<(), CacheError>;
 }

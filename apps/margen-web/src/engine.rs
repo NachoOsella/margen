@@ -14,13 +14,38 @@ pub(crate) struct Vault {
     pub index: Index,
     pub overview: WebStudyOverview,
     pub queue: SessionQueue,
+    pub today: Option<Date>,
+    pub revision: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct SyncStatus {
     pub pending: usize,
     pub conflicts: Vec<String>,
     /// `owner/name` and branch of the connected vault, empty before connecting.
     pub repo: String,
     pub branch: String,
     pub last_synced: Option<i64>,
-    pub today: Option<Date>,
+}
+
+impl SyncStatus {
+    pub fn from_store<C: CacheBackend>(store: &WebVaultStore<C>) -> Self {
+        Self {
+            pending: store.dirty_paths().len() + store.deleted_paths().len(),
+            conflicts: store.conflict_copies().to_vec(),
+            repo: store
+                .session
+                .as_ref()
+                .map(|s| s.repo_slug.clone())
+                .unwrap_or_default(),
+            branch: store
+                .session
+                .as_ref()
+                .map(|s| s.branch.clone())
+                .unwrap_or_default(),
+            last_synced: store.meta.last_synced_unix,
+        }
+    }
 }
 
 impl Vault {
@@ -41,20 +66,8 @@ impl Vault {
             index: store.index.clone(),
             overview: core_web::overview(store, today),
             queue,
-            pending: store.dirty_paths().len() + store.deleted_paths().len(),
-            conflicts: store.conflict_copies().to_vec(),
-            repo: store
-                .session
-                .as_ref()
-                .map(|s| s.repo_slug.clone())
-                .unwrap_or_default(),
-            branch: store
-                .session
-                .as_ref()
-                .map(|s| s.branch.clone())
-                .unwrap_or_default(),
-            last_synced: store.meta.last_synced_unix,
             today: Some(today),
+            revision: store.content_revision(),
         }
     }
 
@@ -113,6 +126,7 @@ pub(crate) struct WebEvent {
     pub action: Action,
     pub result: Result<(), Issue>,
     pub vault: Option<Vault>,
+    pub status: SyncStatus,
     pub connected: bool,
 }
 
@@ -130,6 +144,7 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
     command: Command,
     http: &H,
     now: OffsetDateTime,
+    snapshot: Option<(Date, u64)>,
 ) -> WebEvent {
     let (action, result) = match command {
         #[cfg(any(target_arch = "wasm32", test))]
@@ -142,6 +157,7 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
                     action: Action::Session,
                     result: Err(Issue::Cache),
                     vault: None,
+                    status: SyncStatus::default(),
                     connected: false,
                 };
             }
@@ -192,12 +208,17 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
         Command::SignOut => (Action::SignOut, store.sign_out().await.map_err(issue)),
     };
     let connected = store.session.is_some();
-    let vault = (connected && (result.is_ok() || matches!(action, Action::Session | Action::Sync)))
-        .then(|| Vault::from_store(store, now.date()));
+    let refresh = match action {
+        Action::Sync => snapshot != Some((now.date(), store.content_revision())),
+        Action::Session => true,
+        _ => result.is_ok(),
+    };
+    let vault = (connected && refresh).then(|| Vault::from_store(store, now.date()));
     WebEvent {
         action,
         result,
         vault,
+        status: SyncStatus::from_store(store),
         connected,
     }
 }
@@ -291,5 +312,71 @@ pub(crate) mod preview {
                 unreachable!("preview operations only use synchronous memory and fixture responses")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_github::{HttpRequest, HttpResponse, Repo, Token, TransportError};
+    use core_web::{MemoryCache, WebSession};
+    use preview::ready;
+
+    struct NotModified;
+
+    impl HttpClient for NotModified {
+        async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            assert!(req.url.ends_with("/git/ref/heads/main"));
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "\"fixture\"")
+            );
+            Ok(HttpResponse {
+                status: 304,
+                headers: vec![("etag".to_owned(), "\"fixture\"".to_owned())],
+                body: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn unchanged_poll_updates_status_without_rebuilding_the_snapshot() {
+        let mut store = WebVaultStore::new(MemoryCache::new());
+        let now = crate::demo_now();
+        store.load_demo_fixture(now.date());
+        store.session = Some(WebSession::new(
+            &Repo::parse("demo/vault").unwrap(),
+            "main".to_owned(),
+            &Token::new("fixture"),
+            None,
+        ));
+        store
+            .meta
+            .sync_state
+            .retarget(core_sync::SyncTarget::new("demo/vault", "main"));
+        store.meta.etag = Some("\"fixture\"".to_owned());
+
+        let snapshot = Some((now.date(), store.content_revision()));
+        let event = ready(execute(
+            &mut store,
+            Command::Sync,
+            &NotModified,
+            now,
+            snapshot,
+        ));
+        assert!(event.result.is_ok());
+        assert_eq!(event.status.last_synced, Some(now.unix_timestamp()));
+        assert!(event.vault.is_none());
+
+        let tomorrow = now + time::Duration::days(1);
+        let event = ready(execute(
+            &mut store,
+            Command::Sync,
+            &NotModified,
+            tomorrow,
+            snapshot,
+        ));
+        assert_eq!(event.vault.unwrap().today, Some(tomorrow.date()));
     }
 }
