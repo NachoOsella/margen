@@ -706,6 +706,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         let raw = REVIEWS_PATH;
         let current = self.files.get(raw).cloned().unwrap_or_default();
         let (mut log, _) = ReviewLog::parse(&String::from_utf8_lossy(&current));
+        let before = log.len();
         log.push(record.clone()).map_err(|error| {
             WebStoreError::Sync(format!("the review does not fit the log: {error}"))
         })?;
@@ -716,9 +717,14 @@ impl<C: CacheBackend> WebVaultStore<C> {
             .await
             .map_err(WebStoreError::Cache)?;
         self.meta.dirty_paths.insert(raw.to_owned());
-        // The new record alone belongs in memory: every reader rebuilds its own order from the
-        // log, so the whole history does not need cloning per rating.
-        self.review_records.push(record.clone());
+        if log.len() == before + 1 {
+            // One line joined the log, so one record joins the parsed view: cloning the whole
+            // history per rating is what made a review cost scale with the vault's age.
+            let at = self
+                .review_records
+                .partition_point(|stored| stored < &record);
+            self.review_records.insert(at, record.clone());
+        }
         // A review changes the study log, not the notes: the reader, the explorer and the note
         // index keep the revision that publishes their caches, and the study views refresh from
         // the new records this event already carries.

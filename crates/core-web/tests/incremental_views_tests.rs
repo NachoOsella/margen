@@ -413,3 +413,86 @@ fn deleting_a_study_log_clears_its_parsed_records() {
     assert_eq!(store.exams.len(), 1, "the other study file is untouched");
     assert_same_views(&store, &reloaded(&store.files));
 }
+
+#[test]
+fn a_warm_start_annotates_cards_once_and_keeps_their_ids() {
+    // A cache whose cards carry no id: the cold path writes one id per card, and the next cold
+    // start over those bytes keeps exactly the ids the first one assigned.
+    let files = [
+        (
+            "Notes/Alpha.md",
+            b"#flashcards\n\nFirst question :: First answer\n".to_vec(),
+        ),
+        (
+            "Notes/Beta.md",
+            b"#flashcards\n\nSecond question :: Second answer\n".to_vec(),
+        ),
+    ];
+    let first = seeded(&files);
+    let ids = first.vault_cards.ids();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        first.dirty_paths().contains("Notes/Alpha.md"),
+        "the annotated note is queued for the next push"
+    );
+
+    let annotated: Vec<(&str, Vec<u8>)> = first
+        .files
+        .iter()
+        .map(|(raw, bytes)| (raw.as_str(), bytes.clone()))
+        .collect();
+    let second = seeded(&annotated);
+    assert_eq!(second.vault_cards.ids(), ids, "the ids are stable");
+    assert!(
+        second.dirty_paths().is_empty(),
+        "a vault whose cards all carry ids has nothing to push"
+    );
+    assert_same_views(&first, &second);
+}
+
+#[test]
+fn a_review_is_appended_in_canonical_order_without_touching_the_notes() {
+    let mut store = seeded(&fixture());
+    let alpha = path("Notes/Alpha.md");
+    let note_before = store.files[alpha.as_str()].clone();
+    let revision_before = store.content_revision();
+
+    let later = OffsetDateTime::from_unix_timestamp(1_780_200_000).unwrap();
+    let earlier = later - time::Duration::hours(6);
+    pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Good, later)).unwrap();
+    pollster::block_on(store.record_review("Notes/Beta.md#^c-bbbb", Rating::Easy, earlier))
+        .unwrap();
+
+    assert_eq!(
+        store.content_revision(),
+        revision_before,
+        "a rating does not republish the notes"
+    );
+    assert_eq!(store.files[alpha.as_str()], note_before, "no note changed");
+    assert_eq!(store.review_records.len(), 4, "the records include both");
+
+    let written = String::from_utf8(store.files[REVIEWS_PATH].clone()).unwrap();
+    let stamps: Vec<&str> = written
+        .lines()
+        .map(|line| {
+            line.split("\"ts\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    let mut sorted = stamps.clone();
+    sorted.sort();
+    assert_eq!(stamps, sorted, "the log stays in canonical order");
+    assert_eq!(
+        pollster::block_on(store.cache.get_file(REVIEWS_PATH))
+            .unwrap()
+            .map(|bytes| String::from_utf8(bytes).unwrap()),
+        Some(written.clone()),
+        "the cache holds the same log the store reads"
+    );
+
+    assert_same_views(&store, &reloaded(&store.files));
+}
