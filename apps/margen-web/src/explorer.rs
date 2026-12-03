@@ -357,11 +357,18 @@ struct SearchResults {
     notes: usize,
     hits: Rc<[SearchHit]>,
     failed: bool,
+    /// Changes only when the rows would render differently, so a query that keeps the same top
+    /// hits does not rebuild them.
+    rows: u64,
+    /// The empty prompt, which depends on the query being empty and not on its hits.
+    prompt: bool,
 }
 
 #[derive(Default)]
 struct SearchView {
     results: Option<Rc<SearchResults>>,
+    /// Last rows version handed out; a new result with the same rows keeps it.
+    rows: u64,
     /// The text typed but not searched yet, so the pane keeps the previous rows.
     pending: Option<String>,
     /// Bumped per edit, so a timer from an earlier key cannot settle a newer query.
@@ -400,12 +407,21 @@ fn shown_results(s: &WebAppState) -> Rc<SearchResults> {
             Ok(hits) => (Rc::from(hits), false),
             Err(_) => (Rc::from(Vec::new()), true),
         };
+        let prompt = text.trim().is_empty();
+        let same_rows = view.results.as_ref().is_some_and(|previous| {
+            previous.failed == failed && previous.prompt == prompt && previous.hits == hits
+        });
+        if !same_rows {
+            view.rows = view.rows.wrapping_add(1);
+        }
         let results = Rc::new(SearchResults {
             query: text.to_owned(),
             revision,
             notes,
             hits,
             failed,
+            rows: view.rows,
+            prompt,
         });
         view.results = Some(Rc::clone(&results));
         results
@@ -528,12 +544,11 @@ fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
                 .role("status"),
         );
     }
-    // The rows only change when the settled query, the vault or the theme changes, so a
-    // keystroke or a sync status reuses the built subtree instead of reshaping it.
+    // The rows only change when the settled query produces different hits, or when the theme or
+    // the note state changes, so a keystroke that keeps the same top hits reuses the built
+    // subtree instead of reshaping it.
     let rows_key = (
-        results.query.clone(),
-        results.revision,
-        results.failed,
+        results.rows,
         t.light,
         s.spanish,
         s.draft.is_some(),
@@ -575,7 +590,7 @@ fn result_rows(s: &WebAppState, t: Theme, results: &SearchResults) -> El {
         return out.child(empty(
             t,
             &icons::SEARCH,
-            if results.query.trim().is_empty() {
+            if results.prompt {
                 s.t("Search titles and text", "Busca títulos y texto")
             } else {
                 s.t("No results", "No hay resultados")
@@ -851,6 +866,39 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(has_text(&rt, "0 matches"), "the pending query settled");
         assert!(has_text(&rt, "No results"));
+    }
+
+    #[test]
+    fn a_settled_query_with_the_same_hits_keeps_the_rows_version() {
+        let mut state = state(1, 3);
+        state.pane = Pane::Search;
+        state.query = rune::TextEdit::new("Note");
+        let mut rt = Runtime::new(state, crate::app_view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        let rows =
+            SEARCH_VIEW.with_borrow(|view| view.results.as_ref().map(|results| results.rows));
+        assert!(rows.is_some());
+
+        // A trailing space parses to the same terms, so the hits are identical and the rows
+        // must not be rebuilt for them.
+        rt.update(|s, _| {
+            s.query = rune::TextEdit::new("Note ");
+            SEARCH_VIEW.with_borrow_mut(|view| {
+                view.pending = Some("Note ".to_owned());
+                view.generation = view.generation.wrapping_add(1);
+            });
+        });
+        rt.frame(1.0 / 60.0);
+        let generation = SEARCH_VIEW.with_borrow(|view| view.generation);
+        rt.update(|_, tx| settle_search(generation, tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            SEARCH_VIEW.with_borrow(|view| view.results.as_ref().map(|results| results.rows)),
+            rows,
+            "the same hits rebuilt the rows"
+        );
+        assert!(has_text(&rt, "3 matches"));
     }
 
     #[test]
