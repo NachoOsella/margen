@@ -334,6 +334,22 @@ fn empty(t: Theme, glyph: &'static rune::Icon, label: &str) -> El {
 }
 
 pub(crate) fn search(s: &WebAppState, t: Theme, narrow: bool) -> El {
+    // A search scans every note in the index and shapes a row per hit. The pane is only rebuilt
+    // when the query, the vault or the theme changes, so a sync status or a focus change no
+    // longer pays for it again.
+    let key = (
+        &s.query,
+        s.vault.revision,
+        narrow,
+        t.light,
+        s.spanish,
+        s.draft.is_some(),
+        s.note.as_ref().map_or("", VaultPath::as_str),
+    );
+    memo("search-pane-content", key, || search_pane(s, t, narrow))
+}
+
+fn search_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
     let title = s.t("Search", "Buscar");
     let mut results = col().w_full().pb(16.0);
     let query = s.query.text.trim();
