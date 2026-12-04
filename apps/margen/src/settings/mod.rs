@@ -1573,7 +1573,13 @@ mod tests {
         click(&mut rt, "settings:theme:scope-interface");
         assert!(!rt.state.settings.studio.markdown);
         click(&mut rt, "settings:theme:save");
-        wait_for(&mut rt, |_| file.exists());
+        // The writer records `appearance.theme` after the theme file lands, so a reopen before
+        // that write still resolves the base preset.
+        wait_for(&mut rt, |_| {
+            file.exists()
+                && settings_on_disk(&root)
+                    .is_some_and(|settings| settings.appearance.theme == "role-notes")
+        });
         let source = std::fs::read_to_string(&file).unwrap();
         assert!(
             source.contains("base = \"gruvbox-material-dark-hard\""),

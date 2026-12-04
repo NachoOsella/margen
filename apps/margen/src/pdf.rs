@@ -1537,6 +1537,9 @@ PDF version:     1.7
 
     #[test]
     fn a_damaged_pdf_reports_an_unreadable_page_instead_of_a_stale_pending() {
+        if !poppler() {
+            return;
+        }
         let root = vault("damaged");
         fs::write(root.join("Assets/broken.pdf"), b"%PDF-1.4\nnot really").unwrap();
         let viewer = adopted(&root);
@@ -1574,6 +1577,9 @@ PDF version:     1.7
     #[cfg(unix)]
     #[test]
     fn a_pdf_swapped_for_a_link_out_of_the_vault_is_refused() {
+        if !poppler() {
+            return;
+        }
         let root = vault("swap");
         let outside = vault("swap-outside");
         fs::write(outside.join("secret.pdf"), sample_pdf(1)).unwrap();

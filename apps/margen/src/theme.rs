@@ -1027,9 +1027,11 @@ mod tests {
             .find(|name| name.starts_with("JetBrainsMono") && name.contains("Nerd Font"))
             .copied()
         else {
-            // A machine without the Nerd Font build has nothing to alias; the stack still names
-            // the bundled Inter first.
-            assert!(font_stack("JetBrainsMono NF", FontRole::Code).starts_with("\"Inter\""));
+            // A machine without the Nerd Font build has nothing to alias: the preference stays
+            // as written and falls through to the code stack instead of naming an absent face.
+            let stack = font_stack("JetBrainsMono NF", FontRole::Code);
+            assert!(stack.starts_with("\"JetBrainsMono NF\""), "{stack}");
+            assert!(stack.contains("\"JetBrains Mono\""), "{stack}");
             return;
         };
         for spelling in ["JetBrainsMono NF", "JetBrains Mono Nerd Font", face] {
