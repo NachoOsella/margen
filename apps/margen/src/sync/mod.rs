@@ -45,13 +45,20 @@ use crate::commands::Command;
 
 pub use engine::{PendingChanges, SyncSummary};
 
-/// The environment variable holding the GitHub OAuth app's public client id.
+/// The environment variable that overrides the GitHub OAuth app's public client id.
 ///
-/// The device flow needs one. A client id is not secret, but it belongs to the person running the
-/// build rather than to the repository, so it is read from the environment instead of being
-/// committed.
+/// The Margen GitHub App's public client id ships with the build, so sign-in needs no
+/// configuration. This variable stays for development and for a deployment that registers its
+/// own App.
 pub const CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_CLIENT_ID";
 const APP_CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_APP_CLIENT_ID";
+
+/// The public client id of the Margen GitHub App ([`margen-notes`](https://github.com/settings/apps/margen-notes)).
+///
+/// A client id is public: the device flow has no client secret, so the app can ship with it and
+/// the sign-in button works on a fresh install. `MARGEN_GITHUB_APP_CLIENT_ID` overrides it at
+/// build time or in the environment.
+const BUNDLED_APP_CLIENT_ID: &str = "Iv23liwbLzieDarKFkEM";
 const DEVICE_PAGE: &str = "https://github.com/login/device";
 pub const AUTO_PUSH_DEBOUNCE_SECS: f64 = 30.0;
 pub const REMOTE_POLL_INTERVAL_SECS: f64 = 60.0;
@@ -1102,11 +1109,6 @@ impl SyncUi {
             self.fail(message);
             return vec![];
         }
-        if let Err(message) = client_id() {
-            self.phase = Phase::SignedOut;
-            self.fail(message);
-            return vec![];
-        }
         self.phase = Phase::RequestingCode;
         vec![Effect::RequestCode]
     }
@@ -1777,12 +1779,15 @@ fn parse_target(repository: &str, branch: &str) -> Result<(), String> {
 }
 
 /// Public client ID only. A configured GitHub App uses its installed permissions, not OAuth scopes.
+///
+/// An explicit environment value wins, then the value compiled into the binary, then the legacy
+/// OAuth App, and finally the public App client id that ships with Margen.
 fn resolve_client_id(
     app_env: Option<&str>,
     app_bundled: Option<&str>,
     oauth_env: Option<&str>,
     oauth_bundled: Option<&str>,
-) -> Result<(String, bool), String> {
+) -> (String, bool) {
     fn non_empty(value: Option<&str>) -> Option<String> {
         value
             .map(str::trim)
@@ -1790,17 +1795,15 @@ fn resolve_client_id(
             .map(str::to_owned)
     }
     if let Some(id) = non_empty(app_env).or_else(|| non_empty(app_bundled)) {
-        return Ok((id, true));
+        return (id, true);
     }
     if let Some(id) = non_empty(oauth_env).or_else(|| non_empty(oauth_bundled)) {
-        return Ok((id, false));
+        return (id, false);
     }
-    Err(format!(
-        "GitHub sign-in needs a GitHub App client ID; set {APP_CLIENT_ID_VARIABLE} before starting Margen"
-    ))
+    (BUNDLED_APP_CLIENT_ID.to_owned(), true)
 }
 
-fn client_id() -> Result<(String, bool), String> {
+fn client_id() -> (String, bool) {
     let app_env = std::env::var(APP_CLIENT_ID_VARIABLE).ok();
     let oauth_env = std::env::var(CLIENT_ID_VARIABLE).ok();
     resolve_client_id(
@@ -2323,13 +2326,7 @@ fn spawn_load(worker: Worker, root: PathBuf) {
 }
 
 fn spawn_request_code(worker: Worker) {
-    let (client_id, github_app) = match client_id() {
-        Ok(config) => config,
-        Err(message) => {
-            worker.deliver(Event::CodeFailed(message));
-            return;
-        }
-    };
+    let (client_id, github_app) = client_id();
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-code", move || {
         task.deliver(match request_code_task(client_id, github_app) {
@@ -2343,13 +2340,7 @@ fn spawn_request_code(worker: Worker) {
 }
 
 fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
-    let (client_id, _) = match client_id() {
-        Ok(config) => config,
-        Err(message) => {
-            worker.deliver(Event::PollFailed(message));
-            return;
-        }
-    };
+    let (client_id, _) = client_id();
     let task = worker.clone();
     let result = rune::task::spawn_after(
         "margen-sync-poll",

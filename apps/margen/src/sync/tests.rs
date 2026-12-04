@@ -1773,22 +1773,24 @@ fn conflict_resolution_reviews_the_diff_and_keeps_displaced_bytes_in_trash() {
 fn client_id_prefers_github_app_then_falls_back_to_oauth_app() {
     assert_eq!(
         resolve_client_id(Some(" Iv1.app "), Some("Iv1.bundled"), Some("oauth"), None),
-        Ok(("Iv1.app".to_owned(), true))
+        ("Iv1.app".to_owned(), true)
     );
     assert_eq!(
         resolve_client_id(Some("  "), Some("Iv1.bundled"), Some("oauth"), None),
-        Ok(("Iv1.bundled".to_owned(), true))
+        ("Iv1.bundled".to_owned(), true)
     );
     assert_eq!(
         resolve_client_id(None, None, Some(" oauth-env "), Some("oauth-bundled")),
-        Ok(("oauth-env".to_owned(), false))
+        ("oauth-env".to_owned(), false)
     );
     assert_eq!(
         resolve_client_id(None, None, None, Some("oauth-bundled")),
-        Ok(("oauth-bundled".to_owned(), false))
+        ("oauth-bundled".to_owned(), false)
     );
-    let error = resolve_client_id(Some(" "), None, Some(""), None).unwrap_err();
-    assert!(error.contains(APP_CLIENT_ID_VARIABLE), "{error}");
+    assert_eq!(
+        resolve_client_id(Some(" "), None, Some(""), None),
+        (BUNDLED_APP_CLIENT_ID.to_owned(), true)
+    );
 }
 
 #[test]

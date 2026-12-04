@@ -98,11 +98,12 @@ configured callback and session; no preview URL is implicitly trusted.
 
 ### Rune desktop
 
-Enable **Device Flow** on the GitHub App and provide its **public** client ID with
-`MARGEN_GITHUB_APP_CLIENT_ID` (at build time for packaged releases, or in the environment
-when launching manually). Install the app on the vault repository first. In the sync panel,
-**Sign in with GitHub** opens the system browser when a code is ready. Enter that code on
-GitHub, then Margen finishes automatically. No client secret is used. The existing
-`MARGEN_GITHUB_CLIENT_ID` OAuth App configuration and manual PAT remain alternatives.
+The desktop build ships with the **public** client ID of the Margen GitHub App
+(`margen-notes`), whose **Device Flow** is enabled, so sign-in needs no configuration.
+`MARGEN_GITHUB_APP_CLIENT_ID` overrides that client ID at build time or in the environment when
+launching manually, for a different App. Install the app on the vault repository first. In the
+sync panel, **Sign in with GitHub** opens the system browser when a code is ready. Enter that
+code on GitHub, then Margen finishes automatically. No client secret is used. The legacy
+`MARGEN_GITHUB_CLIENT_ID` OAuth App and manual PAT remain alternatives.
 With expiring GitHub App tokens, desktop currently needs another sign-in when the token expires;
 automatic token renewal in this PR is web-only.
