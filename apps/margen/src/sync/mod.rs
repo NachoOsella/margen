@@ -51,6 +51,8 @@ pub use engine::{PendingChanges, SyncSummary};
 /// build rather than to the repository, so it is read from the environment instead of being
 /// committed.
 pub const CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_CLIENT_ID";
+const APP_CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_APP_CLIENT_ID";
+const DEVICE_PAGE: &str = "https://github.com/login/device";
 pub const AUTO_PUSH_DEBOUNCE_SECS: f64 = 30.0;
 pub const REMOTE_POLL_INTERVAL_SECS: f64 = 60.0;
 const RETRY_DELAYS_SECS: [f64; 4] = [30.0, 60.0, 120.0, 300.0];
@@ -1774,14 +1776,39 @@ fn parse_target(repository: &str, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The OAuth client id, from the environment.
-fn client_id() -> Result<String, String> {
-    match std::env::var(CLIENT_ID_VARIABLE) {
-        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
-        _ => Err(format!(
-            "GitHub sign-in needs an OAuth app client id; set {CLIENT_ID_VARIABLE} before starting Margen"
-        )),
+/// Public client ID only. A configured GitHub App uses its installed permissions, not OAuth scopes.
+fn resolve_client_id(
+    app_env: Option<&str>,
+    app_bundled: Option<&str>,
+    oauth_env: Option<&str>,
+    oauth_bundled: Option<&str>,
+) -> Result<(String, bool), String> {
+    fn non_empty(value: Option<&str>) -> Option<String> {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     }
+    if let Some(id) = non_empty(app_env).or_else(|| non_empty(app_bundled)) {
+        return Ok((id, true));
+    }
+    if let Some(id) = non_empty(oauth_env).or_else(|| non_empty(oauth_bundled)) {
+        return Ok((id, false));
+    }
+    Err(format!(
+        "GitHub sign-in needs a GitHub App client ID; set {APP_CLIENT_ID_VARIABLE} before starting Margen"
+    ))
+}
+
+fn client_id() -> Result<(String, bool), String> {
+    let app_env = std::env::var(APP_CLIENT_ID_VARIABLE).ok();
+    let oauth_env = std::env::var(CLIENT_ID_VARIABLE).ok();
+    resolve_client_id(
+        app_env.as_deref(),
+        option_env!("MARGEN_GITHUB_APP_CLIENT_ID"),
+        oauth_env.as_deref(),
+        option_env!("MARGEN_GITHUB_CLIENT_ID"),
+    )
 }
 
 /// The commands the panel adds to the palette and the hotkeys.
@@ -1802,6 +1829,12 @@ impl State {
     pub(crate) fn poll_sync(&mut self) -> bool {
         let mut changed = false;
         for event in self.sync_ui.take_events() {
+            if (matches!(&event, Event::CodeReceived(_) | Event::CodeFailed(_))
+                && self.sync_ui.phase != Phase::RequestingCode)
+                || (matches!(&event, Event::PollFailed(_)) && self.sync_ui.phase != Phase::Awaiting)
+            {
+                continue;
+            }
             changed = true;
             for effect in self.sync_ui.apply(event) {
                 self.run_sync_effect(effect);
@@ -1817,8 +1850,12 @@ impl State {
     /// Runs the scheduler from the shell's monotonic frame clock after collecting worker events.
     pub(crate) fn poll_sync_at(&mut self, now: f64, window_focused: bool, tx: &mut Tx) -> bool {
         self.sync_ui.clock = now;
+        let requested = self.sync_ui.phase == Phase::RequestingCode;
         let mut changed = self.poll_sync();
         if self.persist {
+            if requested && self.sync_ui.open && self.sync_ui.phase == Phase::Awaiting {
+                let _ = tx.open_url(DEVICE_PAGE);
+            }
             for effect in self.sync_ui.tick(now, window_focused) {
                 self.run_sync_effect(effect);
                 changed = true;
@@ -2248,9 +2285,10 @@ fn http() -> Result<core_github::ReqwestHttp, String> {
     core_github::ReqwestHttp::new().map_err(|error| error.to_string())
 }
 
-fn request_code_task(client_id: String) -> Result<DeviceCode, String> {
+fn request_code_task(client_id: String, github_app: bool) -> Result<DeviceCode, String> {
     let flow = core_github::DeviceFlow::new(http()?, client_id);
-    match blocking(async { flow.request_code(SCOPES).await })? {
+    let scopes = if github_app { &[] } else { SCOPES };
+    match blocking(async { flow.request_code(scopes).await })? {
         Ok(code) => Ok(code),
         Err(error) => Err(error.to_string()),
     }
@@ -2285,8 +2323,8 @@ fn spawn_load(worker: Worker, root: PathBuf) {
 }
 
 fn spawn_request_code(worker: Worker) {
-    let client_id = match client_id() {
-        Ok(client_id) => client_id,
+    let (client_id, github_app) = match client_id() {
+        Ok(config) => config,
         Err(message) => {
             worker.deliver(Event::CodeFailed(message));
             return;
@@ -2294,7 +2332,7 @@ fn spawn_request_code(worker: Worker) {
     };
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-code", move || {
-        task.deliver(match request_code_task(client_id) {
+        task.deliver(match request_code_task(client_id, github_app) {
             Ok(code) => Event::CodeReceived(code),
             Err(message) => Event::CodeFailed(message),
         });
@@ -2305,10 +2343,10 @@ fn spawn_request_code(worker: Worker) {
 }
 
 fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
-    let client_id = match client_id() {
-        Ok(client_id) => client_id,
+    let (client_id, _) = match client_id() {
+        Ok(config) => config,
         Err(message) => {
-            worker.deliver(Event::CodeFailed(message));
+            worker.deliver(Event::PollFailed(message));
             return;
         }
     };

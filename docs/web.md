@@ -59,3 +59,50 @@ In the repository's **Settings > Pages**, set **Build and deployment > Source** 
 The [Pages workflow](../.github/workflows/pages.yml) builds the React index with the `wasm-bindgen` version in `apps/margen-web-next/index-wasm/Cargo.lock` and publishes the Vite bundle from `dist/web`. On a phone, test note links, heading anchors, search, and scrolling under the Pages project subpath `/margen/`.
 
 To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. See the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes).
+
+## Optional: connect a private vault with GitHub
+
+The GitHub Pages demo is unchanged and does not show the sign-in button. To enable login on the
+React web app, deploy it with the same-origin Cloudflare Pages Functions in
+`apps/margen-web-next/functions`. The optional private-vault screen reads Markdown and can
+explicitly save edits to an existing note on the selected repository's default branch. Saves
+check the original blob SHA; an upstream edit leaves the draft intact instead of overwriting it.
+It does not yet include the legacy Rune client's offline private-vault cache, background sync,
+attachments, or study. The separate Rune web client still supports PAT and QR pairing.
+
+1. In GitHub developer settings, register a GitHub App. Set its **Callback URL** to
+   `https://YOUR-PAGES-HOST/auth/github/callback`. Keep **Expire user authorization tokens**
+   enabled. Set **Repository permissions → Contents → Read and write** and disable webhooks
+   unless used elsewhere. If other accounts should install it, allow installations outside
+   your account. On installation choose **Only select repositories** and select the private vault.
+2. From `apps/margen-web-next`, copy `wrangler.example.toml` to `wrangler.toml`, set your
+   Pages project name and exact HTTPS origin (no trailing slash), app slug and public client ID.
+   Create the D1 database with `npx wrangler d1 create margen-auth`, copy in its ID,
+   and run `npx wrangler d1 migrations apply margen-auth --remote`.
+3. Set `GITHUB_CLIENT_SECRET` and `SESSION_ENCRYPTION_KEY` as **runtime secrets** in the
+   Cloudflare Pages project. Generate a 32-byte base64 key locally with `openssl rand -base64 32`.
+   Do not put either value in the repository, Vite variables, or a client binary.
+4. With the same Rust and wasm-bindgen tooling used in CI, run `npm ci`, `npm run build:index`,
+   `VITE_GITHUB_VAULT=1 npm run build`, and `npx wrangler pages deploy dist` from the app
+   directory. The build flag only shows the entry point; it does not configure auth.
+5. Smoke test using a disposable **private** vault: authorize, pick a repo, open a note, save an
+   edit, and sign out. Also open a draft and change the same note on GitHub before saving; the
+   browser should show a conflict and keep the draft. Verify that a repo you didn't select
+   at installation cannot be opened.
+
+The Functions relay private file contents between GitHub and the browser when using this optional
+deployment; they don't persist notes. The browser gets an opaque secure HttpOnly cookie, not
+the GitHub tokens. D1 stores encrypted GitHub credentials and expires/reaps sessions on sign-in.
+Authentication and note responses are not cacheable. A different deployment origin needs its own
+configured callback and session; no preview URL is implicitly trusted.
+
+### Rune desktop
+
+Enable **Device Flow** on the GitHub App and provide its **public** client ID with
+`MARGEN_GITHUB_APP_CLIENT_ID` (at build time for packaged releases, or in the environment
+when launching manually). Install the app on the vault repository first. In the sync panel,
+**Sign in with GitHub** opens the system browser when a code is ready. Enter that code on
+GitHub, then Margen finishes automatically. No client secret is used. The existing
+`MARGEN_GITHUB_CLIENT_ID` OAuth App configuration and manual PAT remain alternatives.
+With expiring GitHub App tokens, desktop currently needs another sign-in when the token expires;
+automatic token renewal in this PR is web-only.

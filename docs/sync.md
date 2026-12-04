@@ -12,7 +12,7 @@ Each vault can connect to a private GitHub repository and choose a branch. The d
 
 The sync panel lists the account, the last sync, the local changes waiting to be pushed, and one manual **Sync now** button. Open it from the ribbon or from the palette (`GitHub: Open the sync panel`).
 
-- Sign-in uses the device flow. The panel shows the code and the GitHub page, polls on a task thread, and stores the token in `.app/local/github.toml`, a reserved tree the planner never uploads. Start Margen with `MARGEN_GITHUB_CLIENT_ID` set to the OAuth app's client id; it is not committed.
+- Sign-in uses the device flow. The panel shows the code and the GitHub page, opens GitHub in the system browser when the code is ready, polls on a task thread, and stores the token in `.app/local/github.toml`, a reserved tree the planner never uploads. Configure a GitHub App client ID via `MARGEN_GITHUB_APP_CLIENT_ID` (or the legacy OAuth App `MARGEN_GITHUB_CLIENT_ID`); neither is committed.
 - One sync runs at a time. A second press, a sign-out, or a target change is ignored while a batch is in flight.
 - Every local write checks the blob the plan expected first, so an edit made during the sync aborts that path instead of losing it. A conflict that cannot be merged keeps the remote version as `<note> (conflict <YYYY-MM-DD>).md`; a remote deletion moves the local copy into `.trash/`.
 - If the branch moved between the comparison and the batch, the sync stops before writing anything and asks for another run.

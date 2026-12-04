@@ -1,3 +1,8 @@
 node_modules/
 dist/
 /src/index-wasm/
+
+.dev.vars*
+.env*
+wrangler.toml
+.wrangler/
