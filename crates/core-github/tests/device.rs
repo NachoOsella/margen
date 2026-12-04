@@ -237,6 +237,31 @@ fn a_non_json_status_answer_is_not_kept_as_a_body() {
 }
 
 #[test]
+fn a_device_code_request_without_scopes_omits_scope_for_github_apps() {
+    let http = MockHttp::new();
+    http.push(json(
+        200,
+        json!({
+            "device_code": "device-123",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 5,
+        }),
+    ));
+
+    let code = pollster::block_on(flow(&http).request_code(&[])).expect("GitHub App issues a code");
+    assert_eq!(code, device_code());
+
+    let calls = http.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        String::from_utf8(calls[0].body.clone().expect("a form body")).unwrap(),
+        "client_id=client-abc"
+    );
+}
+
+#[test]
 fn a_response_without_the_token_fields_is_an_error() {
     let http = MockHttp::new();
     http.push(json(200, json!({})));

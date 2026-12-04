@@ -1777,27 +1777,38 @@ fn parse_target(repository: &str, branch: &str) -> Result<(), String> {
 }
 
 /// Public client ID only. A configured GitHub App uses its installed permissions, not OAuth scopes.
-fn client_id() -> Result<(String, bool), String> {
-    fn configured(name: &str, bundled: Option<&str>) -> Option<String> {
-        std::env::var(name)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| bundled.map(str::to_owned))
-            .map(|value| value.trim().to_owned())
+fn resolve_client_id(
+    app_env: Option<&str>,
+    app_bundled: Option<&str>,
+    oauth_env: Option<&str>,
+    oauth_bundled: Option<&str>,
+) -> Result<(String, bool), String> {
+    fn non_empty(value: Option<&str>) -> Option<String> {
+        value
+            .map(str::trim)
             .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     }
-    if let Some(id) = configured(
-        APP_CLIENT_ID_VARIABLE,
-        option_env!("MARGEN_GITHUB_APP_CLIENT_ID"),
-    ) {
+    if let Some(id) = non_empty(app_env).or_else(|| non_empty(app_bundled)) {
         return Ok((id, true));
     }
-    if let Some(id) = configured(CLIENT_ID_VARIABLE, option_env!("MARGEN_GITHUB_CLIENT_ID")) {
+    if let Some(id) = non_empty(oauth_env).or_else(|| non_empty(oauth_bundled)) {
         return Ok((id, false));
     }
     Err(format!(
         "GitHub sign-in needs a GitHub App client ID; set {APP_CLIENT_ID_VARIABLE} before starting Margen"
     ))
+}
+
+fn client_id() -> Result<(String, bool), String> {
+    let app_env = std::env::var(APP_CLIENT_ID_VARIABLE).ok();
+    let oauth_env = std::env::var(CLIENT_ID_VARIABLE).ok();
+    resolve_client_id(
+        app_env.as_deref(),
+        option_env!("MARGEN_GITHUB_APP_CLIENT_ID"),
+        oauth_env.as_deref(),
+        option_env!("MARGEN_GITHUB_CLIENT_ID"),
+    )
 }
 
 /// The commands the panel adds to the palette and the hotkeys.
@@ -1818,8 +1829,9 @@ impl State {
     pub(crate) fn poll_sync(&mut self) -> bool {
         let mut changed = false;
         for event in self.sync_ui.take_events() {
-            if matches!(&event, Event::CodeReceived(_) | Event::CodeFailed(_))
-                && self.sync_ui.phase != Phase::RequestingCode
+            if (matches!(&event, Event::CodeReceived(_) | Event::CodeFailed(_))
+                && self.sync_ui.phase != Phase::RequestingCode)
+                || (matches!(&event, Event::PollFailed(_)) && self.sync_ui.phase != Phase::Awaiting)
             {
                 continue;
             }
@@ -2334,7 +2346,7 @@ fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
     let (client_id, _) = match client_id() {
         Ok(config) => config,
         Err(message) => {
-            worker.deliver(Event::CodeFailed(message));
+            worker.deliver(Event::PollFailed(message));
             return;
         }
     };

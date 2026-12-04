@@ -131,3 +131,122 @@ test('only normal Markdown paths can be read or written', () => {
     assert.equal(notePath(path), false, path);
   assert.equal(notePath('Clases/Álgebra.MD'), true);
 });
+test('refresh failure deletes dead sessions; already-rotated sessions skip 503', async (t) => {
+  const { request, sqlite } = fixture(t);
+  let failRefresh = false;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.startsWith('https://github.com/')) {
+      return Response.json(failRefresh ? { error: 'bad_refresh_token' } : token());
+    }
+    return Response.json({ total_count: 0, installations: [] });
+  });
+  const cookie = await connect(request);
+  failRefresh = true;
+  sqlite.exec('UPDATE github_sessions SET access_until = 1');
+  const revoked = await request('vaults', { cookie });
+  assert.equal(revoked.status, 401);
+  assert.equal(revoked.headers.get('Content-Security-Policy'), "default-src 'none'; frame-ancestors 'none'");
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM github_sessions').get().n, 0);
+
+  failRefresh = false;
+  const freshCookie = await connect(request);
+  sqlite.exec('UPDATE github_sessions SET access_until = 1, refreshing_until = 9999999999');
+  const busy = await request('vaults', { cookie: freshCookie });
+  assert.equal(busy.status, 503);
+  assert.equal((await busy.json()).error, 'refresh_in_progress');
+});
+test('a concurrent request that finishes rotating before the lock is reused without 503', async (t) => {
+  const { request, sqlite } = fixture(t);
+  let calls = 0;
+  let releaseFirst;
+  const firstInFlight = new Promise((resolve) => { releaseFirst = resolve; });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.startsWith('https://github.com/')) {
+      calls++;
+      if (calls === 2) await firstInFlight;
+      return Response.json(token(calls === 1 ? '' : '-fresh'));
+    }
+    assert.equal(init.headers.Authorization, 'Bearer access-test-fresh');
+    return Response.json({ total_count: 0, installations: [] });
+  });
+  const cookie = await connect(request);
+  sqlite.exec('UPDATE github_sessions SET access_until = 1');
+  const first = request('vaults', { cookie });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const second = request('vaults', { cookie });
+  assert.equal((await second).status, 503);
+  releaseFirst();
+  assert.equal((await first).status, 200);
+  const third = await request('vaults', { cookie });
+  assert.equal(third.status, 200);
+  assert.equal(calls, 2);
+});
+test('empty repositories return no paths; slash branches sort paths; deleted notes surface 404/409', async (t) => {
+  const { request } = fixture(t);
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url.startsWith('https://github.com/')) return Response.json(token());
+    if (url.endsWith('/repos/nacho/empty')) return Response.json({ private: true, full_name: 'nacho/empty', default_branch: 'main' });
+    if (url.endsWith('/repos/nacho/empty/branches/main')) return new Response(null, { status: 404 });
+    if (url.endsWith('/repos/nacho/slash')) return Response.json({ private: true, full_name: 'nacho/slash', default_branch: 'notes/main' });
+    if (url.endsWith('/repos/nacho/slash/branches/notes/main')) {
+      return Response.json({ commit: { commit: { tree: { sha } } } });
+    }
+    if (url.includes(`/repos/nacho/slash/git/trees/${sha}?recursive=1`)) {
+      return Response.json({
+        truncated: false,
+        tree: [
+          { type: 'blob', mode: '100644', path: 'zeta.md' },
+          { type: 'blob', mode: '100644', path: '.app/local/github.md' },
+          { type: 'blob', mode: '100644', path: 'alpha.md' },
+        ],
+      });
+    }
+    if (url.includes('/repos/nacho/slash/contents/gone.md')) return new Response(null, { status: 404 });
+    return new Response(null, { status: 500 });
+  });
+  const cookie = await connect(request);
+  const empty = await request('files?repo=nacho/empty', { cookie });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), { branch: 'main', paths: [] });
+
+  const listed = await request('files?repo=nacho/slash', { cookie });
+  assert.equal(listed.status, 200);
+  assert.deepEqual(await listed.json(), { branch: 'notes/main', paths: ['alpha.md', 'zeta.md'] });
+
+  const missingGet = await request('note?repo=nacho/slash&branch=notes/main&path=gone.md', { cookie });
+  assert.equal(missingGet.status, 404);
+  assert.equal((await missingGet.json()).error, 'note_not_found');
+
+  const missingPut = await request('note?repo=nacho/slash&branch=notes/main&path=gone.md', {
+    method: 'PUT', cookie, body: JSON.stringify({ sha, text: 'draft' }),
+  });
+  assert.equal(missingPut.status, 409);
+  assert.equal((await missingPut.json()).error, 'note_changed');
+});
+test('malformed encryption key reports not_configured instead of github_unavailable', async (t) => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(readFileSync(new URL('../migrations/0001_github_sessions.sql', import.meta.url), 'utf8'));
+  t.after(() => sqlite.close());
+  const prepare = (sql) => ({
+    bind: (...args) => ({
+      first: async () => sqlite.prepare(sql).get(...args),
+      run: async () => ({ meta: sqlite.prepare(sql).run(...args) }),
+    }),
+  });
+  const env = {
+    APP_ORIGIN: origin, GITHUB_APP_SLUG: 'margen-test',
+    GITHUB_CLIENT_ID: 'public-id', GITHUB_CLIENT_SECRET: 'secret-for-test',
+    SESSION_ENCRYPTION_KEY: 'short',
+    AUTH_DB: { prepare, batch: (queries) => Promise.all(queries.map((query) => query.run())) },
+  };
+  const raw = 'a'.repeat(64);
+  const id = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))).toString('hex');
+  sqlite.prepare('INSERT INTO github_sessions (id, credentials, access_until, expires) VALUES (?, ?, ?, ?)')
+    .run(id, 'AA==.AA==', Math.floor(Date.now() / 1000) + 3600, Math.floor(Date.now() / 1000) + 7200);
+  const reply = await handle({
+    env,
+    request: new Request(origin + '/auth/github/vaults', { headers: { Cookie: `__Host-margen-session=${raw}` } }),
+  });
+  assert.equal(reply.status, 503);
+  assert.equal((await reply.json()).error, 'not_configured');
+});

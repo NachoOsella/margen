@@ -23,6 +23,7 @@ const readCookie = (request, name) =>
   request.headers.get('Cookie')?.split(/;\s*/).find((item) => item.startsWith(name + '='))?.slice(name.length + 1);
 const authHeaders = {
   'Cache-Control': 'private, no-store',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
 };
@@ -41,8 +42,18 @@ class Failure extends Error {
 const deny = (status, reason) => { throw new Failure(status, reason); };
 const hex64 = /^[a-f0-9]{64}$/;
 const objectSha = /^[a-f0-9]{40}$/;
-const validSlug = (slug) => /^(?!-)[A-Za-z\d-]{1,39}\/[\w.-]{1,100}$/.test(slug ?? '') &&
+function equal(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+const validSlug = (slug) => typeof slug === 'string' &&
+  /^(?!-)[A-Za-z\d-]{1,39}\/[\w.-]{1,100}$/.test(slug) &&
   !['.', '..'].includes(slug.split('/')[1]);
+const validBranch = (branch) => typeof branch === 'string' && branch.length > 0 && branch.length <= 255 &&
+  !/[\u0000-\u001f\u007f\\]/.test(branch) &&
+  branch.split('/').every((part) => part && part !== '.' && part !== '..');
 
 export function notePath(path) {
   return typeof path === 'string' && path.length <= 1024 && /\.md$/i.test(path) &&
@@ -80,14 +91,17 @@ async function exchange(env, fields) {
   });
   if (!reply.ok) deny(502, 'github_unavailable');
   const data = await reply.json();
-  if (data.error === 'bad_refresh_token') deny(401, 'sign_in_required');
+  if (data.error === 'bad_refresh_token' || data.error === 'refresh_token_expired') {
+    deny(401, 'sign_in_required');
+  }
   if (typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string' ||
       !(data.expires_in > 0) || !(data.refresh_token_expires_in > 0)) deny(502, 'github_oauth_failed');
   return data;
 }
 async function key(env) {
-  const raw = unb64(env.SESSION_ENCRYPTION_KEY);
-  if (raw.length !== 32) throw new Error('Invalid encryption key');
+  let raw;
+  try { raw = unb64(env.SESSION_ENCRYPTION_KEY); } catch { deny(503, 'not_configured'); }
+  if (raw.length !== 32) deny(503, 'not_configured');
   return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 async function seal(env, id, data) {
@@ -121,7 +135,12 @@ async function access(request, env) {
   const lease = time + 30;
   const lock = await db(env, `UPDATE github_sessions SET refreshing_until = ?
     WHERE id = ? AND refreshing_until <= ? AND credentials = ?`, lease, id, time, row.credentials).run();
-  if (lock.meta.changes !== 1) deny(503, 'refresh_in_progress');
+  if (lock.meta.changes !== 1) {
+    const fresh = await db(env, 'SELECT * FROM github_sessions WHERE id = ? AND expires > ?', id, time).first();
+    if (!fresh) deny(401, 'sign_in_required');
+    if (fresh.access_until > time + 60) return (await unseal(env, id, fresh.credentials)).access;
+    deny(503, 'refresh_in_progress');
+  }
   try {
     const data = await exchange(env, { grant_type: 'refresh_token', refresh_token: credentials.refresh });
     const updated = await db(env, `UPDATE github_sessions SET credentials = ?, access_until = ?,
@@ -131,8 +150,12 @@ async function access(request, env) {
     if (updated.meta.changes !== 1) deny(401, 'sign_in_required');
     return data.access_token;
   } catch (error) {
-    await db(env, 'UPDATE github_sessions SET refreshing_until = 0 WHERE id = ? AND refreshing_until = ?',
-      id, lease).run();
+    if (error instanceof Failure && error.status === 401) {
+      await db(env, 'DELETE FROM github_sessions WHERE id = ? AND refreshing_until = ?', id, lease).run();
+    } else {
+      await db(env, 'UPDATE github_sessions SET refreshing_until = 0 WHERE id = ? AND refreshing_until = ?',
+        id, lease).run();
+    }
     throw error;
   }
 }
@@ -152,7 +175,7 @@ async function callback(request, env, url) {
   const [state, verifier] = (readCookie(request, FLOW) ?? '').split('.');
   const code = url.searchParams.get('code');
   if (!hex64.test(state ?? '') || !hex64.test(verifier ?? '') ||
-      state !== url.searchParams.get('state') || !code || code.length > 256) {
+      !equal(state, url.searchParams.get('state')) || !code || code.length > 256) {
     return redirect(ui('not_connected'), [clear]);
   }
   try {
@@ -206,18 +229,27 @@ async function verifiedRepo(token, slug) {
   const prefix = '/repos/' + restPath(slug);
   const repo = await gh(token, prefix);
   if (!repo.private || repo.full_name?.toLowerCase() !== slug.toLowerCase() ||
-      typeof repo.default_branch !== 'string' || !repo.default_branch) deny(403, 'vault_unavailable');
+      !validBranch(repo.default_branch)) deny(403, 'vault_unavailable');
   return { prefix, branch: repo.default_branch };
 }
 async function files(token, url) {
   const { prefix, branch } = await verifiedRepo(token, url.searchParams.get('repo'));
-  const head = await gh(token, `${prefix}/branches/${encodeURIComponent(branch)}`);
+  const headReply = await callGitHub(token, `${prefix}/branches/${restPath(branch)}`);
+  if (headReply.status === 404) return { branch, paths: [] };
+  issue(headReply, false);
+  const head = await headReply.json();
   const sha = head.commit?.commit?.tree?.sha;
   if (!objectSha.test(sha ?? '')) deny(502, 'github_unavailable');
   const tree = await gh(token, `${prefix}/git/trees/${sha}?recursive=1`);
   if (tree.truncated) deny(422, 'vault_too_large');
-  return { branch, paths: tree.tree.filter((file) => file.type === 'blob' &&
-    ['100644', '100755'].includes(file.mode) && notePath(file.path)).map((file) => file.path) };
+  if (!Array.isArray(tree.tree)) deny(502, 'github_unavailable');
+  return {
+    branch,
+    paths: tree.tree
+      .filter((file) => file.type === 'blob' && ['100644', '100755'].includes(file.mode) && notePath(file.path))
+      .map((file) => file.path)
+      .sort((a, b) => a.localeCompare(b)),
+  };
 }
 async function note(request, token, url) {
   const path = url.searchParams.get('path');
@@ -225,13 +257,22 @@ async function note(request, token, url) {
   const { prefix, branch } = await verifiedRepo(token, url.searchParams.get('repo'));
   if (url.searchParams.get('branch') !== branch) deny(409, 'note_changed');
   const endpoint = `${prefix}/contents/${restPath(path)}`;
-  const current = await gh(token, endpoint + '?' + new URLSearchParams({ ref: branch }));
+  const currentReply = await callGitHub(token, endpoint + '?' + new URLSearchParams({ ref: branch }));
+  if (currentReply.status === 404) {
+    if (request.method === 'PUT') deny(409, 'note_changed');
+    deny(404, 'note_not_found');
+  }
+  issue(currentReply, false);
+  const current = await currentReply.json();
   if (current.type !== 'file' || current.path !== path || current.encoding !== 'base64' || !objectSha.test(current.sha ?? '') ||
-      typeof current.content !== 'string' || current.size > MAX_NOTE_BYTES ||
-      current.content.length > MAX_NOTE_BYTES * 2) deny(422, 'unsupported_note');
+      typeof current.content !== 'string' || typeof current.size !== 'number' || current.size < 0 ||
+      current.size > MAX_NOTE_BYTES || current.content.length > MAX_NOTE_BYTES * 2) deny(422, 'unsupported_note');
   if (request.method === 'GET') {
+    let decoded;
+    try { decoded = unb64(current.content); } catch { deny(422, 'unsupported_note'); }
+    if (decoded.length > MAX_NOTE_BYTES) deny(422, 'unsupported_note');
     try {
-      return { text: dec.decode(unb64(current.content)), sha: current.sha };
+      return { text: dec.decode(decoded), sha: current.sha };
     } catch {
       deny(422, 'unsupported_note');
     }
@@ -246,6 +287,7 @@ async function note(request, token, url) {
   const saved = await gh(token, endpoint, { method: 'PUT', body: JSON.stringify({
     message: 'Update note from Margen Web', content: b64(content), sha: draft.sha, branch,
   }) });
+  if (!objectSha.test(saved?.content?.sha ?? '')) deny(502, 'github_unavailable');
   return { sha: saved.content.sha };
 }
 async function boundedBody(request) {
@@ -271,9 +313,10 @@ async function boundedBody(request) {
 }
 export async function handle({ request, env }) {
   const url = new URL(request.url);
-  const action = url.pathname.slice('/auth/github/'.length);
   const { method } = request;
   try {
+    if (!url.pathname.startsWith('/auth/github/')) deny(404, 'not_found');
+    const action = url.pathname.slice('/auth/github/'.length);
     if (url.protocol !== 'https:' || url.origin !== env.APP_ORIGIN || !env.AUTH_DB ||
         !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET || !env.SESSION_ENCRYPTION_KEY ||
         !/^[a-z0-9-]+$/.test(env.GITHUB_APP_SLUG ?? '')) deny(503, 'not_configured');

@@ -1768,3 +1768,46 @@ fn conflict_resolution_reviews_the_diff_and_keeps_displaced_bytes_in_trash() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn client_id_prefers_github_app_then_falls_back_to_oauth_app() {
+    assert_eq!(
+        resolve_client_id(Some(" Iv1.app "), Some("Iv1.bundled"), Some("oauth"), None),
+        Ok(("Iv1.app".to_owned(), true))
+    );
+    assert_eq!(
+        resolve_client_id(Some("  "), Some("Iv1.bundled"), Some("oauth"), None),
+        Ok(("Iv1.bundled".to_owned(), true))
+    );
+    assert_eq!(
+        resolve_client_id(None, None, Some(" oauth-env "), Some("oauth-bundled")),
+        Ok(("oauth-env".to_owned(), false))
+    );
+    assert_eq!(
+        resolve_client_id(None, None, None, Some("oauth-bundled")),
+        Ok(("oauth-bundled".to_owned(), false))
+    );
+    let error = resolve_client_id(Some(" "), None, Some(""), None).unwrap_err();
+    assert!(error.contains(APP_CLIENT_ID_VARIABLE), "{error}");
+}
+
+#[test]
+fn stale_device_flow_events_are_ignored_after_cancelling() {
+    let mut state = State::open(vec![], false);
+    state.sync_ui.phase = Phase::SignedOut;
+
+    state.sync_ui.worker.deliver(Event::CodeReceived(code()));
+    state
+        .sync_ui
+        .worker
+        .deliver(Event::CodeFailed("stale code failure".to_owned()));
+    state
+        .sync_ui
+        .worker
+        .deliver(Event::PollFailed("stale poll failure".to_owned()));
+
+    assert!(!state.poll_sync());
+    assert_eq!(state.sync_ui.phase, Phase::SignedOut);
+    assert_eq!(state.sync_ui.user_code, None);
+    assert_eq!(state.sync_ui.error, None);
+}

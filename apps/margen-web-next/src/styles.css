@@ -1471,6 +1471,24 @@ button.crumb:active,
   display: none;
 }
 
+.narrow .panel-foot.has-github {
+  display: flex;
+  flex-wrap: wrap;
+  padding-block: var(--s-2);
+}
+
+.panel-foot-link {
+  margin-left: auto;
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.panel-foot-link:hover,
+.panel-foot-link:focus-visible {
+  text-decoration: underline;
+}
+
 .narrow .panel-empty {
   padding: var(--s-4);
   font-size: var(--t-touch);
@@ -2595,9 +2613,29 @@ button.crumb:active,
 /* The private vault is only reachable on an auth-enabled deployment. */
 .github-vault { max-width: 56rem; margin: 0 auto; padding: 1.25rem; }
 .github-vault form, .github-vault section { display: grid; gap: .65rem; }
-.github-vault :is(select, input, textarea) { color: inherit; background: transparent; font: inherit; padding: .5rem; border: 1px solid currentColor; }
-.github-vault textarea { display: block; width: 100%; min-height: 45vh; resize: vertical; }
+.github-vault :is(select, input, textarea) {
+  color: inherit;
+  background: var(--bg-surface, var(--bg));
+  font: inherit;
+  padding: .5rem;
+  border: 1px solid var(--border-strong, currentColor);
+  border-radius: var(--r-1, 6px);
+}
+.github-vault select option { background: var(--bg-surface, var(--bg)); color: var(--text, inherit); }
+.github-vault textarea { display: block; width: 100%; min-height: 45vh; resize: vertical; font-family: var(--font-mono); }
 .github-vault-bar { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; margin-block: 1rem; }
+.github-vault-bar form { display: inline-flex; }
+.github-vault-target { color: var(--text-muted); font-size: var(--t-ui); }
 .github-vault-files { overflow: auto; max-height: 35vh; margin: 0; padding-left: 1.5rem; }
-.github-vault-files button { min-height: 32px; text-align: left; overflow-wrap: anywhere; }
+.github-vault-files button {
+  min-height: 40px;
+  padding: .35rem .5rem;
+  border: 0;
+  border-radius: var(--r-1, 6px);
+  background: transparent;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.github-vault-files button[aria-current="page"] { font-weight: 600; color: var(--accent); }
 .github-vault [role="alert"] { font-weight: 600; }

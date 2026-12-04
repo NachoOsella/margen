@@ -13,9 +13,9 @@ function discardPairingFragment() {
 discardPairingFragment();
 window.addEventListener('hashchange', discardPairingFragment);
 
-const GitHubVault = lazy(() => import('./GitHubVault'));
 const privateVault = import.meta.env.VITE_GITHUB_VAULT === '1' &&
   new URLSearchParams(window.location.search).get('vault') === 'github';
+const GitHubVault = privateVault ? lazy(() => import('./GitHubVault')) : null;
 if (privateVault) {
   // Recheck the server session instead of restoring private notes after logout via Back.
   window.addEventListener('pageshow', (event) => {
@@ -25,6 +25,6 @@ if (privateVault) {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {privateVault ? <Suspense fallback={<p role="status">Loading vault…</p>}><GitHubVault /></Suspense> : <App />}
+    {GitHubVault ? <Suspense fallback={<p role="status">Loading vault…</p>}><GitHubVault /></Suspense> : <App />}
   </StrictMode>,
 );
