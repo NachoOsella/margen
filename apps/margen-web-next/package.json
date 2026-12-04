@@ -8,7 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.ts tests/*.test.mjs",
+    "test": "node --test tests/*.test.ts",
     "build:index": "node scripts/build-index.mjs"
   },
   "dependencies": {

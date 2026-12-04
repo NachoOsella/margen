@@ -61,7 +61,7 @@ The [GitHub Pages demo](https://nachoosella.github.io/margen/) is a React reader
 Settings cover light, dark, and Gruvbox themes, the reading font, text size, line spacing, and per-style colors. You can hide backlinks or note statistics. Preferences stay in the browser. Chrome on Android can install the reader in a standalone window, but installation does not add offline access.
 
 > [!NOTE]
-> The public demo is read-only and cannot open private vaults, edit notes, sync, or run study sessions. The [separate Rune web build](docs/web.md#rune-web-app-development) supports private GitHub vaults, search, basic Markdown editing, and FSRS reviews. It caches notes in the browser and connects by desktop QR pairing or a repository-scoped token. It is not deployed to GitHub Pages.
+> The demo is read-only. To open a private GitHub repository, choose **Connect a vault** or open the [vault app](https://nachoosella.github.io/margen/vault/). It connects by desktop QR or a repository-scoped token and supports search, basic Markdown editing, and FSRS reviews.
 
 ## Quick start
 
@@ -102,7 +102,7 @@ For the private-vault Rune web build, use the `wasm-bindgen` CLI version pinned 
 ./scripts/web-build.sh --out dist/web-rune
 ```
 
-See the [web guide](docs/web.md) for pairing and deployment. The [Pages workflow](.github/workflows/pages.yml) publishes only the React reader.
+See the [web guide](docs/web.md) for pairing and deployment. The [Pages workflow](.github/workflows/pages.yml) publishes the React reader and the Rune vault app.
 
 </details>
 

@@ -20,7 +20,7 @@ use crate::token::Token;
 use crate::url::encode_query;
 
 /// Where the desktop sends a paired browser when the environment names no other address.
-pub const DEFAULT_MARGEN_WEB_URL: &str = "https://margen.app/";
+pub const DEFAULT_MARGEN_WEB_URL: &str = "https://nachoosella.github.io/margen/vault/";
 
 /// What a pairing-scope check proved about a credential.
 ///
@@ -444,7 +444,7 @@ mod tests {
         let url = payload
             .to_url(DEFAULT_MARGEN_WEB_URL)
             .expect("a valid base address");
-        assert!(url.starts_with("https://margen.app/#token="), "{url}");
+        assert!(url.starts_with("https://nachoosella.github.io/margen/vault/#token="));
         let (head, fragment) = url.split_once('#').expect("a fragment");
         assert!(!head.contains('?'), "{head}");
         assert!(!head.contains("ghp_secret"), "{head}");

@@ -51,6 +51,7 @@ fn has_text(rt: &Runtime<WebAppState>, expected: &str) -> bool {
 #[test]
 fn signin_validates_fields_and_switches_language_and_theme() {
     let mut rt = runtime("signin", (390.0, 844.0));
+    assert!(has_text(&rt, "Scan the pairing QR"));
     click(&mut rt, "connect");
     assert!(has_text(&rt, "Enter a repository, branch, and token."));
     click(&mut rt, "language");

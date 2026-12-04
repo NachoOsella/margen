@@ -1,12 +1,12 @@
 # Margen Web
 
-GitHub Pages serves only the [React sample reader](https://nachoosella.github.io/margen/). The former `/vault/` route is no longer published. Pages contains only static assets and the synthetic sample vault. It does not support private vaults, editing, sync, study, or pairing.
+GitHub Pages hosts the [sample reader](https://nachoosella.github.io/margen/) and the [private vault client](https://nachoosella.github.io/margen/vault/). Both are static builds. Only the sample notes ship with Pages; the vault client uses GitHub's REST API directly.
 
 ## Mobile reader experiment
 
 `apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection. [Reader settings](../apps/margen-web-next/README.md#settings) include light, dark, and Gruvbox Material Dark Hard with a green accent, plus per-style colors, reading font, size, and spacing.
 
-The prototype reads the synthetic vault in `fixtures/sample-vault`. It does not connect to GitHub or open private notes. The desktop app and Rust workspace are unchanged.
+The reader only opens the synthetic vault in `fixtures/sample-vault`. **Connect a vault** opens the separate Rune client.
 
 Use Node.js 22.12 or newer, the repository's Rust toolchain with the wasm target, and the `wasm-bindgen` CLI pinned in [`index-wasm/Cargo.toml`](../apps/margen-web-next/index-wasm/Cargo.toml). The generated Wasm and bindings are not tracked.
 
@@ -32,7 +32,7 @@ Proposed follow-up: move reader Markdown parsing into a Rune-free worker and eva
 
 ## Rune web app development
 
-The previous Rune web app remains available for local development. It connects to a private GitHub repository through the REST API and caches the vault in IndexedDB. It is not part of the Pages artifact.
+The Rune client at `/vault/` connects to a private GitHub repository through the REST API and caches the vault in IndexedDB.
 
 - `crates/core-web` provides the Rune-free browser engine: platform clock helpers (`js_sys::Date` on `wasm32` rather than panicking `SystemTime`), the `!Send` `CacheBackend` trait with an IndexedDB backend and in-memory test backend, ETag `304`-aware sync with `core_sync` three-way note merges (`merge3`) and lossless `.app/study/*.jsonl` merges (`merge_jsonl`), conflict copies, and FSRS review scheduling (`core-study` + `core-review`).
 - `apps/margen-web` is a dedicated sibling Rune shell alongside desktop `apps/margen` rather than gating desktop-only `tokio`, `reqwest`, `notify`, `rustix`, and `LocalFs` modules across `apps/margen`. Both shells share 100% of the Rune-free `core-*` workspace crates while isolating platform I/O and desktop vs. mobile navigation cleanly.
@@ -44,7 +44,7 @@ An unchanged ref poll and an upload-only sync update the sync status without reb
 
 ## Pairing
 
-Pairing applies only to the Rune web app when served separately. The React reader discards pairing fragments from old links to the Pages root. The [GitHub REST API supports CORS](https://docs.github.com/en/rest/using-the-rest-api/using-cors-and-jsonp-to-make-cross-origin-requests), but that does not mean the browser can finish the desktop OAuth exchange at the authentication endpoint.
+Pairing opens the Rune client at `/vault/`. The sample reader discards credentials from old pairing links that target its route. The web client uses a token to call GitHub directly; it does not perform the desktop OAuth exchange.
 
 - **From desktop:** `core_github::PairingPayload` encodes `#token=<encoded>&repo=<owner/name>&branch=<branch>` purely in the URL fragment (never in query parameters, `Debug`, or error strings), and `core_github::QrMatrix` renders a quiet-zone QR code on desktop in `apps/margen` (`sync:pair-browser`). Pairing is enabled strictly when `GithubClient::check_pairing_scope` confirms `PairingScopeReport::SafeSingleRepo` (fine-grained token with push access to a private repository); broad classic OAuth tokens, read-only tokens, and public repositories cannot open pairing. On boot, `apps/margen-web` reads and removes `#...` via `core_web::read_and_clear_location_fragment` (`history.replaceState`) before external requests or sync run.
 - **Manual token:** the sign-in screen lets users enter `owner/name`, branch, and a masked fine-grained personal access token scoped to the vault repository with Contents read/write access (with a direct link to GitHub token creation). Credentials are never sent to Pages, logged, or formatted into errors.
@@ -56,47 +56,11 @@ In the repository's **Settings > Pages**, set **Build and deployment > Source** 
 
 ## Build and verification
 
-The [Pages workflow](../.github/workflows/pages.yml) builds the React index with the `wasm-bindgen` version in `apps/margen-web-next/index-wasm/Cargo.lock` and publishes the Vite bundle from `dist/web`. On a phone, test note links, heading anchors, search, and scrolling under the Pages project subpath `/margen/`.
+The [Pages workflow](../.github/workflows/pages.yml) checks that both lockfiles pin the same `wasm-bindgen` version. It builds the reader into `dist/web` and the Rune client into `dist/web/vault`. On a phone, test both routes under `/margen/`. Use a disposable private vault to test manual connection, QR pairing, and sign-out.
 
 To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. See the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes).
 
-## Optional: connect a private vault with GitHub
-
-The GitHub Pages demo is unchanged and does not show the sign-in button. To enable login on the
-React web app, deploy it with the same-origin Cloudflare Pages Functions in
-`apps/margen-web-next/functions`. The optional private-vault screen reads Markdown and can
-explicitly save edits to an existing note on the selected repository's default branch. Saves
-check the original blob SHA; an upstream edit leaves the draft intact instead of overwriting it.
-It does not yet include the legacy Rune client's offline private-vault cache, background sync,
-attachments, or study. The separate Rune web client still supports PAT and QR pairing.
-
-1. In GitHub developer settings, register a GitHub App. Set its **Callback URL** to
-   `https://YOUR-PAGES-HOST/auth/github/callback`. Keep **Expire user authorization tokens**
-   enabled. Set **Repository permissions → Contents → Read and write** and disable webhooks
-   unless used elsewhere. If other accounts should install it, allow installations outside
-   your account. On installation choose **Only select repositories** and select the private vault.
-2. From `apps/margen-web-next`, copy `wrangler.example.toml` to `wrangler.toml`, set your
-   Pages project name and exact HTTPS origin (no trailing slash), app slug and public client ID.
-   Create the D1 database with `npx wrangler d1 create margen-auth`, copy in its ID,
-   and run `npx wrangler d1 migrations apply margen-auth --remote`.
-3. Set `GITHUB_CLIENT_SECRET` and `SESSION_ENCRYPTION_KEY` as **runtime secrets** in the
-   Cloudflare Pages project. Generate a 32-byte base64 key locally with `openssl rand -base64 32`.
-   Do not put either value in the repository, Vite variables, or a client binary.
-4. With the same Rust and wasm-bindgen tooling used in CI, run `npm ci`, `npm run build:index`,
-   `VITE_GITHUB_VAULT=1 npm run build`, and `npx wrangler pages deploy dist` from the app
-   directory. The build flag only shows the entry point; it does not configure auth.
-5. Smoke test using a disposable **private** vault: authorize, pick a repo, open a note, save an
-   edit, and sign out. Also open a draft and change the same note on GitHub before saving; the
-   browser should show a conflict and keep the draft. Verify that a repo you didn't select
-   at installation cannot be opened.
-
-The Functions relay private file contents between GitHub and the browser when using this optional
-deployment; they don't persist notes. The browser gets an opaque secure HttpOnly cookie, not
-the GitHub tokens. D1 stores encrypted GitHub credentials and expires/reaps sessions on sign-in.
-Authentication and note responses are not cacheable. A different deployment origin needs its own
-configured callback and session; no preview URL is implicitly trusted.
-
-### Rune desktop
+## GitHub sign-in on desktop
 
 The desktop build ships with the **public** client ID of the Margen GitHub App
 (`margen-notes`), whose **Device Flow** is enabled, so sign-in needs no configuration.
@@ -105,5 +69,4 @@ launching manually, for a different App. Install the app on the vault repository
 sync panel, **Sign in with GitHub** opens the system browser when a code is ready. Enter that
 code on GitHub, then Margen finishes automatically. No client secret is used. The legacy
 `MARGEN_GITHUB_CLIENT_ID` OAuth App and manual PAT remain alternatives.
-With expiring GitHub App tokens, desktop currently needs another sign-in when the token expires;
-automatic token renewal in this PR is web-only.
+With expiring GitHub App tokens, sign in again when the token expires.

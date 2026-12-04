@@ -759,12 +759,10 @@ export function App() {
           )}
         </div>
         <Explorer tree={tree} current={note} onOpen={openFromFiles} reveal={reveal} rowHeight={wide ? 30 : 44} />
-        <div className={import.meta.env.VITE_GITHUB_VAULT === '1' ? 'panel-foot has-github' : 'panel-foot'}>
+        <div className="panel-foot">
           <Icon d={ICONS.vault} />
           <span className="vault-name">{VAULT_NAME}</span>
-          {import.meta.env.VITE_GITHUB_VAULT === '1' && (
-            <a className="panel-foot-link" href="./?vault=github">Connect with GitHub</a>
-          )}
+          <a className="panel-foot-link" href="./vault/">Connect a vault</a>
         </div>
       </aside>
 

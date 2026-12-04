@@ -62,6 +62,6 @@ The installed app's splash and toolbar colours come from `public/manifest.webman
 - Strikethrough, highlight, tags, wikilinks and callouts render. Blocks keep their TeX source and carry no syntax highlighting, a deliberate limit that keeps large highlighters out of the startup bundle.
 - The article takes its language from the document (`<html lang="en">`). The reader has no per-note language setting yet, so a note written in Spanish is not marked as Spanish for screen readers.
 
-The [Pages workflow](../../.github/workflows/pages.yml) publishes only this reader at the site root, with the manifest and icons under the same subpath. It does not publish the Rune web app or support pairing.
+The [Pages workflow](../../.github/workflows/pages.yml) publishes this reader at the site root. **Connect a vault** opens the separate Rune app at `./vault/`. The standalone Vite preview does not include that second build.
 
 The bundle uses relative asset URLs and query-string routes (`?n=<vault path>`), so it works from a GitHub Pages project subpath without rewrites. Heading anchors stay in the URL fragment. Each note is a separate lazy chunk; the startup bundle only holds the list of paths. The last opened note is kept in `localStorage`.

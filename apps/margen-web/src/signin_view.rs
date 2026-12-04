@@ -30,8 +30,8 @@ pub(crate) fn signin(s: &WebAppState, t: Theme, bottom: f32) -> El {
         )
         .child(
             text(s.t(
-                "Read, edit and study your private GitHub vault.",
-                "Lee, edita y estudia tu bóveda privada de GitHub.",
+                "Scan the pairing QR in Margen on your desktop, or connect with a token below.",
+                "Escanea el QR de vinculación en Margen de escritorio o usa un token.",
             ))
             .font(TextStyle::new(14.0, 400.0).lh(20.0))
             .color(t.muted)
@@ -106,7 +106,7 @@ pub(crate) fn signin(s: &WebAppState, t: Theme, bottom: f32) -> El {
                         t,
                         "token",
                         &icons::KEY,
-                        "Token",
+                        s.t("GitHub token", "Token de GitHub"),
                         "github_pat_…",
                         &s.token,
                         |s| &mut s.token,
@@ -117,43 +117,26 @@ pub(crate) fn signin(s: &WebAppState, t: Theme, bottom: f32) -> El {
                     .w_full()
                     .on_press_tx(|s: &mut WebAppState, tx| s.connect(tx)),
             )
-            .child(t.line())
             .child(
-                col()
-                    .w_full()
-                    .gap(10.0)
-                    .child(
-                        t.ghost(
-                            "create-token",
-                            Some(&icons::EXTERNAL),
-                            s.t("Create fine-grained token", "Crear token de grano fino"),
-                        )
-                        .role("link")
-                        .w_full()
-                        .on_press_tx(|_: &mut WebAppState, tx| {
-                            let url = "https://github.com/settings/personal-access-tokens/new";
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let _ = tx;
-                                let _ = rune::web::open_url(url);
-                            }
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                let _ = tx.open_url(url);
-                            }
-                        }),
-                    )
-                    .child(
-                        text(s.t(
-                            "Or scan the pairing code from Margen on your desktop.",
-                            "O escanea el código de vinculación de Margen en tu escritorio.",
-                        ))
-                        .font(TextStyle::new(12.0, 400.0).lh(17.0))
-                        .color(t.faint)
-                        .wrap()
-                        .align(rune::Align::Center)
-                        .w_full(),
-                    ),
+                t.ghost(
+                    "create-token",
+                    Some(&icons::EXTERNAL),
+                    s.t("Create fine-grained token", "Crear token de grano fino"),
+                )
+                .role("link")
+                .w_full()
+                .on_press_tx(|_: &mut WebAppState, tx| {
+                    let url = "https://github.com/settings/personal-access-tokens/new";
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = tx;
+                        let _ = rune::web::open_url(url);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = tx.open_url(url);
+                    }
+                }),
             );
     }
     col()
