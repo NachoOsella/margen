@@ -118,7 +118,7 @@ mod warn;
 
 pub use ai_credentials::{AI_CREDENTIAL_FILENAME, AiCredential};
 pub use credentials::{GITHUB_CREDENTIAL_PATH, GithubCredential};
-pub use device::{DeviceSettings, Sidebar, Window};
+pub use device::{DeviceSettings, Sidebar, UI_ZOOM_MAX, UI_ZOOM_MIN, Window};
 pub use edit::SettingValue;
 pub use error::{ConfigError, Result};
 pub use keys::commands;

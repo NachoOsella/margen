@@ -1,4 +1,5 @@
-//! Device settings: window size, recent vaults, last open notes and sidebar widths.
+//! Device settings: window size, interface zoom, recent vaults, last open notes and sidebar
+//! widths.
 //!
 //! These never sync. The caller chooses where the file lives, usually the platform's application
 //! configuration folder, and resolves the paths inside it.
@@ -59,6 +60,11 @@ impl Window {
     }
 }
 
+/// The smallest interface zoom a device file may hold, as a factor of the default size.
+pub const UI_ZOOM_MIN: f32 = 0.7;
+/// The largest interface zoom a device file may hold.
+pub const UI_ZOOM_MAX: f32 = 2.0;
+
 /// One sidebar's width and collapsed state.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Sidebar {
@@ -110,6 +116,10 @@ pub struct DeviceSettings {
     pub right_sidebar: Sidebar,
     /// The width ratio of the left pane when a pane splits in two, between 0 and 1.
     pub split_ratio: f32,
+    /// The whole interface's zoom, 1 at the default size, between [`UI_ZOOM_MIN`] and
+    /// [`UI_ZOOM_MAX`]. Each device keeps its own: a laptop and an external monitor want
+    /// different sizes.
+    pub ui_zoom: f32,
 }
 
 impl Default for DeviceSettings {
@@ -121,6 +131,7 @@ impl Default for DeviceSettings {
             left_sidebar: Sidebar::default(),
             right_sidebar: Sidebar::collapsed_by_default(),
             split_ratio: 0.5,
+            ui_zoom: 1.0,
         }
     }
 }
@@ -162,6 +173,7 @@ impl DeviceSettings {
             "split_ratio",
             defaults.split_ratio,
         );
+        let ui_zoom = read_ui_zoom(&mut warnings, &mut root, defaults.ui_zoom);
         reader::unknown(&mut warnings, "", &root);
 
         Ok(Loaded {
@@ -172,6 +184,7 @@ impl DeviceSettings {
                 left_sidebar,
                 right_sidebar,
                 split_ratio,
+                ui_zoom,
             },
             warnings: warnings.finish(),
         })
@@ -180,6 +193,22 @@ impl DeviceSettings {
     /// Writes the whole device settings file.
     pub fn to_toml(&self) -> Result<String> {
         toml::to_string_pretty(self).map_err(|error| ConfigError::Serialize(error.to_string()))
+    }
+}
+
+/// The interface zoom, falling back to the default when it is outside the supported range.
+fn read_ui_zoom(warnings: &mut Warnings, root: &mut Table, default: f32) -> f32 {
+    let value = reader::take::<f32>(warnings, "", root, "ui_zoom", default);
+    if value.is_finite() && (UI_ZOOM_MIN..=UI_ZOOM_MAX).contains(&value) {
+        value
+    } else {
+        warnings.invalid(
+            reader::path("", "ui_zoom"),
+            format!(
+                "expected a zoom between {UI_ZOOM_MIN} and {UI_ZOOM_MAX}, found {value}; using the default"
+            ),
+        );
+        default
     }
 }
 

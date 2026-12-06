@@ -32,6 +32,8 @@ pub struct Panels {
     pub window: Option<(f32, f32)>,
     /// Recently opened vault paths when modified by the app. `None` keeps the file's entry intact.
     pub recent_vaults: Option<Vec<String>>,
+    /// The interface zoom, 1 at the default size.
+    pub ui_zoom: f32,
 }
 
 impl Default for Panels {
@@ -44,6 +46,7 @@ impl Default for Panels {
             split_ratio: 0.5,
             window: None,
             recent_vaults: None,
+            ui_zoom: 1.0,
         }
     }
 }
@@ -177,6 +180,9 @@ pub fn write(path: &Path, panels: Panels) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     text = edit::set(&text, &["split_ratio"], f64::from(panels.split_ratio))
         .map_err(|error| error.to_string())?;
+    // Two decimals, so a 110% zoom reads `1.1` rather than its `f32` expansion.
+    let zoom = (f64::from(panels.ui_zoom) * 100.0).round() / 100.0;
+    text = edit::set(&text, &["ui_zoom"], zoom).map_err(|error| error.to_string())?;
 
     if let Some((width, height)) = panels.window {
         text = edit::set(&text, &["window", "width"], f64::from(width))
@@ -300,6 +306,7 @@ mod tests {
             split_ratio: 0.4,
             window: Some((1400.0, 900.0)),
             recent_vaults: None,
+            ui_zoom: 1.1,
         };
         write(&path, panels).expect("write");
 
@@ -313,6 +320,8 @@ mod tests {
         assert!(loaded.value.left_sidebar.collapsed);
         assert_eq!(loaded.value.split_ratio, 0.4);
         assert_eq!(loaded.value.recent_vaults, ["/notes"]);
+        assert!(text.contains("ui_zoom = 1.1"), "{text}");
+        assert_eq!(loaded.value.ui_zoom, 1.1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
