@@ -33,6 +33,8 @@ const MAX_DEPTH: u32 = 32;
 const CELL_SMALL: f32 = 11.5;
 /// The blank `core-study` leaves on the front of a cloze card.
 const BLANK: &str = "[...]";
+/// The question's paragraphs against the note's body size.
+const QUESTION_SCALE: f32 = 1.12;
 
 /// The card's question, drawn heavier than the answer.
 pub fn render_front(theme: &Theme, state: &State, note: &str, front: &str, key_prefix: &str) -> El {
@@ -80,9 +82,17 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Note body text: the question a step heavier than the answer.
+    /// Note body text: the question a step larger and heavier than the answer, so the prompt
+    /// leads the card the way a heading leads a section.
     fn body(&self) -> TextStyle {
-        self.theme.note(if self.emphasize { 500.0 } else { 400.0 })
+        if self.emphasize {
+            let size = (self.theme.note_size * QUESTION_SCALE * 2.0).round() / 2.0;
+            TextStyle::new(size, 500.0)
+                .family(self.theme.note_family)
+                .lh((size * 1.45).round())
+        } else {
+            self.theme.note(400.0)
+        }
     }
 
     /// Inline code, math and tags shrink so their pill fits inside a line.

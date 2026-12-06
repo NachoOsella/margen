@@ -29,7 +29,7 @@ use crate::theme::{self, Theme};
 use crate::widgets::{self, Tier};
 
 /// The session card's stage, and the hub at its widest.
-const CARD_WIDTH: f32 = 720.0;
+const CARD_WIDTH: f32 = 760.0;
 const HUB_WIDTH: f32 = 940.0;
 /// Below this window width the hub stacks its two columns.
 const HUB_TWO_COLUMNS: f32 = 920.0;
@@ -46,7 +46,9 @@ const HEADER_HEIGHT: f32 = 52.0;
 /// The hub's fixed strip with the daily review, measured to give the body the rest.
 const HERO_HEIGHT: f32 = 84.0;
 /// Height of the footer under a session card, kept out of the body's share.
-const CARD_FOOTER_HEIGHT: f32 = 120.0;
+const CARD_FOOTER_HEIGHT: f32 = 124.0;
+/// The radius of the cards inside a modal: the question stage, tiles, decks and exams.
+const CARD_RADIUS: f32 = 10.0;
 
 /// Most of the failed notes the hub lists.
 const FAILED_SHOWN: usize = 5;
@@ -68,7 +70,7 @@ const RETENTION_SHOWN: usize = 8;
 const RETENTION_HEALTHY: f64 = 0.85;
 const RETENTION_AT_RISK: f64 = 0.70;
 /// The shortest a day of the exam calendar grows: its number, a due count and one exam.
-const CALENDAR_CELL_HEIGHT: f32 = 50.0;
+const CALENDAR_CELL_HEIGHT: f32 = 60.0;
 
 pub fn view(theme: &Theme, state: &State) -> El {
     let content = match &state.study.overlay {
@@ -402,52 +404,72 @@ fn card(
         );
     };
     let can_skip = state.study.can_skip_card();
+    let maturity_tone = match current.maturity {
+        CardMaturity::New => theme.accent,
+        CardMaturity::Learning => rating_tone(theme, Rating::Hard),
+        CardMaturity::Mature => rating_tone(theme, Rating::Good),
+    };
     let mut meta = row()
         .w_full()
         .gap(8.0)
         .items_center()
         .child(source_link(theme, &current.note))
-        .child(el().w(4.0))
+        .child(spacer())
         .child(
-            text(strings::card_kind(current.kind))
-                .key("study:card-kind")
-                .font(small(theme, 400.0))
-                .color(theme.text_faint)
-                .nowrap(),
+            chip(
+                theme,
+                strings::card_kind(current.kind),
+                theme.text_muted,
+                false,
+            )
+            .key("study:card-kind"),
         )
-        .child(separator(theme))
         .child(
-            text(strings::maturity(current.maturity))
-                .key("study:card-maturity")
-                .font(small(theme, 400.0))
-                .color(theme.text_faint)
-                .nowrap(),
-        )
-        .child(spacer());
+            chip(
+                theme,
+                strings::maturity(current.maturity),
+                maturity_tone,
+                true,
+            )
+            .key("study:card-maturity"),
+        );
     if can_skip {
-        meta = meta.child(skip_button(theme));
+        meta = meta.child(el().w(2.0)).child(skip_button(theme));
     }
-    let mut stage = col()
+    // The card itself: a framed sheet on the note's own surface, so the question and the answer
+    // read like a page of the vault rather than another panel of chrome.
+    let mut sheet = col()
+        .key("study:stage")
         .w_full()
-        .px(PAD + 8.0)
-        .pt(18.0)
+        .px(28.0)
+        .pt(22.0)
         .pb(26.0)
-        .gap(18.0)
-        .child(meta)
-        .child(col().w_full().pt(6.0).child(front_body(
+        .gap(14.0)
+        .radius(CARD_RADIUS)
+        .fill(stage_fill(theme))
+        .border(1.0, theme.border)
+        .child(side_label(
             theme,
-            state,
-            &current.note,
-            &current.front,
-        )));
+            strings::question_label(),
+            heading_ink(theme),
+        ))
+        .child(front_body(theme, state, &current.note, &current.front));
     if session.revealed {
-        stage = stage.child(reveal_rule(theme)).child(back_body(
+        sheet = sheet.child(reveal_rule(theme)).child(back_body(
             theme,
             state,
             &current.note,
             &current.back,
         ));
     }
+    let mut stage = col()
+        .w_full()
+        .px(PAD)
+        .pt(16.0)
+        .pb(22.0)
+        .gap(14.0)
+        .child(meta)
+        .child(sheet);
     if session.dropped > 0 {
         stage = stage.child(warning_banner(
             theme,
@@ -479,14 +501,16 @@ fn card_header(theme: &Theme, session: &Session) -> El {
         .gap(8.0)
         .items_center()
         .child(
-            text(strings::mode_name(session.mode))
-                .key("study:mode")
-                .font(theme.ui(600.0))
-                .color(theme.text_normal)
-                .nowrap(),
+            chip(
+                theme,
+                strings::mode_name(session.mode),
+                mode_tone(theme, session.mode),
+                true,
+            )
+            .key("study:mode"),
         );
     if let Some(scope) = scope_label(&session.scope) {
-        header = header.child(separator(theme)).child(
+        header = header.child(
             text(scope)
                 .key("study:scope")
                 .font(theme.ui(400.0))
@@ -530,12 +554,19 @@ fn card_header(theme: &Theme, session: &Session) -> El {
         .child(progress_track(theme, fraction.clamp(0.0, 1.0)))
 }
 
-/// The razor-thin track under the header: the session's share already shown.
+/// The thin track under the header: the session's share already shown, with a rounded leading
+/// edge so the fill reads as progress rather than a border.
 fn progress_track(theme: &Theme, fraction: f32) -> El {
-    el().w_full()
-        .h(2.0)
-        .fill(theme.border.alpha(0.6))
-        .child(el().w_frac(fraction).h(2.0).fill(theme.accent))
+    let mut track_el = el().w_full().h(3.0).fill(theme.border.alpha(0.55));
+    if fraction > 0.0 {
+        track_el = track_el.child(
+            el().w_frac(fraction)
+                .h(3.0)
+                .corners([0.0, 1.5, 1.5, 0.0])
+                .fill(theme.accent),
+        );
+    }
+    track_el
 }
 
 /// The note a card comes from, as quiet text with its key. A press opens it at the card, which
@@ -611,21 +642,31 @@ fn back_body(theme: &Theme, state: &State, note: &str, back: &str) -> El {
     rich::render_back(theme, state, note, back, "study:back")
 }
 
-/// The rule between the question and the answer: a micro-label between two hairlines.
+/// The rule between the question and the answer: the answer's label in the accent, then a
+/// hairline that runs to the sheet's edge.
 fn reveal_rule(theme: &Theme) -> El {
     row()
         .key("study:reveal-rule")
         .w_full()
+        .pt(6.0)
         .items_center()
         .gap(10.0)
-        .child(el().w(18.0).h(1.0).fill(theme.border))
+        .child(side_label(theme, strings::answer_label(), theme.accent))
+        .child(el().h(1.0).grow(1.0).fill(theme.border))
+}
+
+/// The small label that names a side of the card: a dot and a tracked word in the side's ink.
+fn side_label(theme: &Theme, label: &str, tone: Color) -> El {
+    row()
+        .gap(7.0)
+        .items_center()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(tone))
         .child(
-            text(strings::answer_label())
+            text(label.to_owned())
                 .font(eyebrow(theme))
-                .color(theme.text_faint)
+                .color(tone)
                 .nowrap(),
         )
-        .child(el().h(1.0).grow(1.0).fill(theme.border))
 }
 
 fn card_footer(
@@ -713,7 +754,7 @@ fn reveal_button(theme: &Theme) -> El {
 }
 
 fn rating_row(theme: &Theme, intervals: Option<[u32; 4]>) -> El {
-    let mut buttons = row().w_full().gap(8.0);
+    let mut buttons = row().w_full().gap(10.0);
     for (slot, rating) in RATINGS.into_iter().enumerate() {
         buttons = buttons.child(rating_button(
             theme,
@@ -731,14 +772,13 @@ const RATING_TINTS: [f32; 3] = [0.04, 0.06, 0.09];
 fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
     let tone = rating_tone(theme, rating);
     let name = strings::rating_name(rating);
-    let top = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(text(name).font(theme.ui(600.0)).color(tone).nowrap())
-        .child(spacer())
-        .child(tone_keycap(theme, rating.level().to_string(), tone));
-    let mut caption = col().w_full().gap(2.0).child(top);
+    // The name leads in the rating's hue, the interval it schedules sits under it in the
+    // body ink, and the key rides on the right, so the four read as one calm row of choices.
+    let mut caption = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(text(name).font(theme.ui(600.0)).color(tone).nowrap());
     let mut label = name.to_owned();
     if let Some(days) = interval {
         let interval = strings::interval(days);
@@ -747,10 +787,16 @@ fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
             text(interval)
                 .key(format!("study:rate-interval:{}", rating.level()))
                 .font(small(theme, 500.0).features("'tnum' 1"))
-                .color(tone)
+                .color(theme.text_muted)
                 .nowrap(),
         );
     }
+    let caption = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(caption)
+        .child(tone_keycap(theme, rating.level().to_string(), tone));
     let [rest, hover, press] = RATING_TINTS;
     col()
         .key(format!("study:rate:{}", rating.level()))
@@ -763,14 +809,15 @@ fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
         .press_on_return()
         .grow(1.0)
         .min_w(0.0)
-        .h(if interval.is_some() { 56.0 } else { 46.0 })
-        .px(12.0)
+        .h(if interval.is_some() { 58.0 } else { 46.0 })
+        .pl(14.0)
+        .pr(12.0)
         .justify_center()
         .radius(RADIUS)
         // A neutral raised fill carrying a hint of the rating's hue: the label keeps its
         // contrast in every state, where a stronger tint of the label's own color washed it out.
         .fill(theme.bg_elevated.mix(tone, rest))
-        .border(1.0, tone.alpha(if theme.dark { 0.36 } else { 0.30 }))
+        .border(1.0, tone.alpha(if theme.dark { 0.30 } else { 0.28 }))
         .hover_fill(theme.bg_elevated.mix(tone, hover))
         .hover_border(tone.alpha(if theme.dark { 0.62 } else { 0.50 }))
         .press_fill(theme.bg_elevated.mix(tone, press))
@@ -781,8 +828,19 @@ fn rating_button(theme: &Theme, rating: Rating, interval: Option<u32>) -> El {
         .child(caption)
 }
 
-/// The four ratings, at AA text contrast on their own tinted fill in every state.
+/// The four ratings, at AA text contrast on their own tinted fill in every state. A palette that
+/// gives its headings hues of their own (Material Gruvbox) lends them: red, orange, green and
+/// its aqua accent. Any other palette keeps the neutral set below.
 fn rating_tone(theme: &Theme, rating: Rating) -> Color {
+    if hued(theme) {
+        let heading = match rating {
+            Rating::Again => theme.md.headings[0],
+            Rating::Hard => theme.md.headings[1],
+            Rating::Good => theme.md.headings[2],
+            Rating::Easy => theme.accent,
+        };
+        return legible_on_tint(theme, heading);
+    }
     match (rating, theme.dark) {
         (Rating::Again, true) => semantic("#f5a8a2"),
         (Rating::Again, false) => semantic("#b5403a"),
@@ -797,6 +855,102 @@ fn rating_tone(theme: &Theme, rating: Rating) -> Color {
 
 fn semantic(value: &str) -> Color {
     rune::color::hex(value).expect("rating colors are valid sRGB hex")
+}
+
+/// Whether the palette paints its headings in hues of their own, as Material Gruvbox does
+/// (red, orange, green, aqua, purple). A neutral palette draws them all in one ink.
+fn hued(theme: &Theme) -> bool {
+    let [h1, h2, h3, ..] = theme.md.headings;
+    h1 != h2 && h2 != h3 && h1 != h3
+}
+
+/// The warm ink of a title or a section heading: the palette's own title color (Gruvbox's
+/// orange), or the body ink in a palette whose title is not legible on the modal.
+fn heading_ink(theme: &Theme) -> Color {
+    if hued(theme) {
+        theme.md.title
+    } else {
+        theme.text_normal
+    }
+}
+
+/// The hue a session mode wears in its header chip: review in the accent, a quick review in the
+/// palette's purple when it has one, a mock exam in the warning ink because it is timed.
+fn mode_tone(theme: &Theme, mode: Mode) -> Color {
+    match mode {
+        Mode::Review => theme.accent,
+        Mode::Quick if hued(theme) => theme.md.headings[5],
+        Mode::Quick => theme.text_muted,
+        Mode::Mock => theme.warning,
+    }
+}
+
+fn contrast(foreground: Color, background: Color) -> f32 {
+    let (a, b) = (foreground.luminance(), background.luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `tone` stepped toward the far end of the palette until it reads at AA on the strongest tint a
+/// rating button paints with it.
+fn legible_on_tint(theme: &Theme, tone: Color) -> Color {
+    let far = if theme.dark {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    let strongest = RATING_TINTS[RATING_TINTS.len() - 1];
+    let mut lifted = tone;
+    for step in 1..=12 {
+        if contrast(lifted, theme.bg_elevated.mix(lifted, strongest)) >= 4.6 {
+            break;
+        }
+        lifted = tone.mix(far, 0.05 * step as f32);
+    }
+    lifted
+}
+
+/// The sheet a card is drawn on: the note's own surface, a step away from the modal around it.
+fn stage_fill(theme: &Theme) -> Color {
+    if theme.dark {
+        theme.bg_primary.mix(theme.bg_elevated, 0.25)
+    } else {
+        theme.bg_primary
+    }
+}
+
+/// A raised card inside a modal: a tile, a deck or an exam.
+fn surface(theme: &Theme) -> Color {
+    if theme.dark {
+        theme.bg_elevated.mix(theme.text_normal, 0.012)
+    } else {
+        theme.bg_primary
+    }
+}
+
+/// A small pill: a label on a faint wash of `tone`. A `strong` chip writes in the tone; a quiet
+/// one keeps the muted ink on a neutral wash.
+fn chip(theme: &Theme, label: &str, tone: Color, strong: bool) -> El {
+    let (fill, ink, edge) = if strong {
+        (
+            tone.alpha(if theme.dark { 0.13 } else { 0.10 }),
+            tone,
+            tone.alpha(if theme.dark { 0.30 } else { 0.28 }),
+        )
+    } else {
+        (theme.tint, theme.text_muted, theme.border)
+    };
+    el().h(22.0)
+        .px(8.0)
+        .radius(11.0)
+        .center()
+        .fill(fill)
+        .border(1.0, edge)
+        .child(
+            text(label.to_owned())
+                .font(small(theme, 600.0))
+                .color(ink)
+                .nowrap(),
+        )
 }
 
 fn saving_row(theme: &Theme) -> El {
@@ -1109,35 +1263,40 @@ fn planner(theme: &Theme, state: &State) -> El {
 
 /// The fixed strip over the hub: the title, what today holds, and the daily review.
 fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
-    let mut figures = row().gap(8.0).items_center();
+    let mut figures = row().gap(6.0).items_center();
     match overview {
         Some(overview) => {
             let due = overview
                 .forecast
                 .first()
                 .map_or(0, |day| day.overdue + day.due);
-            let mut parts = vec![
-                strings::due_count(due),
-                strings::new_count(overview.progress.new),
-                strings::cards(overview.cards),
-            ];
+            // What asks for action today wears a hue; the size of the collection stays quiet.
+            figures = figures
+                .child(chip(
+                    theme,
+                    &strings::due_count(due),
+                    rating_tone(theme, Rating::Hard),
+                    due > 0,
+                ))
+                .child(chip(
+                    theme,
+                    &strings::new_count(overview.progress.new),
+                    theme.accent,
+                    overview.progress.new > 0,
+                ))
+                .child(chip(
+                    theme,
+                    &strings::cards(overview.cards),
+                    theme.text_muted,
+                    false,
+                ));
             if overview.progress.streak > 0 {
-                parts.push(strings::streak_badge(overview.progress.streak));
-            }
-            for (index, part) in parts.into_iter().enumerate() {
-                if index > 0 {
-                    figures = figures.child(separator(theme));
-                }
-                figures = figures.child(
-                    text(part)
-                        .font(theme.ui(if index == 0 { 600.0 } else { 400.0 }))
-                        .color(if index == 0 {
-                            theme.text_normal
-                        } else {
-                            theme.text_muted
-                        })
-                        .nowrap(),
-                );
+                figures = figures.child(chip(
+                    theme,
+                    &strings::streak_badge(overview.progress.streak),
+                    rating_tone(theme, Rating::Good),
+                    true,
+                ));
             }
         }
         None => {
@@ -1162,11 +1321,11 @@ fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(7.0)
                 .child(
                     text(strings::hub_title())
                         .font(figure(theme, 5.0))
-                        .color(theme.text_normal)
+                        .color(heading_ink(theme))
                         .nowrap(),
                 )
                 .child(figures.key("study:today")),
@@ -1175,7 +1334,7 @@ fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
             theme,
             "study:start-vault",
             strings::start_daily(),
-            34.0,
+            36.0,
             |state| state.start_study(Scope::Vault),
         ))
         .child(close_icon(theme))
@@ -1212,8 +1371,8 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
         true,
     )
     .pb(20.0);
-    let mut list = col().w_full();
-    for (index, deck) in decks.iter().enumerate() {
+    let mut list = col().w_full().gap(8.0);
+    for deck in decks {
         let name = if deck.name == ROOT_DECK {
             strings::root_deck()
         } else {
@@ -1222,15 +1381,17 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
         let review = Scope::Subject(deck.subject.clone());
         let quick = review.clone();
         let mastery = deck.mature as f32 / deck.total.max(1) as f32;
-        let mut line = row()
+        let line = row()
             .key(format!("study:deck:{}", deck.name))
             .w_full()
+            .pl(14.0)
+            .pr(10.0)
             .py(10.0)
             .gap(10.0)
-            .items_center();
-        if index > 0 {
-            line = line.border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.6));
-        }
+            .items_center()
+            .radius(CARD_RADIUS - 2.0)
+            .fill(surface(theme))
+            .border(1.0, theme.border);
         let mut parts = vec![(strings::cards(deck.total), false)];
         if deck.due > 0 {
             parts.push((strings::due_count(deck.due), true));
@@ -1239,7 +1400,7 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
             parts.push((strings::new_count(deck.new_cards), false));
         }
         let counts = dotted(theme, parts);
-        line = line
+        let line = line
             .child(
                 col()
                     .grow(1.0)
@@ -1247,7 +1408,7 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
                     .gap(5.0)
                     .child(
                         text(name.to_owned())
-                            .font(theme.ui(500.0))
+                            .font(theme.ui(600.0))
                             .color(theme.text_normal)
                             .w_full()
                             .truncate(),
@@ -1260,7 +1421,7 @@ fn decks_section(theme: &Theme, decks: &[DeckSummary]) -> El {
                             .child(counts)
                             .child(spacer())
                             .child(if deck.mature > 0 {
-                                meter(theme, mastery, rating_tone(theme, Rating::Good), 3.0)
+                                meter(theme, mastery, rating_tone(theme, Rating::Good), 4.0)
                                     .w(DECK_METER)
                                     .label(strings::mature_share(f64::from(mastery)))
                             } else {
@@ -1304,7 +1465,7 @@ fn dotted(theme: &Theme, parts: Vec<(String, bool)>) -> El {
             text(part)
                 .font(small(theme, if strong { 600.0 } else { 400.0 }).features("'tnum' 1"))
                 .color(if strong {
-                    theme.text_normal
+                    rating_tone(theme, Rating::Hard)
                 } else {
                     theme.text_muted
                 })
@@ -1513,9 +1674,10 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
             .label(i18n::t(label))
             .focusable(true)
             .press_on_return()
-            .size(24.0, 24.0)
+            .size(28.0, 28.0)
             .center()
             .radius(theme::CONTROL_RADIUS)
+            .border(1.0, theme.border)
             .hover_fill(theme.item_hover)
             .press_fill(theme.item_active)
             .focus_border(theme.text_faint)
@@ -1524,12 +1686,12 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
     };
     let heading = row()
         .w_full()
-        .gap(4.0)
+        .gap(6.0)
         .items_center()
         .child(
             text(month_title(month.year, month.month))
                 .key("study:calendar-month")
-                .font(theme.ui(600.0))
+                .font(title_font(theme))
                 .color(theme.text_normal)
                 .nowrap(),
         )
@@ -1550,11 +1712,15 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
     for index in 0..7 {
         weekdays = weekdays.child(
             text(weekday_short(index))
-                .font(small(theme, 500.0))
-                .color(theme.text_faint)
+                .font(eyebrow(theme))
+                .color(if index >= 5 {
+                    theme.text_faint
+                } else {
+                    theme.text_muted
+                })
                 .grow(1.0)
                 .min_w(0.0)
-                .px(6.0)
+                .px(8.0)
                 .nowrap(),
         );
     }
@@ -1562,25 +1728,29 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
         Some(Ok(overview)) => &overview.exams,
         _ => &[],
     };
+    // The month as one framed sheet: rounded, with hairlines between its days.
     let mut grid = col()
         .key("study:calendar")
         .role("grid")
         .label(month_title(month.year, month.month))
         .w_full()
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.6));
-    for week in month.days.chunks(7) {
-        let mut line = row()
-            .w_full()
-            .items_stretch()
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.6));
+        .radius(CARD_RADIUS - 2.0)
+        .clip_rounded(CARD_RADIUS - 2.0)
+        .fill(surface(theme))
+        .border(1.0, theme.border);
+    for (week_index, week) in month.days.chunks(7).enumerate() {
+        let mut line = row().w_full().items_stretch();
+        if week_index > 0 {
+            line = line.border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.7));
+        }
         for (index, day) in week.iter().enumerate() {
-            line = line.child(calendar_day(theme, day, exams, index > 0));
+            line = line.child(calendar_day(theme, day, exams, index));
         }
         grid = grid.child(line);
     }
     col()
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .pb(6.0)
         .child(heading)
         .child(weekdays)
@@ -1588,41 +1758,53 @@ fn exam_calendar(theme: &Theme, planner: &Planner, month: &core_review::Calendar
 }
 
 /// One day: its number, the cards due and the exams dated on it. Days of the neighbouring months
-/// fade; today reads in the accent with a short rule under its number.
+/// recede, the weekend sits on a faint wash, today's number sits on an accent disc, and an exam
+/// is a pill that starts its review.
 fn calendar_day(
     theme: &Theme,
     day: &core_review::CalendarDay,
     exams: &[ExamRow],
-    divided: bool,
+    weekday: usize,
 ) -> El {
     let ink = if day.in_month {
-        theme.text_muted
+        theme.text_normal
     } else {
-        theme.text_faint
+        theme.text_faint.alpha(0.7)
     };
-    let number = text(day.date.day().to_string())
+    let number_text = text(day.date.day().to_string())
         .font(small(theme, if day.is_today { 700.0 } else { 500.0 }).features("'tnum' 1"))
-        .color(if day.is_today { theme.accent } else { ink })
+        .color(if day.is_today { theme.on_accent } else { ink })
         .nowrap();
+    let number = el()
+        .size(22.0, 22.0)
+        .ml(-3.0)
+        .radius(11.0)
+        .center()
+        .child(number_text);
     let number = if day.is_today {
-        number
-            .pb(1.0)
-            .border_sides([0.0, 0.0, 1.5, 0.0], theme.accent)
+        number.fill(theme.accent)
     } else {
         number
     };
     let mut head = row().w_full().gap(4.0).items_center().child(number);
     if day.due_cards > 0 {
         head = head.child(spacer()).child(
-            text(day.due_cards.to_string())
+            el().h(16.0)
+                .px(5.0)
+                .radius(8.0)
+                .center()
+                .fill(theme.tint)
                 .label(strings::due_count(day.due_cards))
-                .font(small(theme, 400.0).features("'tnum' 1"))
-                .color(if day.in_month {
-                    theme.text_normal
-                } else {
-                    theme.text_faint
-                })
-                .nowrap(),
+                .child(
+                    text(day.due_cards.to_string())
+                        .font(small(theme, 600.0).features("'tnum' 1"))
+                        .color(if day.in_month {
+                            theme.text_muted
+                        } else {
+                            theme.text_faint
+                        })
+                        .nowrap(),
+                ),
         );
     }
     let mut cell = col()
@@ -1632,18 +1814,34 @@ fn calendar_day(
         .grow(1.0)
         .min_w(0.0)
         .min_h(CALENDAR_CELL_HEIGHT)
-        .px(6.0)
-        .py(5.0)
-        .gap(3.0)
+        .px(7.0)
+        .py(6.0)
+        .gap(4.0)
         .child(head);
-    if divided {
-        cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], theme.border.alpha(0.6));
+    if weekday > 0 {
+        cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], theme.border.alpha(0.7));
     }
     if day.is_today {
-        cell = cell.fill(theme.accent.alpha(if theme.dark { 0.06 } else { 0.05 }));
+        cell = cell.fill(theme.accent.alpha(if theme.dark { 0.08 } else { 0.06 }));
+    } else if !day.in_month {
+        cell = cell.fill(Color::BLACK.alpha(if theme.dark { 0.10 } else { 0.025 }));
+    } else if weekday >= 5 {
+        cell = cell.fill(
+            theme
+                .text_normal
+                .alpha(if theme.dark { 0.012 } else { 0.02 }),
+        );
     }
     for exam in &day.exams {
         let soon = (0..=7).contains(&exam.days_until);
+        let past = exam.days_until < 0;
+        let tone = if past {
+            theme.text_faint
+        } else if soon {
+            rating_tone(theme, Rating::Hard)
+        } else {
+            theme.accent
+        };
         let scope = exams
             .iter()
             .find(|row| row.exam.id == exam.id)
@@ -1656,23 +1854,21 @@ fn calendar_day(
             .press_on_return()
             .w_full()
             .min_w(0.0)
+            .h(20.0)
             .mx(-3.0)
-            .px(3.0)
-            .radius(3.0)
-            .hover_fill(theme.item_hover)
-            .press_fill(theme.item_active)
+            .px(5.0)
+            .center_y()
+            .radius(4.0)
+            .fill(tone.alpha(if past { 0.08 } else { 0.14 }))
+            .border_sides([0.0, 0.0, 0.0, 2.0], tone)
+            .hover_fill(tone.alpha(0.24))
+            .press_fill(tone.alpha(0.30))
             .focus_border(theme.text_faint)
             .help(exam.name.clone())
             .child(
                 text(exam.name.clone())
-                    .font(small(theme, if soon { 600.0 } else { 500.0 }))
-                    .color(if exam.days_until < 0 {
-                        theme.text_faint
-                    } else if soon {
-                        theme.accent
-                    } else {
-                        theme.text_normal
-                    })
+                    .font(small(theme, 600.0))
+                    .color(if past { theme.text_faint } else { tone })
                     .w_full()
                     .nowrap()
                     .truncate(),
@@ -1857,17 +2053,22 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
     } else {
         title
     };
+    // The countdown as a pill: the accent once the exam is inside its final stretch, the warning
+    // ink when the plan falls behind, and quiet otherwise.
+    let (countdown_tone, countdown_strong) = match status {
+        PlanStatus::Past => (theme.text_faint, false),
+        _ if !plan.is_feasible() => (theme.warning, true),
+        PlanStatus::Today => (theme.accent, true),
+        PlanStatus::Ahead => (theme.accent, in_window),
+    };
     let title = title.child(
-        text(strings::exam_countdown(plan))
-            .key(format!("study:exam-when:{}", exam.id))
-            .font(theme.ui(600.0).features("'tnum' 1"))
-            .color(match status {
-                PlanStatus::Past => theme.text_faint,
-                PlanStatus::Today => theme.accent,
-                PlanStatus::Ahead if in_window => theme.accent,
-                PlanStatus::Ahead => theme.text_muted,
-            })
-            .nowrap(),
+        chip(
+            theme,
+            &strings::exam_countdown(plan),
+            countdown_tone,
+            countdown_strong,
+        )
+        .key(format!("study:exam-when:{}", exam.id)),
     );
     // Only the figures that say something: a zero pace or workload is left out.
     let mut parts = vec![(format_date(exam.date), None)];
@@ -1908,7 +2109,7 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
                 } else {
                     theme.warning
                 },
-                3.0,
+                4.0,
             )
             .grow(1.0),
         )
@@ -1986,15 +2187,27 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
     let line = col()
         .key(format!("study:exam:{}", exam.id))
         .w_full()
-        .py(14.0)
+        .px(14.0)
+        .pt(12.0)
+        .pb(10.0)
         .gap(12.0)
+        .radius(CARD_RADIUS - 2.0)
+        .fill(surface(theme))
+        .border(
+            1.0,
+            if editing {
+                theme.accent.alpha(0.55)
+            } else {
+                theme.border
+            },
+        )
         .child(info)
-        .child(actions);
-    if first {
-        line
-    } else {
-        line.border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.6))
-    }
+        .child(
+            actions
+                .pt(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border.alpha(0.7)),
+        );
+    if first { line } else { line.mt(8.0) }
 }
 
 /// A small figure in running text: muted, or in the accent when it marks something live.
@@ -2030,7 +2243,7 @@ fn progress_section(theme: &Theme, overview: Option<&Result<Overview, String>>) 
                 .child(
                     row()
                         .w_full()
-                        .gap(16.0)
+                        .gap(8.0)
                         .child(stat(
                             theme,
                             "study:stat:streak",
@@ -2116,16 +2329,22 @@ fn maturity_bar(theme: &Theme, new: usize, learning: usize, mature: usize) -> El
     col().w_full().gap(8.0).child(bar).child(legend)
 }
 
-/// One headline figure over its short label, with no box around it.
+/// One headline figure over its short label, on a small raised tile.
 fn stat(theme: &Theme, key: &str, label: &str, value: String) -> El {
     col()
         .key(key)
         .grow(1.0)
         .min_w(0.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(9.0)
         .gap(2.0)
+        .radius(CARD_RADIUS - 2.0)
+        .fill(surface(theme))
+        .border(1.0, theme.border)
         .child(
             text(value)
-                .font(figure(theme, 9.0))
+                .font(figure(theme, 7.0))
                 .color(theme.text_normal)
                 .nowrap(),
         )
@@ -2218,23 +2437,19 @@ fn heatmap_cell(theme: &Theme, day: ActivityDay) -> El {
         .h(HEATMAP_CELL)
         .radius(3.0)
         .fill(tone)
-        .border(
-            1.0,
-            if day.reviews == 0 {
-                theme.border.alpha(0.35)
-            } else {
-                theme.accent.alpha(0.25)
-            },
-        )
 }
 
 /// The four heatmap tiers: no review sits in the recessed track, and the three shaded tiers step
 /// the accent up so a busy week reads before any number does.
 fn heatmap_tone(theme: &Theme, reviews: usize) -> Color {
+    // A quiet day is a faint wash, not the meters' darker track: twelve empty weeks should read
+    // as calm paper, not a wall of tiles.
     match reviews {
-        0 => track(theme),
-        1..=3 => theme.accent.alpha(if theme.dark { 0.40 } else { 0.30 }),
-        4..=9 => theme.accent.alpha(if theme.dark { 0.68 } else { 0.56 }),
+        0 => theme
+            .bg_secondary
+            .mix(theme.text_normal, if theme.dark { 0.028 } else { 0.06 }),
+        1..=3 => theme.accent.alpha(if theme.dark { 0.36 } else { 0.30 }),
+        4..=9 => theme.accent.alpha(if theme.dark { 0.64 } else { 0.56 }),
         _ => theme.accent.alpha(if theme.dark { 0.95 } else { 0.85 }),
     }
 }
@@ -2258,8 +2473,8 @@ fn heatmap_legend(theme: &Theme) -> El {
     );
     for reviews in [0, 1, 4, 10] {
         legend = legend.child(
-            el().size(10.0, 10.0)
-                .radius(2.0)
+            el().size(11.0, 11.0)
+                .radius(3.0)
                 .fill(heatmap_tone(theme, reviews)),
         );
     }
@@ -2660,15 +2875,24 @@ fn section_title(theme: &Theme, title: &str, count: Option<usize>) -> El {
     let mut row = row().w_full().h(24.0).gap(8.0).items_center().child(
         text(title.to_owned())
             .font(title_font(theme))
-            .color(theme.text_normal)
+            .color(heading_ink(theme))
             .nowrap(),
     );
     if let Some(count) = count {
+        // The count as a quiet badge beside the heading, as Obsidian counts a pane's items.
         row = row.child(
-            text(count.to_string())
-                .font(title_font(theme).features("'tnum' 1"))
-                .color(theme.text_faint)
-                .nowrap(),
+            el().h(18.0)
+                .min_w(18.0)
+                .px(6.0)
+                .radius(9.0)
+                .center()
+                .fill(theme.tint)
+                .child(
+                    text(count.to_string())
+                        .font(small(theme, 600.0).features("'tnum' 1"))
+                        .color(theme.text_muted)
+                        .nowrap(),
+                ),
         );
     }
     row
@@ -2873,12 +3097,14 @@ mod tone_tests {
 
     #[test]
     fn every_rating_label_stays_aa_while_hovered_and_pressed() {
-        for dark in [true, false] {
+        for (preset, dark) in [
+            (core_config::DEFAULT_THEME, true),
+            ("obsidian-light", false),
+            ("gruvbox-material-dark-hard", true),
+        ] {
             let mut config = core_config::Settings::default();
-            if dark {
-                config.appearance.theme = core_config::DEFAULT_THEME.to_owned();
-            } else {
-                config.appearance.theme = "obsidian-light".to_owned();
+            config.appearance.theme = preset.to_owned();
+            if !dark {
                 config.appearance.mode = core_config::ThemeMode::Light;
             }
             let theme = Theme::from_config(&config, dark);
@@ -2890,11 +3116,30 @@ mod tone_tests {
                     let ratio = contrast(tone, fill);
                     assert!(
                         ratio >= 4.5,
-                        "{rating:?} at {tint:.2} is {ratio:.2}:1 (dark={dark})"
+                        "{rating:?} at {tint:.2} is {ratio:.2}:1 ({preset})"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn material_gruvbox_lends_its_heading_hues_to_the_ratings() {
+        let mut config = core_config::Settings::default();
+        config.appearance.theme = "gruvbox-material-dark-hard".to_owned();
+        let theme = Theme::from_config(&config, true);
+        assert!(hued(&theme));
+        let tones = RATINGS.map(|rating| rating_tone(&theme, rating));
+        for (index, tone) in tones.iter().enumerate() {
+            assert!(
+                tones[index + 1..].iter().all(|other| other != tone),
+                "every rating keeps a hue of its own"
+            );
+        }
+        assert_eq!(heading_ink(&theme), theme.md.title);
+
+        let neutral = Theme::from_config(&core_config::Settings::default(), true);
+        assert!(!hued(&neutral), "a neutral palette keeps the neutral set");
     }
 
     #[test]
