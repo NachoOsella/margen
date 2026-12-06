@@ -267,11 +267,7 @@ fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) 
                             .grow(1.0)
                             .truncate()
                             .help_when_truncated(path.as_str().to_owned())
-                            .color(if selected {
-                                t.nav_active_ink
-                            } else {
-                                t.muted
-                            })
+                            .color(if selected { t.nav_active_ink } else { t.muted })
                             .group_color(if selected {
                                 t.nav_active_ink
                             } else {

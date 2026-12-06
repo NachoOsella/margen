@@ -902,15 +902,11 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
         theme.bg_secondary
     };
     let group_header = |label: &str, top_pad: f32| {
-        el().w_full()
-            .px(10.0)
-            .pt(top_pad)
-            .pb(4.0)
-            .child(
-                text(label.to_owned())
-                    .font(theme.ui_at(11.5, 600.0).lh(16.0))
-                    .color(theme.text_faint),
-            )
+        el().w_full().px(10.0).pt(top_pad).pb(4.0).child(
+            text(label.to_owned())
+                .font(theme.ui_at(11.5, 600.0).lh(16.0))
+                .color(theme.text_faint),
+        )
     };
     let mut tabs = col()
         .key("settings:nav")

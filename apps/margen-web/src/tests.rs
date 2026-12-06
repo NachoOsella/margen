@@ -212,11 +212,12 @@ fn desktop_wikilink_navigates_with_the_sidebar_visible_and_hides_backlinks() {
     click(&mut rt, &link);
     assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Notes/Rust.md");
     assert!(!has_text(&rt, "Backlinks"));
-    assert!(
-        rt.elements()
-            .into_iter()
-            .all(|element| !element.key.as_deref().is_some_and(|key| key.starts_with("backlink:")))
-    );
+    assert!(rt.elements().into_iter().all(|element| {
+        !element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("backlink:"))
+    }));
     assert!(rt.find("sidebar").is_some());
 }
 

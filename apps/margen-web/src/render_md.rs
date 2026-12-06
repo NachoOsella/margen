@@ -279,26 +279,27 @@ impl Markdown<'_> {
                     .clip_rounded(RADIUS);
                 if let Some(lang) = code.lang.as_deref().filter(|lang| !lang.is_empty()) {
                     let is_mermaid = lang.eq_ignore_ascii_case("mermaid");
-                    frame = frame
-                        .child(
-                            row()
-                                .w_full()
-                                .h(32.0)
-                                .px(14.0)
-                                .gap(8.0)
-                                .center_y()
-                                .fill(if is_mermaid { t.surface } else { t.code_head })
-                                .child(
-                                    text(if is_mermaid {
-                                        "Mermaid".to_owned()
-                                    } else {
-                                        lang.to_owned()
-                                    })
-                                    .font(TextStyle::new(12.0, 600.0).mono())
-                                    .color(if is_mermaid { t.accent } else { t.faint }),
-                                ),
-                        )
-                        .child(t.line());
+                    frame =
+                        frame
+                            .child(
+                                row()
+                                    .w_full()
+                                    .h(32.0)
+                                    .px(14.0)
+                                    .gap(8.0)
+                                    .center_y()
+                                    .fill(if is_mermaid { t.surface } else { t.code_head })
+                                    .child(
+                                        text(if is_mermaid {
+                                            "Mermaid".to_owned()
+                                        } else {
+                                            lang.to_owned()
+                                        })
+                                        .font(TextStyle::new(12.0, 600.0).mono())
+                                        .color(if is_mermaid { t.accent } else { t.faint }),
+                                    ),
+                            )
+                            .child(t.line());
                 }
                 frame.child(
                     rich(code.text.trim_end().to_owned(), spans)
@@ -317,10 +318,8 @@ impl Markdown<'_> {
                         let marker = match item.task {
                             Some(state) => {
                                 let done = state == TaskState::Checked;
-                                let mut box_el = el()
-                                    .size(16.0, 16.0)
-                                    .border(1.0, t.checkbox)
-                                    .center();
+                                let mut box_el =
+                                    el().size(16.0, 16.0).border(1.0, t.checkbox).center();
                                 if done {
                                     box_el = box_el
                                         .fill(t.bg)
@@ -377,7 +376,12 @@ impl Markdown<'_> {
                                         .px(12.0)
                                         .py(9.0)
                                         .border_sides(
-                                            [0.0, if j + 1 < cells.len() { 1.0 } else { 0.0 }, 0.0, 0.0],
+                                            [
+                                                0.0,
+                                                if j + 1 < cells.len() { 1.0 } else { 0.0 },
+                                                0.0,
+                                                0.0,
+                                            ],
                                             t.line,
                                         )
                                         .role(if i == 0 { "columnheader" } else { "cell" })
@@ -444,7 +448,11 @@ impl Markdown<'_> {
             }
             Inline::Image { src, alt } if !src.is_empty() => {
                 let detail = (!alt.trim().is_empty()).then(|| alt.trim().to_owned());
-                (src.as_str(), detail, src.to_ascii_lowercase().ends_with(".pdf"))
+                (
+                    src.as_str(),
+                    detail,
+                    src.to_ascii_lowercase().ends_with(".pdf"),
+                )
             }
             _ => return None,
         };
@@ -452,16 +460,12 @@ impl Markdown<'_> {
         let name = target.rsplit('/').next().unwrap_or(target).to_owned();
         let badge = if is_pdf { "PDF" } else { "IMAGE" };
         let badge_ink = if is_pdf { t.bold } else { t.accent };
-        let mut content = col()
-            .w(0.0)
-            .grow(1.0)
-            .gap(2.0)
-            .child(
-                text(name)
-                    .font(TextStyle::new(14.0, 600.0).mono())
-                    .color(t.ink)
-                    .truncate(),
-            );
+        let mut content = col().w(0.0).grow(1.0).gap(2.0).child(
+            text(name)
+                .font(TextStyle::new(14.0, 600.0).mono())
+                .color(t.ink)
+                .truncate(),
+        );
         if let Some(detail) = meta {
             content = content.child(
                 text(detail)
@@ -560,8 +564,11 @@ impl Markdown<'_> {
                 Inline::Underline(xs) => {
                     self.inline(flow, xs);
                     let end = flow.value.len();
-                    flow.spans
-                        .push(Span::new(start, end).color(self.t.bold).underline(self.t.bold));
+                    flow.spans.push(
+                        Span::new(start, end)
+                            .color(self.t.bold)
+                            .underline(self.t.bold),
+                    );
                 }
                 Inline::Emphasis(xs) | Inline::Strong(xs) | Inline::Strike(xs) => {
                     let at = flow.spans.len();
@@ -611,8 +618,10 @@ impl Markdown<'_> {
                 Inline::Link { children, .. } => {
                     let at = flow.spans.len();
                     self.inline(flow, children);
-                    flow.spans
-                        .insert(at, Span::new(start, flow.value.len()).color(self.t.link_external));
+                    flow.spans.insert(
+                        at,
+                        Span::new(start, flow.value.len()).color(self.t.link_external),
+                    );
                 }
                 Inline::Image { alt, .. } => flow.value.push_str(alt),
                 Inline::Tag { name } => {

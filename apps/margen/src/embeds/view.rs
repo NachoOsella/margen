@@ -101,7 +101,10 @@ fn display(target: &str, heading: Option<&str>) -> String {
 
 /// Splits an Obsidian embed pipe parameter into explicit dimensions (`400` or `400x260`) or a
 /// readable caption (`Architecture overview`).
-fn parse_size_or_caption(raw: Option<&str>, file: &str) -> (Option<(f32, Option<f32>)>, Option<String>) {
+fn parse_size_or_caption(
+    raw: Option<&str>,
+    file: &str,
+) -> (Option<(f32, Option<f32>)>, Option<String>) {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, None);
     };
@@ -264,10 +267,11 @@ pub fn lightbox_overlay(theme: &Theme, state: &State) -> Option<El> {
                 .nowrap(),
         )
         .child(
-            widgets::ghost_button(theme, "lightbox:external", "Open externally")
-                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            widgets::ghost_button(theme, "lightbox:external", "Open externally").on_press_tx(
+                move |state: &mut State, tx: &mut Tx| {
                     crate::pdf::open_external(state, &external_path, tx);
-                }),
+                },
+            ),
         )
         .child(
             el().key("lightbox:close")

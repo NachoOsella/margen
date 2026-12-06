@@ -321,9 +321,12 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
 
 fn rounded_node(shape: Shape, rect: [f32; 4], radius: f32, palette: &Palette) -> Shape {
     let path = rounded_path(rect, radius);
-    shape
-        .fill_path(&path, palette.node)
-        .stroke_path(&path, 1.35, LineCap::Butt, palette.node_stroke)
+    shape.fill_path(&path, palette.node).stroke_path(
+        &path,
+        1.35,
+        LineCap::Butt,
+        palette.node_stroke,
+    )
 }
 
 fn database(shape: Shape, rect: [f32; 4], palette: &Palette) -> Shape {
@@ -875,7 +878,9 @@ fn slice_colors(theme: &Theme, count: usize) -> Vec<Color> {
         crate::theme::hex("#4c7a5d"),
     ];
     let palette = if theme.dark { dark } else { light };
-    (0..count).map(|index| palette[index % palette.len()]).collect()
+    (0..count)
+        .map(|index| palette[index % palette.len()])
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------

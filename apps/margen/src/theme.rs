@@ -623,11 +623,7 @@ fn markdown_ink(
     };
     let read = |name: &str| legible(role(name), bg, text, 4.5);
     let tag = role("tag_text");
-    let tag_bg = if gruvbox {
-        code_bg
-    } else {
-        bg.mix(tag, 0.10)
-    };
+    let tag_bg = if gruvbox { code_bg } else { bg.mix(tag, 0.10) };
     let highlight_bg = role("highlight_bg");
     let highlight_fg = if contrast_ratio(bg, highlight_bg) > contrast_ratio(text, highlight_bg) {
         bg

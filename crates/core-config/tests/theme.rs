@@ -329,7 +329,10 @@ fn a_theme_without_a_markdown_table_inherits_its_base_roles_without_warnings() {
         Theme::gruvbox_material_dark_hard().markdown
     );
     // A role that follows a token follows the theme's own value of it.
-    assert_eq!(loaded.value.markdown_color("strike"), Some(color("#ff0000")));
+    assert_eq!(
+        loaded.value.markdown_color("strike"),
+        Some(color("#ff0000"))
+    );
 }
 
 #[test]

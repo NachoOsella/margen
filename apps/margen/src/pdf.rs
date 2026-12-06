@@ -795,7 +795,9 @@ fn parse_ppm(bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
         return None;
     }
     i += 1;
-    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(3)?;
     if bytes.len().saturating_sub(i) < expected {
         return None;
     }
@@ -809,7 +811,7 @@ fn adapt_gruvbox_dark(rgb: &[u8]) -> Vec<u8> {
     const INK: [f32; 3] = [212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0]; // #d4be98
     const CHROMA: f32 = 0.85;
     let mut out = Vec::with_capacity((rgb.len() / 3) * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let r = px[0] as f32 / 255.0;
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;
@@ -1334,30 +1336,32 @@ fn canvas(
     let body = match meta {
         MetaView::Failed(reason) => unavailable(theme, pane, &doc.path, reason),
         MetaView::Pending => placeholder(theme, width, height, Msg::PdfLoadingPage),
-        MetaView::Ready(_) => match state
-            .pdf
-            .page_styled(&doc.path, page, dpi, theme.dark && doc.adapt_theme)
-        {
-            PageView::Ready(image) => {
-                let focus = page_key.clone();
-                el().key(page_key)
-                    .role("img")
-                    .label(format!("{} {}", t(Msg::PdfPage), counter(page, pages)))
-                    .focusable(true)
-                    .no_focus_ring()
-                    .w(width)
-                    .radius(4.0)
-                    .border(1.0, theme.border)
-                    .focus_border(theme.accent)
-                    .box_shadow(page_shadow(theme))
-                    .pixels(image.pixels())
-                    .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
-                        tx.focus(focus.clone(), true);
-                    })
+        MetaView::Ready(_) => {
+            match state
+                .pdf
+                .page_styled(&doc.path, page, dpi, theme.dark && doc.adapt_theme)
+            {
+                PageView::Ready(image) => {
+                    let focus = page_key.clone();
+                    el().key(page_key)
+                        .role("img")
+                        .label(format!("{} {}", t(Msg::PdfPage), counter(page, pages)))
+                        .focusable(true)
+                        .no_focus_ring()
+                        .w(width)
+                        .radius(4.0)
+                        .border(1.0, theme.border)
+                        .focus_border(theme.accent)
+                        .box_shadow(page_shadow(theme))
+                        .pixels(image.pixels())
+                        .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
+                            tx.focus(focus.clone(), true);
+                        })
+                }
+                PageView::Pending => placeholder(theme, width, height, Msg::PdfLoadingPage),
+                PageView::Failed(reason) => unavailable(theme, pane, &doc.path, reason),
             }
-            PageView::Pending => placeholder(theme, width, height, Msg::PdfLoadingPage),
-            PageView::Failed(reason) => unavailable(theme, pane, &doc.path, reason),
-        },
+        }
     };
     row()
         .w_full()
@@ -1497,7 +1501,9 @@ pub fn embed(
         .radius(6.0)
         .clip_rounded(6.0)
         .fill(stage)
-        .child(preview_header(theme, pane, &key, path, page, pages, adapted))
+        .child(preview_header(
+            theme, pane, &key, path, page, pages, adapted,
+        ))
         .child(body)
 }
 
@@ -2163,7 +2169,11 @@ PDF version:     1.7
             state.pdf_doc(0).expect("the viewer tab opens").path,
             "Assets/paper.pdf"
         );
-        assert_eq!(state.panes[0].tabs.len(), 2 - 1, "the link replaced the note");
+        assert_eq!(
+            state.panes[0].tabs.len(),
+            2 - 1,
+            "the link replaced the note"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
