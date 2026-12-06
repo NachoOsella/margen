@@ -2449,6 +2449,19 @@ fn vault_candidates() -> Result<Vec<PathBuf>, String> {
     if let Some(argument) = rune::extra_args().iter().find(|arg| !arg.starts_with('-')) {
         return Ok(vec![PathBuf::from(argument)]);
     }
+    if !rune::is_headless()
+        && let Some(path) = device::default_path()
+    {
+        let recent: Vec<PathBuf> = device::read(&path)
+            .recent_vaults
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .collect();
+        if !recent.is_empty() {
+            return Ok(recent);
+        }
+    }
     if cfg!(debug_assertions) {
         return Ok(vec![
             PathBuf::from("fixtures/sample-vault"),
@@ -2459,28 +2472,33 @@ fn vault_candidates() -> Result<Vec<PathBuf>, String> {
 }
 
 fn init() -> State {
-    match vault_candidates() {
-        Ok(candidates) => {
-            let mut state = State::open(candidates, rune::is_headless());
-            // Headless runs keep the default sizes, so a snapshot never depends on the machine
-            // that rendered it; `attach_device` also refuses to run headless.
-            state.attach_device(device::default_path());
-            // The window opens at the size it will draw at, so the first frame lays out for it
-            // instead of the 1500-point default: a capture's `--size`, or on native the size
-            // the window closed at. Rune reports the real size on the first layout, which
-            // corrects a window the system resized one frame later.
-            let saved = headless_size().or_else(|| {
-                (!rune::is_headless())
-                    .then(|| device::default_path().and_then(|path| device::window_size(&path)))
-                    .flatten()
-            });
-            if let Some((width, height)) = saved {
-                state.set_window_size(width, height);
+    let mut state = match vault_candidates() {
+        Ok(candidates) => State::open(candidates, rune::is_headless()),
+        Err(error) => {
+            let mut state = State::failed(error);
+            if !rune::is_headless() {
+                state.sync = false;
+                state.persist = true;
             }
             state
         }
-        Err(error) => State::failed(error),
+    };
+    // Headless runs keep the default sizes, so a snapshot never depends on the machine
+    // that rendered it; `attach_device` also refuses to run headless.
+    state.attach_device(device::default_path());
+    // The window opens at the size it will draw at, so the first frame lays out for it
+    // instead of the 1500-point default: a capture's `--size`, or on native the size
+    // the window closed at. Rune reports the real size on the first layout, which
+    // corrects a window the system resized one frame later.
+    let saved = headless_size().or_else(|| {
+        (!rune::is_headless())
+            .then(|| device::default_path().and_then(|path| device::window_size(&path)))
+            .flatten()
+    });
+    if let Some((width, height)) = saved {
+        state.set_window_size(width, height);
     }
+    state
 }
 
 /// The size a headless run renders at, from Rune's `--size WxH` flag. A capture lays out for the
@@ -3413,6 +3431,11 @@ fn main() {
             state.graph.set_engine_waker(waker.clone());
             state.sync_ui.worker().set_waker(waker.clone());
             state.ai.set_waker(waker.clone());
+            // AI credentials are device-global (not per-vault), so attach once the waker is set
+            // even when the app opens without a vault yet.
+            if let Some(effect) = state.ai.attach(state.persist) {
+                state.ai_dispatch(effect);
+            }
             state.settings.set_waker(waker.clone());
             state.notes.set_waker(waker);
         }),

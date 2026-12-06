@@ -224,6 +224,9 @@ impl State {
 
     /// Accepts and starts one effect. Returns whether the reducer took it.
     pub(crate) fn ai_dispatch(&mut self, effect: AiEffect) -> bool {
+        if !self.ai.attached && self.persist && !rune::is_headless() {
+            let _ = self.ai.attach(true);
+        }
         if !self.ai.ui.begin(&effect) {
             return false;
         }
@@ -253,7 +256,10 @@ impl State {
                 #[cfg(test)]
                 self.ai.dispatched.push(effect);
                 #[cfg(not(test))]
-                drop(effect);
+                {
+                    let error = AiError::InvalidState("AI sign-in is unavailable here".into());
+                    let _ = self.ai.ui.apply(AiEvent::Finished(Err(error)));
+                }
             }
         }
         true
