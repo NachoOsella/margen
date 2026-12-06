@@ -24,7 +24,7 @@ core-workspace = { workspace = true }
 # The same matcher `core-index` scores the switcher with: the palette pays for one alignment per
 # row so the highlight is exactly the match that ranked it.
 nucleo-matcher = "0.3.1"
-rune = { workspace = true }
+rune = { workspace = true, features = ["native-file-dialog"] }
 # `core-review` takes every timestamp from the caller, so the app needs the type to read the clock.
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 # `reqwest` needs a runtime to drive its futures. Only the current-thread scheduler is enabled

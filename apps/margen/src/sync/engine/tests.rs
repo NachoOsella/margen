@@ -30,6 +30,14 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 fn run_sync(fake: &Fake, root: &Path) -> Result<SyncSummary, SyncFailure> {
+    run_sync_with_progress(fake, root, |_| {})
+}
+
+fn run_sync_with_progress(
+    fake: &Fake,
+    root: &Path,
+    progress: impl FnMut(Progress),
+) -> Result<SyncSummary, SyncFailure> {
     let run = Run {
         root: root.to_path_buf(),
         repo: Repo::parse("o/vault").expect("a repository coordinate"),
@@ -37,7 +45,12 @@ fn run_sync(fake: &Fake, root: &Path) -> Result<SyncSummary, SyncFailure> {
         device: "test".to_owned(),
         now: UNIX_EPOCH + Duration::from_secs(NOW),
     };
-    block_on(sync(fake.clone(), Token::new("gho_test_token"), &run))
+    block_on(sync(
+        fake.clone(),
+        Token::new("gho_test_token"),
+        &run,
+        progress,
+    ))
 }
 
 fn temp_vault(tag: &str) -> PathBuf {
@@ -96,8 +109,36 @@ fn the_first_sync_uploads_the_vault_and_seeds_an_empty_repository() {
     write(&root, ".app/settings.toml", "[editor]\nfont_size = 16.0\n");
     let fake = Fake::default();
 
-    let summary = run_sync(&fake, &root).expect("the first sync succeeds");
+    let mut steps = Vec::new();
+    let summary = run_sync_with_progress(&fake, &root, |step| {
+        if matches!(step, Progress::Uploading { .. } | Progress::Publishing) {
+            assert!(
+                !fake.files().contains_key("Notes/Today.md"),
+                "the branch has not moved"
+            );
+        }
+        steps.push(step);
+    })
+    .expect("the first sync succeeds");
 
+    assert_eq!(
+        steps,
+        [
+            Progress::ReadingVault,
+            Progress::CheckingGitHub,
+            Progress::Comparing,
+            Progress::Uploading {
+                completed: 0,
+                total: 2
+            },
+            Progress::Uploading {
+                completed: 1,
+                total: 2
+            },
+            Progress::Publishing,
+            Progress::Saving,
+        ]
+    );
     assert_eq!(summary.uploaded, 2, "both files were pushed");
     assert_eq!(summary.downloaded, 0);
     let remote = fake.files();
@@ -430,10 +471,10 @@ fn a_truncated_tree_defers_conflicts_and_deletions() {
         "a partial listing never implies a deletion"
     );
     assert!(
-        summary
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("incomplete")),
+        summary.warnings.iter().any(|warning| matches!(
+            warning,
+            SyncWarning::Plan(core_sync::Warning::IncompleteSnapshot { .. })
+        )),
         "{summary:?}"
     );
     assert!(trash(&root).is_empty(), "nothing was removed");
@@ -474,8 +515,13 @@ fn the_sync_state_of_another_branch_is_not_a_baseline() {
         device: "test".to_owned(),
         now: UNIX_EPOCH + Duration::from_secs(NOW),
     };
-    let failure = block_on(sync(fake.clone(), Token::new("gho_test_token"), &run))
-        .expect_err("the branch does not exist");
+    let failure = block_on(sync(
+        fake.clone(),
+        Token::new("gho_test_token"),
+        &run,
+        |_| {},
+    ))
+    .expect_err("the branch does not exist");
 
     assert!(
         matches!(&failure, SyncFailure::Refused(message) if message.contains("no branch notes")),
@@ -563,7 +609,6 @@ fn pending_counts_what_the_next_sync_moves() {
     assert_eq!(pending.modified, 1);
     assert_eq!(pending.deleted, 1);
     assert_eq!(pending.total(), 3);
-    assert!(pending.describe().contains("not synced yet"));
 }
 
 #[test]
@@ -597,8 +642,10 @@ fn dates_and_timestamps_are_utc() {
 
 #[test]
 fn relative_times_read_the_way_the_panel_shows_them() {
-    assert_eq!(relative_time(100, 100), "just now");
-    assert_eq!(relative_time(100, 130), "just now");
+    use crate::sync::strings::relative_time;
+
+    assert_eq!(relative_time(100, 100), "Just now");
+    assert_eq!(relative_time(100, 130), "Just now");
     assert_eq!(relative_time(100, 160), "1 minute ago");
     assert_eq!(relative_time(100, 700), "10 minutes ago");
     assert_eq!(relative_time(100, 100 + 7_200), "2 hours ago");

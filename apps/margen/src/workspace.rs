@@ -803,6 +803,38 @@ fn empty_view(theme: &Theme, state: &State, pane_index: usize) -> El {
                 .color(theme.text_faint),
         );
     }
+    if state.vault_root().as_os_str().is_empty() {
+        return col()
+            .key(pane_key(pane_index, "no-vault"))
+            .w_full()
+            .h_full()
+            .center()
+            .px(32.0)
+            .gap(10.0)
+            .child(
+                text(t(Msg::NoVaultOpen))
+                    .font(theme.ui(600.0))
+                    .color(theme.text_normal),
+            )
+            .child(
+                text(t(Msg::OpenVaultHelp))
+                    .font(theme.ui(400.0))
+                    .color(theme.text_muted)
+                    .max_w(420.0)
+                    .align(rune::Align::Center)
+                    .wrap(),
+            )
+            .child(
+                crate::widgets::button(
+                    theme,
+                    &pane_key(pane_index, "open-vault"),
+                    t(Msg::OpenVault),
+                    crate::widgets::Tier::Primary,
+                )
+                .autofocus()
+                .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_vault_switcher(tx)),
+            );
+    }
     use core_config::commands as ids;
     let actions = col()
         .w_full()

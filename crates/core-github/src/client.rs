@@ -551,6 +551,26 @@ impl<H: HttpClient> GithubClient<H> {
     /// succeeds; [`BatchOutcome::git_ref`] is the proof of that, and [`BatchOutcome::blobs`]
     /// feeds the sync state.
     pub async fn commit_batch(&self, repo: &Repo, batch: &Batch) -> Result<BatchOutcome> {
+        self.commit_batch_with_progress(repo, batch, |_, _| {})
+            .await
+    }
+
+    /// Reports completed and total blob writes, once initially and after each blob.
+    ///
+    /// All blobs being written is not proof the batch was accepted. The tree, commit and ref
+    /// still need to be written before this returns successfully.
+    pub async fn commit_batch_with_progress(
+        &self,
+        repo: &Repo,
+        batch: &Batch,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<BatchOutcome> {
+        let total = batch
+            .changes
+            .iter()
+            .filter(|change| matches!(change, crate::git::FileChange::Write { .. }))
+            .count();
+        progress(0, total);
         let base_tree = self.get_commit(repo, &batch.parent).await?.tree.sha;
 
         let mut entries = Vec::with_capacity(batch.changes.len());
@@ -564,6 +584,7 @@ impl<H: HttpClient> GithubClient<H> {
                         sha: sha.clone(),
                     });
                     entries.push(NewTreeEntry::file(path.clone(), sha));
+                    progress(blobs.len(), total);
                 }
                 crate::git::FileChange::Delete { path } => {
                     entries.push(NewTreeEntry::delete(path.clone()));

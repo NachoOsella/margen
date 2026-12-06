@@ -43,7 +43,7 @@ use strings::Label;
 use crate::State;
 use crate::commands::Command;
 
-pub use engine::{PendingChanges, SyncSummary};
+pub use engine::{PendingChanges, Progress, SyncSummary};
 
 /// The environment variable that overrides the GitHub OAuth app's public client id.
 ///
@@ -60,6 +60,9 @@ const APP_CLIENT_ID_VARIABLE: &str = "MARGEN_GITHUB_APP_CLIENT_ID";
 /// build time or in the environment.
 const BUNDLED_APP_CLIENT_ID: &str = "Iv23liwbLzieDarKFkEM";
 const DEVICE_PAGE: &str = "https://github.com/login/device";
+const INSTALL_PAGE: &str = "https://github.com/apps/margen-notes/installations/new";
+const NEW_REPO_PAGE: &str = "https://github.com/new";
+const NEW_TOKEN_PAGE: &str = "https://github.com/settings/personal-access-tokens/new";
 pub const AUTO_PUSH_DEBOUNCE_SECS: f64 = 30.0;
 pub const REMOTE_POLL_INTERVAL_SECS: f64 = 60.0;
 const RETRY_DELAYS_SECS: [f64; 4] = [30.0, 60.0, 120.0, 300.0];
@@ -72,8 +75,10 @@ const REF_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncStatus {
     Disconnected,
+    Ready,
     Synced,
     Pending(usize),
+    Attention,
     Syncing,
     Conflict(usize),
     Offline,
@@ -113,7 +118,9 @@ pub enum Phase {
     RequestingCode,
     /// Waiting for the code to be typed at the verification page.
     Awaiting,
-    /// Writing the credential or the target.
+    /// Reading the vault's saved connection.
+    LoadingLink,
+    /// Checking or writing the credential or the target.
     Saving,
     /// Signed in and ready.
     Idle,
@@ -131,19 +138,23 @@ impl Phase {
 
     /// Whether the device flow or a write is under way.
     pub fn is_waiting(self) -> bool {
-        matches!(self, Self::RequestingCode | Self::Awaiting | Self::Saving)
+        matches!(
+            self,
+            Self::LoadingLink | Self::RequestingCode | Self::Awaiting | Self::Saving
+        )
     }
 
     /// The state line the panel leads with.
     pub fn title(self) -> &'static str {
         match self {
-            Self::SignedOut => "Not connected",
-            Self::RequestingCode => "Contacting GitHub",
-            Self::Awaiting => "Waiting for authorization",
-            Self::Saving => "Saving",
-            Self::Idle => "Connected",
-            Self::Running => "Syncing",
-            Self::Failed => "Sync stopped",
+            Self::SignedOut => Label::StatusDisconnected.text(),
+            Self::RequestingCode => Label::ContactingGitHub.text(),
+            Self::Awaiting => Label::WaitingAuthorization.text(),
+            Self::LoadingLink => Label::LoadingLink.text(),
+            Self::Saving => Label::SavingConnection.text(),
+            Self::Idle => Label::Connected.text(),
+            Self::Running => Label::Syncing.text(),
+            Self::Failed => Label::SyncStopped.text(),
         }
     }
 }
@@ -262,18 +273,6 @@ pub enum Pending {
     Failed,
 }
 
-impl Pending {
-    /// The panel's line under the account.
-    pub fn describe(&self) -> String {
-        match self {
-            Self::Unknown => "Local changes are not counted yet".to_owned(),
-            Self::Counting => "Counting local changes".to_owned(),
-            Self::Known(changes) => changes.describe(),
-            Self::Failed => "Local changes could not be counted".to_owned(),
-        }
-    }
-}
-
 /// An event from a task thread, or from a button.
 ///
 /// `Debug` is safe to print: a credential it carries redacts its token.
@@ -302,6 +301,8 @@ pub enum Event {
     Scanned(PendingChanges),
     /// The vault walk failed.
     ScanFailed(String),
+    /// A sync reached a new step.
+    SyncProgress(engine::Progress),
     /// A sync finished.
     Synced(Box<SyncSummary>),
     /// A sync stopped.
@@ -434,8 +435,10 @@ pub struct SyncUi {
     pub pending: Pending,
     /// The redacted error to show.
     pub error: Option<String>,
-    /// The last result line.
+    /// A notice about a connection action.
     pub notice: Option<String>,
+    last_summary: Option<SyncSummary>,
+    progress: engine::Progress,
     /// The public repository waiting for the person's confirmation.
     pub public_repository: Option<String>,
     /// What the pairing-scope check reported for the stored token.
@@ -467,10 +470,9 @@ pub struct SyncUi {
     scan_wanted: bool,
     offline: bool,
     sync_error: Option<String>,
-    /// The code the person types at [`SyncUi::verification_uri`].
+    /// The code the person types at GitHub's device authorization page.
     pub user_code: Option<String>,
-    /// The page where the code is entered.
-    pub verification_uri: Option<String>,
+    code_copied: bool,
     /// Repository field, committed on Return.
     pub repository_field: TextEdit,
     /// Branch field, committed on Return.
@@ -482,6 +484,8 @@ pub struct SyncUi {
     code: Option<DeviceCode>,
     /// Seconds between polls, raised when GitHub asks to slow down.
     interval: u64,
+    /// Rejects answers that belonged to an earlier code request, even after a retry.
+    auth_attempt: u64,
     /// Where the credential file lives.
     root: Option<PathBuf>,
     /// Whether this run may read the network or write the vault.
@@ -516,6 +520,8 @@ impl SyncUi {
             pending: Pending::Unknown,
             error: None,
             notice: None,
+            last_summary: None,
+            progress: engine::Progress::ReadingVault,
             public_repository: None,
             scope: Scope::Unknown,
             scope_error: None,
@@ -540,10 +546,11 @@ impl SyncUi {
             offline: false,
             sync_error: None,
             user_code: None,
-            verification_uri: None,
+            code_copied: false,
             now: engine::unix_now(),
             code: None,
             interval: 5,
+            auth_attempt: 0,
             root: None,
             persist: false,
             previous_focus: None,
@@ -568,7 +575,7 @@ impl SyncUi {
         self.idle_push_at = None;
         self.set_credential(GithubCredential::default());
         self.phase = if persist {
-            Phase::Saving
+            Phase::LoadingLink
         } else {
             Phase::SignedOut
         };
@@ -627,6 +634,9 @@ impl SyncUi {
     pub fn opened(&mut self, now: u64) -> Vec<Effect> {
         self.open = true;
         self.now = now;
+        if self.root.is_none() || self.phase == Phase::LoadingLink {
+            return vec![];
+        }
         if !matches!(self.pending, Pending::Known(_)) {
             self.pending = Pending::Counting;
         }
@@ -674,7 +684,6 @@ impl SyncUi {
             Event::CodeReceived(code) => {
                 self.interval = code.interval.max(5);
                 self.user_code = Some(code.user_code.clone());
-                self.verification_uri = Some(code.verification_uri.clone());
                 self.code = Some(code);
                 self.phase = Phase::Awaiting;
                 self.error = None;
@@ -706,7 +715,7 @@ impl SyncUi {
                 self.set_credential(credential);
                 self.public_repository = None;
                 self.phase = Phase::Idle;
-                self.notice = Some("Signed in".to_owned());
+                self.notice = None;
                 self.error = None;
                 self.pending = Pending::Counting;
                 let mut effects = vec![Effect::Scan];
@@ -758,7 +767,7 @@ impl SyncUi {
                 self.pending = Pending::Unknown;
                 self.copies.clear();
                 self.public_repository = None;
-                self.notice = Some("Signed out".to_owned());
+                self.notice = Some(Label::SignedOut.text().to_owned());
                 self.error = None;
                 vec![]
             }
@@ -774,11 +783,19 @@ impl SyncUi {
             }
             Event::ScanFailed(message) => {
                 self.pending = Pending::Failed;
-                self.fail(message);
+                if self.error.is_none() {
+                    self.fail(message);
+                }
+                vec![]
+            }
+            Event::SyncProgress(progress) => {
+                if self.phase == Phase::Running {
+                    self.progress = progress;
+                }
                 vec![]
             }
             Event::Synced(summary) => {
-                let summary = *summary;
+                let mut summary = *summary;
                 self.phase = Phase::Idle;
                 self.credential.last_synced_at = Some(summary.finished_at);
                 self.refresh_wanted |= summary.downloaded > 0
@@ -795,7 +812,13 @@ impl SyncUi {
                 self.last_remote_head = summary.head.clone();
                 self.reset_backoff();
                 self.sync_error = None;
-                self.notice = Some(summary.describe());
+                for warning in &mut summary.warnings {
+                    if let engine::SyncWarning::Detail(message) = warning {
+                        *message = self.redact(std::mem::take(message));
+                    }
+                }
+                self.notice = None;
+                self.last_summary = Some(summary);
                 self.error = None;
                 self.now = engine::unix_now();
                 self.pending = Pending::Counting;
@@ -811,10 +834,7 @@ impl SyncUi {
                 self.scope = Scope::Checked(PairingScopeReport::PublicRepository);
                 self.public_repository = Some(repository);
                 self.notice = None;
-                self.error = Some(
-                    "The repository is public, so anyone could read these notes. Nothing was sent."
-                        .to_owned(),
-                );
+                self.error = Some(Label::PublicRepoWarning.text().to_owned());
                 self.pending = Pending::Counting;
                 vec![Effect::Scan]
             }
@@ -1031,13 +1051,13 @@ impl SyncUi {
             TokenPoll::Expired => {
                 self.clear_code();
                 self.phase = Phase::SignedOut;
-                self.fail("the code expired before it was authorized; ask for a new one");
+                self.fail(Label::CodeExpired.text());
                 vec![]
             }
             TokenPoll::Denied => {
                 self.clear_code();
                 self.phase = Phase::SignedOut;
-                self.fail("the authorization was declined");
+                self.fail(Label::AuthorizationDeclined.text());
                 vec![]
             }
             TokenPoll::Authorized { token, scope, .. } => {
@@ -1075,9 +1095,7 @@ impl SyncUi {
         } else if credential.branch.is_empty() {
             credential.branch = GithubCredential::default().branch;
         }
-        if !credential.repository.is_empty()
-            && let Err(message) = parse_target(&credential.repository, &credential.branch)
-        {
+        if let Err(message) = parse_target(&credential.repository, &credential.branch) {
             self.fail(message);
             return vec![];
         }
@@ -1109,6 +1127,7 @@ impl SyncUi {
             self.fail(message);
             return vec![];
         }
+        self.auth_attempt += 1;
         self.phase = Phase::RequestingCode;
         vec![Effect::RequestCode]
     }
@@ -1118,6 +1137,7 @@ impl SyncUi {
         if self.phase != Phase::Awaiting && self.phase != Phase::RequestingCode {
             return vec![];
         }
+        self.auth_attempt += 1;
         self.clear_code();
         self.phase = Phase::SignedOut;
         self.error = None;
@@ -1131,14 +1151,10 @@ impl SyncUi {
 
     /// Copies a valid repository and branch from the fields into the link.
     ///
-    /// An empty repository field means the person has not set a target yet and nothing changes.
-    /// An invalid one is reported and leaves the stored target alone.
+    /// An empty or invalid field leaves the stored target alone.
     fn capture_target(&mut self) -> Result<(), String> {
         let repository = self.repository_field.text.trim().to_owned();
         let branch = self.branch_field.text.trim().to_owned();
-        if repository.is_empty() {
-            return Ok(());
-        }
         parse_target(&repository, &branch)?;
         let repository_moved = self.credential.repository != repository;
         let target_moved = repository_moved || self.credential.branch != branch;
@@ -1164,15 +1180,15 @@ impl SyncUi {
         if !self.can_start_sync() {
             return vec![];
         }
+        if !self.credential.is_linked() {
+            self.phase = Phase::SignedOut;
+            self.fail(Label::SignInFirst.text());
+            return vec![];
+        }
         // A target typed but not committed still counts: the person pressed Sync, not Return.
         if let Err(message) = self.capture_target() {
             self.phase = Phase::Failed;
             self.fail(message);
-            return vec![];
-        }
-        if !self.credential.is_linked() {
-            self.phase = Phase::SignedOut;
-            self.fail("sign in with GitHub first");
             return vec![];
         }
         self.reset_backoff();
@@ -1195,7 +1211,8 @@ impl SyncUi {
         self.remote_sync_pending = false;
         self.sync_error = None;
         self.error = None;
-        self.notice = Some("Syncing".to_owned());
+        self.notice = None;
+        self.progress = engine::Progress::ReadingVault;
         Effect::Sync(self.credential.clone())
     }
 
@@ -1215,7 +1232,7 @@ impl SyncUi {
 
     /// Removes the credential. Refused while a sync runs.
     pub fn request_sign_out(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() || self.phase == Phase::Saving {
+        if self.phase.is_running() || self.phase.is_waiting() {
             return vec![];
         }
         self.pairing.close();
@@ -1225,11 +1242,7 @@ impl SyncUi {
 
     /// Applies the repository and branch fields, writing the device file.
     pub fn save_target(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() || self.phase == Phase::Saving {
-            return vec![];
-        }
-        if self.repository_field.text.trim().is_empty() {
-            self.fail("set the repository to owner/name before syncing");
+        if self.phase.is_running() || self.phase.is_waiting() || !self.credential.is_linked() {
             return vec![];
         }
         if let Err(message) = self.capture_target() {
@@ -1237,7 +1250,7 @@ impl SyncUi {
             return vec![];
         }
         self.error = None;
-        self.notice = Some("Repository saved".to_owned());
+        self.notice = Some(Label::RepoSaved.text().to_owned());
         if !self.persist {
             return vec![];
         }
@@ -1420,7 +1433,7 @@ impl SyncUi {
 
     /// Takes the events that arrived since the last frame.
     pub fn take_events(&self) -> Vec<Event> {
-        self.worker.take()
+        self.worker.take(self.auth_attempt)
     }
 
     /// Whether the last sync changed local files; reading it clears it.
@@ -1455,6 +1468,14 @@ impl SyncUi {
             && changes.total() > 0
         {
             SyncStatus::Pending(changes.total())
+        } else if self
+            .last_summary
+            .as_ref()
+            .is_some_and(|summary| !summary.warnings.is_empty())
+        {
+            SyncStatus::Attention
+        } else if self.last_synced_at().is_none() {
+            SyncStatus::Ready
         } else {
             SyncStatus::Synced
         }
@@ -1551,6 +1572,7 @@ impl SyncUi {
         self.discard_poll = self.poll_in_flight;
         self.remote_sync_pending = false;
         self.clear_sync_error();
+        self.last_summary = None;
         self.idle_push_at = None;
         self.reset_backoff();
     }
@@ -1677,10 +1699,23 @@ impl SyncUi {
             modified: 2,
             deleted: 0,
         });
-        self.notice = Some("2 sent, 1 received, 1 conflict copy kept".to_owned());
         self.copies = vec![
             "Pitches/Local LLMs make note-taking private again (conflict 2026-11-30).md".to_owned(),
         ];
+        self.last_summary = Some(SyncSummary {
+            uploaded: 145,
+            downloaded: 41,
+            copies: self.copies.clone(),
+            warnings: vec![engine::SyncWarning::Plan(
+                core_sync::Warning::FileTooLarge {
+                    path: core_vault::VaultPath::new("Assets/example.pdf")
+                        .expect("a synthetic path"),
+                    size: core_sync::MAX_SYNC_BYTES + 1,
+                },
+            )],
+            finished_at: now.saturating_sub(420),
+            ..SyncSummary::default()
+        });
         self.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
         self.now = now;
     }
@@ -1704,7 +1739,6 @@ impl SyncUi {
         });
         self.phase = Phase::Awaiting;
         self.user_code = Some("1A2B-3C4D".to_owned());
-        self.verification_uri = Some("https://github.com/login/device".to_owned());
         self.notice = None;
         self.copies.clear();
     }
@@ -1724,7 +1758,7 @@ impl SyncUi {
     fn clear_code(&mut self) {
         self.code = None;
         self.user_code = None;
-        self.verification_uri = None;
+        self.code_copied = false;
     }
 
     /// Replaces every occurrence of the stored token with the redaction placeholder.
@@ -1766,14 +1800,13 @@ impl SyncUi {
 /// Checks `owner/name` and a branch name before they are stored.
 fn parse_target(repository: &str, branch: &str) -> Result<(), String> {
     if repository.trim().is_empty() {
-        return Err("set the repository to owner/name before syncing".to_owned());
+        return Err(Label::RepoRequired.text().to_owned());
     }
-    let invalid = || "the repository is written as owner/name, for example margen/notes".to_owned();
-    if !repository.contains('/') || core_github::Repo::parse(repository).is_err() {
-        return Err(invalid());
+    if core_github::Repo::parse(repository).is_err() {
+        return Err(Label::RepoInvalid.text().to_owned());
     }
     if branch.trim().is_empty() {
-        return Err("set the branch to sync".to_owned());
+        return Err(Label::BranchRequired.text().to_owned());
     }
     Ok(())
 }
@@ -1853,12 +1886,12 @@ impl State {
     /// Runs the scheduler from the shell's monotonic frame clock after collecting worker events.
     pub(crate) fn poll_sync_at(&mut self, now: f64, window_focused: bool, tx: &mut Tx) -> bool {
         self.sync_ui.clock = now;
-        let requested = self.sync_ui.phase == Phase::RequestingCode;
+        let previous = self.sync_ui.phase;
         let mut changed = self.poll_sync();
+        if self.sync_ui.open && previous.is_waiting() && previous != self.sync_ui.phase {
+            self.focus_sync_panel(tx);
+        }
         if self.persist {
-            if requested && self.sync_ui.open && self.sync_ui.phase == Phase::Awaiting {
-                let _ = tx.open_url(DEVICE_PAGE);
-            }
             for effect in self.sync_ui.tick(now, window_focused) {
                 self.run_sync_effect(effect);
                 changed = true;
@@ -1889,7 +1922,50 @@ impl State {
         for effect in effects {
             self.run_sync_effect(effect);
         }
-        tx.focus("sync:primary", true);
+        self.focus_sync_panel(tx);
+    }
+
+    fn focus_sync_panel(&self, tx: &mut Tx) {
+        let key = match self.sync_ui.phase {
+            Phase::SignedOut if self.sync_ui.root().is_some() => "sync:repository",
+            Phase::LoadingLink | Phase::Saving => "sync:close",
+            Phase::RequestingCode => "sync:cancel",
+            Phase::Awaiting => "sync:open-page",
+            _ => "sync:primary",
+        };
+        tx.focus(key, true);
+    }
+
+    fn open_sync_url(&mut self, url: &'static str, tx: &mut Tx) {
+        let attempt = self.sync_ui.auth_attempt;
+        let phase = self.sync_ui.phase;
+        let result = tx.open_url_then(url, move |state: &mut State, result, _| {
+            if result.is_err()
+                && state.sync_ui.open
+                && state.sync_ui.phase == phase
+                && state.sync_ui.auth_attempt == attempt
+            {
+                state.sync_ui.fail(strings::fill(Label::BrowserFailed, url));
+            }
+        });
+        if result.is_err() {
+            self.sync_ui.fail(strings::fill(Label::BrowserFailed, url));
+        }
+    }
+
+    fn copy_device_code(&mut self, tx: &mut Tx) {
+        let Some(code) = self.sync_ui.user_code.clone() else {
+            return;
+        };
+        let attempt = self.sync_ui.auth_attempt;
+        tx.copy_then(code, move |state: &mut State, result, _| {
+            if state.sync_ui.phase == Phase::Awaiting && state.sync_ui.auth_attempt == attempt {
+                state.sync_ui.code_copied = result.is_ok();
+                if result.is_err() {
+                    state.sync_ui.fail(Label::CopyFailed.text());
+                }
+            }
+        });
     }
 
     /// Hides the panel and returns focus to where it was.
@@ -1921,6 +1997,9 @@ impl State {
 
     /// Starts or continues the device flow.
     pub fn sign_in_github(&mut self) {
+        if !self.persist || self.sync_ui.root().is_none() {
+            return;
+        }
         for effect in self.sync_ui.request_sign_in() {
             self.run_sync_effect(effect);
         }
@@ -1929,6 +2008,9 @@ impl State {
     /// Validates and saves a pasted Fine-Grained PAT from the sign-in panel.
     #[allow(dead_code, reason = "called by sync/view.rs in Wave 4")]
     pub fn submit_github_pat(&mut self) {
+        if !self.persist || self.sync_ui.root().is_none() {
+            return;
+        }
         for effect in self.sync_ui.submit_pat() {
             self.run_sync_effect(effect);
         }
@@ -2108,7 +2190,7 @@ impl State {
         if std::thread::Builder::new()
             .name("margen-sync-flush".to_owned())
             .spawn(move || {
-                let _ = done_tx.send(sync_task(&run, token));
+                let _ = done_tx.send(sync_task(&run, token, |_| {}));
             })
             .is_ok()
             && let Ok(result) = done_rx.recv_timeout(std::time::Duration::from_secs(3))
@@ -2134,10 +2216,10 @@ impl State {
         };
         let worker = self.sync_ui.worker();
         match effect {
-            Effect::RequestCode => spawn_request_code(worker),
+            Effect::RequestCode => spawn_request_code(worker, self.sync_ui.auth_attempt),
             Effect::Poll { after } => {
                 if let Some(code) = self.sync_ui.poll_code() {
-                    spawn_poll(worker, code, after);
+                    spawn_poll(worker, self.sync_ui.auth_attempt, code, after);
                 }
             }
             Effect::Store(credential) => spawn_store(worker, root, credential),
@@ -2220,7 +2302,7 @@ impl CredentialGate {
 #[derive(Default)]
 struct WorkerInner {
     waker: Option<rune::Waker>,
-    events: Vec<Event>,
+    events: Vec<(Option<u64>, Event)>,
 }
 
 impl Worker {
@@ -2243,14 +2325,23 @@ impl Worker {
         }
     }
 
-    fn take(&self) -> Vec<Event> {
+    fn take(&self, auth_attempt: u64) -> Vec<Event> {
         std::mem::take(&mut self.inner.lock().unwrap().events)
+            .into_iter()
+            .filter_map(|(attempt, event)| {
+                attempt.is_none_or(|id| id == auth_attempt).then_some(event)
+            })
+            .collect()
     }
 
     fn deliver(&self, event: Event) {
+        self.deliver_event(None, event);
+    }
+
+    fn deliver_event(&self, auth_attempt: Option<u64>, event: Event) {
         let waker = {
             let mut inner = self.inner.lock().unwrap();
-            inner.events.push(event);
+            inner.events.push((auth_attempt, event));
             inner.waker.clone()
         };
         if let Some(waker) = waker {
@@ -2297,17 +2388,21 @@ fn request_code_task(client_id: String, github_app: bool) -> Result<DeviceCode, 
     }
 }
 
-fn poll_task(client_id: String, code: DeviceCode) -> Result<TokenPoll, String> {
+fn poll_task(client_id: String, code: &DeviceCode) -> Result<TokenPoll, String> {
     let flow = core_github::DeviceFlow::new(http()?, client_id);
-    match blocking(async { flow.poll(&code).await })? {
+    match blocking(async { flow.poll(code).await })? {
         Ok(poll) => Ok(poll),
         Err(error) => Err(error.to_string()),
     }
 }
 
-fn sync_task(run: &engine::Run, token: Token) -> Result<SyncSummary, engine::SyncFailure> {
+fn sync_task(
+    run: &engine::Run,
+    token: Token,
+    progress: impl FnMut(engine::Progress),
+) -> Result<SyncSummary, engine::SyncFailure> {
     let http = http().map_err(engine::SyncFailure::Local)?;
-    blocking(engine::sync(http, token, run)).map_err(engine::SyncFailure::Local)?
+    blocking(engine::sync(http, token, run, progress)).map_err(engine::SyncFailure::Local)?
 }
 
 /// Redacts a task-thread message with the token that produced it.
@@ -2325,35 +2420,40 @@ fn spawn_load(worker: Worker, root: PathBuf) {
     }
 }
 
-fn spawn_request_code(worker: Worker) {
+fn spawn_request_code(worker: Worker, attempt: u64) {
     let (client_id, github_app) = client_id();
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-code", move || {
-        task.deliver(match request_code_task(client_id, github_app) {
+        let event = match request_code_task(client_id, github_app) {
             Ok(code) => Event::CodeReceived(code),
             Err(message) => Event::CodeFailed(message),
-        });
+        };
+        task.deliver_event(Some(attempt), event);
     });
     if let Err(error) = result {
-        worker.deliver(Event::CodeFailed(error.to_string()));
+        worker.deliver_event(Some(attempt), Event::CodeFailed(error.to_string()));
     }
 }
 
-fn spawn_poll(worker: Worker, code: DeviceCode, after: u64) {
+fn spawn_poll(worker: Worker, attempt: u64, code: DeviceCode, after: u64) {
     let (client_id, _) = client_id();
     let task = worker.clone();
     let result = rune::task::spawn_after(
         "margen-sync-poll",
         std::time::Duration::from_secs(after.max(1)),
         move || {
-            task.deliver(match poll_task(client_id, code) {
+            let event = match poll_task(client_id, &code) {
                 Ok(poll) => Event::Polled(poll),
-                Err(message) => Event::PollFailed(message),
-            });
+                Err(message) => Event::PollFailed(redact::redacted(
+                    message,
+                    &[&code.device_code, &code.user_code],
+                )),
+            };
+            task.deliver_event(Some(attempt), event);
         },
     );
     if let Err(error) = result {
-        worker.deliver(Event::PollFailed(error.to_string()));
+        worker.deliver_event(Some(attempt), Event::PollFailed(error.to_string()));
     }
 }
 
@@ -2366,8 +2466,11 @@ async fn store_token<H: core_github::HttpClient>(
     root: &Path,
     credential: GithubCredential,
 ) -> Event {
+    let Ok(repo) = core_github::Repo::parse(&credential.repository) else {
+        return Event::TokenStoreFailed("expected a repository in owner/name format".to_owned());
+    };
     let token = Token::new(credential.token.clone());
-    match engine::account(http, token).await {
+    match engine::account(http, token, &repo).await {
         Ok(login) => {
             let mut stored = credential.clone();
             stored.login = Some(redact_with(&credential, login));
@@ -2463,8 +2566,17 @@ fn spawn_sync(worker: Worker, root: PathBuf, credential: GithubCredential) {
     let token = Token::new(credential.token.clone());
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-run", move || {
-        let event = match sync_task(&run, token) {
-            Ok(summary) => Event::Synced(Box::new(summary)),
+        let event = match sync_task(&run, token, |progress| {
+            task.deliver(Event::SyncProgress(progress));
+        }) {
+            Ok(mut summary) => {
+                for warning in &mut summary.warnings {
+                    if let engine::SyncWarning::Detail(message) = warning {
+                        *message = redact_with(&credential, std::mem::take(message));
+                    }
+                }
+                Event::Synced(Box::new(summary))
+            }
             Err(engine::SyncFailure::PublicRepository(repository)) => {
                 Event::PublicRepository(repository)
             }

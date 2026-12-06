@@ -98,7 +98,8 @@ jobs:
           set -euo pipefail
           for file in index.html favicon.svg manifest.webmanifest icon-192.png icon-512.png .nojekyll \
             assets/index-*.js assets/indexWorker-*.js assets/margen_web_next_index_bg-*.wasm \
-            vault/index.html vault/app.js vault/app_bg.wasm vault/Inter-Regular.ttf; do
+            vault/index.html vault/manifest.webmanifest vault/favicon.svg vault/icon-192.png vault/icon-512.png \
+            vault/app.js vault/app_bg.wasm vault/Inter-Regular.ttf; do
             if [[ ! -s "$file" ]]; then
               echo "missing or empty: $file" >&2
               exit 1

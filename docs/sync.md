@@ -4,15 +4,19 @@ Each vault can connect to a private GitHub repository and choose a branch. The d
 
 ## Connecting
 
-- On desktop, authorize through [device flow](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow) or supply a fine-grained token. Keep the credential in the system keyring, outside the vault.
-- The setup wizard should let users create a private repository or select an existing one. Verify in the prototype how to initialize an empty repository and which permissions each operation requires. A token scoped to an existing repository does not grant permission to create repositories.
-- For editing and syncing with a fine-grained token, scope it to the vault repository and grant Contents read and write access. In a browser, follow the [web pairing flow](web.md#pairing).
+1. In desktop Margen, open the folder you want to sync. You can browse for a folder, enter its path, or select a recent vault. Open **GitHub sync** from the ribbon or command palette.
+2. Use an existing private repository or create one on GitHub. Enter `owner/name` and the branch in Margen. Use the repository's default branch for an empty repository.
+3. Install the [Margen GitHub App](https://github.com/apps/margen-notes/installations/new) and grant it access to the chosen repository. Back in Margen, select **Get a GitHub code**. Open [github.com/login/device](https://github.com/login/device), enter the code shown in Margen, and approve access. Margen checks the authorization in the background. If the code expires, request a new one.
 
-### In the app
+To skip the GitHub App, create a fine-grained personal access token giving **Contents** read and write access to only that repository. Paste it into the token field and select **Sign in with token**. For browser setup, follow the [web pairing flow](web.md#pairing).
 
-The sync panel lists the account, the last sync, the local changes waiting to be pushed, and one manual **Sync now** button. Open it from the ribbon or from the palette (`GitHub: Open the sync panel`).
+Margen checks access to the selected repository before saving the credential in `.app/local/github.toml`. The sync planner excludes that directory. The Margen GitHub App's public client ID ships with the build. `MARGEN_GITHUB_APP_CLIENT_ID` can select a different GitHub App, and the legacy `MARGEN_GITHUB_CLIENT_ID` can select an OAuth App. Neither requires a client secret.
 
-- Sign-in uses the device flow. The panel shows the code and the GitHub page, opens GitHub in the system browser when the code is ready, polls on a task thread, and stores the token in `.app/local/github.toml`, a reserved tree the planner never uploads. The Margen GitHub App's public client ID ships with the build, so sign-in works on a fresh install; `MARGEN_GITHUB_APP_CLIENT_ID` (or the legacy OAuth App `MARGEN_GITHUB_CLIENT_ID`) overrides it for a different App. Only client IDs are used, never a client secret.
+### During and after a sync
+
+- Select **Sync now** to compare the vault with GitHub. The first sync can take several minutes. The panel shows the current step, including file counts during uploads and downloads. Closing the panel does not stop the sync. Desktop requests have a 10-second connection timeout and a 45-second timeout per request, not per sync batch.
+- Check **Last result** for files sent or received and any conflict copies. Open a conflict copy from the panel to compare versions and choose which one to keep. Margen moves the other version to the vault trash. Sync again to send the resolution.
+- **Local changes** counts files that differ from the last synced state. If files are still pending, check **Details from the last sync** for skipped files or warnings. Save any further edits, fix what the details report, and retry. For example, exclude files over 50 MiB in `.syncignore` if they should stay local.
 - One sync runs at a time. A second press, a sign-out, or a target change is ignored while a batch is in flight.
 - Every local write checks the blob the plan expected first, so an edit made during the sync aborts that path instead of losing it. A conflict that cannot be merged keeps the remote version as `<note> (conflict <YYYY-MM-DD>).md`; a remote deletion moves the local copy into `.trash/`.
 - If the branch moved between the comparison and the batch, the sync stops before writing anything and asks for another run.
@@ -36,7 +40,7 @@ Desktop keeps working offline. Retain pending changes through a disconnect and r
 
 - If both sides edited a note since its last synced version, try a line-based three-way merge. If it fails, keep the local note and save a remote copy, for example `note (conflict 2026-11-29).md`. Show both versions so the user can resolve the conflict without losing data. If either listing is incomplete, defer conflicts until a complete snapshot; a truncated tree can hide a file that the copy would replace.
 - The study log needs [event-level reconciliation](study.md#persistence), not the merge used for notes. Define and test how to handle a deletion or rename concurrent with an edit.
-- `.syncignore` follows `.gitignore` syntax. Malformed rules are skipped and reported, as Git does. Do not upload files over 50 MB; report which files were skipped. Do not sync rebuildable indexes or credentials.
+- `.syncignore` follows `.gitignore` syntax. Malformed rules are skipped and reported, as Git does. Margen skips uploads over 50 MiB and lists the files in the result. It does not sync rebuildable indexes or credentials.
 - P1 adds per-note version history with diffs and restore.
 
 ## Acceptance tests

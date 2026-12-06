@@ -378,7 +378,6 @@ impl State {
 
     /// `persist` is false for headless runs and tests: settings changes apply but are not saved.
     pub(crate) fn open_with(candidates: Vec<PathBuf>, sync: bool, persist: bool) -> Self {
-        let loader = Loader::default();
         let mut state = Self {
             panes: vec![Pane::new(Tab::empty(0))],
             active_pane: 0,
@@ -395,7 +394,7 @@ impl State {
             mermaid_widths: HashMap::new(),
             error: None,
             notice: None,
-            loading: true,
+            loading: !candidates.is_empty(),
             sidebar_open: true,
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
@@ -450,11 +449,14 @@ impl State {
             indexed_saves: HashMap::new(),
             draft_dirs: Vec::new(),
             disk_epoch: 0,
-            loader,
+            loader: Loader::default(),
             saver: save::Saver::default(),
             scratch: rune::TextEdit::new(""),
             embeds: embeds::Embeds::with_sync(sync),
         };
+        if candidates.is_empty() {
+            return state;
+        }
         if sync {
             let loaded = vault::load_vault(&candidates);
             state.apply_vault(loaded);
@@ -462,85 +464,6 @@ impl State {
             state.loader.start_vault(candidates);
         }
         state
-    }
-
-    pub fn failed(error: String) -> Self {
-        Self {
-            panes: vec![Pane::new(Tab::empty(0))],
-            active_pane: 0,
-            more_menu: None,
-            tab_menu: None,
-            graph: graph::GraphState::default(),
-            zen: zen::ZenState::default(),
-            help_open: false,
-            image_lightbox: None,
-            tree: VaultTree::default(),
-            expanded: HashSet::new(),
-            toggled_callouts: HashSet::new(),
-            mermaid_source: HashSet::new(),
-            mermaid_widths: HashMap::new(),
-            error: Some(error),
-            notice: None,
-            loading: false,
-            sidebar_open: true,
-            status_bar_open: true,
-            sidebar_panel: sidebar::Panel::Files,
-            explorer_sort: Default::default(),
-            search: search::Search::default(),
-            sidebar_width: theme::SIDEBAR_WIDTH,
-            window_width: 1500.0,
-            window_height: 0.0,
-            workspace_width: None,
-            split_ratio: 0.5,
-            hovered_splitter: None,
-            dragging_splitter: None,
-            device_path: None,
-            device_saver: None,
-            right: rightpanel::RightSidebar::default(),
-            settings: settings::SettingsUi::new(),
-            sync_ui: sync::SyncUi::new(),
-            ai: ai::AiShell::new(),
-            notes: notes_ops::Notes::default(),
-            bookmarks: Default::default(),
-            template_picker: Default::default(),
-            trash_dialog: None,
-            recent_vaults: Vec::new(),
-            vault_switcher: vault_switcher::VaultSwitcherState::default(),
-            last_clock: 0.0,
-            command_language: i18n::active(),
-            pdf: pdf::Viewer::with_sync(true),
-            commands: command_registry(),
-            palette: Palette::new(),
-            wikilinks: wikilinks::Links::default(),
-            find: find::Find::default(),
-            link_complete: link_complete::Completion::default(),
-            study: study::Study::new(true),
-            props: properties::PropsUi::default(),
-            hotkeys: Hotkeys::new(Keybindings::defaults()),
-            recent: Vec::new(),
-            revision: 0,
-            index: Arc::new(Index::new()),
-            index_revision: 0,
-            index_epoch: 0,
-            index_queue: Vec::new(),
-            index_sent: None,
-            tree_index: TreeIndex::default(),
-            root: PathBuf::new(),
-            sync: true,
-            persist: false,
-            next_tab_id: 0,
-            next_request: 0,
-            next_save_request: 0,
-            refresh_save_watermark: 0,
-            refresh_load_watermark: 0,
-            indexed_saves: HashMap::new(),
-            draft_dirs: Vec::new(),
-            disk_epoch: 0,
-            loader: Loader::default(),
-            saver: save::Saver::default(),
-            scratch: rune::TextEdit::new(""),
-            embeds: embeds::Embeds::with_sync(true),
-        }
     }
 
     pub(crate) fn saver(&self) -> &save::Saver {
@@ -2445,9 +2368,9 @@ pub fn pane_key(pane: usize, suffix: &str) -> String {
     format!("pane:{pane}:{suffix}")
 }
 
-fn vault_candidates() -> Result<Vec<PathBuf>, String> {
+fn vault_candidates() -> Vec<PathBuf> {
     if let Some(argument) = rune::extra_args().iter().find(|arg| !arg.starts_with('-')) {
-        return Ok(vec![PathBuf::from(argument)]);
+        return vec![PathBuf::from(argument)];
     }
     if !rune::is_headless()
         && let Some(path) = device::default_path()
@@ -2459,30 +2382,20 @@ fn vault_candidates() -> Result<Vec<PathBuf>, String> {
             .filter(|dir| dir.is_dir())
             .collect();
         if !recent.is_empty() {
-            return Ok(recent);
+            return recent;
         }
     }
-    if cfg!(debug_assertions) {
-        return Ok(vec![
+    if cfg!(debug_assertions) && rune::is_headless() {
+        return vec![
             PathBuf::from("fixtures/sample-vault"),
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sample-vault"),
-        ]);
+        ];
     }
-    Err("usage: margen <vault-dir>".to_owned())
+    Vec::new()
 }
 
 fn init() -> State {
-    let mut state = match vault_candidates() {
-        Ok(candidates) => State::open(candidates, rune::is_headless()),
-        Err(error) => {
-            let mut state = State::failed(error);
-            if !rune::is_headless() {
-                state.sync = false;
-                state.persist = true;
-            }
-            state
-        }
-    };
+    let mut state = State::open(vault_candidates(), rune::is_headless());
     // Headless runs keep the default sizes, so a snapshot never depends on the machine
     // that rendered it; `attach_device` also refuses to run headless.
     state.attach_device(device::default_path());
@@ -3060,6 +2973,32 @@ fn scene_sync(state: &mut State) {
     state.open_sync_panel(&mut tx);
 }
 
+fn scene_no_vault(state: &mut State) {
+    if state.sync {
+        *state = State::open(Vec::new(), true);
+    }
+}
+
+fn scene_sync_progress(state: &mut State) {
+    scene_sync(state);
+    let _ = state.sync_ui.request_sync();
+    state
+        .sync_ui
+        .apply(sync::Event::SyncProgress(sync::Progress::Uploading {
+            completed: 47,
+            total: 501,
+        }));
+}
+
+fn scene_sync_result_es(state: &mut State) {
+    scene_sync(state);
+    state.sync_ui.pending = sync::Pending::Known(sync::PendingChanges {
+        added: 2,
+        ..sync::PendingChanges::default()
+    });
+    state.settings.config.general.language = core_config::Language::Es;
+}
+
 fn scene_sync_conflict(state: &mut State) {
     scene_sync(state);
     let copy_path =
@@ -3475,6 +3414,9 @@ fn main() {
             ("properties-edit", properties::scene),
             ("settings", scene_settings),
             ("sync", scene_sync),
+            ("no-vault", scene_no_vault),
+            ("sync-progress", scene_sync_progress),
+            ("sync-result-es", scene_sync_result_es),
             ("sync-conflict", scene_sync_conflict),
             ("sync-signed-out", scene_sync_signed_out),
             ("sync-sign-in", scene_sync_sign_in),

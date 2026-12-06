@@ -58,6 +58,24 @@ pub struct Run {
     pub now: SystemTime,
 }
 
+/// Work in progress. A blob is staged before the ref update accepts the batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    ReadingVault,
+    CheckingGitHub,
+    Comparing,
+    Uploading { completed: usize, total: usize },
+    Publishing,
+    Downloading { completed: usize, total: usize },
+    Saving,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncWarning {
+    Plan(core_sync::Warning),
+    Detail(String),
+}
+
 /// What a finished sync did, for the panel and the last-sync line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncSummary {
@@ -71,8 +89,8 @@ pub struct SyncSummary {
     pub deleted_remotely: usize,
     /// Conflict copies written, oldest first.
     pub copies: Vec<String>,
-    /// Work the plan skipped, in the planner's words.
-    pub warnings: Vec<String>,
+    /// Work the plan skipped or could not finish.
+    pub warnings: Vec<SyncWarning>,
     /// When the session finished, in seconds since the Unix epoch.
     pub finished_at: u64,
     /// The commit the remote ended on, when it has one.
@@ -86,42 +104,6 @@ impl SyncSummary {
             && self.downloaded == 0
             && self.deleted_locally == 0
             && self.deleted_remotely == 0
-    }
-
-    /// The one-line result the panel shows.
-    pub fn describe(&self) -> String {
-        if self.is_quiet() {
-            return if self.copies.is_empty() {
-                "Already up to date".to_owned()
-            } else {
-                let noun = if self.copies.len() == 1 {
-                    "copy"
-                } else {
-                    "copies"
-                };
-                format!("{} conflict {noun} kept", self.copies.len())
-            };
-        }
-        let mut parts = Vec::new();
-        if self.uploaded > 0 {
-            parts.push(format!("{} sent", self.uploaded));
-        }
-        if self.downloaded > 0 {
-            parts.push(format!("{} received", self.downloaded));
-        }
-        let deleted = self.deleted_locally + self.deleted_remotely;
-        if deleted > 0 {
-            parts.push(format!("{deleted} removed"));
-        }
-        if !self.copies.is_empty() {
-            let noun = if self.copies.len() == 1 {
-                "copy"
-            } else {
-                "copies"
-            };
-            parts.push(format!("{} conflict {noun} kept", self.copies.len()));
-        }
-        parts.join(", ")
     }
 }
 
@@ -176,24 +158,6 @@ impl PendingChanges {
     /// Total number of local changes.
     pub fn total(&self) -> usize {
         self.added + self.modified + self.deleted
-    }
-
-    /// The panel's one-line description.
-    pub fn describe(&self) -> String {
-        if self.total() == 0 {
-            return "No local changes".to_owned();
-        }
-        let mut parts = Vec::new();
-        if self.added > 0 {
-            parts.push(format!("{} new", self.added));
-        }
-        if self.modified > 0 {
-            parts.push(format!("{} edited", self.modified));
-        }
-        if self.deleted > 0 {
-            parts.push(format!("{} deleted", self.deleted));
-        }
-        format!("{} not synced yet: {}", self.total(), parts.join(", "))
     }
 }
 
@@ -603,10 +567,28 @@ fn remote_listing(tree: &Tree, ignore: &SyncIgnore) -> (BTreeMap<VaultPath, Stri
 }
 
 /// Reads the account behind a token, for the panel's "signed in as" line.
-pub async fn account<H: HttpClient>(http: H, token: Token) -> Result<String, SyncFailure> {
+pub async fn account<H: HttpClient>(
+    http: H,
+    token: Token,
+    repo: &Repo,
+) -> Result<String, SyncFailure> {
     let client = GithubClient::new(http, token);
     let user = client.user().await?;
+    let info = client.repo(repo).await?;
+    check_push_access(repo, &info)?;
     Ok(user.login)
+}
+
+fn check_push_access(repo: &Repo, info: &core_github::RepoInfo) -> Result<(), SyncFailure> {
+    if info
+        .permissions
+        .is_some_and(|permissions| !permissions.push)
+    {
+        return Err(SyncFailure::Refused(format!(
+            "the account cannot push to {repo}"
+        )));
+    }
+    Ok(())
 }
 
 /// Runs one sync session.
@@ -614,7 +596,9 @@ pub async fn sync<H: HttpClient>(
     http: H,
     token: Token,
     run: &Run,
+    mut progress: impl FnMut(Progress),
 ) -> Result<SyncSummary, SyncFailure> {
+    progress(Progress::ReadingVault);
     let root = run.root.as_path();
     let fs = LocalFs::open(root)
         .map_err(|error| SyncFailure::Local(format!("{}: {error}", root.display())))?;
@@ -630,16 +614,9 @@ pub async fn sync<H: HttpClient>(
     let snapshot = Snapshot::new(listing.files);
     let client = GithubClient::new(http, token);
 
+    progress(Progress::CheckingGitHub);
     let info = client.repo(&run.repo).await?;
-    if info
-        .permissions
-        .is_some_and(|permissions| !permissions.push)
-    {
-        return Err(SyncFailure::Refused(format!(
-            "the account cannot push to {}",
-            run.repo
-        )));
-    }
+    check_push_access(&run.repo, &info)?;
     if !info.private && !public_confirmed(root, &run.repo) {
         return Err(SyncFailure::PublicRepository(run.repo.to_string()));
     }
@@ -648,6 +625,7 @@ pub async fn sync<H: HttpClient>(
     let tree = client.get_tree(&run.repo, commit.tree_sha()).await?;
     let (remote, remote_complete) = remote_listing(&tree, &ignore);
 
+    progress(Progress::Comparing);
     let changes = detect_changes(&snapshot.blobs, &state, &target, &remote);
     let remote_contents = read_remote_contents(&client, &run.repo, &remote, &changes).await?;
     let bases = read_bases(&fs, &state, &changes);
@@ -674,12 +652,14 @@ pub async fn sync<H: HttpClient>(
     .map_err(|error| SyncFailure::Plan(error.to_string()))?;
 
     let mut summary = SyncSummary {
-        finished_at: now,
+        warnings: plan
+            .warnings
+            .iter()
+            .cloned()
+            .map(SyncWarning::Plan)
+            .collect(),
         ..SyncSummary::default()
     };
-    for warning in &plan.warnings {
-        summary.warnings.push(warning.to_string());
-    }
 
     // 1. The plan is only safe while the branch still points at the commit it read. Ask again:
     //    the first answer is a few requests old and another device may have pushed since.
@@ -725,9 +705,23 @@ pub async fn sync<H: HttpClient>(
             // Every remote change was skipped; do not move the branch for nothing.
             blocked.remote_commit = true;
         } else {
-            match client.commit_batch(&run.repo, &batch).await {
+            let result = client
+                .commit_batch_with_progress(&run.repo, &batch, |completed, total| {
+                    progress(if completed == total {
+                        Progress::Publishing
+                    } else {
+                        Progress::Uploading { completed, total }
+                    });
+                })
+                .await;
+            match result {
                 Ok(outcome) => {
                     summary.head = Some(outcome.commit);
+                    summary.uploaded = plan
+                        .uploads
+                        .iter()
+                        .filter(|upload| !blocked.skips(upload.group))
+                        .count();
                     summary.deleted_remotely = plan
                         .deletions
                         .iter()
@@ -755,14 +749,21 @@ pub async fn sync<H: HttpClient>(
             &mut blocked,
             &mut summary,
             &mut written,
+            &mut progress,
         )
         .await?;
     }
 
+    progress(Progress::Saving);
     apply_state(&mut state, &plan, &blocked, &snapshot, &mut written);
     write_state(&fs, &state)?;
-    cache_bases(&fs, &written, &mut summary.warnings);
-    prune_cache(root, &state, &mut summary.warnings);
+    let mut cache_warnings = Vec::new();
+    cache_bases(&fs, &written, &mut cache_warnings);
+    prune_cache(root, &state, &mut cache_warnings);
+    summary
+        .warnings
+        .extend(cache_warnings.into_iter().map(SyncWarning::Detail));
+    summary.finished_at = unix_now();
 
     Ok(summary)
 }
@@ -928,7 +929,9 @@ impl Blocked {
 }
 
 fn note_skip(summary: &mut SyncSummary, path: &VaultPath, reason: &str) {
-    summary.warnings.push(format!("{} {reason}", path.as_str()));
+    summary
+        .warnings
+        .push(SyncWarning::Detail(format!("{} {reason}", path.as_str())));
 }
 
 fn apply_local_deletions(
@@ -1031,13 +1034,11 @@ fn apply_uploads(
         if upload.content == expected {
             // The planner wants the bytes the file already holds: writing would only move the
             // original into `.trash` for no gain.
-            summary.uploaded += 1;
             written.insert(upload.path.clone(), upload.content.clone());
             continue;
         }
         match block_on(fs.replace_if(&upload.path, expected, &upload.content)) {
             Ok(core_vault::ReplaceOutcome::Replaced) => {
-                summary.uploaded += 1;
                 written.insert(upload.path.clone(), upload.content.clone());
             }
             Ok(core_vault::ReplaceOutcome::Changed) => {
@@ -1070,8 +1071,11 @@ async fn apply_downloads<H: HttpClient>(
     blocked: &mut Blocked,
     summary: &mut SyncSummary,
     written: &mut BTreeMap<VaultPath, Vec<u8>>,
+    progress: &mut impl FnMut(Progress),
 ) -> Result<(), SyncFailure> {
-    for download in &plan.downloads {
+    let total = plan.downloads.len();
+    for (completed, download) in plan.downloads.iter().enumerate() {
+        progress(Progress::Downloading { completed, total });
         if blocked.skips(download.group) {
             continue;
         }
@@ -1308,33 +1312,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         year += 1;
     }
     (year, month, day)
-}
-
-/// "just now", "8 minutes ago" or the date, for the last-sync line.
-pub fn relative_time(then: u64, now: u64) -> String {
-    if then >= now {
-        return "just now".to_owned();
-    }
-    let elapsed = now - then;
-    match elapsed {
-        0..=59 => "just now".to_owned(),
-        60..=5_399 => {
-            let minutes = elapsed / 60;
-            let noun = if minutes == 1 { "minute" } else { "minutes" };
-            format!("{minutes} {noun} ago")
-        }
-        5_400..=129_599 => {
-            let hours = elapsed / 3_600;
-            let noun = if hours == 1 { "hour" } else { "hours" };
-            format!("{hours} {noun} ago")
-        }
-        129_600..=2_591_999 => {
-            let days = elapsed / 86_400;
-            let noun = if days == 1 { "day" } else { "days" };
-            format!("{days} {noun} ago")
-        }
-        _ => date_string(then),
-    }
 }
 
 /// The device name the commit message carries.

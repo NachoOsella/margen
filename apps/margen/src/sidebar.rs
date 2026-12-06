@@ -113,6 +113,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             Panel::Bookmarks => "sidebar-bookmarks",
         });
     panel = match state.sidebar_panel {
+        Panel::Files if state.vault_root().as_os_str().is_empty() => panel,
         Panel::Files => panel
             .child(toolbar(theme, state))
             .child(explorer(theme, state)),

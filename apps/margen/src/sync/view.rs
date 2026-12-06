@@ -9,7 +9,7 @@ use core_sync::DiffLine;
 use rune::{Color, Cursor, El, ScrollSpec, Shape, Tx, col, el, icon, row, text};
 
 use super::history::restore_blocker;
-use super::strings::{self, Label};
+use super::strings::{self, Label, label};
 use super::{ConflictChoice, Pending, Phase, Scope};
 use crate::State;
 use crate::icons;
@@ -64,6 +64,7 @@ fn header(theme: &Theme, state: &State) -> El {
         )
         .child(
             if state.sync_ui.phase == Phase::SignedOut
+                || state.sync_ui.phase.is_waiting()
                 || state.sync_ui.history.open
                 || state.sync_ui.pairing.open
             {
@@ -81,7 +82,7 @@ fn title(state: &State) -> &'static str {
     } else if state.sync_ui.history.open {
         strings::label(Label::NoteHistory)
     } else {
-        "GitHub sync"
+        label(Label::Title)
     }
 }
 
@@ -130,61 +131,164 @@ fn body(theme: &Theme, state: &State) -> El {
         return body.child(pairing_view(theme, state));
     }
 
-    if let Some(error) = &ui.error {
-        body = body.child(banner(theme, "sync:error", error, theme.warning));
-    }
-
-    match ui.phase {
-        Phase::Awaiting | Phase::RequestingCode => body = body.child(device_flow(theme, state)),
-        Phase::SignedOut => body = body.child(signed_out(theme, state)),
-        _ => body = body.child(connected(theme, state)),
-    }
-
-    if !ui.copies.is_empty() {
-        let mut copies = col().key("sync:copies").w_full().gap(2.0);
-        copies = copies.child(
-            text(strings::label(Label::ConflictCopies))
-                .font(theme.palette_footer())
-                .color(theme.text_faint)
-                .mb(2.0),
-        );
-        for (index, copy) in ui.copies.iter().take(4).enumerate() {
-            copies = copies.child(copy_row(theme, index, copy));
+    if ui.root().is_none() {
+        if state.loading {
+            return body.child(muted(theme, "sync:opening-vault", Label::OpeningVault));
         }
-        body = body.child(copies);
+        if let Some(error) = &state.error {
+            body =
+                body.child(banner(theme, "sync:vault-error", error, theme.warning).role("alert"));
+        }
+        return body
+            .child(muted(theme, "sync:no-vault", Label::NeedsVault))
+            .child(row().child(primary(
+                theme,
+                crate::i18n::t(crate::i18n::Msg::OpenVault),
+                true,
+                |state, tx| state.open_vault_switcher(tx),
+            )));
     }
 
-    body
+    if let Some(error) = &ui.error {
+        body = body.child(banner(theme, "sync:error", error, theme.warning).role("alert"));
+        if let Some(hint) = failure_hint(ui, error) {
+            body = body.child(muted(theme, "sync:error-next", hint));
+        }
+    }
+
+    if ui.phase == Phase::SignedOut
+        && let Some(notice) = &ui.notice
+    {
+        body = body.child(
+            banner(theme, "sync:signed-out-notice", notice, theme.text_normal).role("status"),
+        );
+    }
+    let section = match ui.phase {
+        Phase::Awaiting | Phase::RequestingCode => device_flow(theme, state),
+        Phase::LoadingLink | Phase::Saving => banner(
+            theme,
+            "sync:connection-wait",
+            ui.phase.title(),
+            theme.text_normal,
+        )
+        .role("status"),
+        Phase::SignedOut => signed_out(theme, state),
+        _ => connected(theme, state),
+    };
+    body.child(section)
+}
+
+fn failure_hint(ui: &super::SyncUi, error: &str) -> Option<Label> {
+    let detail = error.strip_prefix("GitHub: ").unwrap_or(error);
+    if ui.offline || detail.starts_with("GitHub request failed:") {
+        Some(Label::RetryGitHub)
+    } else if ui.retry_count > 0 {
+        Some(Label::RetryLater)
+    } else if detail.starts_with("GitHub rejected the token:") {
+        Some(if ui.phase == Phase::SignedOut {
+            Label::RetryAuthorization
+        } else {
+            Label::ReplaceToken
+        })
+    } else if [
+        "GitHub found nothing:",
+        "GitHub denied access:",
+        "the account cannot push",
+    ]
+    .iter()
+    .any(|prefix| detail.starts_with(prefix))
+    {
+        Some(Label::CheckAccess)
+    } else if detail.contains("has no branch") || detail.contains("its default branch is") {
+        Some(Label::ChooseBranch)
+    } else if ui.phase == Phase::SignedOut && detail.starts_with("device flow failed:") {
+        Some(Label::RetryAuthorization)
+    } else {
+        None
+    }
+}
+
+fn heading(theme: &Theme, label: Label) -> El {
+    text(label.text())
+        .font(theme.ui(600.0))
+        .color(theme.text_normal)
+        .wrap()
+}
+
+fn link_button(theme: &Theme, key: &str, label: Label, url: &'static str) -> El {
+    secondary(theme, label.text(), true, move |state, tx| {
+        state.open_sync_url(url, tx)
+    })
+    .key(key)
 }
 
 fn signed_out(theme: &Theme, state: &State) -> El {
-    let waiting = state.sync_ui.phase == Phase::RequestingCode;
+    let (client_id, github_app) = super::client_id();
+    let bundled = client_id == super::BUNDLED_APP_CLIENT_ID;
+    let mut auth = col()
+        .key("sync:authorize")
+        .w_full()
+        .gap(8.0)
+        .child(heading(theme, Label::Authorize))
+        .child(muted(
+            theme,
+            "sync:authorize-help",
+            match (github_app, bundled) {
+                (true, true) => Label::InstallHelp,
+                (true, false) => Label::CustomInstallHelp,
+                (false, _) => Label::OAuthHelp,
+            },
+        ));
+    if github_app && bundled {
+        auth = auth.child(row().child(link_button(
+            theme,
+            "sync:install",
+            Label::InstallApp,
+            super::INSTALL_PAGE,
+        )));
+    }
     col()
         .key("sync:signed-out")
         .w_full()
         .gap(12.0)
-        .child(target_fields(theme, state))
         .child(
-            row()
+            col()
+                .key("sync:choose-repository")
                 .w_full()
-                .gap(10.0)
-                .items_center()
-                .child(primary(
+                .gap(8.0)
+                .child(heading(theme, Label::ChooseRepo))
+                .child(muted(theme, "sync:repo-help", Label::RepoHelp))
+                .child(row().child(link_button(
                     theme,
-                    "Sign in with GitHub",
-                    !waiting,
-                    |state: &mut State, _: &mut Tx| state.sign_in_github(),
-                ))
-                .child(if waiting {
-                    text("Requesting a code")
-                        .font(theme.palette_footer())
-                        .color(theme.text_faint)
-                } else {
-                    el().w(0.0).h(0.0)
-                }),
+                    "sync:new-repo",
+                    Label::NewRepo,
+                    super::NEW_REPO_PAGE,
+                )))
+                .child(target_fields(theme, state)),
         )
+        .child(auth.child(
+            row().child(primary(theme, Label::GetCode.text(), true, |state, tx| {
+                state.sign_in_github();
+                if state.sync_ui.phase == Phase::RequestingCode {
+                    tx.focus("sync:cancel", true);
+                }
+            })),
+        ))
         .child(or_rule(theme))
-        .child(pat_row(theme, state, !waiting))
+        .child(
+            col()
+                .key("sync:token")
+                .w_full()
+                .gap(8.0)
+                .child(muted(theme, "sync:token-help", Label::TokenHelp))
+                .child(row().child(link_button(
+                    theme,
+                    "sync:new-token",
+                    Label::CreateToken,
+                    super::NEW_TOKEN_PAGE,
+                )))
+                .child(pat_row(theme, state, true)),
+        )
 }
 
 /// A hairline with "or" at its middle, between two ways to sign in.
@@ -234,7 +338,7 @@ fn pat_row(theme: &Theme, state: &State, enabled: bool) -> El {
                 strings::label(Label::PatInput),
                 enabled,
                 |state| &mut state.sync_ui.pat_field,
-                |_| {},
+                State::submit_github_pat,
             )
             .grow(1.0)
             .min_w(0.0),
@@ -244,8 +348,6 @@ fn pat_row(theme: &Theme, state: &State, enabled: bool) -> El {
 
 fn device_flow(theme: &Theme, state: &State) -> El {
     let ui = &state.sync_ui;
-    let code = ui.user_code.clone().unwrap_or_default();
-    let url = super::DEVICE_PAGE;
     let mut card = col()
         .key("sync:device")
         .w_full()
@@ -253,59 +355,64 @@ fn device_flow(theme: &Theme, state: &State) -> El {
         .padding(16.0)
         .radius(theme::SYNC_RADIUS)
         .fill(theme.code_bg)
-        .border(1.0, theme.border);
-    // The card's actions sit on one row at their own width, so neither reads as a field.
+        .border(1.0, theme.border)
+        .child(heading(
+            theme,
+            if ui.phase == Phase::Awaiting {
+                Label::WaitingAuthorization
+            } else {
+                Label::ContactingGitHub
+            },
+        ));
     let mut actions = row().gap(8.0).items_center().flex_wrap();
-    if code.is_empty() {
-        card = card.child(
-            text("Waiting for a code from GitHub")
-                .font(theme.ui(400.0))
-                .color(theme.text_muted),
-        );
-    } else {
+    if let Some(code) = &ui.user_code {
         card = card
+            .child(info_row(
+                theme,
+                "sync:device-repository",
+                Label::Repository.text(),
+                ui.repository().to_owned(),
+            ))
+            .child(muted(theme, "sync:enter-code", Label::EnterCode))
             .child(
-                text("Enter this code at GitHub")
-                    .font(theme.palette_footer())
-                    .color(theme.text_faint),
-            )
-            .child(
-                text(code)
+                text(code.clone())
                     .key("sync:code")
                     .font(theme.mono_at(theme::SYNC_CODE_SIZE).tracking(2.0))
                     .color(theme.text_normal),
             )
-            .child(
-                text(url)
-                    .key("sync:url")
-                    .font(theme.mono_at(12.0))
-                    .color(theme.accent),
-            )
-            .child(
-                text("The panel continues by itself once GitHub confirms the code.")
-                    .font(theme.palette_footer())
-                    .color(theme.text_faint)
-                    .w_full()
-                    .wrap(),
-            );
-        actions = actions.child(
-            secondary(
+            .child(muted(theme, "sync:auto-continue", Label::AutoContinue));
+        actions = actions
+            .child(link_button(
                 theme,
-                "Open the GitHub page",
-                true,
-                move |_: &mut State, tx: &mut Tx| {
-                    let _ = tx.open_url(url);
-                },
-            )
-            .key("sync:open-page"),
-        );
+                "sync:open-page",
+                Label::OpenCodePage,
+                super::DEVICE_PAGE,
+            ))
+            .child(
+                secondary(
+                    theme,
+                    if ui.code_copied {
+                        Label::CodeCopied
+                    } else {
+                        Label::CopyCode
+                    }
+                    .text(),
+                    true,
+                    |state, tx| {
+                        state.copy_device_code(tx);
+                    },
+                )
+                .key("sync:copy-code"),
+            );
+    } else {
+        card =
+            card.child(muted(theme, "sync:requesting-code", Label::RequestingCode).role("status"));
     }
     card.child(
         actions.child(
-            secondary(theme, "Cancel", true, |state: &mut State, _: &mut Tx| {
-                for effect in state.sync_ui.cancel_sign_in() {
-                    state.run_sync_effect(effect);
-                }
+            secondary(theme, Label::Cancel.text(), true, |state, tx| {
+                state.sync_ui.cancel_sign_in();
+                state.focus_sync_panel(tx);
             })
             .key("sync:cancel")
             .autofocus(),
@@ -317,38 +424,109 @@ fn connected(theme: &Theme, state: &State) -> El {
     let ui = &state.sync_ui;
     let running = ui.phase == Phase::Running;
     let mut body = col().key("sync:connected").w_full().gap(10.0);
+    if running {
+        body = body
+            .child(
+                banner(
+                    theme,
+                    "sync:progress",
+                    &strings::progress(ui.progress),
+                    theme.accent,
+                )
+                .role("status"),
+            )
+            .child(muted(theme, "sync:background", Label::CanKeepWorking));
+    }
 
     body = body.child(info_row(
         theme,
         "sync:account",
-        "Account",
+        Label::Account.text(),
         match ui.login() {
-            Some(login) => format!("Signed in as {login}"),
-            None => "Signed in".to_owned(),
+            Some(login) => strings::fill(Label::SignedInAs, login),
+            None => Label::SignedIn.text().to_owned(),
         },
     ));
     body = body.child(info_row(
         theme,
         "sync:last",
-        "Last sync",
+        Label::LastSync.text(),
         match ui.last_synced_at() {
-            Some(then) => super::engine::relative_time(then, ui.now),
-            None => "never".to_owned(),
+            Some(then) => strings::relative_time(then, ui.now),
+            None => Label::Never.text().to_owned(),
         },
     ));
+    if !running && let Some(summary) = &ui.last_summary {
+        body = body.child(info_row(
+            theme,
+            "sync:result",
+            Label::Result.text(),
+            strings::summary(summary),
+        ));
+    }
     body = body.child(info_row(
         theme,
         "sync:pending",
-        "Local changes",
-        match &ui.pending {
-            Pending::Known(changes) if changes.total() == 0 => "None".to_owned(),
-            pending => pending.describe(),
-        },
+        Label::LocalChanges.text(),
+        strings::pending(&ui.pending),
     ));
     if let Some(notice) = &ui.notice {
-        body = body.child(info_row(theme, "sync:notice", "Result", notice.clone()));
+        body = body.child(info_row(
+            theme,
+            "sync:notice",
+            Label::Result.text(),
+            notice.clone(),
+        ));
     }
-    body = body.child(target_fields(theme, state));
+    if !running && ui.is_linked() {
+        if ui.last_synced_at().is_none() && ui.error.is_none() {
+            body = body.child(muted(theme, "sync:first-sync", Label::FirstSync));
+        } else if matches!(&ui.pending, Pending::Known(changes) if changes.total() > 0) {
+            body = body.child(muted(theme, "sync:pending-next", Label::PendingNext));
+        }
+    }
+    if let Some(repository) = &ui.public_repository {
+        body = body.child(
+            row().child(
+                secondary(
+                    theme,
+                    &strings::fill(Label::ConfirmPublic, repository),
+                    !running,
+                    |state, _| {
+                        for effect in state.sync_ui.confirm_public() {
+                            state.run_sync_effect(effect);
+                        }
+                    },
+                )
+                .key("sync:confirm-public"),
+            ),
+        );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(primary(
+                theme,
+                if running {
+                    Label::Syncing
+                } else if ui.phase == Phase::Failed {
+                    Label::RetrySync
+                } else {
+                    Label::SyncNow
+                }
+                .text(),
+                !running && ui.is_linked() && ui.public_repository.is_none(),
+                |state, tx| state.sync_now(tx),
+            ))
+            .child(
+                secondary(theme, Label::SignOut.text(), !running, |state, _| {
+                    state.sign_out_github()
+                })
+                .key("sync:sign-out"),
+            ),
+    );
     body = body.child(
         row()
             .key("sync:auto")
@@ -369,6 +547,10 @@ fn connected(theme: &Theme, state: &State) -> El {
                 |state| state.set_auto_sync(!state.sync_ui.auto_sync),
             )),
     );
+    if !running {
+        body = body.child(sync_details(theme, state));
+    }
+    body = body.child(target_fields(theme, state));
     body = body.child(scope_row(theme, state));
     if let Some(action) = branch_action(theme, state) {
         body = body.child(action);
@@ -405,42 +587,43 @@ fn connected(theme: &Theme, state: &State) -> El {
         }
         body = body.child(actions.child(pair));
     }
-    if let Some(repository) = &ui.public_repository {
-        body = body.child(
-            secondary(
-                theme,
-                &format!("Upload to public {repository} anyway"),
-                !running,
-                |state: &mut State, _: &mut Tx| {
-                    for effect in state.sync_ui.confirm_public() {
-                        state.run_sync_effect(effect);
-                    }
-                },
-            )
-            .key("sync:confirm-public"),
-        );
-    }
-    body = body.child(
-        row()
-            .w_full()
-            .gap(10.0)
-            .items_center()
-            .child(primary(
-                theme,
-                if running { "Syncing" } else { "Sync now" },
-                !running && ui.is_linked(),
-                |state: &mut State, tx: &mut Tx| state.sync_now(tx),
-            ))
-            .child(secondary(
-                theme,
-                "Sign out",
-                !running,
-                |state: &mut State, _| {
-                    state.sign_out_github();
-                },
-            )),
-    );
     body
+}
+
+fn sync_details(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let mut details = col().w_full().gap(8.0);
+    if !ui.copies.is_empty() {
+        let mut copies = col()
+            .key("sync:copies")
+            .w_full()
+            .gap(4.0)
+            .child(heading(theme, Label::ConflictCopies))
+            .child(muted(theme, "sync:conflict-next", Label::ConflictNext));
+        for (index, copy) in ui.copies.iter().enumerate() {
+            copies = copies.child(copy_row(theme, index, copy));
+        }
+        details = details.child(copies);
+    }
+    if let Some(summary) = &ui.last_summary
+        && !summary.warnings.is_empty()
+    {
+        let mut warnings = col()
+            .key("sync:warnings")
+            .w_full()
+            .gap(4.0)
+            .child(heading(theme, Label::SyncNotes));
+        for (index, warning) in summary.warnings.iter().enumerate() {
+            warnings = warnings.child(banner(
+                theme,
+                &format!("sync:warning:{index}"),
+                &ui.redact(strings::warning(warning)),
+                theme.text_muted,
+            ));
+        }
+        details = details.child(warnings);
+    }
+    details
 }
 
 fn target_fields(theme: &Theme, state: &State) -> El {
@@ -451,13 +634,13 @@ fn target_fields(theme: &Theme, state: &State) -> El {
         .gap(8.0)
         .child(field_row(
             theme,
-            "Repository",
+            Label::Repository.text(),
             controls::text_field(
                 theme,
                 "sync:repository",
-                "Repository",
+                Label::Repository.text(),
                 &state.sync_ui.repository_field,
-                "owner/name",
+                Label::RepoFormat.text(),
                 editable,
                 |state| &mut state.sync_ui.repository_field,
                 |state| state.save_sync_target(),
@@ -465,11 +648,11 @@ fn target_fields(theme: &Theme, state: &State) -> El {
         ))
         .child(field_row(
             theme,
-            "Branch",
+            Label::Branch.text(),
             controls::text_field(
                 theme,
                 "sync:branch",
-                "Branch",
+                Label::Branch.text(),
                 &state.sync_ui.branch_field,
                 "main",
                 editable,
@@ -564,7 +747,7 @@ fn copy_row(theme: &Theme, index: usize, copy: &str) -> El {
     row()
         .key(format!("sync:copy:{index}"))
         .role("button")
-        .label(copy.to_owned())
+        .label(strings::fill(Label::ReviewConflict, copy))
         .focusable(true)
         .press_on_return()
         .hover_group_pointer()
@@ -579,7 +762,10 @@ fn copy_row(theme: &Theme, index: usize, copy: &str) -> El {
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.99)
-        .on_press_tx(move |state: &mut State, _: &mut Tx| state.inspect_sync_conflict(path.clone()))
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            state.inspect_sync_conflict(path.clone());
+            tx.focus("sync:conflict-back", true);
+        })
         .child(
             text(copy.to_owned())
                 .font(theme.mono_at(11.5))
@@ -614,7 +800,17 @@ fn conflict_view(theme: &Theme, state: &State) -> El {
                     widgets::Tier::Ghost,
                 )
                 .cursor(Cursor::Pointer)
-                .on_press_tx(|state: &mut State, _: &mut Tx| state.close_sync_conflict()),
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    let index = state
+                        .sync_ui
+                        .copies
+                        .iter()
+                        .position(|copy| copy == &state.sync_ui.conflict.copy_path);
+                    state.close_sync_conflict();
+                    if let Some(index) = index {
+                        tx.focus(format!("sync:copy:{index}"), true);
+                    }
+                }),
             )
             .child(
                 text(conflict.copy_path.clone())
@@ -658,8 +854,11 @@ fn conflict_view(theme: &Theme, state: &State) -> El {
         }
         view = view.child(diff);
     }
-    let ready =
-        !conflict.resolving && conflict.error.is_none() && !conflict.original_path.is_empty();
+    let ready = !state.sync_ui.phase.is_running()
+        && !conflict.resolving
+        && conflict.error.is_none()
+        && !conflict.original_path.is_empty();
+    view = view.child(muted(theme, "sync:conflict-trash", Label::ConflictTrash));
     let choice = |key: &str, label: Label, choice: ConflictChoice| {
         let button = widgets::button(theme, key, strings::label(label), widgets::Tier::Secondary)
             .cursor(Cursor::Pointer);
@@ -1276,7 +1475,7 @@ fn secondary(
 fn close_button(theme: &Theme) -> El {
     el().key("sync:close")
         .role("button")
-        .label("Close the sync panel")
+        .label(Label::Close.text())
         .focusable(true)
         .press_on_return()
         .pin(None, Some(10.0), Some(14.0), None)

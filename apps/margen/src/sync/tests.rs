@@ -76,13 +76,7 @@ fn a_signed_out_panel_cannot_sync() {
     let mut ui = SyncUi::new();
     assert!(ui.request_sync().is_empty());
     assert_eq!(ui.phase, Phase::SignedOut);
-    assert!(
-        ui.error
-            .as_deref()
-            .is_some_and(|error| error.contains("sign in")),
-        "{:?}",
-        ui.error
-    );
+    assert_eq!(ui.error.as_deref(), Some(Label::SignInFirst.text()));
 }
 
 #[test]
@@ -94,6 +88,7 @@ fn a_stored_link_opens_the_panel_ready_to_sync() {
     assert_eq!(ui.login(), Some("octocat"));
     assert_eq!(ui.repository(), "margen/notes");
     assert_eq!(effects, vec![Effect::Scan]);
+    assert_eq!(ui.status_summary(), SyncStatus::Ready);
     assert_eq!(ui.request_sync().len(), 1);
 }
 
@@ -352,10 +347,13 @@ fn a_scan_counts_what_the_panel_shows() {
         modified: 2,
         deleted: 0,
     }));
-    assert_eq!(ui.pending.describe(), "3 not synced yet: 1 new, 2 edited");
+    assert_eq!(
+        strings::pending(&ui.pending),
+        "3 not synced yet: 1 new, 2 edited"
+    );
 
     ui.apply(Event::Scanned(PendingChanges::default()));
-    assert_eq!(ui.pending.describe(), "No local changes");
+    assert_eq!(strings::pending(&ui.pending), "No local changes");
 }
 
 #[test]
@@ -413,10 +411,12 @@ fn the_headless_panel_shows_the_device_code() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "https://github.com/login/device"),
+            .any(|text| text.starts_with("Enter this code on github.com/login/device")),
         "{texts:?}"
     );
     assert!(rt.find("sync:cancel").is_some());
+    assert!(rt.find("sync:open-page").is_some());
+    assert!(rt.find("sync:copy-code").is_some());
 }
 
 #[test]
@@ -1384,7 +1384,7 @@ fn a_pat_is_stored_without_oauth_and_the_secure_field_clears_before_verification
         ui.error.as_deref(),
         Some(strings::label(Label::PatRequired))
     );
-    ui.repository_field.replace_text(" margen/notes ");
+    ui.repository_field.replace_text(" o/vault ");
     ui.branch_field.replace_text(" ");
     ui.pat_field
         .replace_text(" github_pat_synthetic_test_token ");
@@ -1396,7 +1396,7 @@ fn a_pat_is_stored_without_oauth_and_the_secure_field_clears_before_verification
     let [Effect::Store(pending)] = effects.as_slice() else {
         panic!("{effects:?}")
     };
-    assert_eq!(pending.repository, "margen/notes");
+    assert_eq!(pending.repository, "o/vault");
     assert_eq!(pending.branch, "main");
     assert_eq!(pending.token, "github_pat_synthetic_test_token");
     let event = block_on(store_token(
@@ -1575,7 +1575,7 @@ fn transient_failures_back_off_and_success_or_manual_sync_resets_the_delay() {
         etag: None,
         not_modified: true,
     });
-    assert_eq!(ui.status_summary(), SyncStatus::Synced);
+    assert_eq!(ui.status_summary(), SyncStatus::Ready);
     assert!(ui.error.is_none());
     now += 60.0;
     assert!(matches!(
@@ -1791,6 +1791,103 @@ fn client_id_prefers_github_app_then_falls_back_to_oauth_app() {
         resolve_client_id(Some(" "), None, Some(""), None),
         (BUNDLED_APP_CLIENT_ID.to_owned(), true)
     );
+}
+
+#[test]
+fn a_new_code_request_ignores_answers_from_the_cancelled_attempt() {
+    let mut ui = SyncUi::new();
+    assert!(ui.request_sign_in().is_empty(), "a repository is required");
+    ui.repository_field.replace_text("o/vault");
+    assert_eq!(ui.request_sign_in(), vec![Effect::RequestCode]);
+    let first_attempt = ui.auth_attempt;
+    ui.cancel_sign_in();
+    assert_eq!(ui.request_sign_in(), vec![Effect::RequestCode]);
+    ui.worker
+        .deliver_event(Some(first_attempt), Event::CodeReceived(code()));
+    ui.worker
+        .deliver_event(Some(first_attempt), Event::Polled(authorized()));
+    ui.worker
+        .deliver_event(Some(ui.auth_attempt), Event::CodeReceived(code()));
+
+    assert_eq!(ui.take_events(), vec![Event::CodeReceived(code())]);
+}
+
+#[test]
+fn a_token_without_repository_access_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let event = block_on(store_token(
+        engine::tests::Fake::default(),
+        &CredentialGate::default(),
+        0,
+        dir.path(),
+        token_credential(),
+    ));
+    assert!(
+        matches!(event, Event::TokenStoreFailed(message) if message.starts_with("GitHub: GitHub found nothing:"))
+    );
+    assert!(
+        !dir.path()
+            .join(core_config::GITHUB_CREDENTIAL_PATH)
+            .exists()
+    );
+}
+
+#[test]
+fn the_spanish_panel_reports_progress_then_explains_pending_files_and_conflicts() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.settings.config.general.language = core_config::Language::Es;
+    state.sync_ui.preview_demo();
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+
+    click(&mut rt, "sync:primary");
+    rt.update(|state, _| {
+        state
+            .sync_ui
+            .apply(Event::SyncProgress(engine::Progress::Uploading {
+                completed: 47,
+                total: 501,
+            }));
+    });
+    rt.frame(0.0);
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|line| line == "Preparando el envío: 47/501 archivos")
+    );
+    assert!(rt.find("sync:copy:0").is_none());
+
+    rt.update(|state, _| {
+        let mut report = summary();
+        report.warnings.push(engine::SyncWarning::Plan(
+            core_sync::Warning::FileTooLarge {
+                path: core_vault::VaultPath::new("too-large.pdf").unwrap(),
+                size: core_sync::MAX_SYNC_BYTES + 1,
+            },
+        ));
+        state.sync_ui.apply(Event::Synced(Box::new(report)));
+        state.sync_ui.apply(Event::Scanned(PendingChanges {
+            added: 2,
+            ..PendingChanges::default()
+        }));
+    });
+    rt.frame(0.0);
+    let shown = texts(&rt);
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.contains("2 enviados · 1 recibido"))
+    );
+    assert!(shown.iter().any(|line| line.contains("2 sin sincronizar")));
+    assert!(
+        shown
+            .iter()
+            .any(|line| line.contains("too-large.pdf supera el límite de 50 MiB"))
+    );
+    assert!(rt.find("sync:conflict-next").is_some());
+    assert!(rt.find("sync:primary").is_some());
+    crate::i18n::set(core_config::Language::En);
 }
 
 #[test]

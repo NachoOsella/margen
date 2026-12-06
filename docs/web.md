@@ -2,6 +2,15 @@
 
 GitHub Pages hosts the [sample reader](https://nachoosella.github.io/margen/) and the [private vault client](https://nachoosella.github.io/margen/vault/). Both are static builds. Only the sample notes ship with Pages; the vault client uses GitHub's REST API directly.
 
+## Install in Chrome
+
+Open the [sample reader](https://nachoosella.github.io/margen/) to install **Margen**, or open the [private vault client](https://nachoosella.github.io/margen/vault/) to install **Margen Vault**. To create a shortcut for the private client, use that base URL, not a pairing link.
+
+- On desktop, open Chrome's menu and choose **Cast, save, and share > Install page as app**. Choose **Create shortcut** instead to open the page in a browser tab.
+- On Android, open Chrome's menu and choose **Add to Home screen** or **Install and create shortcut**, depending on the Chrome version. Choose **Install** for an app window or **Create shortcut** for a link.
+
+Each app starts at its own route in a standalone window. The vault client uses its start URL as its app ID, so it installs separately from the reader and works under other hosting subpaths. Its manifest and icons are included in the standalone build. Installation adds no offline support or service worker and does not change how the private client stores credentials or vault data.
+
 ## Mobile reader experiment
 
 `apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection. [Reader settings](../apps/margen-web-next/README.md#settings) default to Material Gruvbox Dark Hard (matching Obsidian's Material Gruvbox theme), with Light, Dark, and System presets, plus per-style colors, reading font, size, and spacing.
@@ -18,7 +27,7 @@ npm --prefix apps/margen-web-next run build
 npm --prefix apps/margen-web-next run preview
 ```
 
-The production build is static and uses relative asset URLs, so it can be served at a project subpath. Chrome on Android can install the reader from its menu using the web app manifest. The manifest starts the app at the reader's subpath in a standalone window. Installation does not provide offline access. Test the production builds on the same phone with the same Markdown. Measure time until the first readable note and check for dropped frames during touch scroll. Keep the HTTP cache state, graphics backend, and network conditions in the report. Use `fixtures/sample-vault/index/active-projects.md` to check horizontal table scroll without moving the page sideways, and `fixtures/sample-vault/System & Maintenance/Markdown kitchen sink.md` to check anchor links and content selection.
+The production build is static and uses relative asset URLs, so it can be served at a project subpath. Test the production builds on the same phone with the same Markdown. Measure time until the first readable note and check for dropped frames during touch scroll. Keep the HTTP cache state, graphics backend, and network conditions in the report. Use `fixtures/sample-vault/index/active-projects.md` to check horizontal table scroll without moving the page sideways, and `fixtures/sample-vault/System & Maintenance/Markdown kitchen sink.md` to check anchor links and content selection.
 
 In a local Chromium baseline run at 412 × 839 CSS pixels with 4× CPU throttling and the HTTP cache disabled, the median time to read `active-projects.md` was 0.34 s for the prototype and 3.10 s for Rune (three runs each). React opened the note directly; Rune loaded the cached vault and opened the note from Files. A 50 kB synthetic expansion took 0.47 s and 3.15 s respectively. The 95th-percentile animation-frame gap during the tested swipe was about 17 ms for both builds. These are workflow timings on an emulated viewport, not measurements on a phone or a comparison between equivalent feature sets.
 
@@ -65,8 +74,8 @@ To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. See 
 The desktop build ships with the **public** client ID of the Margen GitHub App
 (`margen-notes`), whose **Device Flow** is enabled, so sign-in needs no configuration.
 `MARGEN_GITHUB_APP_CLIENT_ID` overrides that client ID at build time or in the environment when
-launching manually, for a different App. Install the app on the vault repository first. In the
-sync panel, **Sign in with GitHub** opens the system browser when a code is ready. Enter that
-code on GitHub, then Margen finishes automatically. No client secret is used. The legacy
-`MARGEN_GITHUB_CLIENT_ID` OAuth App and manual PAT remain alternatives.
+launching manually, for a different App. Follow the [desktop sync setup](sync.md#connecting) to
+install the app for the vault repository and authorize it with the code shown in Margen. No
+client secret is used. The legacy `MARGEN_GITHUB_CLIENT_ID` OAuth App and a fine-grained token
+remain alternatives.
 With expiring GitHub App tokens, sign in again when the token expires.

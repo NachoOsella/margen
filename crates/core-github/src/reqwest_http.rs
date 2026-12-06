@@ -4,6 +4,8 @@
 //! OpenSSL, and any async runtime works because `reqwest`'s client does not bind to one until a
 //! request awaits.
 
+use std::time::Duration;
+
 use crate::error::TransportError;
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
 
@@ -16,10 +18,12 @@ pub struct ReqwestHttp {
 impl ReqwestHttp {
     /// Builds a client with rustls and no OpenSSL.
     ///
-    /// The client has no timeout of its own, so the sync caller decides how long a poll or a
-    /// push may take. Use [`ReqwestHttp::with_client`] for a configured client.
+    /// Timeouts apply to each HTTP request, not to the full batch of a vault sync.
+    /// Use [`ReqwestHttp::with_client`] to supply different limits.
     pub fn new() -> Result<Self, TransportError> {
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
             .build()
             .map_err(transport_error)?;
         Ok(Self { client })

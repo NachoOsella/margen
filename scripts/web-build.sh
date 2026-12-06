@@ -343,6 +343,10 @@ if ! copy_inter_faces "${artifact%.wasm}.d" "$next"; then
     exit 1
 fi
 
+# Reuse the reader's branding, but make the vault bundle installable on its own.
+cp apps/margen-web/manifest.webmanifest "$next/"
+cp apps/margen-web-next/public/{favicon.svg,icon-192.png,icon-512.png} "$next/"
+
 mkdir -p "$out"
 for entry in "$next"/*; do
     if [[ -d $entry ]]; then
@@ -367,8 +371,11 @@ cat > "$out/index.html" <<'HTML'
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Margen, Markdown notes for class, work and exams.">
-<title>Margen</title>
-<link rel="icon" href="data:,">
+<title>Margen Vault</title>
+<meta name="theme-color" content="#f9f5d7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1d2021" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
+<link rel="manifest" href="./manifest.webmanifest">
 <style>
 :root{color-scheme:light dark}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none}

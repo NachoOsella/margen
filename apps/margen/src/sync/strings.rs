@@ -7,9 +7,10 @@
 
 use core_github::PairingScopeReport;
 
-use super::SyncStatus;
 use super::connect::BranchError;
+use super::engine::{Progress, SyncWarning};
 use super::history::{RestoreError, VersionError};
+use super::{Pending, SyncStatus, SyncSummary};
 use crate::i18n::{Lang, active};
 
 /// The language of the UI thread.
@@ -53,6 +54,139 @@ macro_rules! labels {
 }
 
 labels! {
+    Title => "GitHub sync", "Sincronización con GitHub";
+    NeedsVault => "Open a vault before connecting it to GitHub.", "Abre una bóveda antes de conectarla a GitHub.";
+    OpeningVault => "Opening the vault…", "Abriendo la bóveda…";
+    ChooseRepo => "1. Choose a private repository", "1. Elige un repositorio privado";
+    RepoHelp => "Use an existing private repository or create one on GitHub. Enter its owner and name below.",
+        "Usa un repositorio privado existente o crea uno en GitHub. Escribe abajo su propietario y nombre.";
+    NewRepo => "Create a repository on GitHub", "Crear un repositorio en GitHub";
+    Repository => "Repository", "Repositorio";
+    RepoFormat => "owner/name", "propietario/nombre";
+    Branch => "Branch", "Rama";
+    RepoRequired => "Enter the repository as owner/name.", "Introduce el repositorio con el formato propietario/nombre.";
+    RepoInvalid => "Use owner/name, for example margen/notes.", "Usa propietario/nombre, por ejemplo margen/notas.";
+    BranchRequired => "Enter a branch, such as main.", "Introduce una rama, por ejemplo main.";
+    RepoSaved => "Repository saved", "Repositorio guardado";
+    Authorize => "2. Authorize Margen", "2. Autoriza Margen";
+    InstallHelp => "On GitHub, install the Margen GitHub App for the repository you chose. Then get a code here to authorize your account.",
+        "En GitHub, instala la aplicación Margen en el repositorio que elegiste. Luego obtén aquí un código para autorizar tu cuenta.";
+    CustomInstallHelp => "Install your configured GitHub App for this repository, then get a code to authorize your account.",
+        "Instala la aplicación de GitHub configurada para este repositorio. Luego obtén un código para autorizar tu cuenta.";
+    OAuthHelp => "Get a code here to authorize your GitHub account in your browser.",
+        "Obtén aquí un código para autorizar tu cuenta de GitHub en el navegador.";
+    InstallApp => "Install Margen on GitHub", "Instalar Margen en GitHub";
+    GetCode => "Get a GitHub code", "Obtener un código de GitHub";
+    ContactingGitHub => "Contacting GitHub", "Conectando con GitHub";
+    RequestingCode => "Waiting for GitHub to issue a code. You can cancel and try again.",
+        "Esperando el código de GitHub. Puedes cancelar y volver a intentarlo.";
+    EnterCode => "Enter this code on github.com/login/device and approve access. Then return to Margen.",
+        "Introduce este código en github.com/login/device y autoriza el acceso. Luego vuelve a Margen.";
+    OpenCodePage => "Open github.com/login/device", "Abrir github.com/login/device";
+    CopyCode => "Copy code", "Copiar código";
+    CodeCopied => "Code copied", "Código copiado";
+    CopyFailed => "Could not copy the code. Enter it manually on GitHub.", "No se pudo copiar el código. Introdúcelo manualmente en GitHub.";
+    BrowserFailed => "Could not open the browser. Open {} manually.", "No se pudo abrir el navegador. Abre {} manualmente.";
+    WaitingAuthorization => "Waiting for authorization", "Esperando la autorización";
+    AutoContinue => "Margen continues automatically after you approve access.",
+        "Margen continúa automáticamente cuando autorizas el acceso.";
+    CodeExpired => "The code expired. Get a new GitHub code to try again.",
+        "El código caducó. Obtén un nuevo código de GitHub para volver a intentarlo.";
+    AuthorizationDeclined => "Authorization was declined. Get a new code to try again, or use a token.",
+        "Se rechazó la autorización. Obtén otro código para volver a intentarlo o usa un token.";
+    Cancel => "Cancel", "Cancelar";
+    Close => "Close the sync panel", "Cerrar el panel de sincronización";
+    TokenHelp => "No GitHub App needed: create a fine-grained token for only this repository with Contents read and write access. Paste it here.",
+        "Sin instalar la aplicación: crea un token de grano fino solo para este repositorio con permiso de lectura y escritura de Contents (Contenido). Pégalo aquí.";
+    CreateToken => "Create a fine-grained token", "Crear un token de grano fino";
+    LoadingLink => "Loading saved connection", "Cargando la conexión guardada";
+    SavingConnection => "Updating connection", "Actualizando la conexión";
+    Connected => "Connected", "Conectada";
+    Account => "Account", "Cuenta";
+    SignedInAs => "Signed in as {}", "Sesión iniciada como {}";
+    SignedIn => "Signed in", "Sesión iniciada";
+    SignOut => "Sign out", "Cerrar sesión";
+    SignedOut => "Signed out", "Sesión cerrada";
+    SignInFirst => "Sign in with GitHub first.", "Primero inicia sesión con GitHub.";
+    LastSync => "Last sync", "Última sincronización";
+    Never => "Never", "Nunca";
+    JustNow => "Just now", "Hace un momento";
+    MinuteAgo => "1 minute ago", "Hace 1 minuto";
+    MinutesAgo => "{} minutes ago", "Hace {} minutos";
+    HourAgo => "1 hour ago", "Hace 1 hora";
+    HoursAgo => "{} hours ago", "Hace {} horas";
+    DayAgo => "1 day ago", "Hace 1 día";
+    DaysAgo => "{} days ago", "Hace {} días";
+    LocalChanges => "Local changes", "Cambios locales";
+    PendingUnknown => "Not counted yet", "Aún sin contar";
+    PendingCounting => "Counting local changes…", "Contando cambios locales…";
+    PendingFailed => "Could not count local changes", "No se pudieron contar los cambios locales";
+    NoPending => "No local changes", "No hay cambios locales";
+    PendingCount => "{} not synced yet", "{} sin sincronizar";
+    OneNew => "1 new", "1 nuevo";
+    NewCount => "{} new", "{} nuevos";
+    OneEdited => "1 edited", "1 editado";
+    EditedCount => "{} edited", "{} editados";
+    OneDeleted => "1 deleted", "1 eliminado";
+    DeletedCount => "{} deleted", "{} eliminados";
+    Result => "Last result", "Último resultado";
+    UpToDate => "Already up to date", "Ya está al día";
+    OneSent => "1 sent", "1 enviado";
+    SentCount => "{} sent", "{} enviados";
+    OneReceived => "1 received", "1 recibido";
+    ReceivedCount => "{} received", "{} recibidos";
+    OneRemoved => "1 removed", "1 retirado";
+    RemovedCount => "{} removed", "{} retirados";
+    OneCopy => "1 conflict copy kept", "Se conservó 1 copia en conflicto";
+    CopyCount => "{} conflict copies kept", "Se conservaron {} copias en conflicto";
+    NotAllApplied => "See sync details below", "Consulta los detalles abajo";
+    SyncNotes => "Details from the last sync", "Detalles de la última sincronización";
+    PendingNext => "These changes are still local. Check any details below. Save any edits before syncing again.",
+        "Estos cambios siguen en tu bóveda. Revisa los detalles si aparecen abajo. Guarda tus cambios antes de sincronizar de nuevo.";
+    ConflictNext => "Open a copy to compare both versions. Choose which to keep, then sync again.",
+        "Abre una copia para comparar ambas versiones. Elige cuál conservar y vuelve a sincronizar.";
+    ConflictTrash => "The version you do not choose stays in the vault’s trash.",
+        "La versión que no elijas se conserva en la papelera de la bóveda.";
+    ReviewConflict => "Review conflict: {}", "Revisar conflicto: {}";
+    ReadVault => "Reading local files…", "Leyendo archivos locales…";
+    CheckGitHub => "Checking GitHub and reading the branch…", "Consultando GitHub y leyendo la rama…";
+    Compare => "Comparing the vault with GitHub…", "Comparando la bóveda con GitHub…";
+    UploadingCount => "Preparing the upload: {done}/{total} files", "Preparando el envío: {done}/{total} archivos";
+    Publish => "Publishing the changes to GitHub…", "Publicando los cambios en GitHub…";
+    DownloadingCount => "Receiving changes: {done}/{total} files checked", "Recibiendo cambios: {done}/{total} archivos procesados";
+    Finalize => "Saving sync state locally…", "Guardando el estado de sincronización…";
+    CanKeepWorking => "You can close this panel and keep editing. Sync continues in the background.",
+        "Puedes cerrar este panel y seguir editando. La sincronización continúa en segundo plano.";
+    FirstSync => "Start a sync to compare this folder with GitHub. The first sync may take several minutes.",
+        "Sincroniza para comparar esta carpeta con GitHub. La primera sincronización puede tardar varios minutos.";
+    Syncing => "Syncing", "Sincronizando";
+    SyncNow => "Sync now", "Sincronizar ahora";
+    SyncStopped => "Sync stopped", "Sincronización detenida";
+    RetrySync => "Retry sync", "Reintentar sincronización";
+    RetryAuthorization => "Get a new code or create a new token to try again.", "Obtén otro código o crea un token nuevo para volver a intentarlo.";
+    RetryGitHub => "Check your connection and try again. You can keep working on local files.",
+        "Comprueba tu conexión y vuelve a intentarlo. Puedes seguir trabajando con tus archivos locales.";
+    RetryLater => "GitHub is busy or unreachable. Wait a moment before retrying.",
+        "GitHub está ocupado o no responde. Espera un momento antes de reintentar.";
+    CheckAccess => "Check the repository and branch names. Confirm that the GitHub App is installed for that repository, or that your token has Contents read and write access.",
+        "Comprueba los nombres del repositorio y la rama. Verifica que la aplicación de GitHub esté instalada en ese repositorio o que tu token tenga permiso de lectura y escritura de Contents (Contenido).";
+    ChooseBranch => "Choose an existing branch. For an empty repository, use its default branch.",
+        "Elige una rama existente. Si el repositorio está vacío, usa la rama predeterminada.";
+    ReplaceToken => "GitHub rejected the credential. Sign out and reconnect with a new code or token.",
+        "GitHub rechazó la credencial. Cierra sesión y vuelve a conectar con un código o token nuevo.";
+    PublicRepoWarning => "This repository is public. Anyone could read your notes. Nothing was sent.",
+        "Este repositorio es público. Cualquiera podría leer tus notas. No se envió nada.";
+    ConfirmPublic => "Upload to public {} anyway", "Subir a {} aunque sea público";
+    TooLarge => "{} exceeds the 50 MiB sync limit. Keep it local, move it out of the vault, or exclude it in .syncignore.",
+        "{} supera el límite de 50 MiB. Consérvalo en local, muévelo fuera de la bóveda o exclúyelo en .syncignore.";
+    MissingRemote => "{}: the remote version could not be read. Both versions are unchanged. Try syncing again.",
+        "{}: no se pudo leer la versión remota. Ambas versiones se mantienen sin cambios. Vuelve a sincronizar.";
+    PathCollision => "{} conflicts with another path. Rename the conflicting file or folder before syncing again.",
+        "{} coincide con otra ruta. Cambia el nombre del archivo o carpeta en conflicto antes de volver a sincronizar.";
+    CopyIgnored => "{}: .syncignore blocks the conflict copy. Adjust .syncignore and sync again.",
+        "{}: .syncignore excluye la copia en conflicto. Ajusta .syncignore y vuelve a sincronizar.";
+    IncompleteSnapshot => "{} was left alone because the local or remote file listing was incomplete. Try syncing again.",
+        "{} no cambió porque la lista de archivos local o remota estaba incompleta. Vuelve a sincronizar.";
     PatInput => "Personal access token", "Token de acceso personal";
     PatButton => "Sign in with token", "Iniciar sesión con un token";
     PatRequired => "Enter a GitHub token.", "Introduce un token de GitHub.";
@@ -65,6 +199,8 @@ labels! {
     UseCopy => "Use copy", "Usar copia";
     InvalidConflictCopy => "This is not a conflict copy.", "Este archivo no es una copia de conflicto.";
     StatusDisconnected => "Not connected", "Sin conectar";
+    StatusReady => "Ready to sync", "Lista para sincronizar";
+    StatusAttention => "See sync details", "Ver detalles de sincronización";
     History => "History", "Historial";
     NoteHistory => "Note history", "Historial de la nota";
     Back => "Back", "Volver";
@@ -135,8 +271,113 @@ pub fn label(key: Label) -> &'static str {
 }
 
 /// The text of a label with its `{}` replaced by `value`.
-fn fill(key: Label, value: &str) -> String {
+pub fn fill(key: Label, value: &str) -> String {
     key.text().replacen("{}", value, 1)
+}
+
+pub fn progress(step: Progress) -> String {
+    let counts = |key: Label, completed: usize, total: usize| {
+        key.text()
+            .replace("{done}", &completed.to_string())
+            .replace("{total}", &total.to_string())
+    };
+    match step {
+        Progress::ReadingVault => Label::ReadVault.text().into(),
+        Progress::CheckingGitHub => Label::CheckGitHub.text().into(),
+        Progress::Comparing => Label::Compare.text().into(),
+        Progress::Uploading { completed, total } => counts(Label::UploadingCount, completed, total),
+        Progress::Publishing => Label::Publish.text().into(),
+        Progress::Downloading { completed, total } => {
+            counts(Label::DownloadingCount, completed, total)
+        }
+        Progress::Saving => Label::Finalize.text().into(),
+    }
+}
+
+fn counts(items: &[(usize, Label, Label)]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|&(count, singular, plural)| match count {
+            0 => None,
+            1 => Some(singular.text().to_owned()),
+            _ => Some(fill(plural, &count.to_string())),
+        })
+        .collect()
+}
+
+pub fn pending(pending: &Pending) -> String {
+    match pending {
+        Pending::Unknown => Label::PendingUnknown.text().into(),
+        Pending::Counting => Label::PendingCounting.text().into(),
+        Pending::Failed => Label::PendingFailed.text().into(),
+        Pending::Known(changes) if changes.total() == 0 => Label::NoPending.text().into(),
+        Pending::Known(changes) => {
+            let total = fill(Label::PendingCount, &changes.total().to_string());
+            let parts = counts(&[
+                (changes.added, Label::OneNew, Label::NewCount),
+                (changes.modified, Label::OneEdited, Label::EditedCount),
+                (changes.deleted, Label::OneDeleted, Label::DeletedCount),
+            ]);
+            format!("{total}: {}", parts.join(", "))
+        }
+    }
+}
+
+pub fn summary(summary: &SyncSummary) -> String {
+    if summary.is_quiet() && summary.copies.is_empty() && summary.warnings.is_empty() {
+        return Label::UpToDate.text().into();
+    }
+    let mut parts = counts(&[
+        (summary.uploaded, Label::OneSent, Label::SentCount),
+        (summary.downloaded, Label::OneReceived, Label::ReceivedCount),
+        (
+            summary.deleted_locally + summary.deleted_remotely,
+            Label::OneRemoved,
+            Label::RemovedCount,
+        ),
+    ]);
+    match summary.copies.len() {
+        0 => {}
+        1 => parts.push(Label::OneCopy.text().into()),
+        count => parts.push(fill(Label::CopyCount, &count.to_string())),
+    }
+    if !summary.warnings.is_empty() {
+        parts.push(Label::NotAllApplied.text().into());
+    }
+    parts.join(" · ")
+}
+
+pub fn relative_time(then: u64, now: u64) -> String {
+    let age = |count: u64, singular: Label, plural: Label| {
+        if count == 1 {
+            singular.text().into()
+        } else {
+            fill(plural, &count.to_string())
+        }
+    };
+    let elapsed = now.saturating_sub(then);
+    match elapsed {
+        0..=59 => Label::JustNow.text().into(),
+        60..=5_399 => age(elapsed / 60, Label::MinuteAgo, Label::MinutesAgo),
+        5_400..=129_599 => age(elapsed / 3_600, Label::HourAgo, Label::HoursAgo),
+        129_600..=2_591_999 => age(elapsed / 86_400, Label::DayAgo, Label::DaysAgo),
+        _ => super::engine::date_string(then),
+    }
+}
+
+pub fn warning(warning: &SyncWarning) -> String {
+    use core_sync::Warning;
+    let (label, path) = match warning {
+        SyncWarning::Detail(message) => return message.clone(),
+        SyncWarning::Plan(warning) => match warning {
+            Warning::FileTooLarge { path, .. } => (Label::TooLarge, path),
+            Warning::RemoteContentUnavailable { path } => (Label::MissingRemote, path),
+            Warning::PathCollision { path } => (Label::PathCollision, path),
+            Warning::ConflictCopyIgnored { path } => (Label::CopyIgnored, path),
+            Warning::IncompleteSnapshot { path } => (Label::IncompleteSnapshot, path),
+        },
+    };
+    fill(label, path.as_str())
 }
 
 /// The status bar's short sync state, such as "Synced" or "2 pending".
@@ -144,6 +385,8 @@ pub fn status(status: SyncStatus) -> String {
     use crate::i18n::{Msg, fill as fill_msg, t};
     match status {
         SyncStatus::Disconnected => label(Label::StatusDisconnected).to_owned(),
+        SyncStatus::Ready => Label::StatusReady.text().to_owned(),
+        SyncStatus::Attention => Label::StatusAttention.text().to_owned(),
         SyncStatus::Synced => t(Msg::SyncStatusSynced).to_owned(),
         SyncStatus::Pending(count) => fill_msg(Msg::SyncStatusPending, &count.to_string()),
         SyncStatus::Syncing => t(Msg::SyncStatusSyncing).to_owned(),

@@ -85,6 +85,24 @@ fn submit(state: &mut State, tx: &mut Tx) {
     open_recent(state, recent, tx);
 }
 
+fn browse(state: &mut State, tx: &mut Tx) {
+    state.vault_switcher.error = None;
+    tx.open_folder(
+        rune::FileDialogOptions {
+            title: t(Msg::OpenVault).into(),
+            ..Default::default()
+        },
+        |state: &mut State, result, tx| match result {
+            Ok(Some(path)) => state.switch_vault(path, tx),
+            Ok(None) => tx.focus(INPUT_KEY, true),
+            Err(_) => {
+                state.vault_switcher.error = Some(t(Msg::BrowseFoldersFailed).to_owned());
+                tx.focus(INPUT_KEY, true);
+            }
+        },
+    );
+}
+
 fn open_recent(state: &mut State, recent: String, tx: &mut Tx) {
     if is_current(state, &recent) {
         state.close_vault_switcher(tx);
@@ -154,14 +172,29 @@ pub fn view(theme: &Theme, state: &State) -> El {
     )
     .h(theme::CONTROL_HEIGHT + 2.0)
     .on_press_tx(submit);
-    let mut body = col().w_full().padding(theme::DIALOG_PAD).gap(10.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(field)
-            .child(open),
-    );
+    let mut body = col()
+        .w_full()
+        .padding(theme::DIALOG_PAD)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(field)
+                .child(open),
+        )
+        .child(
+            row().child(
+                button(
+                    theme,
+                    "vault-switcher:browse",
+                    t(Msg::BrowseFolders),
+                    Tier::Secondary,
+                )
+                .on_press_tx(browse),
+            ),
+        );
     if let Some(error) = &switcher.error {
         body = body.child(
             row()
@@ -215,6 +248,11 @@ pub fn view(theme: &Theme, state: &State) -> El {
             )
             .child(list);
     }
+    let title = if state.vault_root().as_os_str().is_empty() {
+        t(Msg::OpenVault)
+    } else {
+        t(Msg::VaultSwitcherTitle)
+    };
     col()
         .key("vault-switcher:overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -224,7 +262,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
             col()
                 .key("vault-switcher:modal")
                 .role("dialog")
-                .label(t(Msg::VaultSwitcherTitle))
+                .label(title)
                 .modal_tx(true, |state: &mut State, tx: &mut Tx| {
                     state.close_vault_switcher(tx);
                 })
@@ -236,7 +274,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .box_shadow(theme.modal_shadow())
                 .child(dialog_header(
                     theme,
-                    t(Msg::VaultSwitcherTitle),
+                    title,
                     Some(
                         icon_button(theme, "vault-switcher:close", t(Msg::Close), &icons::CLOSE)
                             .on_press_tx(|state: &mut State, tx: &mut Tx| {
@@ -342,6 +380,57 @@ mod tests {
             std::fs::write(file, body).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn a_desktop_launch_without_a_vault_can_open_one_and_enable_sync() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Example.md"), "# Example\n").unwrap();
+        let mut state = State::open(Vec::new(), false);
+        // The scenario owns only the synthetic vault, not the device's AI settings.
+        state.ai.attach(false);
+        let mut rt = Runtime::new(state, view, (1200.0, 780.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        assert!(rt.find("pane:0:open-vault").is_some());
+        assert!(rt.find("file-tree-empty-new-note").is_none());
+
+        rt.update(|state, tx| state.open_sync_panel(tx));
+        rt.frame(0.0);
+        assert!(rt.find("sync:no-vault").is_some());
+        assert!(rt.find("sync:pat-field").is_none());
+        let click = |rt: &mut Runtime<State>, key| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        click(&mut rt, "sync:primary");
+        click(&mut rt, "vault-switcher:browse");
+        assert!(matches!(
+            rt.file_dialog(),
+            Some((rune::FileDialogKind::Folder, _))
+        ));
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(0.0);
+        assert!(rt.state.vault_switcher.open);
+
+        click(&mut rt, "vault-switcher:browse");
+        rt.resolve_file_dialog(Some(dir.path().to_owned())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rt.find("sync:repository").is_none() && Instant::now() < deadline {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rt.state.active_path(), Some("Example.md"));
+        assert!(rt.state.persist);
+        assert!(!rt.state.is_sync(), "desktop loads run off the UI thread");
+        assert_eq!(rt.state.sync_ui.phase, crate::sync::Phase::SignedOut);
+        assert!(rt.find("sync:repository").is_some());
+        assert!(!rt.state.vault_switcher.open);
     }
 
     #[test]

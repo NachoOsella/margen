@@ -800,6 +800,12 @@ catalog! {
     CurrentVault => "Current", "Actual";
     VaultNotFound => "Vault not found", "Bóveda no encontrada";
     VaultCouldNotOpen => "This vault could not be opened", "No se pudo abrir esta bóveda";
+    NoVaultOpen => "No vault open", "No hay ninguna bóveda abierta";
+    OpenVaultHelp => "Open a folder to use as your vault. Your notes stay as Markdown files in that folder.",
+        "Abre una carpeta para usarla como bóveda. Tus notas se guardan como archivos Markdown en esa carpeta.";
+    BrowseFolders => "Browse folders", "Explorar carpetas";
+    BrowseFoldersFailed => "Could not open the folder picker. Enter the folder path instead.",
+        "No se pudo abrir el selector. Escribe la ruta de la carpeta.";
     OpenAnotherVault => "Open another vault", "Abrir otra bóveda";
     NoNotesYet => "No notes yet", "Aún no hay notas";
 

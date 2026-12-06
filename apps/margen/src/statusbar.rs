@@ -177,8 +177,8 @@ fn sync_status(theme: &Theme, sync: crate::sync::SyncStatus) -> El {
     let label = crate::sync::strings::status(sync);
     let ink = match sync {
         SyncStatus::Synced | SyncStatus::Syncing => theme.accent,
-        SyncStatus::Pending(_) => theme.text_muted,
-        SyncStatus::Conflict(_) => theme.warning,
+        SyncStatus::Ready | SyncStatus::Pending(_) => theme.text_muted,
+        SyncStatus::Attention | SyncStatus::Conflict(_) => theme.warning,
         SyncStatus::Error => theme.text_error,
         SyncStatus::Offline | SyncStatus::Disconnected => theme.text_faint,
     };
