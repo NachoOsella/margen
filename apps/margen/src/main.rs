@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ai;
 mod bookmarks;
 mod commands;
 mod device;
@@ -308,6 +309,8 @@ pub struct State {
     pub settings: settings::SettingsUi,
     /// The GitHub sync panel: connection state, pending local changes and the manual sync.
     pub sync_ui: sync::SyncUi,
+    /// The AI assistant: ChatGPT sign-in, chat, quick actions and flashcard suggestions.
+    pub ai: ai::AiShell,
     /// Creating, renaming, trashing and watching notes, with their dialogs.
     pub notes: notes_ops::Notes,
     pub bookmarks: core_workspace::Bookmarks,
@@ -407,6 +410,7 @@ impl State {
             right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
+            ai: ai::AiShell::new(),
             notes: notes_ops::Notes::default(),
             bookmarks: Default::default(),
             template_picker: Default::default(),
@@ -491,6 +495,7 @@ impl State {
             right: rightpanel::RightSidebar::default(),
             settings: settings::SettingsUi::new(),
             sync_ui: sync::SyncUi::new(),
+            ai: ai::AiShell::new(),
             notes: notes_ops::Notes::default(),
             bookmarks: Default::default(),
             template_picker: Default::default(),
@@ -2194,6 +2199,9 @@ impl State {
                 self.panes[0].tabs[0].editor.mode = self.default_view();
                 self.record_recent_vault(&self.root.clone());
                 self.sync_ui.attach(self.root.clone(), self.persist);
+                if let Some(effect) = self.ai.attach(self.persist) {
+                    self.ai_dispatch(effect);
+                }
                 self.hotkeys
                     .set_bindings(self.settings.config.hotkeys.clone());
                 self.revision += 1;
@@ -2601,6 +2609,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(properties::commands());
     commands.extend(commands::shell_commands());
     commands.extend(sync::commands());
+    commands.extend(ai::shell::commands());
     commands.extend(graph::commands());
     commands.extend(rightpanel::commands());
     commands.extend(zen::commands());
@@ -2796,6 +2805,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         Some(_) | None => {}
     }
     changed |= state.poll_sync_at(now, true, tx);
+    changed |= state.poll_ai(tx);
     changed |= state.poll_notes(tx);
     let messages = state.loader.take();
     for message in messages {
@@ -3327,6 +3337,7 @@ fn main() {
             state.saver.set_waker(waker.clone());
             state.graph.set_engine_waker(waker.clone());
             state.sync_ui.worker().set_waker(waker.clone());
+            state.ai.set_waker(waker.clone());
             state.settings.set_waker(waker.clone());
             state.notes.set_waker(waker);
         }),
@@ -3410,6 +3421,8 @@ fn main() {
             ("study-planner", scene_study_planner),
             ("study-calendar", scene_study_calendar),
             ("study-calendar-light", scene_study_calendar_light),
+            ("ai-panel", |state| ai::shell::scene(state, false)),
+            ("ai-cards", |state| ai::shell::scene(state, true)),
             ("graph", scene_graph),
             ("graph-local", scene_graph_local),
             ("graph-local-light", scene_graph_local_light),

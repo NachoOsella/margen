@@ -532,6 +532,38 @@ impl Appearance {
     }
 }
 
+/// Optional AI preferences. Credentials are never part of vault settings.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Ai {
+    pub enabled: bool,
+    pub model: String,
+    pub provider: String,
+}
+
+impl Default for Ai {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: String::new(),
+            provider: "chatgpt".into(),
+        }
+    }
+}
+
+impl Ai {
+    fn read(warnings: &mut Warnings, root: &mut Table) -> Self {
+        let defaults = Self::default();
+        let mut table = reader::table(warnings, "", root, "ai");
+        let ai = Self {
+            enabled: reader::take(warnings, "ai", &mut table, "enabled", defaults.enabled),
+            model: reader::take(warnings, "ai", &mut table, "model", defaults.model),
+            provider: reader::take(warnings, "ai", &mut table, "provider", defaults.provider),
+        };
+        reader::unknown(warnings, "ai", &table);
+        ai
+    }
+}
+
 /// Vault settings, read from `.app/settings.toml`.
 ///
 /// [`Self::default`] already contains the default hotkeys. A file only overrides what it names,
@@ -544,6 +576,7 @@ pub struct Settings {
     pub daily_notes: DailyNotes,
     pub files: Files,
     pub study: Study,
+    pub ai: Ai,
     pub appearance: Appearance,
     /// Hotkeys as written, with `Mod` still symbolic.
     pub hotkeys: Keybindings,
@@ -557,6 +590,7 @@ impl Default for Settings {
             daily_notes: DailyNotes::default(),
             files: Files::default(),
             study: Study::default(),
+            ai: Ai::default(),
             appearance: Appearance::default(),
             // `Keybindings::default()` is empty; the settings ship with Obsidian's shortcuts.
             hotkeys: Keybindings::defaults(),
@@ -584,6 +618,7 @@ impl Settings {
         let daily_notes = DailyNotes::read(&mut warnings, &mut root);
         let files = Files::read(&mut warnings, &mut root);
         let study = Study::read(&mut warnings, &mut root);
+        let ai = Ai::read(&mut warnings, &mut root);
         let appearance = Appearance::read(&mut warnings, &mut root);
         let mut hotkeys = Keybindings::defaults();
         hotkeys.overlay(Keybindings::read(&mut warnings, &mut root));
@@ -599,6 +634,7 @@ impl Settings {
                 daily_notes,
                 files,
                 study,
+                ai,
                 appearance,
                 hotkeys,
             },

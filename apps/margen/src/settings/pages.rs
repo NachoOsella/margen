@@ -110,6 +110,7 @@ pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
             Page::Files => files(theme, state),
             Page::Appearance => appearance(theme, state, system_dark, studio.map(|s| s.body)),
             Page::Study => crate::settings::study::view(theme, state),
+            Page::Ai => crate::settings::ai::view(theme, state),
             Page::Hotkeys => hotkeys(theme, state),
         }
     };
@@ -1083,6 +1084,7 @@ pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
                 )
             })
             .collect(),
+        Menu::AiModel => crate::settings::ai::model_options(state),
         Menu::Font(target) => fonts::options(state, target),
     }
 }
@@ -1117,6 +1119,7 @@ pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
                 config.general.language = value;
             });
         }
+        Menu::AiModel => crate::settings::ai::pick_model(state, index),
         Menu::Font(target) => fonts::pick(state, target, index),
     }
 }

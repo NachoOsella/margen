@@ -20,6 +20,8 @@ use crate::warn::{Warning, WarningKind, Warnings};
 
 /// The command ids the default hotkeys bind, named as Obsidian names them.
 pub mod commands {
+    pub const OPEN_AI: &str = "ai:open";
+    pub const AI_SUGGEST_FLASHCARDS: &str = "ai:suggest-flashcards";
     /// Jump to a note by name.
     pub const QUICK_SWITCHER: &str = "switcher:open";
     /// Run any command.

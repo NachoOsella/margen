@@ -7,6 +7,7 @@
 //! reaches the UI thread. The parsed settings in [`SettingsUi::config`] are what the next frame
 //! paints, so a change applies without a restart or a reload.
 
+mod ai;
 pub(crate) mod controls;
 mod fonts;
 mod pages;
@@ -42,16 +43,18 @@ pub enum Page {
     Files,
     Appearance,
     Study,
+    Ai,
     Hotkeys,
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Editor,
         Page::Files,
         Page::Appearance,
         Page::Study,
+        Page::Ai,
         Page::Hotkeys,
     ];
 
@@ -62,6 +65,7 @@ impl Page {
             Page::Files => t(Msg::PageFiles),
             Page::Appearance => t(Msg::PageAppearance),
             Page::Study => t(Msg::PageStudy),
+            Page::Ai => t(Msg::PageAi),
             Page::Hotkeys => t(Msg::PageHotkeys),
         }
     }
@@ -73,6 +77,7 @@ impl Page {
             Self::Files => Msg::SettingsFilesSummary,
             Self::Appearance => Msg::SettingsAppearanceSummary,
             Self::Study => Msg::SettingsStudySummary,
+            Self::Ai => Msg::SettingsAiSummary,
             Self::Hotkeys => Msg::SettingsHotkeysSummary,
         })
     }
@@ -84,6 +89,7 @@ impl Page {
             Self::Files => &icons::FILES,
             Self::Appearance => &icons::PALETTE,
             Self::Study => &icons::BOOK_OPEN,
+            Self::Ai => &icons::SPARKLE,
             Self::Hotkeys => &icons::KEYBOARD,
         }
     }
@@ -96,6 +102,7 @@ impl Page {
             Page::Files => "files",
             Page::Appearance => "appearance",
             Page::Study => "study",
+            Page::Ai => "ai",
             Page::Hotkeys => "hotkeys",
         }
     }
@@ -111,6 +118,7 @@ pub(crate) enum Menu {
     NewNoteLocation,
     LinkFormat,
     Language,
+    AiModel,
     Font(fonts::Target),
 }
 
@@ -121,6 +129,7 @@ impl Menu {
             Menu::NewNoteLocation => "settings:dropdown:new-note-location",
             Menu::LinkFormat => "settings:dropdown:link-format",
             Menu::Language => "settings:dropdown:language",
+            Menu::AiModel => "settings:dropdown:ai-model",
             Menu::Font(target) => target.trigger(),
         }
     }
@@ -130,6 +139,7 @@ impl Menu {
             Menu::NewNoteLocation => t(Msg::NewNoteLocation),
             Menu::LinkFormat => t(Msg::LinkFormat),
             Menu::Language => t(Msg::Language),
+            Menu::AiModel => crate::ai::strings::Label::Model.text(),
             Menu::Font(target) => target.label(),
         }
     }
@@ -801,6 +811,9 @@ impl State {
 
     pub fn select_page(&mut self, page: Page, tx: &mut Tx) {
         self.settings.page = page;
+        if page == Page::Ai {
+            self.ai_on_shown();
+        }
         self.settings.open_menu = None;
         self.settings.search = TextEdit::default();
         self.settings.pending_focus = None;

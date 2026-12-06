@@ -268,6 +268,27 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
             "settings:slider:exam-retention",
             "exam, retention, examen, retencion",
         ),
+        entry(
+            Page::Ai,
+            Msg::AiSettingsAssistant,
+            Msg::AiSettingsEnable,
+            "settings:toggle:ai-enabled",
+            "ai, ia, assistant, asistente, chatgpt, openai",
+        ),
+        entry(
+            Page::Ai,
+            Msg::AiSettingsAccount,
+            Msg::AiSettingsSignIn,
+            "settings:nav:ai",
+            "ai, ia, chatgpt, account, cuenta, sign in, login, iniciar sesion",
+        ),
+        entry(
+            Page::Ai,
+            Msg::AiSettingsAccount,
+            Msg::AiSettingsModel,
+            "settings:dropdown:ai-model",
+            "ai, ia, model, modelo, gpt",
+        ),
     ];
     hits.push(entry(
         Page::Hotkeys,

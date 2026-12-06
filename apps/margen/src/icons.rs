@@ -353,3 +353,10 @@ pub static TRASH: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2.8 4.4h10.4M6.3 4.4V3.2a.8.8 0 0 1 .8-.8h1.8a.8.8 0 0 1 .8.8v1.2M4.2 4.4l.6 8.3a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-8.3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub static SPARKLE: Icon = Icon {
+    name: "margen-sparkle",
+    view: 16.0,
+    body: r#"<path d="M7 2.5 8.2 5.8l3.3 1.2-3.3 1.2L7 11.5 5.8 8.2 2.5 7l3.3-1.2Z" stroke="currentColor" stroke-linejoin="round"/>
+        <path d="M12 9.8v3.4M10.3 11.5h3.4" stroke="currentColor" stroke-linecap="round"/>"#,
+};

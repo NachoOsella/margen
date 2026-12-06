@@ -15,6 +15,7 @@ The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`t
 | `crates/core-study` | Extract flashcards from Markdown notes cleanly on native and wasm. | Exists |
 | `crates/core-review` | Schedule reviews with FSRS-5, manage append-only logs, exam plans, and study calendar data. | Exists |
 | `crates/core-config` | Load and validate vault and device TOML configuration. | Exists |
+| `crates/core-ai` | Build bounded note context and AI requests, handle ChatGPT OAuth, and decode streaming responses. | Exists (native transport; core builds for wasm) |
 | `crates/core-workspace` | Desktop filesystem vault operations, mention linking, templates, bookmarks, and trash recovery. | Exists |
 | `crates/core-web` | Browser-compatible IndexedDB/memory cache, wasm clock, ETag sync reconciliation, and study queue for Margen Web. | Exists |
 | `apps/margen` | Desktop editor, views, graph, PDF, Mermaid, navigation, sync pairing QR UI, and native adapters. | Exists |
@@ -59,6 +60,12 @@ Once the workspace exists, CI should check the core on native and `wasm32-unknow
 
 Target Linux with X11 and Wayland, Windows 10+, macOS 13+, and supported web browsers. V1 should support full keyboard navigation, AA contrast in the default theme, UI scaling, English, and Spanish. Verify headless interaction, native performance, and real browser behavior separately.
 
-## AI is outside the MVP
+## AI assistant (optional, desktop)
 
-The P2 proposal is an optional, feature-gated `core-ai` crate with an `AiProvider` trait for streaming and structured responses. Typed study tasks should not depend on a particular provider. The PRD proposes ChatGPT sign-in as the primary option, with an API key or Ollama as alternatives. Do not add AI SDKs or sign-in flows in the MVP. AI will be off by default and will not send notes without explicit user action. The first tasks and web authentication remain open.
+The optional desktop AI assistant uses `core-ai` for provider-independent requests and study tasks, paired with a Settings → AI page and a right-sidebar AI tab in `apps/margen` (`ai:open`, `ai:suggest-flashcards`, `ai:sign-in`, `ai:sign-out`; headless scenes `ai-panel` and `ai-cards`). The `reqwest` transport is native-only; the rest of `core-ai` builds for `wasm32-unknown-unknown`. API-key providers, Ollama and web authentication are not implemented.
+
+The vault's `[ai]` preferences default to disabled. The desktop shell requires explicit action before submitting any request containing note context, discloses the note/selection and character count in the panel, passes only confirmed requests to a worker thread, and applies worker events in FIFO order. Flashcard suggestions are validated with `core-study` and are only inserted into the source note (as a single undoable edit, optionally adding `#flashcards` when missing) after the user confirms.
+
+The desktop sign-in uses the system browser and a listener bound to `127.0.0.1`. The worker stores credentials in `ai-auth.toml` beside `device.toml`, using owner-only file permissions on Unix. The separate `ai-host-id` survives sign-out. Account labels from the ID token are display hints, not verified identity claims. Plan requests require the granted `chatgpt.tokens.use.direct` scope.
+
+The worker records request attempts in `.app/local/ai-log.jsonl`, which sync excludes. Each record contains the time, provider, model, action, optional note path and context character count. It contains no note body, prompt, generated output or credentials.

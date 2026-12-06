@@ -690,6 +690,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-ai"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "core-config",
+ "core-study",
+ "core-vault",
+ "getrandom 0.4.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "core-config"
 version = "0.0.1"
 dependencies = [
@@ -2077,6 +2092,7 @@ name = "margen"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
+ "core-ai",
  "core-config",
  "core-editor",
  "core-github",
@@ -2091,6 +2107,7 @@ dependencies = [
  "rune",
  "rustix 1.1.6",
  "serde_json",
+ "tempfile",
  "time",
  "tokio",
  "unicode-segmentation",
@@ -4462,7 +4479,19 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "socket2",
+ "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

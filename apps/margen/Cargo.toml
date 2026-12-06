@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+core-ai = { workspace = true, features = ["reqwest"] }
+tempfile = "3.27"
 core-config = { workspace = true }
 core-editor = { workspace = true }
 # GitHub sync: `reqwest` is the desktop transport `core-github` ships; the window only ever calls
@@ -26,8 +28,8 @@ rune = { workspace = true }
 # `core-review` takes every timestamp from the caller, so the app needs the type to read the clock.
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 # `reqwest` needs a runtime to drive its futures. Only the current-thread scheduler is enabled
-# here; `net` and `time` are already in the graph through `core-github`'s transport.
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
+# here, along with the I/O and cancellation primitives for the loopback OAuth flow.
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 # The same segmentation nucleo indexes by, so its grapheme indices become byte ranges.
 unicode-segmentation = "1.13"
 

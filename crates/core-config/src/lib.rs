@@ -105,6 +105,7 @@
 //! [`MotionPreference`] can reduce or turn them off. [`Keybindings::for_preset`] starts a new vault
 //! from Obsidian's shortcuts, the default, or from [`HotkeyPreset::VsCode`].
 
+mod ai_credentials;
 mod credentials;
 mod device;
 pub mod edit;
@@ -115,6 +116,7 @@ mod settings;
 mod theme;
 mod warn;
 
+pub use ai_credentials::{AI_CREDENTIAL_FILENAME, AiCredential};
 pub use credentials::{GITHUB_CREDENTIAL_PATH, GithubCredential};
 pub use device::{DeviceSettings, Sidebar, Window};
 pub use edit::SettingValue;
@@ -124,7 +126,7 @@ pub use keys::{
     Chord, ChordError, Conflict, HotkeyPreset, Key, KeySequence, Keybindings, Modifiers, Platform,
 };
 pub use settings::{
-    Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, MotionPreference,
+    Ai, Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, MotionPreference,
     NewNoteLocation, Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{

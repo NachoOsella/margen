@@ -81,18 +81,20 @@ pub enum View {
     Tags,
     Outline,
     Flashcards,
+    Ai,
 }
 
 impl View {
-    const ALL: [View; 5] = [
+    const ALL: [View; 6] = [
         Self::Backlinks,
         Self::Outgoing,
         Self::Tags,
         Self::Outline,
         Self::Flashcards,
+        Self::Ai,
     ];
 
-    fn key(self) -> String {
+    pub(crate) fn key(self) -> String {
         format!("right-tab-{}", self.slug())
     }
 
@@ -103,6 +105,7 @@ impl View {
             View::Tags => "tags",
             View::Outline => "outline",
             View::Flashcards => "flashcards",
+            View::Ai => "ai",
         }
     }
 
@@ -118,6 +121,7 @@ impl View {
                     Lang::Es => "Tarjetas",
                 };
             }
+            View::Ai => return crate::ai::strings::Label::Tab.text(),
         })
     }
 
@@ -128,6 +132,7 @@ impl View {
             View::Tags => &crate::icons::TAGS,
             View::Outline => &crate::icons::OUTLINE,
             View::Flashcards => &crate::icons::FLASHCARDS,
+            View::Ai => &crate::icons::SPARKLE,
         }
     }
 }
@@ -412,15 +417,34 @@ fn header(theme: &Theme, state: &State) -> El {
 
 fn tab(theme: &Theme, state: &State, view: View) -> El {
     let active = state.right.view == view;
-    // Five tabs and the collapse button fit the panel's narrowest width.
+    // Six tabs and the collapse button fit the panel's narrowest width.
     segment_tab(theme, view.label(), view.glyph(), active)
-        .w(theme::BUTTON_SIZE)
+        .w(theme::BUTTON_SIZE - 4.0)
         .key(view.key())
         .controls("right-panel-body")
-        .on_press(move |state: &mut State| state.right.view = view)
+        .on_press(move |state: &mut State| {
+            state.right.view = view;
+            if view == View::Ai {
+                state.ai_on_shown();
+            }
+        })
 }
 
 fn body(theme: &Theme, state: &State, note: Option<&LoadedNote>, cache: &Cache) -> El {
+    if state.right.view == View::Ai {
+        // The assistant scrolls its own middle so the composer stays pinned at the bottom.
+        return col()
+            .key("right-panel-body")
+            .role("tabpanel")
+            .labelled_by(state.right.view.key())
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .px(8.0)
+            .pt(4.0)
+            .pb(10.0)
+            .child(crate::ai::view::panel(theme, state));
+    }
     col()
         .key("right-panel-body")
         .role("tabpanel")
@@ -438,6 +462,7 @@ fn body(theme: &Theme, state: &State, note: Option<&LoadedNote>, cache: &Cache) 
             View::Tags => tags_view(theme, state, cache),
             View::Outline => outline_view(theme, cache),
             View::Flashcards => flashcards_view(theme, note, cache),
+            View::Ai => el(),
         })
 }
 
@@ -1807,7 +1832,7 @@ impl Cache {
                     });
                 }
             }
-            View::Outgoing => {}
+            View::Outgoing | View::Ai => {}
         }
     }
 }

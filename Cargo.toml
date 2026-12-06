@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal crates. The core stays free of Rune so it builds for native and wasm alike.
+core-ai = { path = "crates/core-ai" }
 core-config = { path = "crates/core-config" }
 core-editor = { path = "crates/core-editor" }
 core-github = { path = "crates/core-github" }

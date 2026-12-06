@@ -122,6 +122,10 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "study:due" => Msg::StudyCommandDue,
         "study:retry" => Msg::StudyCommandRetry,
         "study:discard" => Msg::StudyCommandDiscard,
+        ids::OPEN_AI => Msg::AiOpenCommand,
+        ids::AI_SUGGEST_FLASHCARDS => Msg::AiSuggestCommand,
+        "ai:sign-in" => Msg::AiSignInCommand,
+        "ai:sign-out" => Msg::AiSignOutCommand,
         ids::FIND => Msg::FindCommand,
         ids::REPLACE => Msg::ReplaceCommand,
         _ => return english,
@@ -734,6 +738,19 @@ catalog! {
         "Una sesión empieza con las tarjetas nuevas que aún caben hoy y después muestra todas las que tocan. La retención deseada es la proporción de repasos que quieres recordar cuando una tarjeta vuelve. En la última semana antes de un examen el objetivo sube a la retención del examen para que los últimos repasos caigan más cerca del día del examen.";
     StudyCardOne => "{} card", "{} tarjeta";
     StudyCardMany => "{} cards", "{} tarjetas";
+
+    // AI settings and commands
+    PageAi => "AI", "IA";
+    SettingsAiSummary => "ChatGPT account, model and privacy.", "Cuenta de ChatGPT, modelo y privacidad.";
+    AiSettingsAssistant => "Assistant", "Asistente";
+    AiSettingsAccount => "ChatGPT account", "Cuenta de ChatGPT";
+    AiSettingsEnable => "Enable AI", "Activar IA";
+    AiSettingsSignIn => "Sign in with ChatGPT", "Iniciar sesión con ChatGPT";
+    AiSettingsModel => "Model", "Modelo";
+    AiOpenCommand => "AI: Open assistant", "IA: Abrir asistente";
+    AiSuggestCommand => "AI: Suggest flashcards from note", "IA: Sugerir tarjetas de esta nota";
+    AiSignInCommand => "AI: Sign in with ChatGPT", "IA: Iniciar sesión con ChatGPT";
+    AiSignOutCommand => "AI: Sign out", "IA: Cerrar sesión";
 
     // PDF viewer
     PdfViewer => "PDF viewer", "Visor de PDF";
