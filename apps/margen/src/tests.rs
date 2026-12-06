@@ -4131,6 +4131,59 @@ fn wheel_and_pinch_zoom_around_the_pointer() {
 }
 
 #[test]
+fn ctrl_wheel_over_the_graph_zooms_the_graph_not_the_interface() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let canvas = rt.presented(&graph::canvas_key(0)).expect("canvas").0;
+    let (x, y) = (canvas[0] + canvas[2] / 2.0, canvas[1] + canvas[3] / 2.0);
+    let scale = rt.state.graph.camera.scale;
+    rt.magnify_event(rune::MagnifyEvent::new(0.2).at(x, y).wheel(true));
+    rt.frame(0.0);
+    assert_eq!(rt.state.ui_zoom(), 1.0, "the graph keeps Ctrl + wheel");
+    assert!(
+        rt.state.graph.camera.scale > scale,
+        "the graph camera zooms"
+    );
+
+    // Outside the canvas the same notch zooms the interface.
+    let (sx, sy) = rt.find("sidebar").expect("sidebar");
+    rt.magnify_event(rune::MagnifyEvent::new(0.2).at(sx, sy).wheel(true));
+    rt.frame(0.0);
+    assert_eq!(rt.state.ui_zoom(), 1.1);
+}
+
+#[test]
+fn clicks_and_menus_land_where_they_are_drawn_while_zoomed() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    rt.update(|state, tx| {
+        state.set_ui_zoom(1.5, tx);
+    });
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    assert_eq!(rt.zoom(), 1.5);
+    open_graph(&mut rt);
+    assert!(
+        rt.find(&graph::canvas_key(0)).is_some(),
+        "the zoomed ribbon button opens the graph"
+    );
+    rt.update(|state, tx| {
+        state.set_ui_zoom(0.7, tx);
+    });
+    for _ in 0..3 {
+        rt.frame(0.0);
+    }
+    command(&mut rt, 'p');
+    assert!(
+        rt.state.palette.is_open(),
+        "Ctrl+P still opens the palette at 70%"
+    );
+    let palette = rect_of(&rt, "palette-modal");
+    let shell = rect_of(&rt, "shell");
+    assert!(inside(palette, shell), "the palette fits the zoomed window");
+}
+
+#[test]
 fn the_orphans_toggle_hides_notes_without_links() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);

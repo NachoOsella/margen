@@ -128,6 +128,9 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "ai:sign-out" => Msg::AiSignOutCommand,
         ids::FIND => Msg::FindCommand,
         ids::REPLACE => Msg::ReplaceCommand,
+        ids::ZOOM_IN => Msg::ZoomIn,
+        ids::ZOOM_OUT => Msg::ZoomOut,
+        ids::RESET_ZOOM => Msg::ResetZoom,
         _ => return english,
     };
     t(key)
@@ -776,6 +779,12 @@ catalog! {
 
     // Wave 1 commands
     ToggleZenMode => "Toggle Zen mode", "Alternar el modo Zen";
+
+    // Interface zoom
+    ZoomIn => "Zoom in", "Acercar";
+    ZoomOut => "Zoom out", "Alejar";
+    ResetZoom => "Reset zoom", "Restablecer el zoom";
+    ZoomLevel => "Zoom", "Zoom";
     ToggleBookmarks => "Toggle bookmarks", "Mostrar u ocultar marcadores";
     ToggleNoteBookmark => "Toggle note bookmark", "Añadir o quitar marcador de la nota";
     PinCurrentSearch => "Pin current search", "Guardar la búsqueda actual";

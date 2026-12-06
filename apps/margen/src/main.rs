@@ -49,6 +49,7 @@ mod widgets;
 mod wikilinks;
 mod workspace;
 mod zen;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -286,6 +287,8 @@ pub struct State {
     pub notice: Option<String>,
     pub loading: bool,
     pub sidebar_open: bool,
+    /// The interface zoom and the wheel gesture stepping it; see [`zoom`].
+    pub zoom: zoom::Zoom,
     pub status_bar_open: bool,
     /// Which view the sidebar header shows.
     pub sidebar_panel: sidebar::Panel,
@@ -396,6 +399,7 @@ impl State {
             notice: None,
             loading: !candidates.is_empty(),
             sidebar_open: true,
+            zoom: zoom::Zoom::default(),
             status_bar_open: true,
             sidebar_panel: sidebar::Panel::Files,
             explorer_sort: Default::default(),
@@ -782,6 +786,7 @@ impl State {
                 .split_ratio
                 .clamp(SPLIT_RATIO_MIN, 1.0 - SPLIT_RATIO_MIN);
         }
+        self.restore_ui_zoom(settings.ui_zoom);
         for path in settings.recent_vaults {
             if self.recent_vaults.len() >= vault_switcher::MAX_RECENT_VAULTS {
                 break;
@@ -806,7 +811,12 @@ impl State {
             right_sidebar_width: self.right_visible_width(),
             right_sidebar_collapsed: !self.right.open,
             split_ratio: self.split_ratio,
-            window: (self.window_height > 0.0).then_some((self.window_width, self.window_height)),
+            // Layout reports the zoomed view's points; the device file keeps the window's own.
+            window: (self.window_height > 0.0).then(|| {
+                let zoom = self.ui_zoom();
+                (self.window_width * zoom, self.window_height * zoom)
+            }),
+            ui_zoom: self.ui_zoom(),
             recent_vaults: (!self.recent_vaults.is_empty()).then(|| self.recent_vaults.clone()),
         }
     }
@@ -2525,7 +2535,15 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.vault_switcher.open {
         root = root.child(vault_switcher::view(&theme, state));
     }
-    motion::root_with(root, state.settings.config.appearance.motion)
+    if let Some(indicator) = zoom::indicator(&theme, state) {
+        root = root.child(indicator);
+    }
+    // The whole view zooms as a browser page does: layout, text, icons and hit-testing together.
+    cx.zoom(state.ui_zoom());
+    motion::root_with(
+        zoom::with_input(root),
+        state.settings.config.appearance.motion,
+    )
 }
 
 /// The registry the palette lists and hotkeys dispatch to: every feature module's commands plus
@@ -2553,6 +2571,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(zen::commands());
     commands.extend(help::commands());
     commands.extend(vault_switcher::commands());
+    commands.extend(zoom::commands());
     commands
 }
 
@@ -2633,7 +2652,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
                 Press::Dropped => return true,
-                Press::Ignored => {}
+                Press::Ignored => {
+                    if zoom::on_unbound_key(state, event, tx) {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -2768,6 +2791,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= search::poll(state, now, tx);
     changed |= rightpanel::poll(state);
     changed |= graph::poll(state, now, tx);
+    changed |= zoom::poll(state, now);
     state.settings.sync_font_slots(tx);
     changed
 }
@@ -3404,6 +3428,15 @@ fn main() {
             }),
             ("split-left-narrow", |state| scene_split_ratio(state, 0.05)),
             ("split-left-wide", |state| scene_split_ratio(state, 0.95)),
+            // The kitchen sink at 130%: every surface scales together, not only the note.
+            ("zoomed", |state| {
+                scene_kitchen_sink(state);
+                state.restore_ui_zoom(1.3);
+            }),
+            ("zoomed-out", |state| {
+                scene_kitchen_sink(state);
+                state.restore_ui_zoom(0.8);
+            }),
             ("wikilinks", wikilinks::scene),
             ("wikilinks-preview", wikilinks::preview_scene),
             ("wikilinks-create", |state| {

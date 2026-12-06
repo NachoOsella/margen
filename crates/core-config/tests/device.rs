@@ -164,3 +164,33 @@ fn a_split_ratio_outside_zero_to_one_falls_back() {
         loaded.warnings
     );
 }
+
+#[test]
+fn the_interface_zoom_reads_and_round_trips() {
+    assert_eq!(DeviceSettings::default().ui_zoom, 1.0);
+    let loaded = DeviceSettings::parse("ui_zoom = 1.3\n").expect("valid TOML");
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert_eq!(loaded.value.ui_zoom, 1.3);
+
+    let text = loaded.value.to_toml().expect("serializes");
+    let again = DeviceSettings::parse(&text)
+        .expect("round trip parses")
+        .value;
+    assert_eq!(again.ui_zoom, 1.3, "{text}");
+}
+
+#[test]
+fn an_interface_zoom_outside_the_range_falls_back() {
+    for text in ["ui_zoom = 0.2\n", "ui_zoom = 5.0\n", "ui_zoom = nan\n"] {
+        let loaded = DeviceSettings::parse(text).expect("valid TOML");
+        assert_eq!(loaded.value.ui_zoom, 1.0, "{text}");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.key == "ui_zoom"),
+            "{text}: {:?}",
+            loaded.warnings
+        );
+    }
+}

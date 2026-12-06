@@ -68,6 +68,12 @@ pub mod commands {
     pub const FIND: &str = "editor:find";
     /// Find and replace text in the open note.
     pub const REPLACE: &str = "editor:replace";
+    /// Make the whole interface larger.
+    pub const ZOOM_IN: &str = "window:zoom-in";
+    /// Make the whole interface smaller.
+    pub const ZOOM_OUT: &str = "window:zoom-out";
+    /// Return the interface to its default size.
+    pub const RESET_ZOOM: &str = "window:reset-zoom";
 }
 
 /// Which platform's primary modifier `Mod` means.
@@ -804,6 +810,9 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::TOGGLE_RIGHT_SIDEBAR, &["Mod+Shift+B"]),
     (commands::FIND, &["Mod+F"]),
     (commands::REPLACE, &["Mod+H"]),
+    (commands::ZOOM_IN, &["Mod+="]),
+    (commands::ZOOM_OUT, &["Mod+-"]),
+    (commands::RESET_ZOOM, &["Mod+0"]),
 ];
 
 /// The VS Code preset. Every command the default map binds is overridden, so no key of the
