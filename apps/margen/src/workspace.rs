@@ -359,13 +359,19 @@ fn tab_view(
                 })
                 .child(
                     text(title.clone())
-                        .font(theme.ui(if active { 500.0 } else { 400.0 }))
+                        .font(theme.ui(if active { 600.0 } else { 400.0 }))
                         .color(if active && pane_focused {
-                            theme.text_normal
+                            theme.tab_active_ink
+                        } else if active {
+                            theme.tab_unfocused_ink
                         } else {
                             theme.text_muted
                         })
-                        .group_color(theme.text_normal)
+                        .group_color(if active && pane_focused {
+                            theme.tab_active_ink
+                        } else {
+                            theme.text_normal
+                        })
                         .grow(1.0)
                         .truncate()
                         .help_when_truncated(tab_help),
@@ -408,9 +414,17 @@ fn tab_view(
             } else {
                 close.child(
                     icon(&icons::CLOSE, 14.0)
-                        .color(theme.text_faint)
+                        .color(if active {
+                            theme.tab_close_ink
+                        } else {
+                            theme.text_faint
+                        })
                         .group_opacity(if active { 1.0 } else { 0.0 }, 1.0)
-                        .group_color(theme.text_normal),
+                        .group_color(if active {
+                            theme.tab_active_ink
+                        } else {
+                            theme.text_normal
+                        }),
                 )
             }
         })

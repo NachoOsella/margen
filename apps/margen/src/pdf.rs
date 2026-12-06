@@ -77,6 +77,12 @@ static PDF: Icon = Icon {
         <path d="M6.5 9h3M6.5 11.5h2" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
+static ADAPT_THEME: Icon = Icon {
+    name: "margen-pdf-adapt",
+    view: 16.0,
+    body: r#"<path d="M12.5 9.8A5 5 0 0 1 6.2 3.5a5 5 0 1 0 6.3 6.3Z" stroke="currentColor" stroke-linejoin="round"/>"#,
+};
+
 /// What `pdfinfo` reports about the first page, enough for the toolbar and the fit width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Meta {
@@ -175,6 +181,8 @@ pub struct Doc {
     /// 1-based page the viewer shows.
     pub page: usize,
     pub zoom: Zoom,
+    /// When true in dark mode, adapts bright white pages to the dark theme (Obsidian-style).
+    pub adapt_theme: bool,
 }
 
 impl Doc {
@@ -183,6 +191,7 @@ impl Doc {
             path: path.to_owned(),
             page: page.max(1),
             zoom: Zoom::Fit,
+            adapt_theme: true,
         }
     }
 
@@ -272,6 +281,7 @@ struct PageKey {
     path: String,
     page: usize,
     dpi: u32,
+    adapted: bool,
 }
 
 struct Page {
@@ -361,6 +371,8 @@ pub struct Viewer {
     sync: bool,
     /// Page the reader chose for an inline preview card, by the card's key.
     inline: HashMap<String, usize>,
+    /// Whether an inline preview card adapts bright pages to dark mode (defaults to true).
+    inline_adapt: HashMap<String, bool>,
 }
 
 impl Default for Viewer {
@@ -374,6 +386,7 @@ impl Default for Viewer {
             tools: Tools::default(),
             sync: false,
             inline: HashMap::new(),
+            inline_adapt: HashMap::new(),
         }
     }
 }
@@ -398,6 +411,7 @@ impl Viewer {
         self.root = root.to_path_buf();
         *self.store.lock().unwrap() = Store::default();
         self.inline.clear();
+        self.inline_adapt.clear();
     }
 
     /// True when a page or a metadata report finished since the last call, so the view reruns.
@@ -412,6 +426,15 @@ impl Viewer {
 
     pub fn set_inline_page(&mut self, key: &str, page: usize) {
         self.inline.insert(key.to_owned(), page.max(1));
+    }
+
+    pub fn inline_adapted(&self, key: &str) -> bool {
+        self.inline_adapt.get(key).copied().unwrap_or(true)
+    }
+
+    pub fn toggle_inline_adapt(&mut self, key: &str) {
+        let next = !self.inline_adapted(key);
+        self.inline_adapt.insert(key.to_owned(), next);
     }
 
     /// Page count and size for `path`, starting the `pdfinfo` run the first time it is asked for.
@@ -440,11 +463,18 @@ impl Viewer {
     }
 
     /// The raster of `page` at `dpi`, starting the `pdftoppm` run the first time it is asked for.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn page(&self, path: &str, page: usize, dpi: u32) -> PageView {
+        self.page_styled(path, page, dpi, false)
+    }
+
+    /// Like [`Self::page`], optionally adapting bright white PDF pages to dark mode.
+    pub fn page_styled(&self, path: &str, page: usize, dpi: u32, adapted: bool) -> PageView {
         let key = PageKey {
             path: path.to_owned(),
             page,
             dpi,
+            adapted,
         };
         {
             let mut store = self.store.lock().unwrap();
@@ -460,12 +490,12 @@ impl Viewer {
             }
             if self.sync {
                 drop(store);
-                self.page_job(path, page, dpi, true).run();
+                self.page_job(path, page, dpi, adapted, true).run();
                 return self.page_now(&key);
             }
             store.pages.insert(key.clone(), PageSlot::Loading);
         }
-        let job = self.page_job(path, page, dpi, false);
+        let job = self.page_job(path, page, dpi, adapted, false);
         if task::spawn("margen-pdf-page", move || job.run()).is_err() {
             self.store
                 .lock()
@@ -511,12 +541,13 @@ impl Viewer {
         }
     }
 
-    fn page_job(&self, path: &str, page: usize, dpi: u32, wait: bool) -> PageJob {
+    fn page_job(&self, path: &str, page: usize, dpi: u32, adapted: bool, wait: bool) -> PageJob {
         PageJob {
             root: self.root.clone(),
             path: path.to_owned(),
             page,
             dpi,
+            adapted,
             tool: self.tools.render.clone(),
             store: self.store.clone(),
             images: self.images.clone(),
@@ -556,6 +587,7 @@ struct PageJob {
     path: String,
     page: usize,
     dpi: u32,
+    adapted: bool,
     tool: String,
     store: Arc<Mutex<Store>>,
     images: Arc<ImageCache>,
@@ -570,17 +602,29 @@ impl PageJob {
             path: self.path.clone(),
             page: self.page,
             dpi: self.dpi,
+            adapted: self.adapted,
         };
         let rendered = crate::embeds::safe_file(&self.root, &self.path)
             .ok_or(Reason::Refused)
-            .and_then(|absolute| rasterize(&self.tool, &absolute, self.page, self.dpi))
-            .and_then(|bytes| {
-                let encoded = bytes.len();
-                let image = self.images.load(bytes);
-                if self.wait {
-                    image.wait().map_err(|_| Reason::Unreadable)?;
+            .and_then(|absolute| {
+                if self.adapted {
+                    let (width, height, rgba) =
+                        rasterize_adapted(&self.tool, &absolute, self.page, self.dpi)?;
+                    let encoded = rgba.len();
+                    let image = self.images.rgba(width, height, rgba);
+                    if self.wait {
+                        image.wait().map_err(|_| Reason::Unreadable)?;
+                    }
+                    Ok((image, encoded))
+                } else {
+                    let bytes = rasterize(&self.tool, &absolute, self.page, self.dpi)?;
+                    let encoded = bytes.len();
+                    let image = self.images.load(bytes);
+                    if self.wait {
+                        image.wait().map_err(|_| Reason::Unreadable)?;
+                    }
+                    Ok((image, encoded))
                 }
-                Ok((image, encoded))
             });
         let mut store = self.store.lock().unwrap();
         match rendered {
@@ -657,6 +701,129 @@ fn rasterize(tool: &str, path: &Path, page: usize, dpi: u32) -> Result<Vec<u8>, 
     (produced && fits)
         .then_some(bytes)
         .ok_or(Reason::Unreadable)
+}
+
+/// Rasterizes one page as binary PPM (`P6`) and adapts its luminance to the dark Material Gruvbox
+/// paper/ink ramp while preserving original hues (matching Obsidian's "Adapt to theme").
+fn rasterize_adapted(
+    tool: &str,
+    path: &Path,
+    page: usize,
+    dpi: u32,
+) -> Result<(u32, u32, Vec<u8>), Reason> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stem = std::env::temp_dir().join(format!(
+        "margen-pdf-dark-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let output = Command::new(tool)
+        .args([
+            "-r",
+            &dpi.to_string(),
+            "-f",
+            &page.to_string(),
+            "-l",
+            &page.to_string(),
+            "-singlefile",
+        ])
+        .arg(path)
+        .arg(&stem)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                Reason::MissingTools
+            } else {
+                Reason::Unreadable
+            }
+        })?;
+    let file = stem.with_extension("ppm");
+    let bytes = fs::read(&file);
+    let _ = fs::remove_file(&file);
+    let bytes = bytes.map_err(|_| Reason::Unreadable)?;
+    if !output.status.success() || bytes.is_empty() || (bytes.len() as u64) > MAX_PAGE_BYTES * 2 {
+        return Err(Reason::Unreadable);
+    }
+    let (width, height, rgb) = parse_ppm(&bytes).ok_or(Reason::Unreadable)?;
+    Ok((width, height, adapt_gruvbox_dark(rgb)))
+}
+
+fn next_ppm_token<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a [u8]> {
+    while *idx < bytes.len() {
+        match bytes[*idx] {
+            b' ' | b'\t' | b'\r' | b'\n' => *idx += 1,
+            b'#' => {
+                while *idx < bytes.len() && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let start = *idx;
+    while *idx < bytes.len() && !matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n' | b'#') {
+        *idx += 1;
+    }
+    (start < *idx).then_some(&bytes[start..*idx])
+}
+
+/// Parses a binary PPM (`P6`) image into `(width, height, rgb_slice)`.
+fn parse_ppm(bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
+    let mut i = 0usize;
+    if next_ppm_token(bytes, &mut i)? != b"P6" {
+        return None;
+    }
+    let width: u32 = std::str::from_utf8(next_ppm_token(bytes, &mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let height: u32 = std::str::from_utf8(next_ppm_token(bytes, &mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let maxval: u32 = std::str::from_utf8(next_ppm_token(bytes, &mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    if width == 0 || height == 0 || maxval != 255 {
+        return None;
+    }
+    // Exactly one whitespace byte separates maxval from the binary raster.
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    i += 1;
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+    if bytes.len().saturating_sub(i) < expected {
+        return None;
+    }
+    Some((width, height, &bytes[i..i + expected]))
+}
+
+/// Maps light PDF pages onto Material Gruvbox dark paper (`#242525`) and warm parchment ink
+/// (`#d4be98`) while keeping chromatic accents recognizable.
+fn adapt_gruvbox_dark(rgb: &[u8]) -> Vec<u8> {
+    const PAPER: [f32; 3] = [36.0 / 255.0, 37.0 / 255.0, 37.0 / 255.0]; // #242525
+    const INK: [f32; 3] = [212.0 / 255.0, 190.0 / 255.0, 152.0 / 255.0]; // #d4be98
+    const CHROMA: f32 = 0.85;
+    let mut out = Vec::with_capacity((rgb.len() / 3) * 4);
+    for px in rgb.chunks_exact(3) {
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let t = (1.0 - lum).clamp(0.0, 1.0);
+        let nr = (PAPER[0] + (INK[0] - PAPER[0]) * t + (r - lum) * CHROMA).clamp(0.0, 1.0);
+        let ng = (PAPER[1] + (INK[1] - PAPER[1]) * t + (g - lum) * CHROMA).clamp(0.0, 1.0);
+        let nb = (PAPER[2] + (INK[2] - PAPER[2]) * t + (b - lum) * CHROMA).clamp(0.0, 1.0);
+        out.push((nr * 255.0 + 0.5) as u8);
+        out.push((ng * 255.0 + 0.5) as u8);
+        out.push((nb * 255.0 + 0.5) as u8);
+        out.push(255);
+    }
+    out
 }
 
 fn file_name(path: &str) -> &str {
@@ -737,6 +904,12 @@ impl State {
     pub(crate) fn pdf_set_zoom(&mut self, pane: usize, zoom: Zoom) {
         if let Some(doc) = self.pdf_doc_mut(pane) {
             doc.zoom = zoom;
+        }
+    }
+
+    pub(crate) fn pdf_toggle_adapt_theme(&mut self, pane: usize) {
+        if let Some(doc) = self.pdf_doc_mut(pane) {
+            doc.adapt_theme = !doc.adapt_theme;
         }
     }
 
@@ -914,6 +1087,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab: &Tab) -> El {
 
 fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> El {
     let zoom = doc.zoom;
+    let adapted = theme.dark && doc.adapt_theme;
+    let group_fill = if theme.dark {
+        theme.code_bg.alpha(0.55)
+    } else {
+        theme.track
+    };
     let mut controls = row()
         .key(pane_key(pane, "pdf-toolbar"))
         .role("toolbar")
@@ -923,11 +1102,13 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
         // A narrow pane moves the trailing controls to a second line instead of pushing them
         // past its edge.
         .flex_wrap()
-        .gap(4.0)
-        .px(4.0)
+        .gap(6.0)
+        .px(10.0)
         .py(6.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-        .child(icon(&PDF, 16.0).color(theme.text_muted))
+        .radius(6.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.border)
+        .child(icon(&PDF, 15.0).color(theme.badge_ink))
         .child(
             // No width of its own: the title takes what the controls leave and truncates.
             row().w(0.0).grow(1.0).min_w(0.0).child(
@@ -938,63 +1119,89 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
             ),
         )
         .child(
-            step_button(
-                theme,
-                pane_key(pane, "pdf-prev"),
-                t(Msg::PdfPreviousPage),
-                &PREV,
-                page > 1,
-                move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, -1, tx),
-            )
-            .help_keys(["←"]),
-        )
-        .child(
-            el().key(pane_key(pane, "pdf-page-count"))
-                .role("status")
-                .label(counter(page, pages))
-                .px(6.0)
-                .center()
+            row()
+                .items_center()
+                .gap(2.0)
+                .px(3.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(group_fill)
+                .border(1.0, theme.border)
                 .child(
-                    text(counter(page, pages))
-                        .font(theme.ui(400.0))
-                        .color(theme.text_muted)
-                        .nowrap(),
+                    step_button(
+                        theme,
+                        pane_key(pane, "pdf-prev"),
+                        t(Msg::PdfPreviousPage),
+                        &PREV,
+                        page > 1,
+                        move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, -1, tx),
+                    )
+                    .help_keys(["←"]),
+                )
+                .child(
+                    el().key(pane_key(pane, "pdf-page-count"))
+                        .role("status")
+                        .label(counter(page, pages))
+                        .px(6.0)
+                        .center()
+                        .child(
+                            text(counter(page, pages))
+                                .font(theme.ui_small(500.0))
+                                .color(theme.text_normal)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    step_button(
+                        theme,
+                        pane_key(pane, "pdf-next"),
+                        t(Msg::PdfNextPage),
+                        &NEXT,
+                        pages > 0 && page < pages,
+                        move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, 1, tx),
+                    )
+                    .help_keys(["→"]),
                 ),
         )
         .child(
-            step_button(
-                theme,
-                pane_key(pane, "pdf-next"),
-                t(Msg::PdfNextPage),
-                &NEXT,
-                pages > 0 && page < pages,
-                move |state: &mut State, tx: &mut Tx| state.pdf_step(pane, 1, tx),
-            )
-            .help_keys(["→"]),
-        )
-        .child(separator(theme))
-        .child(zoom_button(
+            row()
+                .items_center()
+                .gap(1.0)
+                .px(3.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(group_fill)
+                .border(1.0, theme.border)
+                .child(zoom_button(
+                    theme,
+                    pane_key(pane, "pdf-zoom-out"),
+                    "−",
+                    t(Msg::PdfZoomOut),
+                    move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, zoom.next(-1)),
+                ))
+                .child(zoom_button(
+                    theme,
+                    pane_key(pane, "pdf-zoom"),
+                    &zoom.label(),
+                    t(Msg::PdfFitWidth),
+                    move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, Zoom::Fit),
+                ))
+                .child(zoom_button(
+                    theme,
+                    pane_key(pane, "pdf-zoom-in"),
+                    "+",
+                    t(Msg::PdfZoomIn),
+                    move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, zoom.next(1)),
+                )),
+        );
+    if theme.dark {
+        controls = controls.child(adapt_button(
             theme,
-            pane_key(pane, "pdf-zoom-out"),
-            "-",
-            t(Msg::PdfZoomOut),
-            move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, zoom.next(-1)),
-        ))
-        .child(zoom_button(
-            theme,
-            pane_key(pane, "pdf-zoom"),
-            &zoom.label(),
-            t(Msg::PdfFitWidth),
-            move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, Zoom::Fit),
-        ))
-        .child(zoom_button(
-            theme,
-            pane_key(pane, "pdf-zoom-in"),
-            "+",
-            t(Msg::PdfZoomIn),
-            move |state: &mut State, _: &mut Tx| state.pdf_set_zoom(pane, zoom.next(1)),
-        ))
-        .child(separator(theme));
+            pane_key(pane, "pdf-adapt"),
+            adapted,
+            move |state: &mut State, _: &mut Tx| state.pdf_toggle_adapt_theme(pane),
+        ));
+    }
     let path = doc.path.clone();
     controls = controls.child(
         widgets::ghost_button(
@@ -1003,10 +1210,54 @@ fn toolbar(theme: &Theme, pane: usize, doc: &Doc, pages: usize, page: usize) -> 
             t(Msg::PdfOpenExternally),
         )
         .label(t(Msg::PdfOpenExternally))
-        .ml(2.0)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| open_external(state, &path, tx)),
     );
     controls
+}
+
+fn adapt_button(
+    theme: &Theme,
+    key: String,
+    active: bool,
+    on_press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let tip = if active {
+        t(Msg::PdfOriginalColors)
+    } else {
+        t(Msg::PdfAdaptTheme)
+    };
+    el().key(key)
+        .role("button")
+        .label(tip)
+        .help(tip)
+        .size(26.0, 26.0)
+        .radius(5.0)
+        .center()
+        .fill(if active {
+            theme.accent_soft
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if active {
+                theme.accent.alpha(0.35)
+            } else {
+                theme.border
+            },
+        )
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .press_scale(0.94)
+        .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+        .on_press_tx(on_press)
+        .child(icon(&ADAPT_THEME, 14.0).color(if active {
+            theme.accent
+        } else {
+            theme.text_muted
+        }))
 }
 
 fn counter(page: usize, pages: usize) -> String {
@@ -1015,10 +1266,6 @@ fn counter(page: usize, pages: usize) -> String {
     } else {
         format!("{page} / {pages}")
     }
-}
-
-fn separator(theme: &Theme) -> El {
-    el().w(1.0).h(16.0).mx(2.0).fill(theme.border)
 }
 
 fn step_button(
@@ -1087,7 +1334,10 @@ fn canvas(
     let body = match meta {
         MetaView::Failed(reason) => unavailable(theme, pane, &doc.path, reason),
         MetaView::Pending => placeholder(theme, width, height, Msg::PdfLoadingPage),
-        MetaView::Ready(_) => match state.pdf.page(&doc.path, page, dpi) {
+        MetaView::Ready(_) => match state
+            .pdf
+            .page_styled(&doc.path, page, dpi, theme.dark && doc.adapt_theme)
+        {
             PageView::Ready(image) => {
                 let focus = page_key.clone();
                 el().key(page_key)
@@ -1096,10 +1346,9 @@ fn canvas(
                     .focusable(true)
                     .no_focus_ring()
                     .w(width)
-                    .radius(3.0)
-                    // The page's own edge shows keyboard focus; at rest it stays clear.
-                    .border(1.0, rune::Color::TRANSPARENT)
-                    .focus_border(theme.text_muted)
+                    .radius(4.0)
+                    .border(1.0, theme.border)
+                    .focus_border(theme.accent)
                     .box_shadow(page_shadow(theme))
                     .pixels(image.pixels())
                     .on_press_tx(move |_state: &mut State, tx: &mut Tx| {
@@ -1121,8 +1370,8 @@ fn canvas(
 fn page_shadow(theme: &Theme) -> Shadow {
     Shadow {
         x: 0.0,
-        y: 2.0,
-        blur: 12.0,
+        y: 6.0,
+        blur: 20.0,
         spread: 0.0,
         color: theme.shadow,
         inset: false,
@@ -1190,40 +1439,47 @@ pub fn embed(
         _ => 0,
     };
     let page = state.pdf.inline_page(&key, wanted).clamp(1, pages.max(1));
+    let adapted = theme.dark && state.pdf.inline_adapted(&key);
     let width = embed_width(theme, size);
+    let stage = if theme.dark {
+        theme::hex("#161819")
+    } else {
+        theme.bg_secondary
+    };
     let body = match meta {
-        MetaView::Failed(reason) => col().w_full().px(EMBED_GUTTER).pb(10.0).child(
+        MetaView::Failed(reason) => col().w_full().px(EMBED_GUTTER).py(12.0).child(
             text(t(reason.text()))
                 .font(theme.ui(400.0))
                 .color(theme.text_muted)
                 .wrap(),
         ),
         MetaView::Pending => {
-            placeholder(theme, width, EMBED_PLACEHOLDER_HEIGHT, Msg::PdfLoadingPage).mb(10.0)
+            placeholder(theme, width, EMBED_PLACEHOLDER_HEIGHT, Msg::PdfLoadingPage).my(12.0)
         }
         MetaView::Ready(meta) => {
             let size = meta.display_size();
             let dpi = bucket(width / size[0].max(1.0), size);
-            match state.pdf.page(path, page, dpi) {
+            match state.pdf.page_styled(path, page, dpi, adapted) {
                 PageView::Ready(image) => row()
                     .w_full()
                     .justify_center()
                     .px(EMBED_GUTTER)
-                    .pb(10.0)
+                    .py(12.0)
                     .child(
                         el().key(format!("{key}:page"))
                             .role("img")
                             .label(format!("{} {}", t(Msg::PdfPage), counter(page, pages)))
                             .w(width)
-                            .radius(3.0)
+                            .radius(4.0)
+                            .border(1.0, theme.border)
                             .box_shadow(page_shadow(theme))
                             .pixels(image.pixels()),
                     ),
                 PageView::Pending => {
                     placeholder(theme, width, EMBED_PLACEHOLDER_HEIGHT, Msg::PdfLoadingPage)
-                        .mb(10.0)
+                        .my(12.0)
                 }
-                PageView::Failed(reason) => col().w_full().px(EMBED_GUTTER).pb(10.0).child(
+                PageView::Failed(reason) => col().w_full().px(EMBED_GUTTER).py(12.0).child(
                     text(t(reason.text()))
                         .font(theme.ui(400.0))
                         .color(theme.text_muted)
@@ -1239,8 +1495,9 @@ pub fn embed(
         .gap(0.0)
         .border(1.0, theme.border)
         .radius(6.0)
-        .fill(theme.bg_secondary)
-        .child(preview_header(theme, pane, &key, path, page, pages))
+        .clip_rounded(6.0)
+        .fill(stage)
+        .child(preview_header(theme, pane, &key, path, page, pages, adapted))
         .child(body)
 }
 
@@ -1251,16 +1508,19 @@ fn preview_header(
     path: &str,
     page: usize,
     pages: usize,
+    adapted: bool,
 ) -> El {
     let name = file_name(path).to_owned();
     let target = path.to_owned();
     let mut header = row()
         .w_full()
         .items_center()
-        .gap(4.0)
-        .px(10.0)
-        .py(6.0)
-        .child(icon(&PDF, 16.0).color(theme.text_muted))
+        .gap(6.0)
+        .px(12.0)
+        .py(7.0)
+        .fill(theme.bg_elevated)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(icon(&PDF, 15.0).color(theme.badge_ink))
         .child(
             row().grow(1.0).min_w(0.0).child(
                 text(name)
@@ -1269,47 +1529,70 @@ fn preview_header(
                     .truncate(),
             ),
         )
-        .child(step_button(
-            theme,
-            format!("{key}:prev"),
-            t(Msg::PdfPreviousPage),
-            &PREV,
-            page > 1,
-            {
-                let key = key.to_owned();
-                move |state: &mut State, _: &mut Tx| {
-                    state
-                        .pdf
-                        .set_inline_page(&key, page.saturating_sub(1).max(1));
-                }
-            },
-        ))
         .child(
-            el().key(format!("{key}:page-count"))
-                .role("status")
-                .label(counter(page, pages))
-                .px(4.0)
-                .center()
+            row()
+                .items_center()
+                .gap(2.0)
+                .px(3.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(if theme.dark {
+                    theme.code_bg.alpha(0.55)
+                } else {
+                    theme.track
+                })
+                .border(1.0, theme.border)
+                .child(step_button(
+                    theme,
+                    format!("{key}:prev"),
+                    t(Msg::PdfPreviousPage),
+                    &PREV,
+                    page > 1,
+                    {
+                        let key = key.to_owned();
+                        move |state: &mut State, _: &mut Tx| {
+                            state
+                                .pdf
+                                .set_inline_page(&key, page.saturating_sub(1).max(1));
+                        }
+                    },
+                ))
                 .child(
-                    text(counter(page, pages))
-                        .font(theme.ui(400.0))
-                        .color(theme.text_muted)
-                        .nowrap(),
-                ),
-        )
-        .child(step_button(
+                    el().key(format!("{key}:page-count"))
+                        .role("status")
+                        .label(counter(page, pages))
+                        .px(4.0)
+                        .center()
+                        .child(
+                            text(counter(page, pages))
+                                .font(theme.ui_small(500.0))
+                                .color(theme.text_normal)
+                                .nowrap(),
+                        ),
+                )
+                .child(step_button(
+                    theme,
+                    format!("{key}:next"),
+                    t(Msg::PdfNextPage),
+                    &NEXT,
+                    pages > 0 && page < pages,
+                    {
+                        let key = key.to_owned();
+                        move |state: &mut State, _: &mut Tx| {
+                            state.pdf.set_inline_page(&key, page + 1);
+                        }
+                    },
+                )),
+        );
+    if theme.dark {
+        let adapt_key = key.to_owned();
+        header = header.child(adapt_button(
             theme,
-            format!("{key}:next"),
-            t(Msg::PdfNextPage),
-            &NEXT,
-            pages > 0 && page < pages,
-            {
-                let key = key.to_owned();
-                move |state: &mut State, _: &mut Tx| {
-                    state.pdf.set_inline_page(&key, page + 1);
-                }
-            },
+            format!("{key}:adapt"),
+            adapted,
+            move |state: &mut State, _: &mut Tx| state.pdf.toggle_inline_adapt(&adapt_key),
         ));
+    }
     if pages > 0 {
         let open = target.clone();
         header = header.child(
@@ -1518,6 +1801,7 @@ PDF version:     1.7
             path: "Assets/paper.pdf".to_owned(),
             page,
             dpi: 144,
+            adapted: false,
         };
         let rgba = vec![255u8; 8 * 8 * 4];
         for page in 1..=CACHE_PAGES + 1 {
@@ -1879,7 +2163,22 @@ PDF version:     1.7
             state.pdf_doc(0).expect("the viewer tab opens").path,
             "Assets/paper.pdf"
         );
-        assert_eq!(state.panes[0].tabs.len(), 1, "the link replaced the note");
+        assert_eq!(state.panes[0].tabs.len(), 2 - 1, "the link replaced the note");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dark_theme_adaptation_maps_white_paper_to_dark_gruvbox_and_keeps_hue() {
+        let ppm = b"P6\n# test\n3 1\n255\n\xff\xff\xff\x00\x00\x00\xe0\x30\x30";
+        let (w, h, rgb) = parse_ppm(ppm).expect("valid P6 ppm");
+        assert_eq!((w, h), (3, 1));
+        let rgba = adapt_gruvbox_dark(rgb);
+        assert_eq!(rgba.len(), 12);
+        // White paper -> dark Gruvbox paper (~#242525)
+        assert!(rgba[0] < 50 && rgba[1] < 50 && rgba[2] < 50);
+        // Black text -> warm parchment ink (~#d4be98)
+        assert!(rgba[4] > 190 && rgba[5] > 170 && rgba[6] > 130);
+        // Red accent keeps red dominant over blue
+        assert!(rgba[8] > rgba[10] + 60);
     }
 }

@@ -131,21 +131,6 @@ glyph!(
     r#"<path d="M5 4.5v15l10-7.5z"/><path d="M19 5v14"/>"#
 );
 glyph!(
-    SQUARE,
-    "web-square",
-    r#"<rect x="3.5" y="3.5" width="17" height="17" rx="3.5"/>"#
-);
-glyph!(
-    CHECK_SQUARE,
-    "web-check-square",
-    r#"<rect x="3.5" y="3.5" width="17" height="17" rx="3.5"/><path d="m8 12 3 3 5-6"/>"#
-);
-glyph!(
-    LINK,
-    "web-link",
-    r#"<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>"#
-);
-glyph!(
     ARROW_LEFT,
     "web-arrow-left",
     r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#

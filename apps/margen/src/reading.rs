@@ -356,9 +356,9 @@ fn property_list(
 /// One value of the `tags` property, drawn as the body draws a `#tag`.
 fn tag_pill(theme: &Theme, name: &str) -> El {
     el().fill(theme.md.tag_bg)
-        .radius(10.0)
+        .radius(theme.md.tag_radius.min(10.0))
         .px(8.0)
-        .py(1.0)
+        .py(2.0)
         .child(
             text(name.to_owned())
                 .font(theme.ui(400.0))
@@ -634,6 +634,7 @@ fn paragraph(
             }
             Inline::Image { src, alt } => {
                 let (target, _) = src.split_once('#').unwrap_or((src, ""));
+                let size = (!alt.trim().is_empty()).then_some(alt.as_str());
                 return crate::embeds::view(
                     theme,
                     state,
@@ -642,7 +643,7 @@ fn paragraph(
                     &crate::embeds::Target {
                         name: &percent_decode(target),
                         heading: None,
-                        size: None,
+                        size,
                         loose: false,
                     },
                 )
@@ -680,11 +681,7 @@ fn quote_view(
     if scope().indent < MAX_INDENT_DEPTH {
         quote = quote
             .border_sides([0.0, 0.0, 0.0, 3.0], theme.md.quote)
-            .fill(
-                theme
-                    .text_normal
-                    .alpha(if theme.dark { 0.035 } else { 0.03 }),
-            )
+            .fill(theme.md.quote_bg)
             .corners([0.0, 4.0, 4.0, 0.0])
             .pl(16.0)
             .py(4.0);
@@ -927,13 +924,32 @@ fn list_view(
 
 fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
     let checked = task == TaskState::Checked;
+    let side = theme.task_marker();
+    if theme.md.square_checkbox {
+        let mut box_el = el()
+            .key(key)
+            .role("checkbox")
+            .label(crate::i18n::t(crate::i18n::Msg::Task))
+            .checked(checked)
+            .disabled(true)
+            .size(side, side)
+            .border(1.0, theme.md.checkbox_color)
+            .center();
+        if checked {
+            let inner = (side - 6.0).max(4.0);
+            box_el = box_el
+                .fill(theme.bg_primary)
+                .child(el().size(inner, inner).fill(theme.md.checkbox_color));
+        }
+        return box_el;
+    }
     el().key(key)
         .role("checkbox")
         .label(crate::i18n::t(crate::i18n::Msg::Task))
         .checked(checked)
         .disabled(true)
-        .size(theme.task_marker(), theme.task_marker())
-        .radius((theme.task_marker() * 0.27).round())
+        .size(side, side)
+        .radius((side * 0.27).round())
         .fill(if checked {
             theme.accent
         } else {
@@ -949,7 +965,7 @@ fn task_marker(theme: &Theme, task: TaskState, key: String) -> El {
         )
         .center()
         .child(if checked {
-            icon(&icons::CHECK, (theme.task_marker() * 0.72).round()).color(theme.on_accent)
+            icon(&icons::CHECK, (side * 0.72).round()).color(theme.on_accent)
         } else {
             el()
         })
@@ -1615,7 +1631,9 @@ impl Flow {
                     self.push_inlines(cx, children, code_size);
                     self.spans.insert(
                         0,
-                        Span::new(start, self.len()).bg(cx.theme.md.highlight_bg, 2.0),
+                        Span::new(start, self.len())
+                            .color(cx.theme.md.highlight_fg)
+                            .bg(cx.theme.md.highlight_bg, 2.0),
                     );
                 }
                 Inline::Underline(children) => {
@@ -1639,18 +1657,21 @@ impl Flow {
                     let end = self.len();
                     let destination = markdown_destination(cx.state, cx.source, url);
                     let missing = matches!(destination, Some(MarkdownDestination::Missing(_)));
+                    let external = matches!(destination, Some(MarkdownDestination::External(_)));
                     let color = if missing {
                         cx.theme.text_muted
+                    } else if external {
+                        cx.theme.md.external_link
                     } else {
                         cx.theme.link
                     };
-                    let stroke = if missing {
-                        color
-                    } else {
-                        cx.theme.md.link_underline
-                    };
-                    self.spans
-                        .push(Span::new(start, end).color(color).underline(stroke));
+                    let mut span = Span::new(start, end).color(color);
+                    if missing {
+                        span = span.underline(color);
+                    } else if cx.theme.md.link_underline.a > 0.0 {
+                        span = span.underline(cx.theme.md.link_underline);
+                    }
+                    self.spans.push(span);
                     if let Some(destination) = destination {
                         let id = match destination {
                             MarkdownDestination::External(url) => self.link_id("url", &url, None),
@@ -1683,7 +1704,10 @@ impl Flow {
                     );
                     self.boxes.push((
                         range,
-                        SpanBox::new().bg(cx.theme.md.tag_bg).radius(999.0).pad(5.0),
+                        SpanBox::new()
+                            .bg(cx.theme.md.tag_bg)
+                            .radius(cx.theme.md.tag_radius)
+                            .pad(5.0),
                     ));
                 }
                 Inline::LineBreak => self.text.push('\n'),
@@ -1752,11 +1776,11 @@ impl Flow {
         let same_note = target.is_empty();
         let resolved = same_note || cx.state.resolve_link(cx.source, target).is_some();
         if resolved {
-            self.spans.push(
-                Span::new(start, end)
-                    .color(cx.theme.link)
-                    .underline(cx.theme.md.link_underline),
-            );
+            let mut span = Span::new(start, end).color(cx.theme.link);
+            if cx.theme.md.link_underline.a > 0.0 {
+                span = span.underline(cx.theme.md.link_underline);
+            }
+            self.spans.push(span);
             if !same_note || heading.is_some() {
                 let id = self.link_id("vault", target, heading);
                 self.links.push((start..end, id));

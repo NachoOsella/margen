@@ -2,6 +2,7 @@
 // the bundler, so `node --test` runs it on synthetic notes (tests/render.test.ts).
 import { Marked, type Tokens, type TokenizerAndRendererExtension } from 'marked';
 import markedFootnote from 'marked-footnote';
+import { renderMermaidSvg } from './mermaid.ts';
 
 /** A frontmatter property: a scalar keeps one value, a YAML list keeps each item. */
 export type Property = { key: string; values: string[]; list: boolean };
@@ -18,8 +19,56 @@ export type Links = {
   folderOf: (path: string) => string;
   resolveNote: (target: string) => string | undefined;
   resolveImage: (target: string) => string | undefined;
+  resolvePdf?: (target: string) => string | undefined;
   noteHref: (path: string) => string;
 };
+
+function parseImagePipe(raw: string, fileName: string): { width?: number; height?: number; caption?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  const dim = /^(\d+(?:\.\d+)?)(?:\s*[xX]\s*(\d+(?:\.\d+)?))?$/.exec(trimmed);
+  if (dim) {
+    const width = Number(dim[1]);
+    const height = dim[2] ? Number(dim[2]) : undefined;
+    if (width >= 1) return { width, height: height && height >= 1 ? height : undefined };
+  }
+  if (trimmed.toLowerCase() === fileName.toLowerCase()) return {};
+  return { caption: trimmed };
+}
+
+function renderImageFigure(url: string, target: string, rawPipe: string, title?: string | null): string {
+  const fileName = target.slice(target.lastIndexOf('/') + 1);
+  const { width, height, caption } = parseImagePipe(rawPipe, fileName);
+  const alt = escapeHtml(caption || fileName);
+  const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+  const styleParts: string[] = [];
+  if (width) styleParts.push(`width:${width}px`);
+  if (height) styleParts.push(`height:${height}px`);
+  const styleAttr = styleParts.length ? ` style="${styleParts.join(';')}"` : '';
+  const captionAttr = caption ? ` data-lightbox-caption="${escapeHtml(caption)}"` : '';
+  const figcap = caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : '';
+  return `<figure class="image-embed"><button type="button" class="image-trigger" data-lightbox-src="${escapeHtml(url)}" data-lightbox-name="${escapeHtml(fileName)}"${captionAttr} aria-label="Zoom ${alt}"><img src="${escapeHtml(url)}" alt="${alt}"${titleAttr}${styleAttr} loading="lazy" decoding="async"></button>${figcap}</figure>`;
+}
+
+function renderPdfCard(url: string, target: string, heading: string): string {
+  const fileName = target.slice(target.lastIndexOf('/') + 1);
+  const pageMatch = /^page\s*=\s*(\d+)$/i.exec(heading.trim());
+  const page = pageMatch ? Number(pageMatch[1]) : undefined;
+  const pageHash = page ? `#page=${page}&toolbar=0` : '#toolbar=0';
+  const pageBadge = page ? `<span class="pdf-page-badge">p. ${page}</span>` : '';
+  return (
+    `<figure class="pdf-embed" data-adapted="true">` +
+    `<div class="pdf-embed-head">` +
+    `<span class="pdf-badge" aria-hidden="true">PDF</span>` +
+    `<span class="pdf-name">${escapeHtml(fileName)}</span>` +
+    pageBadge +
+    `<button type="button" class="pdf-adapt-btn" data-pdf-adapt aria-pressed="true" title="Adapt to theme">Theme</button>` +
+    `<a class="pdf-open-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open</a>` +
+    `</div>` +
+    `<div class="pdf-stage"><iframe class="pdf-frame" src="${escapeHtml(url + pageHash)}" title="${escapeHtml(fileName)}" loading="lazy"></iframe></div>` +
+    `</figure>`
+  );
+}
 
 const ESCAPES: Record<string, string> = {
   '&': '&amp;',
@@ -136,7 +185,7 @@ export const underline: TokenizerAndRendererExtension = {
   },
 };
 
-function createParser(notePath: string, { folderOf, resolveNote, resolveImage, noteHref }: Links) {
+function createParser(notePath: string, { folderOf, resolveNote, resolveImage, resolvePdf, noteHref }: Links) {
   const folder = folderOf(notePath);
   const slugCounts = new Map<string, number>();
 
@@ -168,8 +217,11 @@ function createParser(notePath: string, { folderOf, resolveNote, resolveImage, n
       if (embed) {
         const url = resolveImage(target);
         if (url) {
-          const alt = escapeHtml(label || target);
-          return `<img src="${escapeHtml(url)}" alt="${alt}" loading="lazy" decoding="async">`;
+          return renderImageFigure(url, target, label);
+        }
+        if (/\.pdf$/i.test(target) && resolvePdf) {
+          const pdfUrl = resolvePdf(target);
+          if (pdfUrl) return renderPdfCard(pdfUrl, target, heading);
         }
       }
       const text = escapeHtml(label || (heading && !target ? heading : target || heading));
@@ -307,14 +359,32 @@ function createParser(notePath: string, { folderOf, resolveNote, resolveImage, n
         image({ href, title, text }) {
           const url = resolveImage(href);
           if (!url) return escapeHtml(text);
-          const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-          return `<img src="${escapeHtml(url)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy" decoding="async">`;
+          return renderImageFigure(url, href, text, title);
         },
         code({ text, lang }) {
           const language = (lang ?? '').split(/\s/)[0];
+          const trimmed = text.replace(/\n$/, '');
+          if (language.toLowerCase() === 'mermaid') {
+            const rendered = renderMermaidSvg(trimmed);
+            if (rendered) {
+              return (
+                `<div class="mermaid-card" data-view="diagram">` +
+                `<div class="mermaid-head">` +
+                `<span class="mermaid-tag">Mermaid</span>` +
+                `<span class="mermaid-kind">${escapeHtml(rendered.kind)}</span>` +
+                `<div class="mermaid-toggle" role="tablist" aria-label="Mermaid view">` +
+                `<button type="button" class="mermaid-tab" data-mermaid-view="diagram" aria-selected="true">Diagram</button>` +
+                `<button type="button" class="mermaid-tab" data-mermaid-view="source" aria-selected="false">Source</button>` +
+                `</div></div>` +
+                `<div class="mermaid-stage">${rendered.svg}</div>` +
+                `<pre class="mermaid-source" tabindex="0" aria-label="Code: mermaid"><code class="language-mermaid">${escapeHtml(trimmed)}</code></pre>` +
+                `</div>\n`
+              );
+            }
+          }
           const label = language ? `Code: ${escapeHtml(language)}` : 'Code';
           const cls = language ? ` class="language-${escapeHtml(language)}"` : '';
-          return `<pre tabindex="0" aria-label="${label}"><code${cls}>${escapeHtml(text.replace(/\n$/, ''))}</code></pre>\n`;
+          return `<pre tabindex="0" aria-label="${label}"><code${cls}>${escapeHtml(trimmed)}</code></pre>\n`;
         },
         table(token) {
           const head = token.header

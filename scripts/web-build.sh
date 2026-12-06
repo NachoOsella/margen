@@ -372,8 +372,8 @@ cat > "$out/index.html" <<'HTML'
 <style>
 :root{color-scheme:light dark}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:none}
-body{font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;background:#f7f5f2;color:#26221e;-webkit-text-size-adjust:100%}
-@media (prefers-color-scheme:dark){body{background:#141310;color:#e9e4dc}}
+body{font:16px/1.5 ui-monospace,"JetBrains Mono",SFMono-Regular,Menlo,monospace;background:#f9f5d7;color:#654735;-webkit-text-size-adjust:100%}
+@media (prefers-color-scheme:dark){body{background:#1d2021;color:#d4be98}}
 #status{position:fixed;inset:0;z-index:3;display:flex;align-items:center;justify-content:center;padding:24px;font-size:15px;opacity:.65;pointer-events:none}
 #notice{position:fixed;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;padding:24px;overflow:auto;background:inherit;text-align:left}
 #notice div{max-width:34em}

@@ -136,6 +136,7 @@ fn header(theme: &Theme, state: &State) -> El {
         .w_full()
         .px(6.0)
         .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(
             segment_track(theme)
                 .key("sidebar-views")
@@ -386,13 +387,15 @@ fn collect_rows(
 struct RowStyle {
     ui_family: Family,
     ui_size: f32,
-    text_normal: Color,
     text_muted: Color,
     text_faint: Color,
+    nav_active_ink: Color,
+    nav_hover_ink: Color,
+    badge_ink: Color,
+    badge_bg: Color,
     item_active: Color,
     item_hover: Color,
     border: Color,
-    tint: Color,
     dark: bool,
     /// One row's height, from the interface text size.
     row_height: f32,
@@ -403,13 +406,15 @@ impl RowStyle {
         Self {
             ui_family: theme.ui_family,
             ui_size: theme.ui_size,
-            text_normal: theme.text_normal,
             text_muted: theme.text_muted,
             text_faint: theme.text_faint,
+            nav_active_ink: theme.nav_active_ink,
+            nav_hover_ink: theme.nav_hover_ink,
+            badge_ink: theme.badge_ink,
+            badge_bg: theme.badge_bg,
             item_active: theme.item_active,
             item_hover: theme.item_hover,
             border: theme.border,
-            tint: theme.tint,
             dark: theme.dark,
             row_height: theme.tree_row_height(),
         }
@@ -523,9 +528,14 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
         text(display_name(&path, node.is_dir))
             .font(style.ui(if selected { 500.0 } else { 400.0 }))
             .color(if selected {
-                style.text_normal
+                style.nav_active_ink
             } else {
                 style.text_muted
+            })
+            .group_color(if selected {
+                style.nav_active_ink
+            } else {
+                style.nav_hover_ink
             })
             .grow(1.0)
             .truncate()
@@ -537,12 +547,12 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
                 .px(4.0)
                 .h(14.0)
                 .center()
-                .fill(style.tint)
+                .fill(style.badge_bg)
                 .mr(4.0)
                 .child(
                     text(badge)
                         .font(style.ui_at(9.0, 600.0).lh(12.0).tracking(0.3))
-                        .color(style.text_faint)
+                        .color(style.badge_ink)
                         .nowrap(),
                 ),
         );
@@ -553,6 +563,7 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
         .role("treeitem")
         .label(display_name(&path, node.is_dir))
         .focusable(true)
+        .hover_group_pointer()
         .level(node.depth as u32 + 1)
         .w_full()
         .h(style.row_height)

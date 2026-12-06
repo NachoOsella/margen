@@ -197,7 +197,7 @@ fn resizing_switches_at_the_workspace_breakpoint() {
 }
 
 #[test]
-fn desktop_wikilink_and_backlink_navigate_with_the_sidebar_visible() {
+fn desktop_wikilink_navigates_with_the_sidebar_visible_and_hides_backlinks() {
     let mut rt = runtime("desktop-note", (1280.0, 800.0));
     assert!(rt.find("sidebar").is_some());
     let link = rt
@@ -211,17 +211,12 @@ fn desktop_wikilink_and_backlink_navigate_with_the_sidebar_visible() {
         .expect("wikilink");
     click(&mut rt, &link);
     assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Notes/Rust.md");
-    let backlink = rt
-        .elements()
-        .into_iter()
-        .find_map(|element| {
-            element
-                .key
-                .filter(|key| key.starts_with("backlink:Welcome.md:"))
-        })
-        .expect("backlink");
-    click(&mut rt, &backlink);
-    assert_eq!(rt.state.note.as_ref().unwrap().as_str(), "Welcome.md");
+    assert!(!has_text(&rt, "Backlinks"));
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|element| !element.key.as_deref().is_some_and(|key| key.starts_with("backlink:")))
+    );
     assert!(rt.find("sidebar").is_some());
 }
 
@@ -355,10 +350,7 @@ fn exams_show_a_countdown_instead_of_raw_dates() {
 }
 
 #[test]
-fn backlink_snippets_show_link_names_without_brackets() {
-    let rt = runtime("mobile-note", (390.0, 844.0));
-    assert!(has_text(&rt, "Rust is linked from Welcome and links back."));
-    assert!(!has_text(&rt, "[[Welcome]]"));
+fn snippets_show_link_names_without_brackets() {
     let (text, ranges) = crate::explorer::clean_snippet(
         "See [[Notes/Rust|the guide]] and [[Cells#Nucleus]] now",
         std::iter::once(4..28).collect(),
@@ -632,5 +624,5 @@ fn heading_links_from_another_note_reveal_a_windowed_row() {
         rect[1] >= 0.0 && rect[1] < 844.0,
         "heading is in view: {rect:?}"
     );
-    assert!(has_text(&rt, "Backlinks"));
+    assert!(!has_text(&rt, "Backlinks"));
 }

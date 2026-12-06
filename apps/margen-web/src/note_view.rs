@@ -1,11 +1,10 @@
-use std::{borrow::Cow, rc::Rc};
+use std::borrow::Cow;
 
 use rune::{El, GrowthSpec, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::{
     WebAppState,
     engine::Action,
-    explorer::note_result,
     icons,
     render_md::markdown_reader,
     theme::{RADIUS, RADIUS_LG, TNUM, Theme, column, scroll},
@@ -112,64 +111,6 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool) -> El {
             }
         });
     }
-    let backlinks = s.note_backlinks(path);
-    if !backlinks.is_empty() {
-        let count = backlinks.len();
-        let footer = col().w_full().gap(10.0).pt(8.0).child(t.line()).child(
-            row()
-                .w_full()
-                .pt(14.0)
-                .pb(2.0)
-                .gap(8.0)
-                .center_y()
-                .child(icon(&icons::LINK, 14.0).color(t.faint))
-                .child(t.eyebrow(s.t("Backlinks", "Enlaces entrantes")))
-                .child(
-                    text(count.to_string())
-                        .font(TextStyle::new(12.0, 600.0).features(TNUM))
-                        .color(t.faint),
-                ),
-        );
-        let list = if count >= BACKLINK_WINDOW_MIN {
-            // A note many others link to mounts only the rows around the viewport, like the body
-            // above it: building and laying out every backlink on each commit made a hub note
-            // open several frames slower than a note nothing links to.
-            let rows = Rc::clone(&backlinks);
-            let keys = Rc::clone(&backlinks);
-            let revision = s.vault.revision;
-            let version = (revision, path.clone());
-            col()
-                .w_full()
-                .ml(-10.0)
-                .mr(-10.0)
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    count,
-                    BACKLINK_ROW_HEIGHT,
-                    move |_: &WebAppState, i| Cow::Owned(backlink_key(&keys[i])),
-                    move |s: &WebAppState, i| {
-                        let light = s.light;
-                        let link = &rows[i];
-                        rune::memo(backlink_key(link), (revision, light), || {
-                            col()
-                                .w_full()
-                                .role("article")
-                                .position_in_set(i + 1, count)
-                                .child(backlink_row(s, Theme::new(light), link))
-                        })
-                    },
-                )
-                .virtual_rows_version(version)
-                .virtual_overscan(0.5, 0.25)
-        } else {
-            let mut list = col().w_full().gap(2.0).ml(-10.0).mr(-10.0);
-            for link in backlinks.iter() {
-                list = list.child(backlink_row(s, t, link));
-            }
-            list
-        };
-        content = content.child(footer.child(list));
-    }
     column(narrow)
         .grow(1.0)
         .shrink()
@@ -207,33 +148,6 @@ fn editor_field(s: &WebAppState, i: usize, busy: bool, pad: f32, top: f32, botto
             s.draft.as_mut().expect("editing").chunk_mut(i).insert("\n");
             tx.instant();
         })
-}
-
-/// A backlink list this long windows its rows; shorter lists mount whole.
-const BACKLINK_WINDOW_MIN: usize = 12;
-
-/// A backlink row's height estimate in points: its two text lines and the gap between rows.
-const BACKLINK_ROW_HEIGHT: f32 = 64.0;
-
-/// One backlink: the note that links here and the line that does, with the mention highlighted.
-fn backlink_row(s: &WebAppState, t: Theme, link: &core_index::Backlink) -> El {
-    note_result(
-        s,
-        t,
-        backlink_key(link),
-        link.source.clone(),
-        None,
-        link.context.clone(),
-        vec![link.highlight.clone()],
-    )
-}
-
-/// A backlink's stable key: the source note, the line and where the mention starts in it.
-fn backlink_key(link: &core_index::Backlink) -> String {
-    format!(
-        "backlink:{}:{}:{}",
-        link.source, link.line, link.highlight.start
-    )
 }
 
 /// The editing toolbar: Cancel, unsaved state with a live word count, and Save.

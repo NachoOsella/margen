@@ -108,7 +108,7 @@ pub fn view_counts_fitted(
         .gap(8.0)
         .items_center()
         .fill(theme.bg_secondary)
-        .border_sides([1.0, 0.0, 0.0, 1.0], theme.modal_border)
+        .border_sides([1.0, 0.0, 0.0, 1.0], theme.border)
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0]);
     if room > 0.0 {
         bar = bar.max_w(room).clip_soft(0.0);

@@ -371,37 +371,39 @@ impl Theme {
         }
     }
 
-    /// Gruvbox Material's hard dark surfaces and material foregrounds. The material green is
-    /// the interactive accent; the note's roles take the rest of the material hues, so a heading,
-    /// a bold run and a link each read at a glance without tinting everything green.
+    /// Gruvbox Material's hard dark surfaces and material foregrounds, matching Obsidian's
+    /// Material Gruvbox theme: unified `#1d2021` chrome, `#3c3836` borders and code surfaces,
+    /// `#7daea3` aqua-blue accent and links, and per-role Material Markdown hues.
     pub fn gruvbox_material_dark_hard() -> Self {
         Self {
             bg_primary: Rgba::rgb(0x1d, 0x20, 0x21),
-            bg_secondary: Rgba::rgb(0x18, 0x1a, 0x1b),
-            code_bg: Rgba::rgb(0x28, 0x28, 0x28),
+            bg_secondary: Rgba::rgb(0x1d, 0x20, 0x21),
+            code_bg: Rgba::rgb(0x3c, 0x38, 0x36),
             border: Rgba::rgb(0x3c, 0x38, 0x36),
             text_normal: Rgba::rgb(0xd4, 0xbe, 0x98),
-            text_muted: Rgba::rgb(0xa8, 0x99, 0x84),
-            // Material gray #928374 is 4.47:1 on hard dark; lift it slightly for AA.
-            text_faint: Rgba::rgb(0x94, 0x85, 0x76),
-            accent: Rgba::rgb(0xa9, 0xb6, 0x65),
+            text_muted: Rgba::rgb(0xbd, 0xae, 0x93),
+            text_faint: Rgba::rgb(0xa8, 0x99, 0x84),
+            accent: Rgba::rgb(0x7d, 0xae, 0xa3),
             link: Rgba::rgb(0x7d, 0xae, 0xa3),
-            item_active: Rgba::rgb(0x3c, 0x38, 0x36),
-            item_hover: Rgba::rgb(0x28, 0x28, 0x28),
+            item_active: Rgba::rgb(0x33, 0x32, 0x2e),
+            item_hover: Rgba::rgb(0x2b, 0x2b, 0x29),
             tab_active: Rgba::rgb(0x1d, 0x20, 0x21),
             markdown: MarkdownColors {
-                title: Some(Rgba::rgb(0xea, 0x69, 0x62)),
+                title: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
                 h1: Some(Rgba::rgb(0xea, 0x69, 0x62)),
                 h2: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
-                h3: Some(Rgba::rgb(0xd8, 0xa6, 0x57)),
-                h4: Some(Rgba::rgb(0xa9, 0xb6, 0x65)),
-                h5: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                h3: Some(Rgba::rgb(0xa9, 0xb6, 0x65)),
+                h4: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                h5: Some(Rgba::rgb(0x7d, 0xae, 0xa3)),
                 h6: Some(Rgba::rgb(0xd3, 0x86, 0x9b)),
                 bold: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
-                italic: Some(Rgba::rgb(0xa9, 0xb6, 0x65)),
-                code_text: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
-                highlight_bg: Some(Rgba::rgb(0x45, 0x3a, 0x22)),
-                quote_border: Some(Rgba::rgb(0x7c, 0x6f, 0x64)),
+                italic: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                code_text: Some(Rgba::rgb(0x7d, 0xae, 0xa3)),
+                highlight_bg: Some(Rgba::rgb(0xe7, 0x8a, 0x4e)),
+                tag_text: Some(Rgba::rgb(0x89, 0xb4, 0x82)),
+                link_underline: Some(Rgba::with_alpha(0x7d, 0xae, 0xa3, 0x00)),
+                quote_border: Some(Rgba::rgb(0x7d, 0xae, 0xa3)),
+                list_marker: Some(Rgba::rgb(0xd3, 0x86, 0x9b)),
                 ..MarkdownColors::default()
             },
         }

@@ -184,22 +184,18 @@ impl Markdown<'_> {
     fn block(&self, block: &Block) -> El {
         let t = self.t;
         let key = format!("{}-{}", self.key, block.span.start);
-        let body = TextStyle::new(self.size, 400.0).lh(self.size * 1.6);
+        let body = TextStyle::new(self.size, 400.0).mono().lh(self.size * 1.6);
         match &block.kind {
             BlockKind::Heading(h) => {
                 let level = usize::from(h.level.clamp(1, 6) - 1);
-                let size = [30.0, 23.0, 19.0, 17.0, 16.0, 14.0][level];
-                let weight = [720.0, 680.0, 650.0, 640.0, 620.0, 620.0][level];
-                let tracking = [-0.6, -0.35, -0.2, -0.1, 0.0, 0.0][level];
+                let size = [30.0, 24.0, 20.0, 18.0, 16.5, 15.0][level];
+                let weight = [700.0, 680.0, 650.0, 640.0, 620.0, 620.0][level];
+                let tracking = [-0.4, -0.25, -0.15, -0.1, 0.0, 0.0][level];
                 let style = TextStyle::new(size, weight)
+                    .mono()
                     .tracking(tracking)
                     .lh(size * 1.28);
-                let heading = self.flow(&h.inlines, style, &key);
-                let heading = if level == 5 {
-                    heading.color(t.muted)
-                } else {
-                    heading
-                };
+                let heading = self.flow(&h.inlines, style, &key).color(t.headings[level]);
                 heading
                     .key(format!("{}-heading-{}", self.key, h.id))
                     .role("heading")
@@ -223,6 +219,10 @@ impl Markdown<'_> {
                         .radius(RADIUS)
                         .fill(t.code_bg)
                         .border(1.0, t.line)
+                } else if let [inline] = xs.as_slice()
+                    && let Some(card) = self.media_embed_card(inline)
+                {
+                    card
                 } else {
                     self.flow(xs, body, &key)
                 }
@@ -261,13 +261,11 @@ impl Markdown<'_> {
                     .into_iter()
                     .map(|token| {
                         let color = match token.kind {
-                            TokenKind::Keyword | TokenKind::Macro | TokenKind::Tag => t.accent,
+                            TokenKind::Keyword | TokenKind::Macro | TokenKind::Tag => t.coral,
                             TokenKind::String => t.green,
-                            TokenKind::Number
-                            | TokenKind::Type
-                            | TokenKind::Property
-                            | TokenKind::Function => t.blue,
-                            TokenKind::Comment => t.muted,
+                            TokenKind::Number => t.marker,
+                            TokenKind::Type | TokenKind::Property | TokenKind::Function => t.blue,
+                            TokenKind::Comment => t.faint,
                             _ => t.ink,
                         };
                         Span::new(token.range.start, token.range.end).color(color)
@@ -280,18 +278,24 @@ impl Markdown<'_> {
                     .radius(RADIUS)
                     .clip_rounded(RADIUS);
                 if let Some(lang) = code.lang.as_deref().filter(|lang| !lang.is_empty()) {
+                    let is_mermaid = lang.eq_ignore_ascii_case("mermaid");
                     frame = frame
                         .child(
                             row()
                                 .w_full()
-                                .h(34.0)
-                                .px(16.0)
+                                .h(32.0)
+                                .px(14.0)
+                                .gap(8.0)
                                 .center_y()
-                                .fill(t.code_head)
+                                .fill(if is_mermaid { t.surface } else { t.code_head })
                                 .child(
-                                    text(lang.to_owned())
-                                        .font(TextStyle::new(12.0, 500.0).mono())
-                                        .color(t.faint),
+                                    text(if is_mermaid {
+                                        "Mermaid".to_owned()
+                                    } else {
+                                        lang.to_owned()
+                                    })
+                                    .font(TextStyle::new(12.0, 600.0).mono())
+                                    .color(if is_mermaid { t.accent } else { t.faint }),
                                 ),
                         )
                         .child(t.line());
@@ -313,33 +317,28 @@ impl Markdown<'_> {
                         let marker = match item.task {
                             Some(state) => {
                                 let done = state == TaskState::Checked;
-                                el().w(22.0).h(26.0).center().child(
-                                    icon(
-                                        if done {
-                                            &icons::CHECK_SQUARE
-                                        } else {
-                                            &icons::SQUARE
-                                        },
-                                        18.0,
-                                    )
-                                    .color(if done {
-                                        t.accent
-                                    } else {
-                                        t.faint
-                                    }),
-                                )
+                                let mut box_el = el()
+                                    .size(16.0, 16.0)
+                                    .border(1.0, t.checkbox)
+                                    .center();
+                                if done {
+                                    box_el = box_el
+                                        .fill(t.bg)
+                                        .child(el().size(10.0, 10.0).fill(t.checkbox));
+                                }
+                                el().w(22.0).h(26.0).center().child(box_el)
                             }
                             None if list.ordered => {
                                 text(format!("{}.", list.start.saturating_add(i as u64)))
                                     .font(body.features(crate::theme::TNUM))
-                                    .color(t.muted)
+                                    .color(t.marker)
                                     .min_w(22.0)
                             }
                             None => el()
                                 .w(22.0)
                                 .h(26.0)
                                 .center()
-                                .child(el().w(5.0).h(5.0).radius(2.5).fill(t.faint)),
+                                .child(el().w(5.0).h(5.0).radius(2.5).fill(t.marker)),
                         };
                         out.child(
                             row()
@@ -355,19 +354,17 @@ impl Markdown<'_> {
                 .chain(&table.rows)
                 .enumerate()
                 .fold(
-                    col()
-                        .w_full()
-                        .border(1.0, t.line)
-                        .radius(RADIUS)
-                        .clip_rounded(RADIUS)
-                        .role("table"),
+                    col().w_full().border(1.0, t.line).role("table"),
                     |out, (i, cells)| {
+                        let fill = if i == 0 {
+                            t.table_head
+                        } else if i % 2 == 1 {
+                            t.table_odd
+                        } else {
+                            t.table_even
+                        };
                         let line = cells.iter().enumerate().fold(
-                            row().w_full().role("row").fill(if i == 0 {
-                                t.code_head
-                            } else {
-                                t.bg
-                            }),
+                            row().w_full().role("row").fill(fill),
                             |out, (j, cell)| {
                                 let align = match table.alignments.get(j) {
                                     Some(core_markdown::Alignment::Center) => Align::Center,
@@ -379,6 +376,10 @@ impl Markdown<'_> {
                                         .grow(1.0)
                                         .px(12.0)
                                         .py(9.0)
+                                        .border_sides(
+                                            [0.0, if j + 1 < cells.len() { 1.0 } else { 0.0 }, 0.0, 0.0],
+                                            t.line,
+                                        )
                                         .role(if i == 0 { "columnheader" } else { "cell" })
                                         .child(
                                             self.flow(
@@ -386,7 +387,8 @@ impl Markdown<'_> {
                                                 TextStyle::new(
                                                     14.0,
                                                     if i == 0 { 600.0 } else { 400.0 },
-                                                ),
+                                                )
+                                                .mono(),
                                                 &format!("{key}-{i}-{j}"),
                                             )
                                             .align(align),
@@ -395,7 +397,7 @@ impl Markdown<'_> {
                             },
                         );
                         if i == 0 {
-                            out.child(line)
+                            out.child(line.border_sides([0.0, 0.0, 2.0, 0.0], t.line))
                         } else {
                             out.child(t.line()).child(line)
                         }
@@ -413,6 +415,86 @@ impl Markdown<'_> {
                 .child(t.caption(format!("[{}]", note.label)))
                 .child(self.blocks(&note.blocks)),
         }
+    }
+
+    fn media_embed_card(&self, inline: &Inline) -> Option<El> {
+        let (target, meta, is_pdf) = match inline {
+            Inline::WikiLink {
+                target,
+                heading,
+                alias,
+                embed: true,
+                ..
+            } if !target.is_empty() => {
+                let lower = target.to_ascii_lowercase();
+                let is_pdf = lower.ends_with(".pdf");
+                let is_img = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext));
+                if !is_pdf && !is_img {
+                    return None;
+                }
+                let detail = alias
+                    .as_deref()
+                    .or(heading.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (target.as_str(), detail, is_pdf)
+            }
+            Inline::Image { src, alt } if !src.is_empty() => {
+                let detail = (!alt.trim().is_empty()).then(|| alt.trim().to_owned());
+                (src.as_str(), detail, src.to_ascii_lowercase().ends_with(".pdf"))
+            }
+            _ => return None,
+        };
+        let t = self.t;
+        let name = target.rsplit('/').next().unwrap_or(target).to_owned();
+        let badge = if is_pdf { "PDF" } else { "IMAGE" };
+        let badge_ink = if is_pdf { t.bold } else { t.accent };
+        let mut content = col()
+            .w(0.0)
+            .grow(1.0)
+            .gap(2.0)
+            .child(
+                text(name)
+                    .font(TextStyle::new(14.0, 600.0).mono())
+                    .color(t.ink)
+                    .truncate(),
+            );
+        if let Some(detail) = meta {
+            content = content.child(
+                text(detail)
+                    .font(TextStyle::new(12.5, 400.0).mono())
+                    .color(t.muted)
+                    .truncate(),
+            );
+        }
+        Some(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(RADIUS)
+                .fill(t.surface)
+                .border(1.0, t.line)
+                .child(
+                    el().px(7.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(badge_ink.alpha(0.14))
+                        .border(1.0, badge_ink.alpha(0.35))
+                        .child(
+                            text(badge)
+                                .font(TextStyle::new(10.5, 700.0).mono())
+                                .color(badge_ink)
+                                .nowrap(),
+                        ),
+                )
+                .child(content),
+        )
     }
 
     fn flow(&self, inlines: &[Inline], style: TextStyle, key: &str) -> El {
@@ -456,26 +538,47 @@ impl Markdown<'_> {
                     flow.spans.push(
                         Span::new(start, flow.value.len())
                             .mono()
-                            .size(14.0)
-                            .color(self.t.ink)
-                            .bg(self.t.code_head, 3.0),
+                            .size(14.5)
+                            .color(self.t.code_ink)
+                            .bg(self.t.code_bg, 3.0),
                     );
                 }
                 Inline::Math { text, .. } => {
                     flow.value.push_str(&format_math(text));
                     flow.spans.push(Span::new(start, flow.value.len()).mono());
                 }
-                // The parser's highlight and underline wrappers: this reader keeps their text
-                // without styling it.
-                Inline::Highlight(xs) | Inline::Underline(xs) => self.inline(flow, xs),
+                Inline::Highlight(xs) => {
+                    self.inline(flow, xs);
+                    let end = flow.value.len();
+                    flow.spans.insert(
+                        0,
+                        Span::new(start, end)
+                            .color(self.t.highlight_fg)
+                            .bg(self.t.highlight_bg, 2.0),
+                    );
+                }
+                Inline::Underline(xs) => {
+                    self.inline(flow, xs);
+                    let end = flow.value.len();
+                    flow.spans
+                        .push(Span::new(start, end).color(self.t.bold).underline(self.t.bold));
+                }
                 Inline::Emphasis(xs) | Inline::Strong(xs) | Inline::Strike(xs) => {
+                    let at = flow.spans.len();
                     self.inline(flow, xs);
                     let end = flow.value.len();
                     let span = Span::new(start, end);
                     match item {
-                        Inline::Emphasis(_) => flow.spans.push(span.italic()),
-                        Inline::Strong(_) => flow.spans.push(span.weight(600.0)),
-                        _ => flow.strikes.push((start, end, Some(self.t.muted))),
+                        Inline::Emphasis(_) => {
+                            flow.spans.insert(at, span.italic().color(self.t.italic))
+                        }
+                        Inline::Strong(_) => {
+                            flow.spans.insert(at, span.weight(600.0).color(self.t.bold))
+                        }
+                        _ => {
+                            flow.spans.insert(at, span.color(self.t.muted));
+                            flow.strikes.push((start, end, Some(self.t.muted)));
+                        }
                     }
                 }
                 Inline::WikiLink {
@@ -496,11 +599,8 @@ impl Markdown<'_> {
                         self.state.vault.index.resolve(self.path, target)
                     };
                     if let Some(path) = path.filter(|path| self.state.vault.note(path).is_some()) {
-                        flow.spans.push(
-                            Span::new(start, flow.value.len())
-                                .color(self.t.accent)
-                                .weight(550.0),
-                        );
+                        flow.spans
+                            .push(Span::new(start, flow.value.len()).color(self.t.link));
                         flow.links
                             .push((start..flow.value.len(), path.clone(), heading.clone()));
                     } else {
@@ -508,11 +608,21 @@ impl Markdown<'_> {
                             .push(Span::new(start, flow.value.len()).color(self.t.muted));
                     }
                 }
-                Inline::Link { children, .. } => self.inline(flow, children),
+                Inline::Link { children, .. } => {
+                    let at = flow.spans.len();
+                    self.inline(flow, children);
+                    flow.spans
+                        .insert(at, Span::new(start, flow.value.len()).color(self.t.link_external));
+                }
                 Inline::Image { alt, .. } => flow.value.push_str(alt),
                 Inline::Tag { name } => {
                     flow.value.push('#');
                     flow.value.push_str(name);
+                    flow.spans.push(
+                        Span::new(start, flow.value.len())
+                            .color(self.t.tag_ink)
+                            .bg(self.t.tag_bg, 5.0),
+                    );
                 }
                 Inline::FootnoteReference { label } => {
                     flow.value.push('[');

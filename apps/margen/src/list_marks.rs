@@ -19,15 +19,17 @@ const RASTER: f32 = 4.0;
 pub struct Look {
     pub side: f32,
     pub checked: bool,
+    /// When true, draws Obsidian Material Gruvbox's sharp square box with an inset ring on check.
+    pub square: bool,
     /// The ring of an empty box, and the fill of a ticked one.
     pub edge: Color,
     pub fill: Color,
-    /// The tick drawn over the fill.
+    /// The tick drawn over the fill (or the inset frame color when `square` is true).
     pub ink: Color,
 }
 
-/// Side, whether ticked (`None` for a bullet), and the three colours.
-type CacheKey = (u32, Option<bool>, [u8; 4], [u8; 4], [u8; 4]);
+/// Side, whether ticked (`None` for a bullet), whether square, and the three colours.
+type CacheKey = (u32, Option<(bool, bool)>, [u8; 4], [u8; 4], [u8; 4]);
 
 thread_local! {
     static CACHE: RefCell<HashMap<CacheKey, Pixels>> = RefCell::new(HashMap::new());
@@ -48,7 +50,7 @@ pub fn image(note_size: f32, look: Look) -> InlineImage {
 fn pixels(side: f32, look: Look) -> Pixels {
     let key = (
         side as u32,
-        Some(look.checked),
+        Some((look.checked, look.square)),
         rgba8(look.edge),
         rgba8(look.fill),
         rgba8(look.ink),
@@ -119,8 +121,13 @@ fn draw(side: f32, look: Look) -> Pixels {
     let s = side * RASTER;
     let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
     let half = s / 2.0 - 0.5;
-    let radius = (side * 0.24).clamp(2.5, 4.0) * RASTER;
-    let ring = 1.4 * RASTER;
+    let radius = if look.square {
+        0.0
+    } else {
+        (side * 0.24).clamp(2.5, 4.0) * RASTER
+    };
+    let ring = if look.square { 1.1 } else { 1.4 } * RASTER;
+    let inset_gap = 2.0 * RASTER;
     let stroke = 1.6 * RASTER;
     // The tick of the shared check icon, in the box's 16-unit square.
     let unit = s / 16.0;
@@ -133,7 +140,14 @@ fn draw(side: f32, look: Look) -> Pixels {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let d = rounded_rect(px - cx, py - cy, half, radius);
             let inside = coverage(d);
-            let (color, alpha) = if look.checked {
+            let (color, alpha) = if look.checked && look.square {
+                // Sharp outer border + 2 px inset gap in page background + filled inner square,
+                // matching Material Gruvbox's `box-shadow: inset 0 0 0 2px var(--background-primary)`.
+                let outer_ring = coverage(-(d + ring));
+                let inner_fill = coverage(d + ring + inset_gap);
+                let fg = outer_ring.max(inner_fill);
+                (mix(look.ink, look.fill, fg), inside * look.fill.a)
+            } else if look.checked {
                 let mark = coverage(
                     segment(px, py, tick[0], tick[1]).min(segment(px, py, tick[1], tick[2]))
                         - stroke / 2.0,
@@ -189,6 +203,7 @@ mod tests {
         Look {
             side: 14.0,
             checked,
+            square: false,
             edge: Color::WHITE,
             fill: Color::WHITE,
             ink: Color::BLACK,

@@ -10,10 +10,9 @@ export type SwitcherMode = 'notes' | 'text';
 
 /**
  * Where to land inside the opened note: the first text match of a search hit, with its line and
- * the hit's other terms to tell apart blocks that share the word, or the `nth` link that points at
- * `linkTo`, for a backlink.
+ * the hit's other terms to tell apart blocks that share the word.
  */
-export type OpenTarget = { text: string; context?: string; others?: string[] } | { linkTo: string; nth: number } | undefined;
+export type OpenTarget = { text: string; context?: string; others?: string[] } | undefined;
 
 // The desktop limits: 50 switcher candidates (`palette::SWITCHER_LIMIT`) and 100 search hits
 // (`search::RESULT_LIMIT`). Both lists stay short enough to render in full.

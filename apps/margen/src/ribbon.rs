@@ -202,13 +202,16 @@ pub fn view(theme: &Theme, state: &State) -> El {
         .w(theme::RIBBON_WIDTH)
         .h_full()
         .fill(theme.bg_secondary)
-        .pt(6.0)
         .pb(10.0)
-        .gap(theme::RIBBON_GAP)
         .items_center()
-        .child(toggle)
-        .child(el().w(18.0).h(1.0).my(2.0).fill(theme.border).a11y_hidden())
-        .child(top)
+        .child(
+            el().w_full()
+                .h(theme::SIDEBAR_HEADER_HEIGHT)
+                .center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+                .child(toggle),
+        )
+        .child(top.pt(8.0))
         .child(spacer())
         .child(bottom)
 }

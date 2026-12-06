@@ -308,12 +308,47 @@ fn desktop_header(s: &WebAppState, t: Theme) -> El {
     if s.draft.is_some() {
         return note_view::edit_bar(s, t, false);
     }
+    let tab_title = if s.conflicts_open {
+        s.t("Conflicts", "Conflictos").to_owned()
+    } else if s.pane == Pane::Study {
+        s.t("Study", "Estudio").to_owned()
+    } else if let Some(path) = &s.note {
+        note_title(s, path).to_owned()
+    } else {
+        s.t("Margen", "Margen").to_owned()
+    };
+    let tab_strip = row()
+        .w_full()
+        .h(40.0)
+        .px(8.0)
+        .pt(6.0)
+        .fill(t.sidebar)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .items_end()
+        .child(
+            row()
+                .h(34.0)
+                .max_w(260.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .corners([10.0, 10.0, 0.0, 0.0])
+                .fill(t.bg)
+                .border_sides([1.0, 1.0, 0.0, 1.0], t.line)
+                .child(icon(&icons::FILE, 14.0).color(t.faint))
+                .child(
+                    text(tab_title)
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(t.tab_active_ink)
+                        .truncate(),
+                ),
+        );
     let mut bar = row()
         .w_full()
-        .h(56.0)
+        .h(40.0)
         .center_y()
         .gap(8.0)
-        .child(breadcrumb(s, t, 15.0, false).w(0.0).grow(1.0).shrink());
+        .child(breadcrumb(s, t, 14.0, false).w(0.0).grow(1.0).shrink());
     if s.pane != Pane::Study && s.note.is_some() && !s.conflicts_open {
         bar = bar.child(
             t.ghost("edit", Some(&icons::PENCIL), s.t("Edit", "Editar"))
@@ -325,7 +360,7 @@ fn desktop_header(s: &WebAppState, t: Theme) -> El {
         .key("header")
         .w_full()
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
+        .child(tab_strip)
         .child(column(false).child(bar))
 }
 
@@ -416,40 +451,23 @@ fn sidebar(s: &WebAppState, t: Theme) -> El {
     };
     let head = row()
         .w_full()
-        .h(64.0)
-        .pl(16.0)
+        .h(40.0)
+        .pl(12.0)
         .pr(6.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.line)
         .child(
-            el().size(30.0, 30.0)
-                .center()
-                .radius(8.0)
-                .fill(t.accent_soft)
-                .child(icon(&icons::BRAND, 17.0).color(t.accent)),
-        )
-        .child(
-            col()
+            text(repo.clone())
+                .font(TextStyle::new(13.0, 600.0))
+                .color(t.muted)
+                .truncate()
+                .help_when_truncated(repo)
                 .w(0.0)
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(
-                    text("Margen")
-                        .font(TextStyle::new(15.0, 700.0).tracking(-0.2))
-                        .color(t.ink),
-                )
-                .child(
-                    text(repo.clone())
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(t.faint)
-                        .truncate()
-                        .help_when_truncated(repo)
-                        .w_full(),
-                ),
+                .grow(1.0),
         )
-        .child(sync_button(s, t).size(36.0, 36.0))
-        .child(menu_button(s, t).size(36.0, 36.0).mr(4.0));
+        .child(sync_button(s, t).size(32.0, 32.0))
+        .child(menu_button(s, t).size(32.0, 32.0));
     let mut switcher = t.segmented().key("navigation").role("tablist");
     for (key, pane, glyph) in [
         ("nav-files", Pane::Files, &icons::FOLDER),
@@ -479,13 +497,13 @@ fn sidebar(s: &WebAppState, t: Theme) -> El {
         .fill(t.sidebar)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.line)
         .child(head)
-        .child(col().w_full().px(12.0).pb(10.0).child(switcher))
+        .child(col().w_full().px(10.0).py(8.0).child(switcher))
         .child(content)
         .child(
             row()
                 .w_full()
-                .h(40.0)
-                .px(16.0)
+                .h(36.0)
+                .px(12.0)
                 .center_y()
                 .border_sides([1.0, 0.0, 0.0, 0.0], t.line)
                 .child(status_line(s, t)),

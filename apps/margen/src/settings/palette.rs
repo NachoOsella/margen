@@ -892,7 +892,8 @@ pub(super) fn key_contrast(palette: &Palette, key: &str) -> Option<f32> {
         Against::Note => theme::contrast_ratio(color, bg),
         Against::Code => theme::contrast_ratio(color, convert(palette.code_bg)),
         Against::Pill => theme::contrast_ratio(color, bg.mix(color, 0.10)),
-        Against::BodyText => theme::contrast_ratio(convert(palette.text_normal), color),
+        Against::BodyText => theme::contrast_ratio(convert(palette.text_normal), color)
+            .max(theme::contrast_ratio(bg, color)),
     })
 }
 

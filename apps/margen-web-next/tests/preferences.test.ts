@@ -30,7 +30,6 @@ test('reader settings survive a reload under one key and fall back for invalid v
     font: 'system-serif',
     textSize: 'extra-large',
     lineSpacing: 'relaxed',
-    showBacklinks: false,
     showStatistics: false,
     colors: { 'gruvbox-material-dark-hard': { '--md-h1': '#ea6962' } },
   } as const;

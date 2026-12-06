@@ -762,7 +762,9 @@ impl Flow {
                     self.push_inlines(cx, ink, children);
                     self.spans.insert(
                         0,
-                        Span::new(start, self.len()).bg(cx.theme.md.highlight_bg, 2.0),
+                        Span::new(start, self.len())
+                            .color(cx.theme.md.highlight_fg)
+                            .bg(cx.theme.md.highlight_bg, 2.0),
                     );
                 }
                 Inline::Underline(children) => {

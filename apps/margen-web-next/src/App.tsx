@@ -10,7 +10,6 @@ import {
   type MouseEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { Backlinks } from './Backlinks';
 import { Explorer, type Reveal } from './Explorer';
 import { useMedia } from './media';
 import { readPreferences, savePreferences, type Preferences } from './preferences';
@@ -22,8 +21,6 @@ import { baseName, buildTree, DEFAULT_NOTE, folderOf, hasNote, notePaths, resolv
 
 // Matches the desktop breakpoint in styles.css.
 const WIDE_QUERY = '(min-width: 960px)';
-// The outline panel starts open only when there is room for it beside the files and the note.
-const ROOMY_QUERY = '(min-width: 1280px)';
 const VAULT_NAME = 'sample-vault';
 // The desktop lists this many recent notes first in the empty switcher (`RECENT_NOTES`).
 const RECENT_NOTES = 20;
@@ -70,17 +67,10 @@ const numbers = new Intl.NumberFormat('en');
 
 const BLOCKS = 'p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote, dd';
 
-// The element an opened backlink or search hit points at inside the rendered note.
+// The element an opened search hit points at inside the rendered note.
 function landing(target: OpenTarget): HTMLElement | null {
   const prose = document.querySelector<HTMLElement>('.sheet .prose');
   if (!prose || !target) return null;
-  if ('linkTo' in target) {
-    const href = noteHref(target.linkTo);
-    const links = [...prose.querySelectorAll<HTMLAnchorElement>('a.internal')].filter((link) =>
-      link.getAttribute('href')?.split('#')[0] === href,
-    );
-    return links[target.nth] ?? links[0] ?? null;
-  }
   // The innermost blocks that hold the match, properties included; the hit's line decides between
   // them. Rendered words can differ from the line's Markdown, so a block never has to match it whole.
   const needle = target.text.toLowerCase();
@@ -192,17 +182,15 @@ function returnFocus(ref: { current: HTMLElement | null }) {
 export function App() {
   const tree = useMemo(() => buildTree(notePaths), []);
   const wide = useMedia(WIDE_QUERY);
-  const roomy = useMedia(ROOMY_QUERY);
   const [note, setNote] = useState(initialNote);
   // The note on screen, for handlers that outlive a render (history, links, panels).
   const noteRef = useRef(note);
   // Narrow screens show one panel at a time as a sheet over the note.
   const [sheet, setSheet] = useState<Panel>(null);
-  // Wide screens keep the files sidebar and the outline panel side by side with the note.
+  // Wide screens keep the files sidebar open; the outline starts collapsed like Obsidian's right
+  // sidebar until the reader opens it.
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  // The outline follows the room available until the reader opens or closes it.
-  const [outlineChoice, setOutlineChoice] = useState<boolean | null>(null);
-  const outlineOpen = outlineChoice ?? roomy;
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const [activeHeading, setActiveHeading] = useState<string | null>(null);
   const [details, setDetails] = useState<NoteDetails | null>(null);
   const stats = details?.path === note ? details : null;
@@ -718,7 +706,7 @@ export function App() {
             className="icon-button"
             aria-pressed={outlineOpen}
             aria-controls="outline"
-            onClick={() => setOutlineChoice(!outlineOpen)}
+            onClick={() => setOutlineOpen((open) => !open)}
             title="Outline"
           >
             <Icon d={ICONS.outline} />
@@ -823,9 +811,6 @@ export function App() {
         )}
         <main id="note" className="reader" ref={mainRef} tabIndex={-1} onClick={onReaderClick}>
           <Reader path={note} onShown={onShown} />
-          {stats && preferences.showBacklinks && (
-            <Backlinks key={note} path={note} onOpen={(source, target) => navigate(source, '', target)} />
-          )}
         </main>
         {stats && preferences.showStatistics && (
           <footer className={wide ? 'status note-meta' : 'note-meta'} aria-label="Note statistics">

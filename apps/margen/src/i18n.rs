@@ -341,6 +341,8 @@ catalog! {
     // Settings modal
     SettingsTitle => "Settings", "Ajustes";
     SettingsSections => "Settings sections", "Secciones de ajustes";
+    SettingsGroupOptions => "Options", "Opciones";
+    SettingsGroupFeatures => "Core features", "Funciones";
     CloseSettings => "Close settings", "Cerrar ajustes";
     SearchSettings => "Search settings", "Buscar en ajustes";
     ClearSearch => "Clear search", "Borrar búsqueda";
@@ -763,6 +765,8 @@ catalog! {
     PdfZoomOut => "Zoom out", "Alejar";
     PdfOpenExternally => "Open externally", "Abrir externamente";
     PdfOpenInTab => "Open in tab", "Abrir en pestaña";
+    PdfAdaptTheme => "Adapt to theme", "Adaptar al tema";
+    PdfOriginalColors => "Original page colors", "Colores originales";
     PdfLoadingPage => "Rendering page...", "Procesando la página...";
     PdfMissingTools => "Showing PDFs needs poppler: install pdftoppm and pdfinfo.",
         "Para mostrar PDFs hace falta poppler: instala pdftoppm y pdfinfo.";

@@ -4,7 +4,7 @@ GitHub Pages hosts the [sample reader](https://nachoosella.github.io/margen/) an
 
 ## Mobile reader experiment
 
-`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection. [Reader settings](../apps/margen-web-next/README.md#settings) include light, dark, and Gruvbox Material Dark Hard with a green accent, plus per-style colors, reading font, size, and spacing.
+`apps/margen-web-next` is a React and Vite prototype for comparing mobile reading with the Rune web app. Its file tree, note path, and heading outline follow the desktop workspace. On narrow screens, Files and Outline open one at a time over the reader. The reader keeps the full note in the document for native scrolling and selection. [Reader settings](../apps/margen-web-next/README.md#settings) default to Material Gruvbox Dark Hard (matching Obsidian's Material Gruvbox theme), with Light, Dark, and System presets, plus per-style colors, reading font, size, and spacing.
 
 The reader only opens the synthetic vault in `fixtures/sample-vault`. **Connect a vault** opens the separate Rune client.
 
@@ -22,9 +22,9 @@ The production build is static and uses relative asset URLs, so it can be served
 
 In a local Chromium baseline run at 412 × 839 CSS pixels with 4× CPU throttling and the HTTP cache disabled, the median time to read `active-projects.md` was 0.34 s for the prototype and 3.10 s for Rune (three runs each). React opened the note directly; Rune loaded the cached vault and opened the note from Files. A 50 kB synthetic expansion took 0.47 s and 3.15 s respectively. The 95th-percentile animation-frame gap during the tested swipe was about 17 ms for both builds. These are workflow timings on an emulated viewport, not measurements on a phone or a comparison between equivalent feature sets.
 
-Find opens the quick switcher or full-text search. Backlinks appear below the note. These features use desktop `core-index` through a Rune-free Wasm adapter in a worker. Opening Find shows file names without starting the worker. The worker and its note requests start when you enter a query or the backlinks section needs them.
+Find opens the quick switcher or full-text search using desktop `core-index` through a Rune-free Wasm adapter in a worker. Opening Find shows file names without starting the worker; the worker and its note requests start when you enter a query.
 
-Open **Settings** from the bottom bar on phones or the left rail on wider screens. You can follow the system theme or choose Light, Dark, or Gruvbox. Gruvbox uses the desktop's Gruvbox Material Dark Hard palette. You can also adjust the reading font, text size, and line spacing, and hide backlinks or note statistics. Changes apply immediately and stay in that browser. **Reset settings** restores the defaults without changing the open note.
+Open **Settings** from the top bar on phones or the left rail on wider screens. You can choose Gruvbox (default), System, Light, or Dark, adjust the reading font, text size, and line spacing, and hide note statistics. Changes apply immediately and stay in that browser. **Reset settings** restores the defaults without changing the open note.
 
 JetBrains Mono is the default reading font. The reader bundles version 2.304 of the [JetBrains Mono variable fonts](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304) as WOFF2 under the [SIL Open Font License](../apps/margen-web-next/public/licenses/JetBrainsMono-OFL.txt). The System Sans and System Serif options use fonts from the device.
 

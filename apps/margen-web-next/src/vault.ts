@@ -11,6 +11,11 @@ const imageUrls = import.meta.glob<string>(
   { query: '?url', import: 'default', eager: true },
 );
 
+const pdfUrls = import.meta.glob<string>(
+  ['../../../fixtures/sample-vault/**/*.pdf', '!**/.trash/**', '!**/.app/**'],
+  { query: '?url', import: 'default', eager: true },
+);
+
 const ROOT = '../../../fixtures/sample-vault/';
 
 function vaultPath(key: string): string {
@@ -24,6 +29,9 @@ for (const [key, load] of Object.entries(loaders)) noteLoaders.set(vaultPath(key
 
 const images = new Map<string, string>();
 for (const [key, url] of Object.entries(imageUrls)) images.set(vaultPath(key), url);
+
+const pdfs = new Map<string, string>();
+for (const [key, url] of Object.entries(pdfUrls)) pdfs.set(vaultPath(key), url);
 
 export const notePaths: string[] = [...noteLoaders.keys()];
 
@@ -62,6 +70,7 @@ function buildNameIndex(paths: Iterable<string>, stripExtension: boolean): Map<s
 
 const notesByName = buildNameIndex(notePaths, true);
 const imagesByName = buildNameIndex(images.keys(), false);
+const pdfsByName = buildNameIndex(pdfs.keys(), false);
 
 export function resolveNote(target: string): string | undefined {
   const clean = target.trim().replace(/^\/+/, '');
@@ -80,6 +89,14 @@ export function resolveImage(target: string): string | undefined {
   if (direct) return direct;
   const path = imagesByName.get(clean.slice(clean.lastIndexOf('/') + 1).toLowerCase());
   return path ? images.get(path) : undefined;
+}
+
+export function resolvePdf(target: string): string | undefined {
+  const clean = target.trim().replace(/^\/+/, '');
+  const direct = pdfs.get(clean);
+  if (direct) return direct;
+  const path = pdfsByName.get(clean.slice(clean.lastIndexOf('/') + 1).toLowerCase());
+  return path ? pdfs.get(path) : undefined;
 }
 
 export type TreeFolder = {

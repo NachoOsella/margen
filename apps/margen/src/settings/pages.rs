@@ -145,14 +145,12 @@ pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
 
 /// Title, one-line subtitle and, on the pages that own one, an action group on the right line.
 fn page_header(theme: &Theme, state: &State, page: Page, studio: Option<&palette::Studio>) -> El {
-    // The close floats over the top-right corner; the actions sit below it and end on the
-    // content edge like every row under them.
     let mut header = row()
         .w_full()
         .px(theme::SETTINGS_PAD)
-        .pt(28.0)
+        .pt(24.0)
         .pb(14.0)
-        .gap(18.0)
+        .gap(16.0)
         .items_center();
     let (title, subtitle) = match studio {
         Some(studio) => (studio.title.clone(), studio.subtitle.clone()),
@@ -161,20 +159,19 @@ fn page_header(theme: &Theme, state: &State, page: Page, studio: Option<&palette
     let actions = match (studio, page) {
         (Some(_), _) => Some(palette::studio_actions(theme, state)),
         (None, Page::Appearance) => Some(palette::tabs(theme, state)),
-        (None, Page::Hotkeys) => Some(hotkeys_actions(theme, state)),
         _ => None,
     };
     header = header.child(
         col()
             .grow(1.0)
             .min_w(0.0)
-            .gap(3.0)
-            .pr(34.0)
+            .gap(2.0)
+            .pr(36.0)
             .items_start()
             .child(
                 text(title)
                     .key("settings:title")
-                    .font(theme.ui_at(22.0, 600.0).lh(28.0))
+                    .font(theme.ui_at(20.0, 600.0).lh(26.0))
                     .color(theme.text_normal)
                     .w_full()
                     .truncate(),
@@ -188,7 +185,7 @@ fn page_header(theme: &Theme, state: &State, page: Page, studio: Option<&palette
             ),
     );
     if let Some(actions) = actions {
-        header = header.child(actions);
+        header = header.child(actions.mr(24.0));
     }
     header
 }
@@ -577,9 +574,9 @@ fn motion(theme: &Theme, state: &State) -> El {
 }
 
 fn hotkeys_actions(theme: &Theme, state: &State) -> El {
-    row()
-        .gap(8.0)
-        .items_center()
+    let search_box = el()
+        .grow(1.0)
+        .min_w(0.0)
         .child(
             controls::text_field(
                 theme,
@@ -591,17 +588,29 @@ fn hotkeys_actions(theme: &Theme, state: &State) -> El {
                 |state| &mut state.settings.hotkey_filter,
                 |_state| {},
             )
-            .w(180.0)
-            .h(28.0)
-            .px(8.0),
+            .w_full()
+            .h(32.0)
+            .pl(30.0)
+            .pr(10.0),
         )
+        .child(
+            icon(&icons::SEARCH, 13.0)
+                .color(theme.text_faint)
+                .pin(Some(10.0), Some(9.5), None, None)
+                .a11y_hidden(),
+        );
+    row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(search_box)
         .child(
             widgets::button_at(
                 theme,
                 "settings:hotkeys-restore-all",
                 t(Msg::RestoreAllHotkeys),
-                widgets::Tier::Ghost,
-                28.0,
+                widgets::Tier::Secondary,
+                32.0,
             )
             .on_press(|state: &mut State| state.restore_all_hotkeys()),
         )
@@ -703,6 +712,7 @@ fn hotkeys(theme: &Theme, state: &State) -> El {
         view = view.child(notice);
     }
 
+    view = view.child(hotkeys_actions(theme, state));
     view = view.child(preset_section(theme, state));
 
     let groups = [
@@ -906,42 +916,61 @@ fn hotkey_row(
     line
 }
 
-/// A shortcut cap. Pressing it records a replacement for its own slot.
+/// A shortcut cap in Obsidian `<kbd>` style: bound shortcuts stand out on a raised keycap,
+/// while unbound slots stay quiet until hovered.
 fn cap(theme: &Theme, key: &str, binding: &str, unbound: bool) -> El {
+    let bound_fill = if theme.dark {
+        theme::hex("#2c2b29")
+    } else {
+        theme.bg_elevated
+    };
+    let bound_border = if theme.dark {
+        theme::hex("#504945")
+    } else {
+        theme.modal_border
+    };
     row()
         .key(key)
         .role("button")
         .label(format!("{} {binding}", t(Msg::RebindHotkey)))
         .focusable(true)
         .press_on_return()
-        .h(24.0)
-        .px(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .h(25.0)
+        .px(9.0)
         .items_center()
         .radius(5.0)
         .fill(if unbound {
             Color::TRANSPARENT
         } else {
-            theme.tint
+            bound_fill
         })
-        .border(1.0, theme.border)
+        .border(
+            1.0,
+            if unbound {
+                theme.border.alpha(0.55)
+            } else {
+                bound_border
+            },
+        )
         .hover_fill(if unbound {
             theme.item_hover
         } else {
             theme.control_hover
         })
-        .hover_border(theme.text_faint)
+        .hover_border(theme.accent)
         .press_scale(0.96)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
-        .focus_border(theme.text_faint)
+        .focus_border(theme.accent)
         .child(
             text(binding.to_owned())
                 .font(if unbound {
                     theme.ui_at(11.0, 400.0)
                 } else {
-                    theme.mono_at(11.0)
+                    theme.mono_at(11.5)
                 })
                 .color(if unbound {
-                    theme.text_muted
+                    theme.text_faint
                 } else {
                     theme.text_normal
                 })

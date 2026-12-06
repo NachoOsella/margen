@@ -1569,6 +1569,12 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     .bg(theme.accent.alpha(0.07))
                     .radius(3.0),
             );
+        } else if active.contains(&line.line)
+            && !line.in_code
+            && theme.cursor_line.a > 0.0
+            && end > base
+        {
+            fills.push(LineFill::new(base, end).bg(theme.cursor_line).radius(0.0));
         }
         if let Some(opener) = callout_opener(&editor.buffer.slice(base..end)) {
             let (tone, _) = reading::callout_style(theme, &opener.kind.to_ascii_lowercase());
@@ -1630,12 +1636,7 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     tone.alpha(if theme.dark { 0.075 } else { 0.065 }),
                     Some((3.0, tone)),
                 ),
-                None => (
-                    theme
-                        .text_normal
-                        .alpha(if theme.dark { 0.035 } else { 0.03 }),
-                    Some((2.0, theme.md.quote)),
-                ),
+                None => (theme.md.quote_bg, Some((2.0, theme.md.quote))),
             };
             // Consecutive quote lines share one fill, so the wash runs unbroken through the
             // gaps between lines.
@@ -1687,10 +1688,16 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     .size(theme.note_code().size)
                     .color(theme.md.code)
                     .bg(inline_code_bg(theme, in_quote), 2.0),
-                Syntax::Highlight => Span::new(start, stop).bg(theme.md.highlight_bg, 2.0),
-                Syntax::Link => Span::new(start, stop)
-                    .color(theme.link)
-                    .underline(theme.md.link_underline),
+                Syntax::Highlight => Span::new(start, stop)
+                    .color(theme.md.highlight_fg)
+                    .bg(theme.md.highlight_bg, 2.0),
+                Syntax::Link => {
+                    let mut span = Span::new(start, stop).color(theme.link);
+                    if theme.md.link_underline.a > 0.0 {
+                        span = span.underline(theme.md.link_underline);
+                    }
+                    span
+                }
                 Syntax::Tag => Span::new(start, stop)
                     .color(theme.md.tag)
                     .bg(theme.md.tag_bg, 3.0),
@@ -1698,9 +1705,11 @@ fn decorate(theme: &Theme, state: &State, note: &LoadedNote, tab: &Tab) -> Decor
                     let target = editor.buffer.slice(start..stop);
                     let resolved = state.resolve_link(&note.path, &target).is_some();
                     if resolved {
-                        Span::new(start, stop)
-                            .color(theme.link)
-                            .underline(theme.md.link_underline)
+                        let mut span = Span::new(start, stop).color(theme.link);
+                        if theme.md.link_underline.a > 0.0 {
+                            span = span.underline(theme.md.link_underline);
+                        }
+                        span
                     } else {
                         Span::new(start, stop)
                             .color(theme.text_muted)
@@ -1978,7 +1987,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .label(format!("{} source editor", vault::note_title(&note.path)))
         .w_full()
         .color(theme.text_normal)
-        .caret(theme.accent, theme.accent.alpha(0.25))
+        .caret(theme.accent, theme.selection_bg)
         .reveal_caret_on_focus(true)
         .spans(spans)
         .on_edit(move |state: &mut State| state.editor_text_mut(tab_id))
@@ -2022,7 +2031,18 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let task_checked =
         move |id: &str| task_pill_line(id).is_some_and(|line| checked_lines.contains(&line));
     let note_size = theme.note_size;
-    let box_edge = theme.text_faint.mix(theme.text_muted, 0.4);
+    let square = theme.md.square_checkbox;
+    let box_edge = if square {
+        theme.md.checkbox_color
+    } else {
+        theme.text_faint.mix(theme.text_muted, 0.4)
+    };
+    let box_fill = if square {
+        theme.md.checkbox_color
+    } else {
+        accent
+    };
+    let box_ink = if square { theme.bg_primary } else { on_accent };
     let bullet_ink = theme.md.list_marker;
     let task_side = theme.task_marker();
     // The note face is monospace, so a dot as wide as one character keeps the item text where
@@ -2036,7 +2056,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .rich_style(rich_style)
         .w_full()
         .color(theme.text_normal)
-        .caret(theme.accent, theme.accent.alpha(0.25))
+        .caret(theme.accent, theme.selection_bg)
         .reveal_caret_on_focus(true)
         .spans(spans)
         .strikes(strikes)
@@ -2056,9 +2076,10 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
                 crate::list_marks::Look {
                     side: task_side,
                     checked: task_checked(id),
+                    square,
                     edge: box_edge,
-                    fill: accent,
-                    ink: on_accent,
+                    fill: box_fill,
+                    ink: box_ink,
                 },
             ))
         })

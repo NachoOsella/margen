@@ -20,9 +20,9 @@ use crate::icons;
 use crate::theme::Theme;
 
 /// The strip above a diagram: its name, type and the diagram/source switch.
-const HEADER_HEIGHT: f32 = 34.0;
-const SEGMENT_HEIGHT: f32 = 22.0;
-const CARD_PAD: f32 = 12.0;
+const HEADER_HEIGHT: f32 = 30.0;
+const SEGMENT_HEIGHT: f32 = 20.0;
+const CARD_PAD: f32 = 16.0;
 
 /// The card for a fenced Mermaid block, or `None` when the block is another language.
 pub(crate) fn view(
@@ -61,8 +61,8 @@ pub(crate) fn view(
         .w_full()
         .fill(theme.bg_elevated)
         .border(1.0, theme.border)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
         .child(header(
             theme,
             &key,
@@ -115,21 +115,21 @@ fn header(
         .label("Mermaid diagram")
         .w_full()
         .h(HEADER_HEIGHT)
-        .px(10.0)
+        .px(12.0)
         .gap(8.0)
         .items_center()
-        .fill(theme.tint)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .fill(Color::TRANSPARENT)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border.alpha(0.65))
         .child(
             text("Mermaid")
-                .font(theme.ui_small(600.0))
-                .color(theme.text_faint)
+                .font(theme.mono_at(11.0))
+                .color(theme.accent)
                 .nowrap(),
         )
         .child(
             text(kind.map_or("Not drawn", parse::Kind::label))
                 .font(theme.ui_small(400.0))
-                .color(theme.text_muted)
+                .color(theme.text_faint)
                 .nowrap(),
         )
         .child(el().grow(1.0));
@@ -143,8 +143,12 @@ fn header(
                 .padding(2.0)
                 .gap(2.0)
                 .items_center()
-                .radius(6.0)
-                .fill(theme.track)
+                .radius(5.0)
+                .fill(if theme.dark {
+                    theme.code_bg.alpha(0.55)
+                } else {
+                    theme.track
+                })
                 .border(1.0, theme.border)
                 .child(segment(
                     theme,
@@ -179,7 +183,7 @@ fn segment(
     toggle: String,
 ) -> El {
     let (fill, ink, hover) = if active {
-        (theme.raised, theme.text_normal, theme.raised)
+        (theme.accent_soft, theme.accent, theme.accent_soft)
     } else {
         (Color::TRANSPARENT, theme.text_muted, theme.item_hover)
     };

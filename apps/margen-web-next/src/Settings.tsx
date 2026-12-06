@@ -191,14 +191,6 @@ export default function Settings({ preferences, onChange, onClose }: Props) {
           <section className="settings-field">
             <h3>Note</h3>
             <label className="settings-toggle">
-              <span>Show backlinks</span>
-              <input
-                type="checkbox"
-                checked={preferences.showBacklinks}
-                onChange={(event) => update({ showBacklinks: event.currentTarget.checked })}
-              />
-            </label>
-            <label className="settings-toggle">
               <span>Show statistics</span>
               <input
                 type="checkbox"

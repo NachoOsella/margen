@@ -53,10 +53,20 @@ impl Page {
         Page::Editor,
         Page::Files,
         Page::Appearance,
+        Page::Hotkeys,
         Page::Study,
         Page::Ai,
+    ];
+
+    const OPTIONS: [Page; 5] = [
+        Page::General,
+        Page::Editor,
+        Page::Files,
+        Page::Appearance,
         Page::Hotkeys,
     ];
+
+    const FEATURES: [Page; 2] = [Page::Study, Page::Ai];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -82,6 +92,7 @@ impl Page {
         })
     }
 
+    #[allow(dead_code)]
     fn icon(self) -> &'static rune::Icon {
         match self {
             Self::General => &icons::SETTINGS,
@@ -885,38 +896,65 @@ fn modal(theme: &Theme, state: &State, system_dark: bool) -> El {
 
 fn nav(theme: &Theme, state: &State, compact: bool) -> El {
     let searching = !state.settings.search.text.trim().is_empty();
+    let rail_bg = if theme.dark {
+        theme::hex("#181a1b")
+    } else {
+        theme.bg_secondary
+    };
+    let group_header = |label: &str, top_pad: f32| {
+        el().w_full()
+            .px(10.0)
+            .pt(top_pad)
+            .pb(4.0)
+            .child(
+                text(label.to_owned())
+                    .font(theme.ui_at(11.5, 600.0).lh(16.0))
+                    .color(theme.text_faint),
+            )
+    };
     let mut tabs = col()
         .key("settings:nav")
         .role("tablist")
         .label(t(Msg::SettingsSections))
         .focus_group()
         .w_full()
-        .gap(2.0);
-    for page in Page::ALL {
+        .gap(2.0)
+        .child(group_header(t(Msg::SettingsGroupOptions), 2.0));
+    for page in Page::OPTIONS {
         tabs = tabs.child(nav_item(theme, state, page, searching));
     }
-    // The clear button sits inside the field's right edge, so the field keeps its width and
-    // lines up with the page tabs under it whether or not it holds a query.
-    let mut field = el().w_full().child(
-        controls::text_field(
-            theme,
-            "settings:search",
-            t(Msg::SearchSettings),
-            &state.settings.search,
-            t(Msg::SearchSettings),
-            true,
-            |state| &mut state.settings.search,
-            |_| {},
+    tabs = tabs.child(group_header(t(Msg::SettingsGroupFeatures), 16.0));
+    for page in Page::FEATURES {
+        tabs = tabs.child(nav_item(theme, state, page, searching));
+    }
+    let mut field = el()
+        .w_full()
+        .child(
+            controls::text_field(
+                theme,
+                "settings:search",
+                t(Msg::SearchSettings),
+                &state.settings.search,
+                t(Msg::SearchSettings),
+                true,
+                |state| &mut state.settings.search,
+                |_| {},
+            )
+            .h(30.0)
+            .pl(28.0)
+            .pr(if state.settings.search.text.is_empty() {
+                10.0
+            } else {
+                30.0
+            })
+            .w_full(),
         )
-        .h(30.0)
-        .pl(10.0)
-        .pr(if state.settings.search.text.is_empty() {
-            10.0
-        } else {
-            32.0
-        })
-        .w_full(),
-    );
+        .child(
+            icon(&icons::SEARCH, 13.0)
+                .color(theme.text_faint)
+                .pin(Some(9.0), Some(8.5), None, None)
+                .a11y_hidden(),
+        );
     if !state.settings.search.text.is_empty() {
         field = field.child(
             widgets::icon_button(
@@ -937,6 +975,7 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
         .key("settings:search-row")
         .w_full()
         .px(12.0)
+        .pt(16.0)
         .pb(12.0)
         .items_center()
         .child(field);
@@ -949,15 +988,8 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
         })
         .h_full()
         .min_h(0.0)
-        .fill(theme.bg_secondary)
+        .fill(rail_bg)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-        .child(
-            col().w_full().px(12.0).pt(19.0).pb(10.0).child(
-                text(t(Msg::SettingsTitle))
-                    .font(theme.ui_at(13.0, 600.0).lh(18.0))
-                    .color(theme.text_muted),
-            ),
-        )
         .child(search)
         .child(tabs.px(10.0))
         .child(spacer())
@@ -977,15 +1009,8 @@ fn nav(theme: &Theme, state: &State, compact: bool) -> El {
 }
 
 fn nav_item(theme: &Theme, state: &State, page: Page, searching: bool) -> El {
-    // While the results panel is up no page is current, so none of them claims the pill.
+    // Obsidian's active settings tab: solid interactive-accent pill with dark high-contrast ink.
     let selected = !searching && state.settings.page == page;
-    let hover = if selected {
-        theme
-            .text_normal
-            .alpha(if theme.dark { 0.115 } else { 0.085 })
-    } else {
-        theme.item_hover
-    };
     row()
         .key(page.focus_key())
         .role("tab")
@@ -995,36 +1020,35 @@ fn nav_item(theme: &Theme, state: &State, page: Page, searching: bool) -> El {
         .controls(format!("settings:page:{}", page.key()))
         .w_full()
         .h(theme::SETTINGS_NAV_ITEM_HEIGHT)
-        .px(8.0)
-        .gap(8.0)
+        .px(10.0)
         .items_center()
-        .radius(7.0)
+        .radius(6.0)
         .fill(if selected {
-            theme.tint
+            theme.accent
         } else {
             rune::Color::TRANSPARENT
         })
-        .hover_fill(hover)
-        .press_fill(theme.item_active)
+        .hover_fill(if selected {
+            theme.accent_hover
+        } else {
+            theme.item_hover
+        })
+        .press_fill(if selected {
+            theme.accent_press
+        } else {
+            theme.item_active
+        })
         .press_scale(0.99)
         .focus_border(theme.text_faint)
+        .cursor(rune::Cursor::Pointer)
         .on_press_tx(move |state: &mut State, tx: &mut Tx| state.select_page(page, tx))
         .child(
-            icon(page.icon(), 14.0)
-                .color(if selected {
-                    theme.accent
-                } else {
-                    theme.text_faint
-                })
-                .a11y_hidden(),
-        )
-        .child(
             text(page.title())
-                .font(theme.ui(500.0))
+                .font(theme.ui(if selected { 600.0 } else { 400.0 }))
                 .color(if selected {
-                    theme.text_normal
+                    theme.on_accent
                 } else {
-                    theme.text_muted
+                    theme.text_normal
                 })
                 .min_w(0.0)
                 .truncate()
@@ -1041,27 +1065,19 @@ fn nav_footer(theme: &Theme, state: &State) -> El {
     col()
         .w_full()
         .gap(2.0)
-        .px(16.0)
-        .py(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+        .px(18.0)
+        .py(14.0)
         .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .min_w(0.0)
-                .child(icon(&icons::FILES, 12.0).color(theme.text_faint))
-                .child(
-                    text(name.to_owned())
-                        .font(theme.ui_at(12.0, 500.0).lh(16.0))
-                        .color(theme.text_normal)
-                        .truncate()
-                        .help(name),
-                ),
+            text(name.to_owned())
+                .font(theme.ui_at(11.5, 500.0).lh(15.0))
+                .color(theme.text_muted)
+                .truncate()
+                .help(name),
         )
         .child(
             text(format!("Margen v{}", env!("CARGO_PKG_VERSION")))
                 .font(theme.ui_at(11.0, 400.0).lh(15.0))
-                .color(theme.text_muted)
+                .color(theme.text_faint)
                 .truncate(),
         )
 }
@@ -1072,17 +1088,18 @@ fn close_button(theme: &Theme) -> El {
         .label(t(Msg::CloseSettings))
         .focusable(true)
         .press_on_return()
-        .pin(None, Some(12.0), Some(12.0), None)
-        .size(26.0, 26.0)
+        .pin(None, Some(10.0), Some(10.0), None)
+        .size(28.0, 28.0)
         .center()
         .radius(theme::CONTROL_RADIUS)
         .fill(rune::Color::TRANSPARENT)
         .hover_fill(theme.item_hover)
         .press_fill(theme.item_active)
         .press_scale(0.92)
-        .focus_border(theme.text_faint)
+        .focus_border(theme.accent)
+        .cursor(rune::Cursor::Pointer)
         .on_press_tx(|state: &mut State, tx: &mut Tx| state.close_settings(tx))
-        .child(icon(&icons::CLOSE, 15.0).color(theme.text_muted))
+        .child(icon(&icons::CLOSE, 16.0).color(theme.text_muted))
 }
 
 pub enum SettingsScene {
@@ -1272,8 +1289,9 @@ mod tests {
             "the rail holds the global settings search"
         );
         assert!(
-            !texts(&rt).iter().any(|text| text == "Options"),
-            "the rail carries no redundant group label"
+            texts(&rt).iter().any(|text| text == "Options")
+                && texts(&rt).iter().any(|text| text == "Core features"),
+            "the rail groups tabs under Obsidian-style headings"
         );
 
         press(&mut rt, Key::Escape);

@@ -12,20 +12,29 @@ use crate::theme::Theme;
 use super::layout::{self, CLASS_ROW_LINE, CLASS_TITLE_BAND, Metrics, PlacedEdge, PlacedNode};
 use super::parse::{Diagram, Error as DiagramError, Graph, Marker, NodeShape, Pie, Sequence};
 
-/// The surfaces and inks a diagram paints with, derived from the vault's palette.
+/// The surfaces and inks a diagram paints with, derived from Obsidian's Material Gruvbox palette.
 struct Palette {
     card: Color,
     node: Color,
     node_stroke: Color,
+    decision: Color,
+    decision_stroke: Color,
+    class_head: Color,
+    actor: Color,
     edge: Color,
+    edge_pill: Color,
+    edge_pill_stroke: Color,
     text: Color,
     muted: Color,
     cluster: Color,
     cluster_stroke: Color,
+    cluster_title: Color,
     note: Color,
     note_stroke: Color,
     frame_stroke: Color,
     frame_tab: Color,
+    frame_title: Color,
+    start_fill: Color,
 }
 
 impl Palette {
@@ -33,17 +42,41 @@ impl Palette {
         let lift = |dark: f32, light: f32| if theme.dark { dark } else { light };
         Self {
             card: theme.bg_elevated,
-            node: theme.bg_elevated.mix(theme.text_normal, lift(0.055, 0.035)),
-            node_stroke: theme.border.mix(theme.text_normal, lift(0.10, 0.20)),
-            edge: theme.text_muted.mix(theme.border, lift(0.28, 0.12)),
+            node: if theme.dark {
+                crate::theme::hex("#2c2b29")
+            } else {
+                theme.bg_elevated.mix(theme.text_normal, 0.03)
+            },
+            node_stroke: theme.accent.mix(theme.border, lift(0.18, 0.12)),
+            decision: if theme.dark {
+                crate::theme::hex("#332c25")
+            } else {
+                theme.bg_elevated.mix(theme.md.bold, 0.10)
+            },
+            decision_stroke: theme.md.bold.mix(theme.border, lift(0.15, 0.12)),
+            class_head: theme.accent.alpha(lift(0.14, 0.12)),
+            // Mirrors Obsidian Material Gruvbox `--mermaid-actor` (`#504945` dark / `#d5c4a1` light).
+            actor: if theme.dark {
+                crate::theme::hex("#504945")
+            } else {
+                crate::theme::hex("#d5c4a1")
+            },
+            edge: theme.text_muted.mix(theme.text_normal, lift(0.15, 0.10)),
+            edge_pill: theme.bg_elevated,
+            edge_pill_stroke: theme.border,
             text: theme.text_normal,
             muted: theme.text_muted,
-            cluster: theme.tint,
-            cluster_stroke: theme.border.mix(theme.text_normal, lift(0.04, 0.10)),
-            note: theme.bg_elevated.mix(theme.warning, lift(0.10, 0.08)),
-            note_stroke: theme.warning.mix(theme.bg_elevated, lift(0.45, 0.40)),
-            frame_stroke: theme.border.mix(theme.text_normal, lift(0.10, 0.20)),
-            frame_tab: theme.raised,
+            cluster: theme.bg_primary.mix(theme.bg_elevated, 0.45),
+            cluster_stroke: theme.accent.alpha(lift(0.45, 0.40)),
+            cluster_title: theme.md.headings[1],
+            // Mirrors Obsidian Material Gruvbox `--mermaid-note` (`#7daea3`).
+            note: theme.bg_elevated.mix(theme.accent, lift(0.16, 0.14)),
+            note_stroke: theme.accent,
+            // Mirrors Obsidian Material Gruvbox `--mermaid-loopline` (`#7daea3`).
+            frame_stroke: theme.accent.mix(theme.border, lift(0.15, 0.10)),
+            frame_tab: theme.accent.alpha(lift(0.18, 0.14)),
+            frame_title: theme.accent,
+            start_fill: theme.md.headings[0],
         }
     }
 }
@@ -126,7 +159,7 @@ fn graph_frame(theme: &Theme, key: &str, graph: &Graph) -> Result<(El, [f32; 2])
             &cluster.title.text,
             [cluster.rect[0] + 14.0, cluster.rect[1] + 7.0],
             metrics.strong,
-            palette.muted,
+            palette.cluster_title,
         ));
     }
     for node in &layout.nodes {
@@ -195,12 +228,10 @@ fn graph_frame(theme: &Theme, key: &str, graph: &Graph) -> Result<(El, [f32; 2])
 
 fn draw_cluster(mut shape: Shape, rect: [f32; 4], palette: &Palette) -> Shape {
     let path = rounded_path(rect, 8.0);
-    shape = shape.fill_path(&path, palette.cluster).stroke_path(
-        &path,
-        1.0,
-        LineCap::Butt,
-        palette.cluster_stroke,
-    );
+    shape = shape.fill_path(&path, palette.cluster);
+    let [x, y, w, h] = rect;
+    let perimeter = [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]];
+    shape = dashed(shape, &perimeter, 1.15, palette.cluster_stroke);
     shape
 }
 
@@ -209,7 +240,7 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
     match kind {
         NodeShape::Start => {
             let at = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
-            shape.fill(circle(at, 10.0, 24), palette.text)
+            shape.fill(circle(at, 9.5, 24), palette.start_fill)
         }
         NodeShape::End => {
             let at = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
@@ -217,25 +248,24 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
                 .stroke_with(
                     circle(at, 10.0, 24),
                     true,
-                    1.3,
+                    1.5,
                     LineCap::Round,
-                    palette.edge,
+                    palette.node_stroke,
                 )
-                .fill(circle(at, 4.6, 18), palette.edge)
+                .fill(circle(at, 5.0, 18), palette.node_stroke)
         }
         NodeShape::Class => {
-            let path = rounded_path(rect, 5.0);
-            let mut shape = shape.fill_path(&path, palette.node).stroke_path(
-                &path,
-                1.0,
-                LineCap::Butt,
-                palette.node_stroke,
-            );
+            let path = rounded_path(rect, 6.0);
+            let mut shape = shape.fill_path(&path, palette.node);
+            let band = CLASS_TITLE_BAND.min(rect[3]);
+            let head = top_rounded_path([rect[0], rect[1], rect[2], band], 6.0);
+            shape = shape.fill_path(&head, palette.class_head);
+            shape = shape.stroke_path(&path, 1.35, LineCap::Butt, palette.node_stroke);
             if rect[3] > CLASS_TITLE_BAND + 12.0 {
                 shape = shape.line(
                     [rect[0], rect[1] + CLASS_TITLE_BAND],
                     [rect[0] + rect[2], rect[1] + CLASS_TITLE_BAND],
-                    1.0,
+                    1.1,
                     LineCap::Butt,
                     palette.node_stroke,
                 );
@@ -249,12 +279,12 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
                 [rect[0] + rect[2] / 2.0, rect[1] + rect[3]],
                 [rect[0], rect[1] + rect[3] / 2.0],
             ];
-            shape.fill(points.clone(), palette.node).stroke_with(
+            shape.fill(points.clone(), palette.decision).stroke_with(
                 points,
                 true,
-                1.0,
+                1.35,
                 LineCap::Round,
-                palette.node_stroke,
+                palette.decision_stroke,
             )
         }
         NodeShape::Circle => {
@@ -264,20 +294,20 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
             shape.fill(points.clone(), palette.node).stroke_with(
                 points,
                 true,
-                1.0,
+                1.35,
                 LineCap::Round,
                 palette.node_stroke,
             )
         }
         NodeShape::Stadium => rounded_node(shape, rect, rect[3] / 2.0, palette),
-        NodeShape::Rounded => rounded_node(shape, rect, 9.0, palette),
+        NodeShape::Rounded => rounded_node(shape, rect, 10.0, palette),
         NodeShape::Subroutine => {
-            let mut shape = rounded_node(shape, rect, 3.0, palette);
+            let mut shape = rounded_node(shape, rect, 4.0, palette);
             for x in [rect[0] + 8.0, rect[0] + rect[2] - 8.0] {
                 shape = shape.line(
                     [x, rect[1] + 1.0],
                     [x, rect[1] + rect[3] - 1.0],
-                    1.0,
+                    1.2,
                     LineCap::Butt,
                     palette.node_stroke,
                 );
@@ -285,7 +315,7 @@ fn draw_node(shape: Shape, node: &PlacedNode, kind: NodeShape, palette: &Palette
             shape
         }
         NodeShape::Database => database(shape, rect, palette),
-        NodeShape::Rect => rounded_node(shape, rect, 4.0, palette),
+        NodeShape::Rect => rounded_node(shape, rect, 5.0, palette),
     }
 }
 
@@ -293,7 +323,7 @@ fn rounded_node(shape: Shape, rect: [f32; 4], radius: f32, palette: &Palette) ->
     let path = rounded_path(rect, radius);
     shape
         .fill_path(&path, palette.node)
-        .stroke_path(&path, 1.0, LineCap::Butt, palette.node_stroke)
+        .stroke_path(&path, 1.35, LineCap::Butt, palette.node_stroke)
 }
 
 fn database(shape: Shape, rect: [f32; 4], palette: &Palette) -> Shape {
@@ -332,10 +362,14 @@ fn database(shape: Shape, rect: [f32; 4], palette: &Palette) -> Shape {
 }
 
 fn draw_edge(shape: Shape, edge: &PlacedEdge, palette: &Palette) -> Shape {
+    let stroke_w = edge.width.max(1.45);
     let mut shape = if edge.dashed {
-        dashed(shape, &edge.points, edge.width, palette.edge)
+        dashed(shape, &edge.points, stroke_w, palette.edge)
+    } else if edge.points.len() >= 3 {
+        let path = smooth_polyline(&edge.points, 9.0);
+        shape.stroke_path(&path, stroke_w, LineCap::Round, palette.edge)
     } else {
-        shape.stroke(edge.points.clone(), edge.width, palette.edge)
+        shape.stroke(edge.points.clone(), stroke_w, palette.edge)
     };
     if edge.points.len() >= 2 {
         let last = edge.points[edge.points.len() - 1];
@@ -348,18 +382,57 @@ fn draw_edge(shape: Shape, edge: &PlacedEdge, palette: &Palette) -> Shape {
     if let Some(label) = &edge.label
         && !label.text.is_empty()
     {
-        shape = shape.rounded_rect(
+        let pill = rounded_path(
             [
-                edge.label_at[0] - label.size[0] / 2.0 - 5.0,
-                edge.label_at[1] - label.size[1] / 2.0 - 2.0,
-                label.size[0] + 10.0,
-                label.size[1] + 4.0,
+                edge.label_at[0] - label.size[0] / 2.0 - 6.0,
+                edge.label_at[1] - label.size[1] / 2.0 - 2.5,
+                label.size[0] + 12.0,
+                label.size[1] + 5.0,
             ],
-            3.0,
-            palette.card,
+            4.0,
+        );
+        shape = shape.fill_path(&pill, palette.edge_pill).stroke_path(
+            &pill,
+            1.0,
+            LineCap::Butt,
+            palette.edge_pill_stroke,
         );
     }
     shape
+}
+
+/// Builds a smooth polyline path with rounded quadratic corners at intermediate waypoints.
+fn smooth_polyline(points: &[[f32; 2]], radius: f32) -> Path {
+    let mut path = Path::new();
+    if points.is_empty() {
+        return path;
+    }
+    path = path.move_to(points[0]);
+    if points.len() == 2 {
+        return path.line_to(points[1]);
+    }
+    for i in 1..points.len() - 1 {
+        let prev = points[i - 1];
+        let curr = points[i];
+        let next = points[i + 1];
+        let d1 = ((curr[0] - prev[0]).powi(2) + (curr[1] - prev[1]).powi(2)).sqrt();
+        let d2 = ((next[0] - curr[0]).powi(2) + (next[1] - curr[1]).powi(2)).sqrt();
+        let r = radius.min(d1 * 0.45).min(d2 * 0.45);
+        if !r.is_finite() || r < 0.5 {
+            path = path.line_to(curr);
+            continue;
+        }
+        let before = [
+            curr[0] - (curr[0] - prev[0]) / d1 * r,
+            curr[1] - (curr[1] - prev[1]) / d1 * r,
+        ];
+        let after = [
+            curr[0] + (next[0] - curr[0]) / d2 * r,
+            curr[1] + (next[1] - curr[1]) / d2 * r,
+        ];
+        path = path.line_to(before).quad_to(curr, after);
+    }
+    path.line_to(*points.last().unwrap())
 }
 
 fn direction(from: [f32; 2], to: [f32; 2]) -> [f32; 2] {
@@ -383,7 +456,7 @@ fn marker(shape: Shape, at: [f32; 2], dir: [f32; 2], marker: Marker, palette: &P
     };
     match marker {
         Marker::None => shape,
-        Marker::Arrow => shape.fill(vec![at, point(9.0, 4.4), point(9.0, -4.4)], palette.edge),
+        Marker::Arrow => shape.fill(vec![at, point(10.0, 4.8), point(10.0, -4.8)], palette.edge),
         Marker::OpenArrow => {
             let left = point(9.0, 4.6);
             let right = point(9.0, -4.6);
@@ -498,9 +571,9 @@ fn sequence_frame(
     }
     for participant in &layout.participants {
         let path = rounded_path(participant.rect, 5.0);
-        shape = shape.fill_path(&path, palette.node).stroke_path(
+        shape = shape.fill_path(&path, palette.actor).stroke_path(
             &path,
-            1.0,
+            1.35,
             LineCap::Butt,
             palette.node_stroke,
         );
@@ -661,7 +734,7 @@ fn sequence_frame(
             &frame_box.label.text,
             [frame_box.rect[0] + 10.0, frame_box.rect[1] + 4.0],
             metrics.strong,
-            palette.muted,
+            palette.frame_title,
         ));
         if let (Some(label), Some(at)) = (&frame_box.divider_label, frame_box.divider_at) {
             frame = frame.child(label_at(
@@ -781,21 +854,28 @@ fn wedge(center: [f32; 2], radius: f32, start: f32, end: f32) -> Vec<[f32; 2]> {
     points
 }
 
-/// Theme-harmonized slice colors: the accent's hue, then a golden-angle walk around it.
+/// Material Gruvbox categorical palette for pie slices (matches Obsidian's Gruvbox hues).
 fn slice_colors(theme: &Theme, count: usize) -> Vec<Color> {
-    let [_, a, b, _] = theme.accent.to_oklab();
-    let base = b.atan2(a).to_degrees().rem_euclid(360.0);
-    let (lightness, chroma) = if theme.dark {
-        (0.74, 0.085)
-    } else {
-        (0.62, 0.10)
-    };
-    (0..count)
-        .map(|index| {
-            let hue = (base + index as f32 * 47.0).rem_euclid(360.0);
-            rune::color::oklch(lightness, chroma, hue)
-        })
-        .collect()
+    let dark = [
+        crate::theme::hex("#7daea3"),
+        crate::theme::hex("#e78a4e"),
+        crate::theme::hex("#a9b665"),
+        crate::theme::hex("#d3869b"),
+        crate::theme::hex("#d8a657"),
+        crate::theme::hex("#ea6962"),
+        crate::theme::hex("#89b482"),
+    ];
+    let light = [
+        crate::theme::hex("#45707a"),
+        crate::theme::hex("#c35e0a"),
+        crate::theme::hex("#6c782e"),
+        crate::theme::hex("#945e80"),
+        crate::theme::hex("#b47109"),
+        crate::theme::hex("#c14a4a"),
+        crate::theme::hex("#4c7a5d"),
+    ];
+    let palette = if theme.dark { dark } else { light };
+    (0..count).map(|index| palette[index % palette.len()]).collect()
 }
 
 // ---------------------------------------------------------------------------------------------

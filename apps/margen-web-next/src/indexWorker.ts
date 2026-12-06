@@ -1,5 +1,5 @@
 // Runs the desktop index (core-index, compiled to WebAssembly) off the UI thread. The worker is
-// started only when a view first needs it: the quick switcher, search or backlinks. It then
+// started only when a view first needs it: the quick switcher or search. It then
 // loads every note chunk once and answers queries from the same index the desktop app uses.
 import init, { VaultIndex } from './index-wasm/margen_web_next_index';
 import { loadNote, notePaths } from './vault';
@@ -43,9 +43,6 @@ self.onmessage = async (event: MessageEvent<IndexRequest>) => {
     switch (request.kind) {
       case 'quick':
         response = { id: request.id, kind: 'quick', rows: JSON.parse(index.quick(request.query, request.limit)) };
-        break;
-      case 'backlinks':
-        response = { id: request.id, kind: 'backlinks', rows: JSON.parse(index.backlinks(request.path)) };
         break;
       case 'search':
         response = { id: request.id, kind: 'search', result: JSON.parse(index.search(request.query, request.limit)) };

@@ -401,6 +401,7 @@ fn header(theme: &Theme, state: &State) -> El {
         .w_full()
         .px(6.0)
         .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(tabs)
         .child(spacer())
         .child(

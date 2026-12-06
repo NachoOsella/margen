@@ -173,28 +173,20 @@ pub fn icon_toggle(
                 .group_color(if active {
                     theme.accent
                 } else {
-                    theme.text_normal
+                    theme.icon_hover_ink
                 }),
         )
 }
 
-/// The recessed track behind a row of [`segment_tab`]s, such as the sidebar view switchers.
-pub fn segment_track(theme: &Theme) -> El {
-    row()
-        .padding(2.0)
-        .gap(2.0)
-        .items_center()
-        .radius(theme::CONTROL_RADIUS + 2.0)
-        .fill(theme.track)
-        .focus_group()
+/// The header strip behind a row of [`segment_tab`]s, matching Obsidian's flat sidebar tab bar.
+pub fn segment_track(_theme: &Theme) -> El {
+    row().gap(4.0).items_center().focus_group()
 }
 
-/// One icon tab in a segmented track: the active one is a raised pill with a full-strength
-/// glyph; the rest are flat with a faint glyph that brightens under the pointer. The caller adds
-/// the key, the selection target and the press handler.
+/// One icon tab in a sidebar header: the active one takes a soft accent pill with an accent
+/// glyph, as in Obsidian; inactive tabs stay flat and highlight on hover.
 pub fn segment_tab(theme: &Theme, label: &str, glyph: &'static Icon, active: bool) -> El {
-    let mut tab = el()
-        .role("tab")
+    el().role("tab")
         .label(label)
         .help(label)
         .focusable(true)
@@ -205,42 +197,35 @@ pub fn segment_tab(theme: &Theme, label: &str, glyph: &'static Icon, active: boo
         .radius(theme::CONTROL_RADIUS)
         .center()
         .fill(if active {
-            theme.raised
+            theme.accent_soft
         } else {
             Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if active {
-                theme.modal_border
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover_fill(if active {
-            theme.raised
+            theme.accent_soft
         } else {
             theme.item_hover
         })
         .press_fill(if active {
-            theme.raised
+            theme.accent_soft
         } else {
             theme.item_active
         })
         .press_scale(0.94)
-        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP);
-    if active {
-        tab = tab.shadow(1.0, 2.0, theme.shadow.alpha(0.18));
-    }
-    tab.child(
-        icon(glyph, theme::ICON_SIZE - 1.0)
-            .color(if active {
-                theme.text_normal
-            } else {
-                theme.text_faint
-            })
-            .group_color(theme.text_normal),
-    )
+        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
+        .child(
+            icon(glyph, theme::ICON_SIZE - 1.0)
+                .color(if active {
+                    theme.accent
+                } else {
+                    theme.text_faint
+                })
+                .group_color(if active {
+                    theme.accent
+                } else {
+                    theme.icon_hover_ink
+                }),
+        )
 }
 
 /// A small rounded count beside a heading or a group title.

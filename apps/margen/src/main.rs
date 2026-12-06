@@ -272,6 +272,8 @@ pub struct State {
     pub zen: zen::ZenState,
     /// Whether the shortcuts and flashcard-syntax reference is on screen.
     pub help_open: bool,
+    /// Full-window image preview modal opened from an inline embedded image.
+    pub image_lightbox: Option<embeds::ImageLightbox>,
 
     pub tree: VaultTree,
     pub expanded: HashSet<String>,
@@ -385,6 +387,7 @@ impl State {
             graph: graph::GraphState::default(),
             zen: zen::ZenState::default(),
             help_open: false,
+            image_lightbox: None,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -470,6 +473,7 @@ impl State {
             graph: graph::GraphState::default(),
             zen: zen::ZenState::default(),
             help_open: false,
+            image_lightbox: None,
             tree: VaultTree::default(),
             expanded: HashSet::new(),
             toggled_callouts: HashSet::new(),
@@ -2584,6 +2588,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = help::view(&theme, state) {
         root = root.child(layer);
     }
+    if let Some(layer) = embeds::lightbox_overlay(&theme, state) {
+        root = root.child(layer);
+    }
     if state.vault_switcher.open {
         root = root.child(vault_switcher::view(&theme, state));
     }
@@ -2625,6 +2632,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.vault_switcher.open {
         if event.key == Key::Escape {
             state.close_vault_switcher(tx);
+            return true;
+        }
+        return false;
+    }
+    if state.image_lightbox.is_some() {
+        if event.key == Key::Escape {
+            state.close_image_lightbox();
+            tx.focus(pane_viewport(state.active_pane), true);
             return true;
         }
         return false;
@@ -3321,6 +3336,66 @@ fn scene_study_calendar_light(state: &mut State) {
     });
 }
 
+fn scene_media_showcase(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let source = "\
+# Media & Diagrams
+
+```mermaid
+flowchart LR
+    A[Vault Markdown] --> B{Parser}
+    B -->|Blocks| C[Reading View]
+    B -->|Graph| D((Mermaid))
+```
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant M as Margen
+    U->>M: Open note
+    Note over M: Material Gruvbox
+    M-->>U: Rendered view
+```
+
+![[margen-diagram.png|Architecture overview]]
+";
+    state.panes[0].tabs[0].note = Some(vault::LoadedNote {
+        path: "System & Maintenance/Media Showcase.md".to_owned(),
+        source: source.to_owned(),
+        document: core_markdown::parse(source),
+    });
+    state.panes[0].tabs[0].editor.mode = editor_view::Mode::Reading;
+    state.sidebar_open = true;
+}
+
+fn scene_image_lightbox(state: &mut State) {
+    scene_media_showcase(state);
+    state.open_image_lightbox(
+        "Assets/margen-diagram.png".to_owned(),
+        Some("Architecture overview".to_owned()),
+    );
+}
+
+impl State {
+    pub(crate) fn open_image_lightbox(&mut self, path: String, caption: Option<String>) {
+        self.image_lightbox = Some(embeds::ImageLightbox { path, caption });
+    }
+
+    pub(crate) fn close_image_lightbox(&mut self) {
+        self.image_lightbox = None;
+    }
+
+    pub(crate) fn window_height_or(&self, fallback: f32) -> f32 {
+        if self.window_height > 0.0 {
+            self.window_height
+        } else {
+            fallback
+        }
+    }
+}
+
 fn main() {
     let size = if rune::is_headless() {
         None
@@ -3348,6 +3423,8 @@ fn main() {
             ("pdf", scene_pdf),
             ("pdf-light", scene_pdf_light),
             ("pdf-embed", scene_pdf_embed),
+            ("media-showcase", scene_media_showcase),
+            ("image-lightbox", scene_image_lightbox),
             ("kitchen-sink", scene_kitchen_sink),
             ("callouts", scene_callouts),
             ("callouts-reading", scene_callouts_reading),

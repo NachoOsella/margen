@@ -17,7 +17,7 @@ use core_vault::{Node, VaultPath, VaultTree};
 use rune::{Image, ImageCache, Waker, task};
 
 pub use resolve::Kind;
-pub use view::{Target, view};
+pub use view::{ImageLightbox, Target, lightbox_overlay, view};
 
 use resolve::Files;
 

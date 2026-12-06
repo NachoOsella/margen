@@ -77,6 +77,28 @@ pub struct Theme {
     pub raised: Color,
     /// Destructive actions.
     pub danger: Color,
+    /// Active tab title ink in the focused pane and in an unfocused split pane.
+    pub tab_active_ink: Color,
+    pub tab_unfocused_ink: Color,
+    /// Close glyph ink on the active tab.
+    pub tab_close_ink: Color,
+    /// Active and hovered file-tree row inks.
+    pub nav_active_ink: Color,
+    pub nav_hover_ink: Color,
+    /// Icon glyph ink under the pointer.
+    pub icon_hover_ink: Color,
+    /// Attachment badge (e.g. `PDF`) ink and surface in the file tree.
+    pub badge_ink: Color,
+    pub badge_bg: Color,
+    /// Markdown table surface tones and corner radius.
+    pub table_head_bg: Color,
+    pub table_odd_bg: Color,
+    pub table_even_bg: Color,
+    pub table_hover_bg: Color,
+    pub table_radius: f32,
+    /// Active-line highlight in Live Preview and text selection wash.
+    pub cursor_line: Color,
+    pub selection_bg: Color,
     /// The Markdown roles a note draws with, resolved against their fallbacks.
     pub md: MarkdownInk,
     /// Inks of highlighted code tokens, each at AA on `code_bg`.
@@ -97,12 +119,22 @@ pub struct MarkdownInk {
     /// Inline code ink and the surface behind it.
     pub code: Color,
     pub highlight_bg: Color,
-    /// A `#tag`: its ink and its pill, the ink lifted to AA on the composited pill.
+    /// Ink drawn over `highlight_bg`: `bg_primary` or `text_normal`, whichever reads better.
+    pub highlight_fg: Color,
+    /// A `#tag`: its ink, its chip fill, and its corner radius.
     pub tag: Color,
     pub tag_bg: Color,
+    pub tag_radius: f32,
     pub link_underline: Color,
+    /// External URL ink (matches `link` unless the palette gives external links their own hue).
+    pub external_link: Color,
     pub quote: Color,
+    pub quote_bg: Color,
     pub list_marker: Color,
+    /// Task checkboxes: sharp hollow-inset squares in Material Gruvbox, rounded ticks otherwise.
+    pub square_checkbox: bool,
+    pub checkbox_color: Color,
+    pub checklist_done: Color,
 }
 
 /// One color per class of highlighted code token.
@@ -133,7 +165,7 @@ pub(crate) fn legible(ink: Color, surface: Color, toward: Color, min: f32) -> Co
     color
 }
 
-fn hex(value: &str) -> Color {
+pub(crate) fn hex(value: &str) -> Color {
     rune::color::hex(value).expect("theme tokens are valid sRGB hex")
 }
 
@@ -172,19 +204,80 @@ impl Theme {
             bg_primary
         };
         let code_bg = convert(palette.code_bg);
-        let md = markdown_ink(palette, bg_primary, code_bg, text_normal);
+        let text_muted = convert(palette.text_muted);
+        let text_faint = convert(palette.text_faint);
+        let link = convert(palette.link);
+        let item_active = convert(palette.item_active);
+        let item_hover = convert(palette.item_hover);
+        let gruvbox = palette.bg_primary == Rgba::rgb(0x1d, 0x20, 0x21)
+            && palette.text_normal == Rgba::rgb(0xd4, 0xbe, 0x98);
+        let md = markdown_ink(palette, bg_primary, code_bg, text_normal, gruvbox);
         let syntax = syntax_ink(palette, dark, code_bg, text_normal);
+        let (
+            tab_active_ink,
+            tab_unfocused_ink,
+            tab_close_ink,
+            nav_active_ink,
+            nav_hover_ink,
+            icon_hover_ink,
+            badge_ink,
+            badge_bg,
+            table_head_bg,
+            table_odd_bg,
+            table_even_bg,
+            table_hover_bg,
+            table_radius,
+            cursor_line,
+            selection_bg,
+        ) = if gruvbox {
+            (
+                hex("#ea6962"),
+                hex("#e78a4e"),
+                hex("#e78a4e"),
+                hex("#89b482"),
+                hex("#ea6962"),
+                hex("#ea6962"),
+                hex("#e78a4e").alpha(0.9),
+                Color::TRANSPARENT,
+                hex("#282828").alpha(0.25),
+                hex("#504945").alpha(0.40),
+                hex("#504945").alpha(0.20),
+                hex("#504945"),
+                0.0,
+                hex("#3c3836").alpha(0.50),
+                hex("#ea6962").alpha(0.45),
+            )
+        } else {
+            let tint = text_normal.alpha(if dark { 0.07 } else { 0.05 });
+            (
+                text_normal,
+                text_muted,
+                text_faint,
+                text_normal,
+                text_normal,
+                text_normal,
+                text_faint,
+                tint,
+                tint,
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                item_hover,
+                8.0,
+                Color::TRANSPARENT,
+                accent.alpha(0.25),
+            )
+        };
         Self {
             bg_primary,
             bg_secondary,
             border,
             text_normal,
-            text_muted: convert(palette.text_muted),
-            text_faint: convert(palette.text_faint),
+            text_muted,
+            text_faint,
             accent,
-            link: convert(palette.link),
-            item_active: convert(palette.item_active),
-            item_hover: convert(palette.item_hover),
+            link,
+            item_active,
+            item_hover,
             tab_active: convert(palette.tab_active),
             code_bg,
             warning: if dark { hex("#e0b252") } else { hex("#8f6400") },
@@ -232,6 +325,21 @@ impl Theme {
                 bg_primary
             },
             danger: text_error,
+            tab_active_ink,
+            tab_unfocused_ink,
+            tab_close_ink,
+            nav_active_ink,
+            nav_hover_ink,
+            icon_hover_ink,
+            badge_ink,
+            badge_bg,
+            table_head_bg,
+            table_odd_bg,
+            table_even_bg,
+            table_hover_bg,
+            table_radius,
+            cursor_line,
+            selection_bg,
             md,
             syntax,
         }
@@ -499,7 +607,13 @@ fn half_round(size: f32) -> f32 {
     (size * 2.0).round() / 2.0
 }
 
-fn markdown_ink(palette: &Palette, bg: Color, code_bg: Color, text: Color) -> MarkdownInk {
+fn markdown_ink(
+    palette: &Palette,
+    bg: Color,
+    code_bg: Color,
+    text: Color,
+    gruvbox: bool,
+) -> MarkdownInk {
     let role = |name: &str| {
         convert(
             palette
@@ -509,8 +623,27 @@ fn markdown_ink(palette: &Palette, bg: Color, code_bg: Color, text: Color) -> Ma
     };
     let read = |name: &str| legible(role(name), bg, text, 4.5);
     let tag = role("tag_text");
-    let tag_bg = bg.mix(tag, 0.10);
+    let tag_bg = if gruvbox {
+        code_bg
+    } else {
+        bg.mix(tag, 0.10)
+    };
     let highlight_bg = role("highlight_bg");
+    let highlight_fg = if contrast_ratio(bg, highlight_bg) > contrast_ratio(text, highlight_bg) {
+        bg
+    } else {
+        text
+    };
+    let external_link = if gruvbox {
+        legible(hex("#d3869b"), bg, text, 4.5)
+    } else {
+        convert(palette.link)
+    };
+    let quote_bg = if gruvbox {
+        hex("#3c3836").alpha(0.25)
+    } else {
+        text.alpha(if palette.is_dark() { 0.035 } else { 0.03 })
+    };
     MarkdownInk {
         title: read("title"),
         headings: ["h1", "h2", "h3", "h4", "h5", "h6"].map(read),
@@ -520,11 +653,26 @@ fn markdown_ink(palette: &Palette, bg: Color, code_bg: Color, text: Color) -> Ma
         strike: read("strike"),
         code: legible(role("code_text"), code_bg, text, 4.5),
         highlight_bg,
+        highlight_fg,
         tag: legible(tag, tag_bg, text, 4.5),
         tag_bg,
+        tag_radius: if gruvbox { 6.0 } else { 999.0 },
         link_underline: role("link_underline"),
+        external_link,
         quote: role("quote_border"),
+        quote_bg,
         list_marker: read("list_marker"),
+        square_checkbox: gruvbox,
+        checkbox_color: if gruvbox {
+            hex("#a89984")
+        } else {
+            convert(palette.accent)
+        },
+        checklist_done: if gruvbox {
+            hex("#d5c4a1").alpha(0.55)
+        } else {
+            convert(palette.text_muted)
+        },
     }
 }
 
@@ -831,7 +979,7 @@ pub const TAB_STRIP_HEIGHT: f32 = 40.0;
 pub const VIEW_HEADER_HEIGHT: f32 = 40.0;
 pub const TAB_WIDTH: f32 = 250.0;
 pub const TAB_MIN_WIDTH: f32 = 90.0;
-pub const TAB_RADIUS: f32 = 6.0;
+pub const TAB_RADIUS: f32 = 10.0;
 /// The key column of the Properties block, wide enough for names such as `target_publication`.
 pub const PROPERTY_KEY_WIDTH: f32 = 180.0;
 /// The narrowest key column, in a pane too narrow for the full one.
@@ -849,7 +997,7 @@ pub fn property_key_width(pane_width: f32) -> f32 {
     (content * 0.32).clamp(PROPERTY_KEY_MIN_WIDTH, PROPERTY_KEY_WIDTH)
 }
 pub const STATUS_HEIGHT: f32 = 24.0;
-pub const STATUS_RADIUS: f32 = 6.0;
+pub const STATUS_RADIUS: f32 = 8.0;
 
 /// Settings modal: Obsidian sizes it to the window and caps it, with a fixed nav rail.
 pub const SETTINGS_WIDTH_FRACTION: f32 = 0.8;
@@ -858,18 +1006,18 @@ pub const SETTINGS_HEIGHT_FRACTION: f32 = 0.85;
 pub const SETTINGS_MAX_HEIGHT: f32 = 1000.0;
 /// The quiet navigation rail: wide enough for a family name, narrow enough to leave the page
 /// almost the whole modal.
-pub const SETTINGS_NAV_WIDTH: f32 = 232.0;
+pub const SETTINGS_NAV_WIDTH: f32 = 224.0;
 /// The rail on a window too narrow for the full width.
-pub const SETTINGS_NAV_COMPACT_WIDTH: f32 = 208.0;
-pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 32.0;
-pub const SETTINGS_PAD: f32 = 32.0;
-pub const SETTINGS_ROW_PAD: f32 = 12.0;
+pub const SETTINGS_NAV_COMPACT_WIDTH: f32 = 200.0;
+pub const SETTINGS_NAV_ITEM_HEIGHT: f32 = 30.0;
+pub const SETTINGS_PAD: f32 = 36.0;
+pub const SETTINGS_ROW_PAD: f32 = 13.0;
 /// Between two sections on a settings page.
-pub const SETTINGS_SECTION_GAP: f32 = 26.0;
+pub const SETTINGS_SECTION_GAP: f32 = 28.0;
 pub const SETTINGS_RADIUS: f32 = 12.0;
-/// The Obsidian toggle: a 36 by 20 pill with a 16-point knob.
-pub const TOGGLE_WIDTH: f32 = 36.0;
-pub const TOGGLE_HEIGHT: f32 = 20.0;
+/// The Obsidian toggle: a 42 by 22 capsule with a 16-point bright knob.
+pub const TOGGLE_WIDTH: f32 = 42.0;
+pub const TOGGLE_HEIGHT: f32 = 22.0;
 pub const TOGGLE_KNOB: f32 = 16.0;
 /// Text fields, dropdown triggers and sliders in a settings row.
 pub const CONTROL_HEIGHT: f32 = 30.0;
@@ -877,7 +1025,7 @@ pub const CONTROL_RADIUS: f32 = 6.0;
 pub const SLIDER_WIDTH: f32 = 180.0;
 pub const SLIDER_HIT_HEIGHT: f32 = 24.0;
 pub const SLIDER_BAR: f32 = 4.0;
-pub const SLIDER_KNOB: f32 = 14.0;
+pub const SLIDER_KNOB: f32 = 16.0;
 
 // The GitHub sync panel.
 pub const SYNC_WIDTH: f32 = 560.0;

@@ -23,22 +23,26 @@ pub fn view(
         .max(rows.iter().map(Vec::len).max().unwrap_or(0));
     let shares = shares(columns, weights);
 
+    let radius = theme.table_radius;
     let mut table = col()
         .key(key)
         .w_full()
         .border(1.0, theme.border)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(radius)
+        .clip_rounded(radius)
         .fill(theme.bg_primary);
 
-    let mut head = row().w_full().fill(theme.tint);
+    let mut head = row()
+        .w_full()
+        .fill(theme.table_head_bg)
+        .border_sides([0.0, 0.0, 2.0, 0.0], theme.border);
     for (i, cell) in headers.into_iter().enumerate() {
         head = head.child(cell_at(
             theme,
             shares[i],
             pad_x,
             i + 1 != columns,
-            true,
+            false,
             cell,
         ));
     }
@@ -47,7 +51,12 @@ pub fn view(
     let row_count = rows.len();
     for (r, cells) in rows.into_iter().enumerate() {
         let last = r + 1 == row_count;
-        let mut line = row().w_full();
+        let row_bg = if r % 2 == 0 {
+            theme.table_odd_bg
+        } else {
+            theme.table_even_bg
+        };
+        let mut line = row().w_full().fill(row_bg).hover_fill(theme.table_hover_bg);
         if let Some(row_key) = row_keys.get(r) {
             line = line.key(row_key.clone());
         }

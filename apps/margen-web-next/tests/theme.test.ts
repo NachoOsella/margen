@@ -52,10 +52,14 @@ test('UI text keeps AA on the surfaces it sits on', () => {
       const value = ratio(t[fg], t[bg]);
       assert.ok(value >= 4.5, `${id} ${what}: ${value.toFixed(2)}`);
     }
-    // Tag pills: accent ink on the soft accent fill over the page.
-    const soft = rgba(t['--accent-soft']);
-    const pill = blend(soft.rgb, soft.alpha, hexToRgb(t['--bg-primary']));
-    const tag = contrast(hexToRgb(t['--md-tag']), pill);
+    // Tag chips: tag ink on the tag background (hex or rgba over page).
+    const tagBg = t['--tag-bg'].startsWith('#')
+      ? hexToRgb(t['--tag-bg'])
+      : (() => {
+          const soft = rgba(t['--tag-bg']);
+          return blend(soft.rgb, soft.alpha, hexToRgb(t['--bg-primary']));
+        })();
+    const tag = contrast(hexToRgb(t['--md-tag']), tagBg);
     assert.ok(tag >= 4.5, `${id} tag pill: ${tag.toFixed(2)}`);
   }
 });
@@ -96,29 +100,32 @@ test('the Obsidian presets keep the colors the reader had before themes', () => 
   }
 });
 
-test('Gruvbox Material Dark Hard matches the agreed palette', () => {
+test('Gruvbox Material Dark Hard matches Obsidian Material Gruvbox', () => {
   const t = PRESETS['gruvbox-material-dark-hard'].tokens;
   const expected: Record<string, string> = {
     '--bg-primary': '#1d2021',
-    '--bg-secondary': '#181a1b',
-    '--code-bg': '#282828',
+    '--bg-secondary': '#1d2021',
+    '--code-bg': '#3c3836',
     '--border': '#3c3836',
     '--text-normal': '#d4be98',
-    '--text-muted': '#a89984',
-    '--text-faint': '#948576',
-    '--accent': '#a9b665',
+    '--text-muted': '#bdae93',
+    '--text-faint': '#a89984',
+    '--accent': '#7daea3',
     '--accent-on': '#1d2021',
     '--md-link': '#7daea3',
-    '--md-title': '#ea6962',
+    '--md-title': '#e78a4e',
     '--md-h1': '#ea6962',
     '--md-h2': '#e78a4e',
     '--md-bold': '#e78a4e',
-    '--md-h3': '#d8a657',
-    '--md-h4': '#a9b665',
-    '--md-italic': '#a9b665',
-    '--md-h5': '#89b482',
-    '--md-code': '#89b482',
+    '--md-h3': '#a9b665',
+    '--md-h4': '#89b482',
+    '--md-italic': '#89b482',
+    '--md-h5': '#7daea3',
+    '--md-code': '#7daea3',
     '--md-h6': '#d3869b',
+    '--md-marker': '#d3869b',
+    '--md-tag': '#89b482',
+    '--md-mark': '#e78a4e',
   };
   for (const [token, value] of Object.entries(expected)) assert.equal(t[token], value, token);
   assert.equal(PRESETS['gruvbox-material-dark-hard'].scheme, 'dark');
@@ -152,7 +159,6 @@ test('stored preferences are validated: unknown values, bad JSON and non-hex col
       font: 'system-serif',
       textSize: 'extra-large',
       lineSpacing: 'relaxed',
-      showBacklinks: false,
       showStatistics: false,
       colors: {
         'gruvbox-material-dark-hard': {
@@ -176,7 +182,6 @@ test('stored preferences are validated: unknown values, bad JSON and non-hex col
     font: 'system-serif',
     textSize: 'extra-large',
     lineSpacing: 'relaxed',
-    showBacklinks: false,
     showStatistics: false,
     colors: {
       'gruvbox-material-dark-hard': { '--md-h1': '#abcdef' },
@@ -254,7 +259,6 @@ test('the boot script applies theme, font, size, spacing and overrides before th
       font: 'system-serif',
       textSize: 'large',
       lineSpacing: 'relaxed',
-      showBacklinks: false,
       colors: { 'gruvbox-material-dark-hard': { '--md-h1': '#112233', '--accent': '#336699' } },
     }),
     false,
@@ -277,18 +281,23 @@ test('the boot script applies theme, font, size, spacing and overrides before th
   assert.equal(dom.listeners.length, 1);
 });
 
-test('System follows the OS scheme; unreadable storage falls back to it', () => {
+test('default theme is Material Gruvbox; System follows OS scheme; unreadable storage falls back to default', () => {
   let dom = fakeDom(null, true);
+  bootPreferences(BOOT_DATA);
+  assert.equal(dom.dataset.theme, 'gruvbox-material-dark-hard');
+  assert.equal(dom.metas[0].attrs.get('content'), '#1d2021');
+
+  dom = fakeDom('{"theme":"system"}', true);
   bootPreferences(BOOT_DATA);
   assert.equal(dom.dataset.theme, 'dark');
   assert.equal(dom.metas[0].attrs.get('content'), '#1e1e1e');
 
   dom = fakeDom('{"theme":"dark"}', false, true);
   assert.deepEqual(bootPreferences(BOOT_DATA), DEFAULTS);
-  assert.equal(dom.dataset.theme, 'light');
+  assert.equal(dom.dataset.theme, 'gruvbox-material-dark-hard');
   assert.equal(dom.dataset.font, 'jetbrains-mono');
   assert.equal(dom.dataset.textSize, 'regular');
-  assert.equal(dom.props.get('--accent-soft'), PRESETS['obsidian-light'].tokens['--accent-soft']);
+  assert.equal(dom.props.get('--accent-soft'), PRESETS['gruvbox-material-dark-hard'].tokens['--accent-soft']);
 });
 
 test('the boot script adds the browser bar color when the page has none yet', () => {

@@ -14,7 +14,6 @@ export type Preferences = {
   font: Font;
   textSize: TextSize;
   lineSpacing: LineSpacing;
-  showBacklinks: boolean;
   showStatistics: boolean;
   /** Color overrides per preset, so comparing presets never loses a change. Keys are role tokens. */
   colors: Partial<Record<PresetId, Record<string, string>>>;
@@ -27,11 +26,10 @@ export const TEXT_SIZES: TextSize[] = ['regular', 'large', 'extra-large'];
 export const LINE_SPACINGS: LineSpacing[] = ['regular', 'relaxed'];
 
 export const DEFAULT_PREFERENCES: Preferences = {
-  theme: 'system',
+  theme: 'gruvbox-material-dark-hard',
   font: 'jetbrains-mono',
   textSize: 'regular',
   lineSpacing: 'regular',
-  showBacklinks: true,
   showStatistics: true,
   colors: {},
 };
@@ -67,9 +65,18 @@ const LIGHT: Preset = {
     '--item-active-ink': '#222222',
     '--item-hover': '#efefef',
     '--item-press': '#dddddd',
+    '--nav-hover-ink': '#222222',
+    '--icon-hover-ink': '#222222',
+    '--tab-active-ink': '#222222',
     '--selection': 'rgba(120, 82, 238, 0.22)',
     '--tint': 'rgba(34, 34, 34, 0.04)',
+    '--table-odd': 'transparent',
+    '--table-even': 'transparent',
+    '--table-hover': '#efefef',
+    '--quote-bg': 'transparent',
+    '--tag-bg': 'rgba(120, 82, 238, 0.1)',
     '--mark-alpha': '45%',
+    '--md-mark-fg': '#222222',
     '--callout-ink': '48%',
     '--scrim': 'rgba(0, 0, 0, 0.2)',
     '--shadow-sheet': '0 -1px 0 #e4e4e4, 0 -12px 40px rgba(0, 0, 0, 0.12)',
@@ -89,6 +96,8 @@ const LIGHT: Preset = {
     '--md-del': '#5c5c5c',
     '--md-underline': '#222222',
     '--md-link': '#7852ee',
+    '--md-link-hover': '#6440d6',
+    '--md-link-external': '#7852ee',
     '--md-link-underline': '#c9baf8',
     '--md-tag': '#6440d6',
     '--md-code': '#222222',
@@ -125,9 +134,18 @@ const DARK: Preset = {
     '--item-active-ink': '#dadada',
     '--item-hover': '#2e2e2e',
     '--item-press': '#3d3d3d',
+    '--nav-hover-ink': '#dadada',
+    '--icon-hover-ink': '#dadada',
+    '--tab-active-ink': '#dadada',
     '--selection': 'rgba(168, 139, 250, 0.3)',
     '--tint': 'rgba(218, 218, 218, 0.05)',
+    '--table-odd': 'transparent',
+    '--table-even': 'transparent',
+    '--table-hover': '#2e2e2e',
+    '--quote-bg': 'transparent',
+    '--tag-bg': 'rgba(168, 139, 250, 0.16)',
     '--mark-alpha': '22%',
+    '--md-mark-fg': '#dadada',
     '--callout-ink': '72%',
     '--scrim': 'rgba(0, 0, 0, 0.45)',
     '--shadow-sheet': '0 -1px 0 #363636, 0 -12px 40px rgba(0, 0, 0, 0.45)',
@@ -147,6 +165,8 @@ const DARK: Preset = {
     '--md-del': '#b3b3b3',
     '--md-underline': '#dadada',
     '--md-link': '#a88bfa',
+    '--md-link-hover': '#bba5fc',
+    '--md-link-external': '#a88bfa',
     '--md-link-underline': '#554a76',
     '--md-tag': '#bba5fc',
     '--md-code': '#dadada',
@@ -162,61 +182,72 @@ const DARK: Preset = {
   },
 };
 
-// Faint text is #948576 on the page; on raised surfaces (sheets, dialogs) it would fall below
-// 4.5:1, so those use a lighter step of the same hue.
+// Matches Obsidian's Material Gruvbox Dark Hard theme: unified #1d2021 chrome, #3c3836 borders
+// and code surfaces, #7daea3 aqua-blue accent and links, and per-role Material Markdown hues.
 const GRUVBOX: Preset = {
   scheme: 'dark',
   tokens: {
     '--bg-primary': '#1d2021',
-    '--bg-secondary': '#181a1b',
+    '--bg-secondary': '#1d2021',
     '--bg-elevated': '#282828',
-    '--code-bg': '#282828',
+    '--code-bg': '#3c3836',
     '--border': '#3c3836',
     '--border-strong': '#504945',
     '--text-normal': '#d4be98',
-    '--text-muted': '#a89984',
-    '--text-faint': '#948576',
-    '--text-faint-raised': '#a08f7f',
-    '--accent': '#a9b665',
-    '--accent-ink': '#a9b665',
+    '--text-muted': '#bdae93',
+    '--text-faint': '#a89984',
+    '--text-faint-raised': '#a89984',
+    '--accent': '#7daea3',
+    '--accent-ink': '#7daea3',
     '--accent-on': '#1d2021',
-    '--accent-soft': 'rgba(169, 182, 101, 0.14)',
-    '--item-active': '#2c2b29',
-    '--item-active-ink': '#a9b665',
-    '--item-hover': '#252423',
-    '--item-press': '#32302f',
-    '--selection': 'rgba(169, 182, 101, 0.24)',
-    '--tint': 'rgba(212, 190, 152, 0.05)',
-    '--mark-alpha': '25%',
+    '--accent-soft': 'rgba(125, 174, 163, 0.14)',
+    '--item-active': '#33322e',
+    '--item-active-ink': '#89b482',
+    '--item-hover': '#2b2b29',
+    '--item-press': '#3c3836',
+    '--nav-hover-ink': '#ea6962',
+    '--icon-hover-ink': '#ea6962',
+    '--tab-active-ink': '#ea6962',
+    '--selection': 'rgba(234, 105, 98, 0.45)',
+    '--tint': 'rgba(40, 40, 40, 0.35)',
+    '--table-odd': 'rgba(80, 73, 69, 0.4)',
+    '--table-even': 'rgba(80, 73, 69, 0.2)',
+    '--table-hover': '#504945',
+    '--quote-bg': 'rgba(60, 56, 54, 0.25)',
+    '--tag-bg': '#3c3836',
+    '--mark-alpha': '100%',
+    '--md-mark-fg': '#1d2021',
     '--callout-ink': '85%',
     '--scrim': 'rgba(0, 0, 0, 0.5)',
     '--shadow-sheet': '0 -1px 0 #3c3836, 0 -12px 40px rgba(0, 0, 0, 0.5)',
     '--skeleton': '#282828',
     '--scroll-shadow': 'rgba(212, 190, 152, 0.2)',
-    '--md-title': '#ea6962',
+    '--md-title': '#e78a4e',
     '--md-h1': '#ea6962',
     '--md-h2': '#e78a4e',
-    '--md-h3': '#d8a657',
-    '--md-h4': '#a9b665',
-    '--md-h5': '#89b482',
+    '--md-h3': '#a9b665',
+    '--md-h4': '#89b482',
+    '--md-h5': '#7daea3',
     '--md-h6': '#d3869b',
-    '--md-marker': '#a89984',
-    '--md-task': '#a9b665',
+    '--md-marker': '#d3869b',
+    '--md-task': '#a89984',
     '--md-bold': '#e78a4e',
-    '--md-italic': '#a9b665',
-    '--md-del': '#a89984',
-    '--md-underline': '#d8a657',
+    '--md-italic': '#89b482',
+    '--md-del': '#bdae93',
+    '--md-underline': '#e78a4e',
     '--md-link': '#7daea3',
-    '--md-link-underline': '#43594f',
-    '--md-tag': '#a9b665',
-    '--md-code': '#89b482',
-    '--md-quote': '#89b482',
-    '--md-mark': '#d8a657',
+    '--md-link-hover': '#89b482',
+    '--md-link-external': '#d3869b',
+    '--md-link-underline': '#7daea3',
+    '--md-tag': '#89b482',
+    '--md-code': '#7daea3',
+    '--md-quote': '#7daea3',
+    '--md-mark': '#e78a4e',
     '--md-th': '#d4be98',
     '--callout-info': '#7daea3',
     '--callout-tip': '#89b482',
     '--callout-success': '#a9b665',
-    '--callout-warning': '#d8a657',
+    '--callout-warning': '#e78a4e',
     '--callout-danger': '#ea6962',
     '--callout-abstract': '#89b482',
   },
@@ -311,11 +342,10 @@ export function bootPreferences(data: typeof BOOT_DATA, raw?: string | null): Pr
       ? (data.aliases as Record<string, ThemeId>)[input.theme]
       : undefined;
   const prefs: Preferences = {
-    theme: alias ?? pick(data.themes, input.theme) ?? 'system',
+    theme: alias ?? pick(data.themes, input.theme) ?? 'gruvbox-material-dark-hard',
     font: pick(data.fonts, input.font) ?? 'jetbrains-mono',
     textSize: pick(data.textSizes, input.textSize) ?? 'regular',
     lineSpacing: pick(data.lineSpacings, input.lineSpacing) ?? 'regular',
-    showBacklinks: typeof input.showBacklinks === 'boolean' ? input.showBacklinks : true,
     showStatistics: typeof input.showStatistics === 'boolean' ? input.showStatistics : true,
     colors: {},
   };
@@ -416,8 +446,11 @@ export function roleContrast(prefs: Preferences, preset: PresetId, token: string
     case 'decor':
       // The link's own color carries the meaning; its underline is a quiet second cue.
       return { ratio: contrast(value, page), minimum: 1 };
-    case 'mark':
-      return { ratio: contrast(text, blend(value, Number.parseFloat(tokens['--mark-alpha']) / 100, page)), minimum: 4.5 };
+    case 'mark': {
+      const surface = blend(value, Number.parseFloat(tokens['--mark-alpha']) / 100, page);
+      const fg = hexToRgb(tokens['--md-mark-fg']);
+      return { ratio: contrast(fg, surface), minimum: 4.5 };
+    }
     case 'callout': {
       const ink = Number.parseFloat(tokens['--callout-ink']) / 100;
       return { ratio: contrast(blend(value, ink, text), blend(value, 0.09, page)), minimum: 4.5 };

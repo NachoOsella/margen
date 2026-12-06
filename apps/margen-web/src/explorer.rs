@@ -188,7 +188,7 @@ fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) 
         .center_y()
         .radius(RADIUS_SM)
         .fill(if selected {
-            t.accent_soft
+            t.item_active
         } else {
             Color::TRANSPARENT
         });
@@ -254,19 +254,29 @@ fn file_row(s: &WebAppState, t: Theme, rows: &[FileRow], i: usize, height: f32) 
             t.tactile(
                 item.label(title.clone())
                     .gap(9.0)
-                    .child(icon(&icons::FILE, 16.0).color(if selected {
-                        t.accent
+                    .hover_group_pointer()
+                    .child(icon(&icons::FILE, 15.0).color(if selected {
+                        t.nav_active_ink
                     } else {
                         t.faint
                     }))
                     .child(
                         text(title)
-                            .font(TextStyle::new(14.0, if selected { 600.0 } else { 450.0 }))
+                            .font(TextStyle::new(14.0, if selected { 600.0 } else { 400.0 }))
                             .w(0.0)
                             .grow(1.0)
                             .truncate()
                             .help_when_truncated(path.as_str().to_owned())
-                            .color(if selected { t.accent } else { t.ink }),
+                            .color(if selected {
+                                t.nav_active_ink
+                            } else {
+                                t.muted
+                            })
+                            .group_color(if selected {
+                                t.nav_active_ink
+                            } else {
+                                t.nav_hover_ink
+                            }),
                     ),
             )
             .on_press_tx(move |s: &mut WebAppState, tx| s.open(path.clone(), tx))

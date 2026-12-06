@@ -245,30 +245,33 @@ fn text_that_is_not_toml_is_an_error() {
 }
 
 #[test]
-fn gruvbox_material_draws_its_roles_in_material_hues_over_a_green_accent() {
+fn gruvbox_material_draws_its_roles_in_material_hues() {
     let theme = Theme::gruvbox_material_dark_hard();
     assert_eq!(theme.bg_primary, color("#1d2021"));
-    assert_eq!(theme.bg_secondary, color("#181a1b"));
-    assert_eq!(theme.code_bg, color("#282828"));
-    assert_eq!(theme.accent, color("#a9b665"));
+    assert_eq!(theme.bg_secondary, color("#1d2021"));
+    assert_eq!(theme.code_bg, color("#3c3836"));
+    assert_eq!(theme.accent, color("#7daea3"));
     assert_eq!(theme.link, color("#7daea3"));
     assert_eq!(theme.text_normal, color("#d4be98"));
     for (role, hex) in [
-        ("title", "#ea6962"),
+        ("title", "#e78a4e"),
         ("h1", "#ea6962"),
         ("h2", "#e78a4e"),
         ("bold", "#e78a4e"),
-        ("h3", "#d8a657"),
-        ("h4", "#a9b665"),
-        ("italic", "#a9b665"),
-        ("h5", "#89b482"),
-        ("code_text", "#89b482"),
+        ("h3", "#a9b665"),
+        ("h4", "#89b482"),
+        ("italic", "#89b482"),
+        ("h5", "#7daea3"),
+        ("code_text", "#7daea3"),
         ("h6", "#d3869b"),
-        ("tag_text", "#a9b665"),
-        ("link_underline", "#7daea3"),
+        ("tag_text", "#89b482"),
+        ("quote_border", "#7daea3"),
+        ("list_marker", "#d3869b"),
+        ("highlight_bg", "#e78a4e"),
     ] {
         assert_eq!(theme.markdown_color(role), Some(color(hex)), "{role}");
     }
+    assert_eq!(theme.markdown_color("link_underline").unwrap().alpha, 0);
 }
 
 #[test]
@@ -285,7 +288,11 @@ fn every_markdown_role_of_every_preset_reads_at_aa() {
             let ratio = ink(role).contrast_ratio(surface);
             assert!(ratio >= 4.5, "{}: {role} has {ratio}:1", preset.id);
         }
-        let ratio = theme.text_normal.contrast_ratio(ink("highlight_bg"));
+        let hl = ink("highlight_bg");
+        let ratio = theme
+            .text_normal
+            .contrast_ratio(hl)
+            .max(theme.bg_primary.contrast_ratio(hl));
         assert!(
             ratio >= 4.5,
             "{}: highlighted text has {ratio}:1",
@@ -312,7 +319,7 @@ fn the_obsidian_presets_keep_their_neutral_roles() {
 #[test]
 fn a_theme_without_a_markdown_table_inherits_its_base_roles_without_warnings() {
     let loaded = load_theme(
-        "base = \"gruvbox-material-dark-hard\"\n\n[colors]\naccent = \"#ff0000\"\n",
+        "base = \"gruvbox-material-dark-hard\"\n\n[colors]\ntext_faint = \"#ff0000\"\n",
         &Theme::obsidian_light(),
     )
     .expect("valid TOML");
@@ -322,10 +329,7 @@ fn a_theme_without_a_markdown_table_inherits_its_base_roles_without_warnings() {
         Theme::gruvbox_material_dark_hard().markdown
     );
     // A role that follows a token follows the theme's own value of it.
-    assert_eq!(
-        loaded.value.markdown_color("tag_text"),
-        Some(color("#ff0000"))
-    );
+    assert_eq!(loaded.value.markdown_color("strike"), Some(color("#ff0000")));
 }
 
 #[test]

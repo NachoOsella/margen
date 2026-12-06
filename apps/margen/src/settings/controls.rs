@@ -22,7 +22,7 @@ pub fn field_height(theme: &Theme) -> f32 {
     theme::CONTROL_HEIGHT.max(theme.ui(400.0).line_height + 10.0)
 }
 
-/// Obsidian's switch: a 36 by 20 pill, accent when on, with the knob sliding to the other end.
+/// Obsidian's switch: a 42 by 22 capsule, accent when on, with a crisp bright knob.
 pub fn toggle(
     theme: &Theme,
     key: &str,
@@ -36,25 +36,31 @@ pub fn toggle(
     } else {
         inset
     };
+    let knob_fill = if theme.dark {
+        theme::hex("#fbf1c7")
+    } else {
+        Color::WHITE
+    };
     el().key(key)
         .role("switch")
         .label(label)
         .checked(on)
         .focusable(true)
+        .cursor(rune::Cursor::Pointer)
         .size(theme::TOGGLE_WIDTH, theme::TOGGLE_HEIGHT)
         .radius(theme::TOGGLE_HEIGHT / 2.0)
-        .border(1.0, if on { theme.accent } else { theme.modal_border })
-        .focus_border(theme.text_faint)
+        .border(1.0, if on { theme.accent } else { theme.border })
+        .focus_border(theme.accent)
         .fill(if on { theme.accent } else { theme.border })
         .hover_fill(if on {
             theme.accent_hover
         } else {
-            theme.border.mix(theme.text_faint, 0.25)
+            theme.border.mix(theme.text_faint, 0.22)
         })
         .press_fill(if on {
             theme.accent_press
         } else {
-            theme.border.mix(theme.text_faint, 0.40)
+            theme.border.mix(theme.text_faint, 0.35)
         })
         .press_scale(0.96)
         .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
@@ -63,17 +69,20 @@ pub fn toggle(
             el().size(theme::TOGGLE_KNOB, theme::TOGGLE_KNOB)
                 .absolute(left, inset)
                 .radius(theme::TOGGLE_KNOB / 2.0)
-                .fill(if on {
-                    theme.on_accent
-                } else {
-                    theme.text_muted
+                .fill(knob_fill)
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.32),
+                    inset: false,
                 })
                 .a11y_hidden(),
         )
 }
 
-/// The closed dropdown: the current value and a chevron. Its menu shares the trigger's key plus
-/// `:menu`, which the trigger points at with `aria-controls`.
+/// The closed dropdown: Obsidian's crisp bordered button with current value and chevron.
 pub fn dropdown_trigger(
     theme: &Theme,
     key: &str,
@@ -81,6 +90,11 @@ pub fn dropdown_trigger(
     current: &str,
     expanded: bool,
 ) -> El {
+    let fill = if theme.dark {
+        theme::hex("#282828")
+    } else {
+        theme.input_bg
+    };
     row()
         .key(key)
         .role("combobox")
@@ -88,24 +102,26 @@ pub fn dropdown_trigger(
         .expanded(expanded)
         .controls(format!("{key}:menu"))
         .focusable(true)
+        .cursor(rune::Cursor::Pointer)
         .h(field_height(theme))
-        .min_w(150.0)
-        .px(10.0)
+        .min_w(160.0)
+        .px(11.0)
         .gap(10.0)
         .items_center()
         .justify_between()
         .radius(theme::CONTROL_RADIUS)
-        .fill(theme.input_bg)
+        .fill(fill)
+        .hover_fill(theme.item_hover)
         .border(1.0, if expanded { theme.accent } else { theme.border })
-        .hover_border(theme.text_faint)
-        .focus_border(theme.text_faint)
+        .hover_border(theme.accent.alpha(0.65))
+        .focus_border(theme.accent)
         .child(
             text(current)
                 .font(theme.ui(400.0))
                 .color(theme.text_normal)
                 .truncate(),
         )
-        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_faint))
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_muted))
 }
 
 /// The list half of a font picker: a quiet chevron beside the family field.
@@ -285,7 +301,11 @@ pub fn slider(
         theme.text_faint
     };
     let knob_color = if enabled {
-        Color::WHITE
+        if theme.dark {
+            theme::hex("#fbf1c7")
+        } else {
+            Color::WHITE
+        }
     } else {
         theme.text_muted
     };
@@ -331,11 +351,19 @@ pub fn slider(
                 .border(
                     1.0,
                     if theme.dark {
-                        Color::BLACK.alpha(0.35)
+                        theme::hex("#282828")
                     } else {
                         theme.border
                     },
                 )
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.35),
+                    inset: false,
+                })
                 .a11y_hidden(),
         );
 
@@ -378,18 +406,23 @@ pub fn slider(
     }
 
     let value_text = row()
-        .w(64.0)
+        .min_w(54.0)
         .h(24.0)
+        .px(8.0)
         .center()
         .radius(5.0)
-        .fill(theme.tint)
+        .fill(if theme.dark {
+            theme::hex("#252626")
+        } else {
+            theme.tint
+        })
         .border(1.0, theme.border)
         .a11y_hidden()
         .child(
             text(display)
-                .font(theme.mono_at(11.0))
+                .font(theme.mono_at(11.5))
                 .color(if enabled {
-                    theme.text_normal
+                    theme.text_muted
                 } else {
                     theme.text_faint
                 })
@@ -481,13 +514,17 @@ fn build_text_field(
         .py(5.0)
         .radius(theme::CONTROL_RADIUS)
         .fill(if enabled {
-            theme.input_bg
+            if theme.dark {
+                theme::hex("#252626")
+            } else {
+                theme.input_bg
+            }
         } else {
             theme.bg_primary
         })
         .border(1.0, theme.border)
-        .focus_border(theme.text_faint)
-        .hover_border(theme.modal_border)
+        .focus_border(theme.accent)
+        .hover_border(theme.accent.alpha(0.55))
         .color(if enabled {
             theme.text_normal
         } else {
@@ -556,13 +593,19 @@ pub struct Section {
     rows: usize,
 }
 
-/// Starts a section with its eyebrow.
+/// Starts an Obsidian-style settings section heading with a clean bottom rule.
 pub fn section(theme: &Theme, title: &str) -> Section {
-    let head = row().w_full().items_center().gap(10.0).pb(4.0).child(
-        text(title.to_owned())
-            .font(theme.ui_at(12.0, 600.0).lh(16.0))
-            .color(theme.text_muted),
-    );
+    let head = row()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .pb(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(title.to_owned())
+                .font(theme.ui_at(14.5, 600.0).lh(20.0))
+                .color(theme.md.headings[1]),
+        );
     Section {
         head,
         body: col().w_full().min_w(0.0),
@@ -633,9 +676,8 @@ pub fn danger_button(theme: &Theme, key: &str, label: &str) -> El {
     widgets::button(theme, key, label, Tier::Danger)
 }
 
-/// A recessed segmented control: one inset track, one elevated pill for the active segment.
-/// Hovering the active pill never greys it out; the inactive segments get a quiet pill of
-/// their own.
+/// A recessed segmented control in Obsidian Material Gruvbox style: deep track with a crisp
+/// accent-tinted active pill.
 pub fn segments<const N: usize>(
     theme: &Theme,
     label: &str,
@@ -643,47 +685,54 @@ pub fn segments<const N: usize>(
     selected: Option<usize>,
     pick: impl Fn(&mut State, usize) + Copy + 'static,
 ) -> El {
+    let track_fill = if theme.dark {
+        theme::hex("#181a1b")
+    } else {
+        theme.track
+    };
     let mut control = row()
         .role("radiogroup")
         .label(label)
         .items_center()
-        .padding(2.0)
+        .padding(3.0)
         .gap(2.0)
-        .radius(8.0)
-        .fill(theme.track);
+        .radius(7.0)
+        .fill(track_fill)
+        .border(1.0, theme.border);
     for (index, (key, name)) in items.into_iter().enumerate() {
         let active = selected == Some(index);
-        let mut pill = row()
+        let pill = row()
             .key(key)
             .role("radio")
             .label(name)
             .checked(active)
             .focusable(true)
             .press_on_return()
+            .cursor(rune::Cursor::Pointer)
             .min_h(24.0)
             .px(10.0)
             .items_center()
-            .radius(6.0)
+            .radius(5.0)
             .fill(if active {
-                theme.raised
+                theme.accent_soft
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 1.0,
                 if active {
-                    theme.border
+                    theme.accent.alpha(0.50)
                 } else {
                     Color::TRANSPARENT
                 },
             )
             .hover_fill(if active {
-                theme.raised
+                theme.accent_soft
             } else {
                 theme.item_hover
             })
             .press_scale(0.97)
-            .focus_border(theme.text_faint)
+            .focus_border(theme.accent)
             .on_press(move |state: &mut State| pick(state, index))
             .on_key(
                 move |state: &mut State, event: &rune::KeyEvent, tx: &mut Tx| {
@@ -703,24 +752,14 @@ pub fn segments<const N: usize>(
             )
             .child(
                 text(name)
-                    .font(theme.ui(if active { 500.0 } else { 400.0 }))
+                    .font(theme.ui(if active { 600.0 } else { 400.0 }))
                     .color(if active {
-                        theme.text_normal
+                        theme.accent
                     } else {
                         theme.text_muted
                     })
                     .nowrap(),
             );
-        if active {
-            pill = pill.box_shadow(Shadow {
-                x: 0.0,
-                y: 1.0,
-                blur: 2.0,
-                spread: 0.0,
-                color: theme.shadow.alpha(if theme.dark { 0.35 } else { 0.25 }),
-                inset: false,
-            });
-        }
         control = control.child(pill);
     }
     control

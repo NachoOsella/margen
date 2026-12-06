@@ -104,3 +104,42 @@ test('a long unclosed flow list is read in linear time', () => {
   assert.equal(properties[0].list, false);
   assert.ok(performance.now() - started < 500);
 });
+
+test('mermaid fences render Obsidian-style SVG cards with Diagram/Source toggle', () => {
+  const flow = html('```mermaid\nflowchart LR\n  A[Start] --> B{Check}\n  B -->|Yes| C((Done))\n```');
+  assert.match(flow, /class="mermaid-card" data-view="diagram"/);
+  assert.match(flow, /<svg class="mg-svg"/);
+  assert.match(flow, /data-mermaid-view="source"/);
+  assert.match(flow, /Start/);
+  assert.match(flow, /Yes/);
+
+  const seq = html('```mermaid\nsequenceDiagram\n  participant U as User\n  participant M as Margen\n  U->>M: Open\n  Note over M: Gruvbox\n  M-->>U: Rendered\n```');
+  assert.match(seq, /Sequence diagram/);
+  assert.match(seq, /class="mg-actor"/);
+  assert.match(seq, /class="mg-note"/);
+  assert.equal((seq.match(/class="mg-actor"/g) ?? []).length, 2);
+
+  const pie = html('```mermaid\npie title Share\n  "Notes" : 70\n  "PDF" : 30\n```');
+  assert.match(pie, /Pie chart/);
+  assert.match(pie, /70%/);
+});
+
+test('image embeds support Obsidian dimensions, captions, and lightbox metadata', () => {
+  const mediaLinks: Links = {
+    ...links,
+    resolveImage: (target) => (target.endsWith('.png') ? `/assets/${target}` : undefined),
+    resolvePdf: (target) => (target.endsWith('.pdf') ? `/assets/${target}` : undefined),
+  };
+  const sized = renderMarkdown('Test.md', '![[diagram.png|420x240]]', mediaLinks).html;
+  assert.match(sized, /style="width:420px;height:240px"/);
+  assert.match(sized, /data-lightbox-src="\/assets\/diagram\.png"/);
+  assert.ok(!sized.includes('<figcaption>'));
+
+  const captioned = renderMarkdown('Test.md', '![[diagram.png|Architecture overview]]', mediaLinks).html;
+  assert.match(captioned, /<figcaption>Architecture overview<\/figcaption>/);
+
+  const pdf = renderMarkdown('Test.md', '![[paper.pdf#page=2]]', mediaLinks).html;
+  assert.match(pdf, /class="pdf-embed" data-adapted="true"/);
+  assert.match(pdf, /p\. 2/);
+  assert.match(pdf, /data-pdf-adapt/);
+});
