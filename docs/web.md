@@ -55,9 +55,9 @@ An unchanged ref poll and an upload-only sync update the sync status without reb
 
 Pairing opens the Rune client at `/vault/`. The sample reader discards credentials from old pairing links that target its route. The web client uses a token to call GitHub directly; it does not perform the desktop OAuth exchange.
 
-- **From desktop:** `core_github::PairingPayload` encodes `#token=<encoded>&repo=<owner/name>&branch=<branch>` purely in the URL fragment (never in query parameters, `Debug`, or error strings), and `core_github::QrMatrix` renders a quiet-zone QR code on desktop in `apps/margen` (`sync:pair-browser`). Pairing is enabled strictly when `GithubClient::check_pairing_scope` confirms `PairingScopeReport::SafeSingleRepo` (fine-grained token with push access to a private repository); broad classic OAuth tokens, read-only tokens, and public repositories cannot open pairing. On boot, `apps/margen-web` reads and removes `#...` via `core_web::read_and_clear_location_fragment` (`history.replaceState`) before external requests or sync run.
+- **From desktop:** the pairing QR carries the token, repository, and branch in the URL fragment, not in the query string. Margen checks that the selected repository is private, the token can push to it, and GitHub reports no classic OAuth scopes. This check cannot tell which other repositories the token can access. Confirm that you created the token for this repository only before pairing. On boot, the web client removes the fragment before making requests.
 - **Manual token:** the sign-in screen lets users enter `owner/name`, branch, and a masked fine-grained personal access token scoped to the vault repository with Contents read/write access (with a direct link to GitHub token creation). Credentials are never sent to Pages, logged, or formatted into errors.
-- `WebVaultStore::sign_out` clears both the stored `WebSession` credential and all cached vault files from IndexedDB so shared devices cannot reopen notes without reauthenticating. Theme and language preferences live separately in `localStorage` without credentials.
+- Signing out clears the stored credential and cached vault files from IndexedDB. If changes are still pending, the web app asks you to sync them or explicitly discard them before signing out. Theme and language preferences live separately in `localStorage` without credentials.
 
 ## Enable GitHub Pages
 
@@ -67,7 +67,7 @@ In the repository's **Settings > Pages**, set **Build and deployment > Source** 
 
 The [Pages workflow](../.github/workflows/pages.yml) checks that both lockfiles pin the same `wasm-bindgen` version. It builds the reader into `dist/web` and the Rune client into `dist/web/vault`. On a phone, test both routes under `/margen/`. Use a disposable private vault to test manual connection, QR pairing, and sign-out.
 
-To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. See the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes).
+To build Rune separately, run `./scripts/web-build.sh --out dist/web-rune`. Run `./scripts/web-build.sh --check-only` to verify the Wasm target and pinned `wasm-bindgen` CLI without building. See the [workspace's pinned Rune guide](../.agents/skills/margen-rune/SKILL.md#verify-changes).
 
 ## GitHub sign-in on desktop
 
