@@ -4,10 +4,10 @@
 
 use core_ai::{ModelInfo, SuggestedCardKind, SuggestedFlashcard};
 use core_vault::VaultPath;
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Runtime};
 
 use super::{AccountInfo, AiEffect, AiEvent, AuthPhase, RequestPhase};
-use crate::notes_ops::test_support::TestVault;
+use crate::notes_ops::test_support::{TestVault, settle};
 use crate::settings::Page;
 use crate::{State, commands, on_key, poll, view};
 
@@ -112,18 +112,6 @@ fn last_effect(rt: &Runtime<State>) -> &AiEffect {
 
 fn body(rt: &Runtime<State>) -> String {
     rt.state.active_editor().unwrap().body().to_owned()
-}
-
-fn undo(rt: &mut Runtime<State>) {
-    rt.key(KeyEvent {
-        key: Key::Command('z'),
-        mods: Mods {
-            cmd: true,
-            ctrl: true,
-            ..Mods::default()
-        },
-    });
-    rt.frame(0.0);
 }
 
 #[test]
@@ -368,91 +356,168 @@ fn a_streamed_answer_renders_and_inserts_into_the_note() {
     assert!(rt.find("ai:reconnect").is_some());
 }
 
-fn cards() -> Vec<SuggestedFlashcard> {
-    vec![
+fn card(source: &str, question: &str, answer: &str) -> (VaultPath, SuggestedFlashcard) {
+    (
+        VaultPath::new(source).unwrap(),
         SuggestedFlashcard {
             kind: SuggestedCardKind::SingleLine,
-            question: "What is TCP?".into(),
-            answer: "A transport protocol".into(),
-            markdown: "What is TCP? :: A transport protocol".into(),
-        },
-        SuggestedFlashcard {
-            kind: SuggestedCardKind::Multiline,
-            question: "Name the handshake steps".into(),
-            answer: "SYN, SYN-ACK, ACK".into(),
+            question: question.into(),
+            answer: answer.into(),
             markdown: String::new(),
         },
-        SuggestedFlashcard {
-            kind: SuggestedCardKind::Cloze,
-            question: "TCP opens with a [...] handshake".into(),
-            answer: "three-way".into(),
-            markdown: "TCP opens with a ==three-way== handshake".into(),
-        },
-    ]
+    )
 }
 
 #[test]
-fn selected_flashcards_insert_with_the_tag_and_undo_in_one_step() {
-    let original = "# Networks\n\nTCP is reliable.";
-    let vault = TestVault::new(&[("Networks.md", original)]);
-    let mut rt = open(&vault, "Networks.md");
+fn folder_and_note_suggestions_save_to_the_same_file_with_source_links() {
+    const ROOT_NOTE: &str = "Bio/Fotosíntesis.md";
+    const NESTED_NOTE: &str = "Bio/Unidad 2/Cell [2].md";
+    const MANUAL_NOTE: &str = "Manual.md";
+    let original = "# Fotosíntesis\n\nLas plantas convierten luz en energía.\n";
+    let manual = "#flashcards\n\nManual :: Sin cambios\n";
+    let vault = TestVault::new(&[
+        (ROOT_NOTE, original),
+        (NESTED_NOTE, "Cells have membranes."),
+        (MANUAL_NOTE, manual),
+    ]);
+    let mut rt = open(&vault, ROOT_NOTE);
     connect(&mut rt);
+    rt.update(|state, _| {
+        state.notes.menu = Some(crate::notes_ops::Menu {
+            path: "Bio".into(),
+            is_dir: true,
+            x: 40.0,
+            y: 100.0,
+        });
+    });
+    rt.frame(0.0);
+    let before = rt.state.ai.dispatched.len();
+    click(&mut rt, "notes-menu:folder-flashcards");
+    assert_eq!(
+        rt.state.ai.dispatched.len(),
+        before,
+        "the menu does not send notes"
+    );
+    assert!(has_text(&rt, "one note at a time"));
+    assert_eq!(rt.presented_focus_key(), Some("ai:folder-instructions"));
+    rt.update(|state, _| {
+        state
+            .ai
+            .folder_draft
+            .as_mut()
+            .unwrap()
+            .instructions
+            .replace_text("Priorizá definiciones.")
+    });
+    rt.frame(0.0);
+    click(&mut rt, "ai:folder-generate");
+    let AiEffect::SuggestFolderFlashcards(input) = last_effect(&rt) else {
+        panic!("expected a folder request");
+    };
+    assert_eq!(input.instructions, "Priorizá definiciones.");
+    assert_eq!(
+        input
+            .batches()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [ROOT_NOTE, NESTED_NOTE]
+    );
+    assert!(rt.find("ai:folder-stop").is_some());
+
+    let central_path = vault.path().join(super::cards::PATH);
+    inject(
+        &mut rt,
+        vec![
+            AiEvent::FlashcardsReady(vec![
+                card(ROOT_NOTE, "¿Qué usa la planta?", "Luz"),
+                card(ROOT_NOTE, "Descartar esta", "No guardar"),
+                card(NESTED_NOTE, "What surrounds a cell?", "A membrane"),
+            ]),
+            AiEvent::Finished(Ok(())),
+        ],
+    );
+    assert!(!central_path.exists(), "nothing is written before approval");
+    click(&mut rt, "ai:proposal:1:toggle");
+    click(&mut rt, "ai:save-cards");
+    settle(&mut rt);
+    let first = std::fs::read_to_string(&central_path).unwrap();
+    assert!(first.contains("## [[Bio/Fotosíntesis.md]]"));
+    assert!(first.contains("## [[Bio/Unidad 2/Cell [2].md]]"));
+    assert!(first.contains("¿Qué usa la planta? :: Luz"));
+    assert!(!first.contains("Descartar esta"));
+    assert_eq!(
+        rt.state
+            .index()
+            .backlinks(&VaultPath::new(ROOT_NOTE).unwrap())
+            .len(),
+        1
+    );
+    assert_eq!(
+        rt.state
+            .index()
+            .backlinks(&VaultPath::new(NESTED_NOTE).unwrap())
+            .len(),
+        1
+    );
+
     click(&mut rt, "ai:action:flashcards");
     assert!(matches!(last_effect(&rt), AiEffect::SuggestFlashcards(_)));
     inject(
         &mut rt,
-        vec![AiEvent::FlashcardsReady(cards()), AiEvent::Finished(Ok(()))],
+        vec![
+            AiEvent::FlashcardsReady(vec![card(ROOT_NOTE, "¿Qué produce?", "Energía")]),
+            AiEvent::Finished(Ok(())),
+        ],
     );
-    assert!(rt.find("ai:proposals").is_some());
-    assert!(
-        rt.find("ai:add-tag").is_some(),
-        "the note lacks #flashcards"
+    click(&mut rt, "ai:save-cards");
+    settle(&mut rt);
+    let final_markdown = std::fs::read_to_string(central_path).unwrap();
+    assert!(final_markdown.starts_with(&first));
+    assert_eq!(final_markdown.matches("#flashcards").count(), 1);
+    let extracted = core_study::extract(
+        &final_markdown,
+        &VaultPath::new(super::cards::PATH).unwrap(),
     );
-    assert!(has_text(&rt, "Q&A"));
-    assert!(has_text(&rt, "Cloze"));
-    assert!(has_text(&rt, "Insert 3 cards into note"));
-
-    click(&mut rt, "ai:proposal:1:toggle");
-    assert!(!rt.state.ai.ui.proposals[1].selected);
-    assert!(has_text(&rt, "Insert 2 cards into note"));
-    click(&mut rt, "ai:insert-cards");
-
+    assert_eq!(extracted.len(), 3, "Study mode parses all saved cards");
+    assert_eq!(body(&rt), original);
     assert_eq!(
-        body(&rt),
-        "# Networks\n\nTCP is reliable.\n\n#flashcards\n\nWhat is TCP? :: A transport protocol\n\nTCP opens with a ==three-way== handshake\n"
+        std::fs::read_to_string(vault.path().join(ROOT_NOTE)).unwrap(),
+        original
     );
-    assert!(rt.state.ai.ui.proposals.is_empty(), "proposals collapse");
-    assert!(rt.find("ai:notice").is_some());
-    let source = rt.state.active_editor().unwrap().source();
-    let extracted = core_study::extract(&source, &VaultPath::new("Networks.md").unwrap());
-    assert_eq!(extracted.len(), 2, "Study mode parses the inserted cards");
-
-    undo(&mut rt);
-    assert_eq!(body(&rt), original, "one Ctrl+Z removes the whole insert");
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join(MANUAL_NOTE)).unwrap(),
+        manual
+    );
 }
 
 #[test]
-fn a_tagged_note_keeps_a_single_flashcards_tag() {
-    let original = "#flashcards\n\nUDP :: Datagrams\n";
-    let vault = TestVault::new(&[("Cards.md", original)]);
-    let mut rt = open(&vault, "Cards.md");
+fn an_unrelated_note_at_the_central_path_is_not_overwritten() {
+    let existing = "# A manually written note\n";
+    let vault = TestVault::new(&[("Note.md", "Source text"), (super::cards::PATH, existing)]);
+    let mut rt = open(&vault, "Note.md");
     connect(&mut rt);
     click(&mut rt, "ai:action:flashcards");
     inject(
         &mut rt,
-        vec![AiEvent::FlashcardsReady(cards()), AiEvent::Finished(Ok(()))],
+        vec![
+            AiEvent::FlashcardsReady(vec![card("Note.md", "Question", "Answer")]),
+            AiEvent::Finished(Ok(())),
+        ],
     );
-    assert!(rt.find("ai:add-tag").is_none());
-    click(&mut rt, "ai:insert-cards");
-    let body = body(&rt);
-    assert_eq!(body.matches("#flashcards").count(), 1);
-    assert!(body.starts_with(original));
-    assert!(body.contains("\n\nName the handshake steps\n?\nSYN, SYN-ACK, ACK\n\n"));
-    let extracted = core_study::extract(
-        &rt.state.active_editor().unwrap().source(),
-        &VaultPath::new("Cards.md").unwrap(),
+    rt.update(|state, _| state.settings.config.general.language = core_config::Language::Es);
+    rt.frame(0.0);
+    click(&mut rt, "ai:save-cards");
+    settle(&mut rt);
+    assert!(has_text(&rt, "Ya existe un archivo AI Flashcards.md"));
+    assert_eq!(
+        rt.state.ai.ui.proposals.len(),
+        1,
+        "the user can retry after renaming the file"
     );
-    assert_eq!(extracted.len(), 4);
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join(super::cards::PATH)).unwrap(),
+        existing
+    );
 }
 
 #[test]

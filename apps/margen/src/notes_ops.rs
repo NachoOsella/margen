@@ -29,6 +29,7 @@ use core_workspace::{
 use rune::{El, TextEdit, Tx, Waker, col, el, row, text, text_input};
 
 use crate::State;
+use crate::ai::{cards as ai_cards, shell::Notice as AiNotice, strings::Label as AiLabel};
 use crate::commands::Command;
 use crate::i18n::{self, Msg};
 use crate::theme::{self, Theme};
@@ -146,6 +147,27 @@ pub enum LibraryJob {
         now: Timestamp,
     },
     ListTrash,
+    AppendAiFlashcards(ai_cards::CardSections),
+    /// Applies an approved AI edit to a note that is not open: replaces the unique occurrence of
+    /// `old_text`, and only if the file still holds what was read, so an external edit is never
+    /// overwritten.
+    ApplyAiEdit {
+        path: VaultPath,
+        old_text: String,
+        new_text: String,
+        proposal_id: u64,
+    },
+    /// Creates an approved AI note. An existing path is refused, never replaced.
+    CreateAiNote {
+        path: VaultPath,
+        content: String,
+        proposal_id: u64,
+    },
+    /// Appends approved flashcards to their source note on disk (adding `#flashcards` if needed).
+    AppendAiCardsToNote {
+        path: VaultPath,
+        cards: Vec<String>,
+    },
     RestoreTrash {
         item: TrashItem,
     },
@@ -162,6 +184,24 @@ pub enum LibraryResult {
     Templates(u64, Result<Vec<VaultPath>, String>),
     Rendered(u64, Result<String, String>),
     Trash(Result<Vec<TrashItem>, String>),
+    AiFlashcardsSaved(Result<(VaultPath, Option<Box<VaultRefresh>>), ai_cards::SaveError>),
+    AiEditApplied {
+        path: VaultPath,
+        proposal_id: u64,
+        result: Result<(), AiWriteError>,
+        refresh: Option<Box<VaultRefresh>>,
+    },
+    AiNoteCreated {
+        path: VaultPath,
+        proposal_id: u64,
+        result: Result<(), AiWriteError>,
+        refresh: Option<Box<VaultRefresh>>,
+    },
+    AiCardsAppended {
+        path: VaultPath,
+        result: Result<(), AiWriteError>,
+        refresh: Option<Box<VaultRefresh>>,
+    },
     Restored {
         item: TrashItem,
         result: Result<(VaultPath, Option<Box<VaultRefresh>>), String>,
@@ -171,6 +211,40 @@ pub enum LibraryResult {
         result: Result<Option<String>, String>,
         refresh: Option<Box<VaultRefresh>>,
     },
+}
+
+/// The outcome of a library job, under the name the AI panel uses.
+#[allow(dead_code, reason = "an alias for the AI integration")]
+pub type LibraryOutcome = LibraryResult;
+
+/// Why an AI write on the notes worker failed. Localized on the UI thread, since the worker
+/// thread does not know the interface language.
+#[derive(Debug)]
+pub enum AiWriteError {
+    /// `old_text` no longer occurs exactly once, or the new path is invalid or taken.
+    Diff(crate::ai::diff::DiffError),
+    /// The file changed between reading and writing.
+    ChangedOnDisk,
+    Storage(String),
+}
+
+impl AiWriteError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Diff(error) => crate::ai::shell::diff_error_text(error),
+            Self::ChangedOnDisk => crate::ai::shell::changed_on_disk_text(),
+            Self::Storage(message) => message.clone(),
+        }
+    }
+}
+
+impl From<WorkspaceError> for AiWriteError {
+    fn from(error: WorkspaceError) -> Self {
+        match error {
+            WorkspaceError::ChangedOnDisk { .. } => Self::ChangedOnDisk,
+            error => Self::Storage(error.to_string()),
+        }
+    }
 }
 
 /// The prompt the notes module shows over the shell.
@@ -441,6 +515,73 @@ impl Ops {
                     .and_then(|workspace| vault::block_on(workspace.list_trash()));
                 LibraryResult::Trash(result.map_err(|error| error.to_string()))
             }
+            LibraryJob::AppendAiFlashcards(sections) => {
+                let result = self
+                    .ensure()
+                    .map_err(|error| ai_cards::SaveError::Storage(error.to_string()))
+                    .and_then(|workspace| vault::block_on(ai_cards::append(workspace, sections)))
+                    .map(|path| {
+                        self.record_own(&path);
+                        (path, self.refresh().map(Box::new))
+                    });
+                LibraryResult::AiFlashcardsSaved(result)
+            }
+            LibraryJob::ApplyAiEdit {
+                path,
+                old_text,
+                new_text,
+                proposal_id,
+            } => {
+                let result = self.apply_ai_edit(&path, &old_text, &new_text);
+                let refresh = result
+                    .is_ok()
+                    .then(|| self.refresh().map(Box::new))
+                    .flatten();
+                LibraryResult::AiEditApplied {
+                    path,
+                    proposal_id,
+                    result,
+                    refresh,
+                }
+            }
+            LibraryJob::CreateAiNote {
+                path,
+                content,
+                proposal_id,
+            } => {
+                let result = self.create_ai_note(&path, &content);
+                let refresh = result
+                    .is_ok()
+                    .then(|| self.refresh().map(Box::new))
+                    .flatten();
+                LibraryResult::AiNoteCreated {
+                    path,
+                    proposal_id,
+                    result,
+                    refresh,
+                }
+            }
+            LibraryJob::AppendAiCardsToNote { path, cards } => {
+                let result = self
+                    .ensure()
+                    .map_err(AiWriteError::from)
+                    .and_then(|workspace| {
+                        vault::block_on(ai_cards::append_to_note_file(workspace, &path, &cards))
+                            .map_err(AiWriteError::Storage)
+                    });
+                if result.is_ok() {
+                    self.record_own(&path);
+                }
+                let refresh = result
+                    .is_ok()
+                    .then(|| self.refresh().map(Box::new))
+                    .flatten();
+                LibraryResult::AiCardsAppended {
+                    path,
+                    result,
+                    refresh,
+                }
+            }
             LibraryJob::RestoreTrash { item } => {
                 let result = self
                     .ensure()
@@ -495,6 +636,48 @@ impl Ops {
             }
         };
         self.send(NotesMessage::Library(message));
+    }
+
+    /// Reads the note, applies the edit to what is on disk and writes it back only if the file
+    /// did not change in between.
+    fn apply_ai_edit(
+        &mut self,
+        path: &VaultPath,
+        old_text: &str,
+        new_text: &str,
+    ) -> Result<(), AiWriteError> {
+        let workspace = self.ensure()?;
+        let previous = vault::block_on(workspace.storage().read_to_string(path))
+            .map_err(|error| AiWriteError::Storage(error.to_string()))?;
+        let (updated, _) = crate::ai::diff::apply_edit_text(&previous, old_text, new_text)
+            .map_err(AiWriteError::Diff)?;
+        vault::block_on(workspace.write_note_if(path, Some(&previous), &updated))?;
+        self.record_own(path);
+        Ok(())
+    }
+
+    /// Creates a new note, refusing any path that exists on disk or in the index.
+    fn create_ai_note(&mut self, path: &VaultPath, content: &str) -> Result<(), AiWriteError> {
+        let workspace = self.ensure()?;
+        let known: std::collections::BTreeSet<String> = workspace
+            .index()
+            .paths()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        let path = crate::ai::diff::validate_new_note_path(path.as_str(), &known)
+            .map_err(AiWriteError::Diff)?;
+        vault::block_on(workspace.write_note_if(&path, None, content)).map_err(
+            |error| match error {
+                WorkspaceError::Vault(core_vault::VaultError::AlreadyExists { .. }) => {
+                    AiWriteError::Diff(crate::ai::diff::DiffError::AlreadyExists(
+                        path.as_str().to_owned(),
+                    ))
+                }
+                error => AiWriteError::from(error),
+            },
+        )?;
+        self.record_own(&path);
+        Ok(())
     }
 
     fn list_templates(&mut self, daily_template: &str) -> Result<Vec<VaultPath>, WorkspaceError> {
@@ -1020,6 +1203,69 @@ impl State {
                         crate::templates::rendered(self, session, result, tx)
                     }
                     LibraryResult::Trash(result) => crate::trash_ui::listed(self, result),
+                    LibraryResult::AiFlashcardsSaved(result) => {
+                        if !std::mem::take(&mut self.ai.saving_cards) {
+                            return;
+                        }
+                        self.ai.notice = Some(match result {
+                            Ok((path, refresh)) => {
+                                if let Some(refresh) = refresh {
+                                    self.adopt_refresh(*refresh);
+                                }
+                                self.apply_external(&[Change::Modified(path)]);
+                                self.note_vault_written();
+                                self.ai_remove_saved_proposals();
+                                AiNotice::Info(AiLabel::CardsNoteSaved.text().to_owned())
+                            }
+                            Err(error) => AiNotice::Error(error.message()),
+                        });
+                    }
+                    LibraryResult::AiEditApplied {
+                        path,
+                        proposal_id,
+                        result,
+                        refresh,
+                    } => {
+                        if let Some(refresh) = refresh {
+                            self.adopt_refresh(*refresh);
+                        }
+                        if result.is_ok() {
+                            self.apply_external(&[Change::Modified(path.clone())]);
+                            self.note_vault_written();
+                        }
+                        let result = result.map_err(|error| error.message());
+                        self.ai_edit_applied(&path, proposal_id, result);
+                    }
+                    LibraryResult::AiNoteCreated {
+                        path,
+                        proposal_id,
+                        result,
+                        refresh,
+                    } => {
+                        if let Some(refresh) = refresh {
+                            self.adopt_refresh(*refresh);
+                        }
+                        if result.is_ok() {
+                            self.note_vault_written();
+                        }
+                        let result = result.map_err(|error| error.message());
+                        self.ai_note_created(&path, proposal_id, result, tx);
+                    }
+                    LibraryResult::AiCardsAppended {
+                        path,
+                        result,
+                        refresh,
+                    } => {
+                        if let Some(refresh) = refresh {
+                            self.adopt_refresh(*refresh);
+                        }
+                        if result.is_ok() {
+                            self.apply_external(&[Change::Modified(path.clone())]);
+                            self.note_vault_written();
+                        }
+                        let result = result.map_err(|error| error.message());
+                        self.ai_cards_appended(&path, result);
+                    }
                     LibraryResult::Restored { item, result } => {
                         let ok = result.is_ok();
                         let result = result.map(|(path, refresh)| {
@@ -1333,6 +1579,21 @@ impl State {
         self.request(Op::CreateNote { folder }, tx);
     }
 
+    pub(crate) fn append_ai_flashcards(&mut self, sections: ai_cards::CardSections) -> bool {
+        if self.panes.iter().flat_map(|pane| &pane.tabs).any(|tab| {
+            tab.editor.path == ai_cards::PATH
+                && (tab.editor.dirty || tab.editor.conflict || tab.editor.in_flight > 0)
+        }) {
+            self.ai.notice = Some(AiNotice::Error(AiLabel::CardsUnsaved.text().to_owned()));
+            return false;
+        }
+        let sent = self.request_library(LibraryJob::AppendAiFlashcards(sections));
+        if !sent {
+            self.ai.notice = Some(AiNotice::Error(i18n::t(Msg::VaultStillLoading).to_owned()));
+        }
+        sent
+    }
+
     /// Creates a folder in the focused explorer folder, else beside the open note.
     pub fn new_folder(&mut self, tx: &mut Tx) {
         let parent = self.explorer_folder(tx);
@@ -1354,7 +1615,7 @@ impl State {
     }
 
     /// The folder a new child belongs in: the focused explorer folder, else the open note's.
-    fn explorer_folder(&self, tx: &Tx) -> Option<String> {
+    pub(crate) fn explorer_folder(&self, tx: &Tx) -> Option<String> {
         if let Some(path) = tx.focused().and_then(|key| key.strip_prefix("tree:")) {
             if self.is_folder(path) {
                 return Some(path.to_owned());
@@ -1503,7 +1764,7 @@ impl State {
         self.active_path().map(str::to_owned)
     }
 
-    fn is_folder(&self, path: &str) -> bool {
+    pub(crate) fn is_folder(&self, path: &str) -> bool {
         self.tree_index.node(path).is_some_and(|meta| meta.is_dir)
     }
 
@@ -2036,10 +2297,19 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
         )
     });
 
-    let menu_rows = if bookmark.is_some() { 6.0 } else { 5.0 };
+    let ai_actions = crate::sidebar::ai_menu_actions(state, &menu.path, menu.is_dir);
+    let menu_rows = 5.0 + f32::from(bookmark.is_some()) + ai_actions.len() as f32;
     let padding = 4.0;
     let divider_margin = 4.0;
-    let menu_height = menu_rows * theme.menu_row_height() + 2.0 * (padding + divider_margin) + 1.0;
+    let extra_divider = if ai_actions.is_empty() {
+        0.0
+    } else {
+        2.0 * divider_margin + 1.0
+    };
+    let menu_height = menu_rows * theme.menu_row_height()
+        + 2.0 * (padding + divider_margin)
+        + 1.0
+        + extra_divider;
     let y = if state.window_height > 0.0 {
         menu.y.min((state.window_height - menu_height).max(0.0))
     } else {
@@ -2056,6 +2326,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
         localized("Remove bookmark", "Quitar marcador"),
     ]
     .into_iter()
+    .chain(ai_actions.iter().map(|action| action.label))
     .map(|label| rune::text::measure(label, &[], theme.ui(400.0), None).0)
     .fold(0.0_f32, f32::max);
     // Glyph, gap, the row's padding, the menu's padding and border.
@@ -2158,6 +2429,24 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
         ));
     if let Some(bookmark) = bookmark {
         menu_view = menu_view.child(bookmark);
+    }
+    if !ai_actions.is_empty() {
+        menu_view = menu_view.child(
+            el().w_full()
+                .h(1.0)
+                .my(divider_margin)
+                .fill(theme.border_subtle),
+        );
+        for action in ai_actions {
+            let run = action.run;
+            menu_view = menu_view.child(menu_row(
+                theme,
+                action.key,
+                action.label,
+                action.glyph,
+                move |state, tx| (run)(state, tx),
+            ));
+        }
     }
     menu_view
 }

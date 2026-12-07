@@ -61,6 +61,7 @@ fn audit_entries_append_one_record_per_line_under_local_state() {
         action: "chat".into(),
         note_path: Some("first\nnote.md".into()),
         char_count: 100,
+        tool_name: None,
     };
     append_audit_entry(dir.path(), &entry).unwrap();
     entry.action = "summarize".into();
@@ -254,12 +255,15 @@ fn ui_reduces_auth_cancellation_streaming_cards_and_sign_out() {
     assert_eq!(ui.chat_history().len(), 2);
 
     assert!(ui.begin(&AiEffect::SuggestFlashcards(input())));
-    ui.apply(AiEvent::FlashcardsReady(vec![SuggestedFlashcard {
-        kind: SuggestedCardKind::SingleLine,
-        question: "Q".into(),
-        answer: "A".into(),
-        markdown: "Q :: A".into(),
-    }]));
+    ui.apply(AiEvent::FlashcardsReady(vec![(
+        VaultPath::new("Note.md").unwrap(),
+        SuggestedFlashcard {
+            kind: SuggestedCardKind::SingleLine,
+            question: "Q".into(),
+            answer: "A".into(),
+            markdown: "Q :: A".into(),
+        },
+    )]));
     ui.apply(AiEvent::Finished(Ok(())));
     assert!(ui.proposals[0].selected);
     assert!(ui.toggle_flashcard(0));
