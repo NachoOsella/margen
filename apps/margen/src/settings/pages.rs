@@ -1114,6 +1114,10 @@ pub fn options(menu: Menu, state: &State) -> Vec<(String, bool)> {
             })
             .collect(),
         Menu::AiModel => crate::settings::ai::model_options(state),
+        Menu::AiProvider => crate::settings::ai::provider_options(state),
+        Menu::AiMode => crate::settings::ai::mode_options(state),
+        Menu::AiPedagogy => crate::settings::ai::pedagogy_options(state),
+        Menu::AiFlashcardTarget => crate::settings::ai::flashcard_target_options(state),
         Menu::Font(target) => fonts::options(state, target),
     }
 }
@@ -1149,6 +1153,10 @@ pub fn pick(menu: Menu, state: &mut State, tx: &mut Tx, index: usize) {
             });
         }
         Menu::AiModel => crate::settings::ai::pick_model(state, index),
+        Menu::AiProvider => crate::settings::ai::pick_provider(state, index),
+        Menu::AiMode => crate::settings::ai::pick_mode(state, index),
+        Menu::AiPedagogy => crate::settings::ai::pick_pedagogy(state, index),
+        Menu::AiFlashcardTarget => crate::settings::ai::pick_flashcard_target(state, index),
         Menu::Font(target) => fonts::pick(state, target, index),
     }
 }

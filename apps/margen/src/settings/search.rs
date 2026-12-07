@@ -6,6 +6,7 @@
 use rune::{El, Tx, col, el, icon, row, text};
 
 use crate::State;
+use crate::ai::strings::Label;
 use crate::i18n::{self, Lang, Msg, t};
 use crate::icons;
 use crate::settings::Page;
@@ -45,6 +46,83 @@ fn entry(page: Page, group: Msg, label: Msg, focus: &'static str, keywords: &'st
         keywords,
         studio: None,
     }
+}
+
+/// A row of Settings → AI, whose labels live in the AI catalog rather than `Msg`.
+fn ai_entry(label: Label, focus: &'static str, keywords: &'static str) -> Hit {
+    Hit {
+        page: Page::Ai,
+        group: Msg::AiSettingsAssistant,
+        label: label.text().to_owned(),
+        id: focus.trim_start_matches("settings:").to_owned(),
+        focus: focus.to_owned(),
+        keywords,
+        studio: None,
+    }
+}
+
+/// The AI page's provider, agent, study and privacy rows. A field another provider hides takes
+/// the keyboard to the provider choice instead, which reveals it.
+fn ai_entries(state: &State) -> Vec<Hit> {
+    let provider = state.settings.config.ai.provider.trim();
+    let provider_focus = "settings:dropdown:ai-provider";
+    let key_focus = if provider == "openai" {
+        "settings:text:ai-api-key"
+    } else {
+        provider_focus
+    };
+    let url_focus = if matches!(provider, "openai" | "ollama") {
+        "settings:text:ai-base-url"
+    } else {
+        provider_focus
+    };
+    vec![
+        ai_entry(
+            Label::Provider,
+            provider_focus,
+            "ai, ia, provider, proveedor, chatgpt, openai, ollama, api, local",
+        ),
+        ai_entry(
+            Label::ApiKey,
+            key_focus,
+            "ai, ia, api key, clave, token, openai, secret, secreto",
+        ),
+        ai_entry(
+            Label::BaseUrl,
+            url_focus,
+            "ai, ia, server, url, servidor, endpoint, ollama, local, base url",
+        ),
+        ai_entry(
+            Label::DefaultMode,
+            "settings:dropdown:ai-mode",
+            "ai, ia, mode, modo, ask, agent, preguntar, agente",
+        ),
+        ai_entry(
+            Label::PedagogyLabel,
+            "settings:dropdown:ai-pedagogy",
+            "ai, ia, study style, pedagogy, tutor, socratic, feynman, exam coach, estilo de estudio, pedagogia, socratico, examen",
+        ),
+        ai_entry(
+            Label::AllowVaultReads,
+            "settings:toggle:ai-allow-vault-reads",
+            "ai, ia, vault reads, tools, permissions, lectura, boveda, herramientas, permisos, privacy, privacidad",
+        ),
+        ai_entry(
+            Label::MaxAgentSteps,
+            "settings:slider:ai-max-agent-steps",
+            "ai, ia, agent steps, limit, pasos, agente, limite",
+        ),
+        ai_entry(
+            Label::FlashcardTarget,
+            "settings:dropdown:ai-flashcard-target",
+            "ai, ia, flashcards, cards, destination, tarjetas, destino, ai flashcards.md, nota actual",
+        ),
+        ai_entry(
+            Label::ClearSessions,
+            "settings:ai:clear-sessions",
+            "ai, ia, chats, sessions, history, clear, delete, sesiones, historial, borrar, privacy, privacidad",
+        ),
+    ]
 }
 
 fn typography(
@@ -290,6 +368,7 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
             "ai, ia, model, modelo, gpt",
         ),
     ];
+    hits.extend(ai_entries(state));
     hits.push(entry(
         Page::Hotkeys,
         Msg::HotkeyPresetLabel,

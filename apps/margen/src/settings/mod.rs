@@ -130,6 +130,10 @@ pub(crate) enum Menu {
     LinkFormat,
     Language,
     AiModel,
+    AiProvider,
+    AiMode,
+    AiPedagogy,
+    AiFlashcardTarget,
     Font(fonts::Target),
 }
 
@@ -141,6 +145,10 @@ impl Menu {
             Menu::LinkFormat => "settings:dropdown:link-format",
             Menu::Language => "settings:dropdown:language",
             Menu::AiModel => "settings:dropdown:ai-model",
+            Menu::AiProvider => "settings:dropdown:ai-provider",
+            Menu::AiMode => "settings:dropdown:ai-mode",
+            Menu::AiPedagogy => "settings:dropdown:ai-pedagogy",
+            Menu::AiFlashcardTarget => "settings:dropdown:ai-flashcard-target",
             Menu::Font(target) => target.trigger(),
         }
     }
@@ -151,6 +159,10 @@ impl Menu {
             Menu::LinkFormat => t(Msg::LinkFormat),
             Menu::Language => t(Msg::Language),
             Menu::AiModel => crate::ai::strings::Label::Model.text(),
+            Menu::AiProvider => crate::ai::strings::Label::Provider.text(),
+            Menu::AiMode => crate::ai::strings::Label::DefaultMode.text(),
+            Menu::AiPedagogy => crate::ai::strings::Label::PedagogyLabel.text(),
+            Menu::AiFlashcardTarget => crate::ai::strings::Label::FlashcardTarget.text(),
             Menu::Font(target) => target.label(),
         }
     }
@@ -262,6 +274,17 @@ pub struct SettingsUi {
     pub hotkey_filter: TextEdit,
     pub attachment_folder: TextEdit,
     pub new_note_folder: TextEdit,
+    /// The API key being typed on the AI page. Cleared once saved; the stored key is never
+    /// read back into the field.
+    pub ai_api_key: TextEdit,
+    pub ai_base_url: TextEdit,
+    /// Whether the device-local credential file holds an API key, read once per vault on the
+    /// AI page and updated by Save and Remove. `None` until checked.
+    pub(crate) ai_key_saved: std::cell::Cell<Option<bool>>,
+    /// The result of the last API key save or removal on the AI page.
+    pub ai_key_notice: Option<String>,
+    /// The result of the last local chat cleanup on the AI page.
+    pub ai_sessions_notice: Option<String>,
     fonts: [TextEdit; 3],
     /// The family lists as the settings file has them, so a live preview is only written when
     /// the typed value really changed.
@@ -307,6 +330,11 @@ impl SettingsUi {
             hotkey_filter: TextEdit::default(),
             attachment_folder: edit_of(&config.files.attachment_folder),
             new_note_folder: edit_of(&config.files.new_note_folder),
+            ai_api_key: TextEdit::default(),
+            ai_base_url: edit_of(&config.ai.base_url),
+            ai_key_saved: std::cell::Cell::new(None),
+            ai_key_notice: None,
+            ai_sessions_notice: None,
             fonts: Default::default(),
             fonts_saved: Default::default(),
             applied_font_slots: None,
@@ -335,6 +363,11 @@ impl SettingsUi {
         self.search = TextEdit::default();
         self.attachment_folder = edit_of(&self.config.files.attachment_folder);
         self.new_note_folder = edit_of(&self.config.files.new_note_folder);
+        self.ai_api_key = TextEdit::default();
+        self.ai_base_url = edit_of(&self.config.ai.base_url);
+        self.ai_key_saved.set(None);
+        self.ai_key_notice = None;
+        self.ai_sessions_notice = None;
         self.fonts = [
             edit_of(&self.config.appearance.ui_font),
             edit_of(&self.config.appearance.text_font),

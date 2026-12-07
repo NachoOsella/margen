@@ -124,8 +124,14 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         "study:discard" => Msg::StudyCommandDiscard,
         ids::OPEN_AI => Msg::AiOpenCommand,
         ids::AI_SUGGEST_FLASHCARDS => Msg::AiSuggestCommand,
+        ids::AI_FOLDER_FLASHCARDS => Msg::AiFolderCardsCommand,
         "ai:sign-in" => Msg::AiSignInCommand,
         "ai:sign-out" => Msg::AiSignOutCommand,
+        ids::AI_INLINE => Msg::CommandAiInline,
+        ids::AI_NEW_CHAT => Msg::CommandAiNewChat,
+        ids::AI_TOGGLE_MODE => Msg::CommandAiToggleMode,
+        "ai:explain-card" => Msg::CommandAiExplainCard,
+        "ai:weak-topics" => Msg::CommandAiWeakTopics,
         ids::FIND => Msg::FindCommand,
         ids::REPLACE => Msg::ReplaceCommand,
         ids::ZOOM_IN => Msg::ZoomIn,
@@ -746,7 +752,7 @@ catalog! {
 
     // AI settings and commands
     PageAi => "AI", "IA";
-    SettingsAiSummary => "ChatGPT account, model and privacy.", "Cuenta de ChatGPT, modelo y privacidad.";
+    SettingsAiSummary => "Provider, model, agent, study style and privacy.", "Proveedor, modelo, agente, estilo de estudio y privacidad.";
     AiSettingsAssistant => "Assistant", "Asistente";
     AiSettingsAccount => "ChatGPT account", "Cuenta de ChatGPT";
     AiSettingsEnable => "Enable AI", "Activar IA";
@@ -754,8 +760,14 @@ catalog! {
     AiSettingsModel => "Model", "Modelo";
     AiOpenCommand => "AI: Open assistant", "IA: Abrir asistente";
     AiSuggestCommand => "AI: Suggest flashcards from note", "IA: Sugerir tarjetas de esta nota";
+    AiFolderCardsCommand => "AI: Flashcards from a folder", "IA: Tarjetas de una carpeta";
     AiSignInCommand => "AI: Sign in with ChatGPT", "IA: Iniciar sesión con ChatGPT";
     AiSignOutCommand => "AI: Sign out", "IA: Cerrar sesión";
+    CommandAiInline => "AI inline edit", "Edición inline con IA";
+    CommandAiNewChat => "New AI chat", "Nuevo chat de IA";
+    CommandAiToggleMode => "Toggle Ask / Agent mode", "Cambiar modo Preguntar / Agente";
+    CommandAiExplainCard => "Explain card with AI", "Explicar tarjeta con IA";
+    CommandAiWeakTopics => "Practice weak topics with AI", "Practicar puntos débiles con IA";
 
     // PDF viewer
     PdfViewer => "PDF viewer", "Visor de PDF";
@@ -931,6 +943,39 @@ mod tests {
         }
         set(Language::En);
         assert_eq!(command_name("unknown:command", "Fallback"), "Fallback");
+    }
+
+    #[test]
+    fn the_ai_commands_have_a_name_in_both_languages() {
+        use core_config::commands as ids;
+        let commands = [
+            (ids::AI_INLINE, "AI inline edit", "Edición inline con IA"),
+            (ids::AI_NEW_CHAT, "New AI chat", "Nuevo chat de IA"),
+            (
+                ids::AI_TOGGLE_MODE,
+                "Toggle Ask / Agent mode",
+                "Cambiar modo Preguntar / Agente",
+            ),
+            (
+                "ai:explain-card",
+                "Explain card with AI",
+                "Explicar tarjeta con IA",
+            ),
+            (
+                "ai:weak-topics",
+                "Practice weak topics with AI",
+                "Practicar puntos débiles con IA",
+            ),
+        ];
+        set(Language::En);
+        for (id, en, _) in commands {
+            assert_eq!(command_name(id, "fallback"), en, "{id}");
+        }
+        set(Language::Es);
+        for (id, _, es) in commands {
+            assert_eq!(command_name(id, "fallback"), es, "{id}");
+        }
+        set(Language::En);
     }
 
     #[test]

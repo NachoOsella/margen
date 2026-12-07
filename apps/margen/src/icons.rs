@@ -360,3 +360,83 @@ pub static SPARKLE: Icon = Icon {
     body: r#"<path d="M7 2.5 8.2 5.8l3.3 1.2-3.3 1.2L7 11.5 5.8 8.2 2.5 7l3.3-1.2Z" stroke="currentColor" stroke-linejoin="round"/>
         <path d="M12 9.8v3.4M10.3 11.5h3.4" stroke="currentColor" stroke-linecap="round"/>"#,
 };
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static BOT: Icon = Icon {
+    name: "margen-bot",
+    view: 16.0,
+    body: r#"<rect x="2.8" y="5.2" width="10.4" height="7.8" rx="2" stroke="currentColor"/>
+        <path d="M8 5.2V2.8M1.5 8.6v1.6M14.5 8.6v1.6M6 8.4v1.2M10 8.4v1.2" stroke="currentColor" stroke-linecap="round"/>
+        <circle cx="8" cy="2.4" r=".6" fill="currentColor"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static GRADUATION_CAP: Icon = Icon {
+    name: "margen-graduation-cap",
+    view: 16.0,
+    body: r#"<path d="M1.8 6.3 8 3.2l6.2 3.1L8 9.4Z" stroke="currentColor" stroke-linejoin="round"/>
+        <path d="M4.4 7.6v3.1c0 .9 1.6 2 3.6 2s3.6-1.1 3.6-2V7.6M14.2 6.3v3.6" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static HISTORY: Icon = Icon {
+    name: "margen-history",
+    view: 16.0,
+    body: r#"<path d="M2.6 8a5.4 5.4 0 1 0 1.6-3.8L2.6 5.8" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M2.6 2.9v2.9h2.9M8 5.2V8l2 1.3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static SEND: Icon = Icon {
+    name: "margen-send",
+    view: 16.0,
+    body: r#"<path d="M13.8 2.2 7 9M13.8 2.2 9.5 13.6 7 9 2.4 6.5Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static DIFF: Icon = Icon {
+    name: "margen-diff",
+    view: 16.0,
+    body: r#"<path d="M4.5 2.5v6M1.5 5.5h6M8.5 12h6" stroke="currentColor" stroke-linecap="round"/>
+        <path d="M11.5 2.5v5.5" stroke="currentColor" stroke-linecap="round" stroke-dasharray="1.2 1.6"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static WAND: Icon = Icon {
+    name: "margen-wand",
+    view: 16.0,
+    body: r#"<path d="m2.5 13.5 7.8-7.8M9.2 4.6l2.2 2.2" stroke="currentColor" stroke-linecap="round"/>
+        <path d="M11.5 1.8v1.8M10.6 2.7h1.8M13.6 5.6v1.6M12.8 6.4h1.6M6.4 2.2v1.4M5.7 2.9h1.4" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static AT_SIGN: Icon = Icon {
+    name: "margen-at-sign",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2.5" stroke="currentColor"/>
+        <path d="M10.5 5.6V8.9a1.8 1.8 0 0 0 3.6 0V8a6.1 6.1 0 1 0-2.4 4.9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static LIGHTBULB: Icon = Icon {
+    name: "margen-lightbulb",
+    view: 16.0,
+    body: r#"<path d="M5.9 10.4c0-1.1-.6-1.6-1.2-2.3A3.9 3.9 0 1 1 11.3 8c-.6.7-1.2 1.3-1.2 2.4Z" stroke="currentColor" stroke-linejoin="round"/>
+        <path d="M6.1 12.4h3.8M6.9 14.3h2.2" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static COPY: Icon = Icon {
+    name: "margen-copy",
+    view: 16.0,
+    body: r#"<rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor"/>
+        <path d="M3.5 10.5h-.2a.8.8 0 0 1-.8-.8V3.3a.8.8 0 0 1 .8-.8h6.4a.8.8 0 0 1 .8.8v.2" stroke="currentColor" stroke-linecap="round"/>"#,
+};
+
+#[allow(dead_code, reason = "drawn by the AI panel views as they land")]
+pub static REFRESH: Icon = Icon {
+    name: "margen-refresh",
+    view: 16.0,
+    body: r#"<path d="M13.2 7.2A5.3 5.3 0 0 0 3.6 4.6L2.5 5.8M2.8 8.8a5.3 5.3 0 0 0 9.6 2.6l1.1-1.2" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M2.5 2.8v3h3M13.5 13.2v-3h-3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
