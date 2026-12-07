@@ -138,6 +138,79 @@ pub fn view_counts_fitted(
     bar
 }
 
+/// The widest the AI activity pill grows before its text truncates.
+const AI_PILL_MAX_WIDTH: f32 = 280.0;
+
+/// What the assistant is doing, in a few words: the folder note, the agent step, or thinking.
+fn ai_activity(state: &State) -> String {
+    use crate::ai::strings::{self, Label};
+    let ui = &state.ai.ui;
+    if let Some((current, total, note)) = &ui.folder_progress {
+        return strings::folder_progress(*current, *total, note);
+    }
+    if ui.current_step > 0 && ui.max_steps > 0 {
+        return strings::step_progress(ui.current_step, ui.max_steps);
+    }
+    Label::Thinking.text().to_owned()
+}
+
+/// A compact pill over the workspace's bottom-right corner while the assistant works: a chat
+/// streaming, an agent stepping or folder flashcards generating. Pressing it opens the panel.
+/// It floats just above the status box, clear of the right sidebar.
+pub fn ai_busy_pill(theme: &Theme, state: &State) -> Option<El> {
+    if !state.ai.ui.is_busy() || state.zen.active {
+        return None;
+    }
+    let label = ai_activity(state);
+    let status_shown = state.status_bar_open && state.active_note().is_some();
+    let bottom = if status_shown {
+        theme.status_height() + 6.0
+    } else {
+        8.0
+    };
+    let right = if state.right.open {
+        state.right_visible_width() + theme::DIVIDER_WIDTH + 8.0
+    } else {
+        8.0
+    };
+    let title = crate::ai::strings::Label::Title.text();
+    Some(
+        row()
+            .key("statusbar:ai-busy")
+            .role("button")
+            .label(format!("{title}: {label}"))
+            .help(title)
+            .help_above()
+            .focusable(true)
+            .press_on_return()
+            .pin(None, None, Some(right), Some(bottom))
+            .h(theme.status_height() - 2.0)
+            .max_w(AI_PILL_MAX_WIDTH)
+            .px(9.0)
+            .gap(6.0)
+            .items_center()
+            .radius(theme.status_height())
+            .fill(theme.bg_secondary)
+            .border(1.0, theme.accent.alpha(0.45))
+            .box_shadow(theme.menu_shadow())
+            .hover_group_pointer()
+            .hover_fill(theme.accent_soft)
+            .press_fill(theme.item_active)
+            .press_scale(0.97)
+            .press_motion(crate::motion::PRESS_DOWN, crate::motion::PRESS_UP)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_ai_panel(tx))
+            .child(rune::icon(&crate::icons::SPARKLE, 12.0).color(theme.accent))
+            .child(
+                text(label)
+                    .font(theme.status())
+                    .color(theme.text_muted)
+                    .group_color(theme.text_normal)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    )
+}
+
 /// The backlinks count is the box's one control: it opens the right sidebar on them.
 fn backlink_count(theme: &Theme, backlinks: usize) -> El {
     let label = counted(backlinks, Msg::BacklinkOne, Msg::BacklinkMany);

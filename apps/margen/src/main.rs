@@ -332,6 +332,8 @@ pub struct State {
     pub wikilinks: wikilinks::Links,
     pub find: find::Find,
     pub link_complete: link_complete::Completion,
+    /// The editor's right-click AI menu, while it is open.
+    pub editor_ai_menu: Option<editor_view::EditorAiMenu>,
     pub study: study::Study,
     pub props: properties::PropsUi,
     hotkeys: Hotkeys,
@@ -431,6 +433,7 @@ impl State {
             wikilinks: wikilinks::Links::default(),
             find: find::Find::default(),
             link_complete: link_complete::Completion::default(),
+            editor_ai_menu: None,
             study: study::Study::new(sync),
             props: properties::PropsUi::default(),
             hotkeys: Hotkeys::new(Keybindings::defaults()),
@@ -1163,6 +1166,8 @@ impl State {
         self.close_study();
         self.study.calendar_open = false;
         self.study.planner = Default::default();
+        self.ai_reset_for_vault();
+        self.editor_ai_menu = None;
         self.right.reset_for_vault();
 
         self.record_recent_vault(&path);
@@ -2503,11 +2508,19 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(layer) = link_complete::overlay(&theme, state, |key| cx.caret(key)) {
         shell = shell.child(layer);
     }
+    // The inline AI bar floats over the note's pane, outside its scroll viewport, so a long
+    // note never scrolls it away or clips it.
+    if let Some(layer) = ai::inline::overlay(&theme, state) {
+        shell = shell.child(layer);
+    }
     if state.sync_ui.open {
         shell = shell.child(sync::view::view(&theme, state));
     }
     let mut root = col().key("app").w_full().h_full().fill(theme.bg_primary);
     root = root.child(shell);
+    if let Some(pill) = statusbar::ai_busy_pill(&theme, state) {
+        root = root.child(pill);
+    }
     if state.study.is_open() {
         root = root.child(study::view(&theme, state));
     }
@@ -2519,6 +2532,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(layer) = notes_ops::view(&theme, state) {
         root = root.child(layer);
+    }
+    if let Some(menu) = editor_view::ai_menu(&theme, state) {
+        root = root.child(menu);
     }
     if let Some(layer) = templates::view(&theme, state) {
         root = root.child(layer);
@@ -2621,6 +2637,21 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape && state.close_note_menu() {
+        return true;
+    }
+    if event.key == Key::Escape && state.close_editor_ai_menu() {
+        tx.focus(pane_key(state.active_pane, "editor"), true);
+        return true;
+    }
+    // Escape from the editor under the inline AI bar closes the bar; inside the bar its own
+    // handler runs first.
+    if event.key == Key::Escape
+        && event.mods == Mods::default()
+        && state.ai.ui.inline.open
+        && !state.palette.is_open()
+        && !state.study.is_open()
+    {
+        state.ai_inline_dismiss(tx);
         return true;
     }
     if study::on_key(state, event, tx) {
@@ -3498,6 +3529,7 @@ fn main() {
             ("study-calendar-light", scene_study_calendar_light),
             ("ai-panel", |state| ai::shell::scene(state, false)),
             ("ai-cards", |state| ai::shell::scene(state, true)),
+            ("ai-folder", ai::shell::folder_scene),
             ("graph", scene_graph),
             ("graph-local", scene_graph_local),
             ("graph-local-light", scene_graph_local_light),

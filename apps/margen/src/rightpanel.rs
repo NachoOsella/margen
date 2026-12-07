@@ -419,8 +419,21 @@ fn header(theme: &Theme, state: &State) -> El {
 fn tab(theme: &Theme, state: &State, view: View) -> El {
     let active = state.right.view == view;
     // Six tabs and the collapse button fit the panel's narrowest width.
-    segment_tab(theme, view.label(), view.glyph(), active)
-        .w(theme::BUTTON_SIZE - 4.0)
+    let mut tab = segment_tab(theme, view.label(), view.glyph(), active);
+    // A small accent dot on the assistant's tab while it works, so a long answer or a folder
+    // of flashcards is visible from any other view.
+    if view == View::Ai && state.ai.ui.is_busy() {
+        tab = tab.child(
+            el().key("right-tab-ai:busy")
+                .absolute(theme::BUTTON_SIZE - 4.0 - 8.0, 3.0)
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(theme.accent)
+                .border(1.0, theme.bg_secondary)
+                .a11y_hidden(),
+        );
+    }
+    tab.w(theme::BUTTON_SIZE - 4.0)
         .key(view.key())
         .controls("right-panel-body")
         .on_press(move |state: &mut State| {

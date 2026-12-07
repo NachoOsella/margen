@@ -22,6 +22,7 @@ use super::{
     strings,
 };
 use crate::State;
+use crate::ai::strings::Label;
 use crate::i18n::{self, Msg};
 use crate::icons;
 use crate::motion;
@@ -433,6 +434,12 @@ fn card(
             )
             .key("study:card-maturity"),
         );
+    let explain = state.study_card_to_explain().is_some();
+    if explain && session.revealed {
+        meta = meta
+            .child(el().w(2.0))
+            .child(explain_button(theme, Label::ExplainWithAi.text()));
+    }
     if can_skip {
         meta = meta.child(el().w(2.0)).child(skip_button(theme));
     }
@@ -470,6 +477,11 @@ fn card(
         .gap(14.0)
         .child(meta)
         .child(sheet);
+    // The card rated Again is gone from the stage, so its explanation is offered under the
+    // next question until that one is answered.
+    if explain && !session.revealed {
+        stage = stage.child(missed_card_row(theme));
+    }
     if session.dropped > 0 {
         stage = stage.child(warning_banner(
             theme,
@@ -600,6 +612,103 @@ fn source_link(theme: &Theme, note: &str) -> El {
                 .truncate(),
         )
         .child(keycap(theme, "o"))
+}
+
+/// The quiet "Explain with AI" action beside the card's source, with its `e` keycap.
+fn explain_button(theme: &Theme, label: &str) -> El {
+    row()
+        .key("study:ai-explain")
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
+        .h(26.0)
+        .pl(8.0)
+        .pr(3.0)
+        .gap(6.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme.accent_soft)
+        .press_fill(theme.item_active)
+        .press_scale(0.97)
+        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
+        .focus_border(theme.text_faint)
+        .on_press_tx(|state: &mut State, tx: &mut Tx| state.explain_study_card_with_ai(tx))
+        .child(
+            icon(&icons::SPARKLE, 13.0)
+                .color(theme.accent)
+                .group_color(theme.accent),
+        )
+        .child(
+            text(label.to_owned())
+                .font(small(theme, 500.0))
+                .color(theme.text_muted)
+                .nowrap(),
+        )
+        .child(keycap(theme, "e"))
+}
+
+/// Under the next question after an Again: a quiet line offering to explain the missed card.
+fn missed_card_row(theme: &Theme) -> El {
+    let note = match i18n::active() {
+        i18n::Lang::Es => "¿Fallaste la tarjeta anterior?",
+        i18n::Lang::En => "Missed the last card?",
+    };
+    row()
+        .key("study:ai-missed")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(note)
+                .font(small(theme, 400.0))
+                .color(theme.text_faint)
+                .nowrap(),
+        )
+        .child(explain_button(theme, Label::ExplainWithAi.text()))
+}
+
+/// A compact AI action on an exam: a sparkle and a short word, named in full for assistive
+/// technology and in its tooltip.
+fn ai_pill(
+    theme: &Theme,
+    key: String,
+    short: &str,
+    full: &str,
+    run: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(full)
+        .help(full)
+        .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
+        .h(28.0)
+        .px(9.0)
+        .gap(6.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(theme.accent_soft)
+        .hover_fill(theme.accent.alpha(0.22))
+        .press_fill(theme.accent.alpha(0.28))
+        .press_scale(0.97)
+        .press_motion(motion::PRESS_DOWN, motion::PRESS_UP)
+        .focus_border(theme.accent)
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+            state.study_ai_action(tx, |state, tx| run(state, tx));
+        })
+        .child(icon(&icons::SPARKLE, 12.0).color(theme.accent))
+        .child(
+            text(short.to_owned())
+                .font(small(theme, 600.0))
+                .color(theme.accent)
+                .nowrap(),
+        )
 }
 
 /// The quiet button that sends the card to the end of the session.
@@ -1255,14 +1364,14 @@ fn planner(theme: &Theme, state: &State) -> El {
         state,
         HUB_WIDTH,
         strings::hub_title(),
-        hub_hero(theme, overview),
+        hub_hero(theme, overview, state.settings.config.ai.enabled),
         scrolling(state, HERO_HEIGHT, content),
         None,
     )
 }
 
 /// The fixed strip over the hub: the title, what today holds, and the daily review.
-fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
+fn hub_hero(theme: &Theme, overview: Option<&Overview>, ai: bool) -> El {
     let mut figures = row().gap(6.0).items_center();
     match overview {
         Some(overview) => {
@@ -1308,7 +1417,7 @@ fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
             );
         }
     }
-    row()
+    let mut hero = row()
         .key("study:hero")
         .w_full()
         .h(HERO_HEIGHT)
@@ -1329,15 +1438,29 @@ fn hub_hero(theme: &Theme, overview: Option<&Overview>) -> El {
                         .nowrap(),
                 )
                 .child(figures.key("study:today")),
-        )
-        .child(primary(
-            theme,
-            "study:start-vault",
-            strings::start_daily(),
-            36.0,
-            |state| state.start_study(Scope::Vault),
-        ))
-        .child(close_icon(theme))
+        );
+    if ai {
+        hero = hero.child(
+            widgets::button_at(
+                theme,
+                "study:ai-weak-topics",
+                Label::PracticeWeakTopics.text(),
+                Tier::Secondary,
+                36.0,
+            )
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.study_ai_action(tx, |state, tx| state.ai_practice_weak_topics(None, tx));
+            }),
+        );
+    }
+    hero.child(primary(
+        theme,
+        "study:start-vault",
+        strings::start_daily(),
+        36.0,
+        |state| state.start_study(Scope::Vault),
+    ))
+    .child(close_icon(theme))
 }
 
 /// One hub section: its heading line over the content, under a full-bleed hairline when it is
@@ -1560,7 +1683,14 @@ fn exams_section(theme: &Theme, state: &State, planner: &Planner) -> El {
             }
             for (index, exam) in overview.exams.iter().enumerate() {
                 let editing = planner.editing_id.as_deref() == Some(exam.exam.id.as_str());
-                section = section.child(exam_row(theme, exam, final_week, editing, index == 0));
+                section = section.child(exam_row(
+                    theme,
+                    exam,
+                    final_week,
+                    editing,
+                    index == 0,
+                    state.settings.config.ai.enabled,
+                ));
             }
         }
     }
@@ -2014,7 +2144,14 @@ fn exam_form(theme: &Theme, planner: &Planner) -> El {
 
 /// One exam as a flat row between hairlines: the name and its subject, the countdown, one line of
 /// figures, the coverage meter and the actions.
-fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, first: bool) -> El {
+fn exam_row(
+    theme: &Theme,
+    row_data: &ExamRow,
+    final_week: f64,
+    editing: bool,
+    first: bool,
+    ai: bool,
+) -> El {
     let exam = &row_data.exam;
     let plan = &row_data.plan;
     let status = plan.status();
@@ -2141,7 +2278,8 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
     let mock = exam.clone();
     let id = exam.id.clone();
     let edit_id = id.clone();
-    let actions = row()
+    let behind = !plan.is_feasible() && status != PlanStatus::Past;
+    let mut actions = row()
         .w_full()
         .gap(6.0)
         .items_center()
@@ -2158,7 +2296,34 @@ fn exam_row(theme: &Theme, row_data: &ExamRow, final_week: f64, editing: bool, f
             i18n::t(Msg::StudyMockExam),
             28.0,
             move |state| state.start_session(Scope::Exam(mock.clone()), Mode::Mock),
-        ))
+        ));
+    if ai {
+        let oral_id = exam.id.clone();
+        actions = actions.child(ai_pill(
+            theme,
+            format!("study:exam:mock-oral:{}", exam.id),
+            match i18n::active() {
+                i18n::Lang::Es => "Simulacro oral",
+                i18n::Lang::En => "Mock oral",
+            },
+            Label::MockOralExam.text(),
+            move |state, tx| state.ai_start_mock_oral(Some(oral_id.clone()), tx),
+        ));
+        if behind {
+            let triage_id = exam.id.clone();
+            actions = actions.child(ai_pill(
+                theme,
+                format!("study:exam:triage:{}", exam.id),
+                match i18n::active() {
+                    i18n::Lang::Es => "Priorizar con IA",
+                    i18n::Lang::En => "Prioritize with AI",
+                },
+                Label::TriageExam.text(),
+                move |state, tx| state.ai_triage_exam(&triage_id, tx),
+            ));
+        }
+    }
+    let actions = actions
         .child(spacer())
         .child(
             widgets::button_at(

@@ -2010,7 +2010,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             let _ = press(state, tab_id, &press_key, tx);
         });
-        return content.child(field);
+        return content.child(with_ai_menu(state, field, pane, tab_id));
     }
     let (spans, strikes, fills) = decorate(theme, state, note, tab);
     let gutter = fold_gutter(theme, editor, tab_id);
@@ -2123,6 +2123,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
             let _ = press(state, tab_id, &press_key, tx);
         });
+    let field = with_ai_menu(state, field, pane, tab_id);
     // The field sits inside a band that reaches into the left gutter, so the pointer can leave
     // the text for the chevron without the hovered line clearing under it.
     let mut body = el()
@@ -2220,6 +2221,12 @@ fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> b
     if crate::link_complete::input_key(state, tab_id, event, tx) {
         return true;
     }
+    // The field sees the key before the shell's hotkeys, and `Mod+K` is its insert-link
+    // command, so the AI bar's chord is taken here while the assistant is on.
+    if ai_inline_chord(state, event) {
+        state.ai_inline_open(tx);
+        return true;
+    }
     let Some(command) = command_for(event) else {
         return false;
     };
@@ -2238,6 +2245,207 @@ fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> b
     // note left it clean and the edit never reached disk.
     state.editor_changed(tab_id, tx);
     true
+}
+
+/// Whether `event` is the vault's single-chord binding for the inline AI bar, with AI on.
+fn ai_inline_chord(state: &State, event: &KeyEvent) -> bool {
+    if !state.settings.config.ai.enabled {
+        return false;
+    }
+    let Some(pressed) =
+        crate::binding_chord(event).and_then(|chord| core_config::KeySequence::new(vec![chord]))
+    else {
+        return false;
+    };
+    let platform = state.hotkeys.platform();
+    state
+        .hotkeys
+        .bindings()
+        .bindings_for(core_config::commands::AI_INLINE)
+        .iter()
+        .any(|sequence| sequence.matches(&pressed, platform))
+}
+
+/// The editor's AI context menu: where it opened and on which tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorAiMenu {
+    pub pane: usize,
+    pub tab_id: u64,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A secondary press on the field opens the AI menu while the assistant is on.
+fn with_ai_menu(state: &State, field: El, pane: usize, tab_id: u64) -> El {
+    if !state.settings.config.ai.enabled {
+        return field;
+    }
+    field.on_secondary_press(move |state: &mut State, press: PointerPress, tx: &mut Tx| {
+        state.open_editor_ai_menu(pane, tab_id, press, tx);
+    })
+}
+
+impl State {
+    pub fn open_editor_ai_menu(
+        &mut self,
+        pane: usize,
+        tab_id: u64,
+        press: PointerPress,
+        tx: &mut Tx,
+    ) {
+        self.set_active_pane(pane);
+        self.editor_ai_menu = Some(EditorAiMenu {
+            pane,
+            tab_id,
+            x: press.x,
+            y: press.y,
+        });
+        tx.focus_when_shown("editor-ai-menu:inline", true);
+    }
+
+    /// Closes the editor's AI menu. Returns whether it was open.
+    pub(crate) fn close_editor_ai_menu(&mut self) -> bool {
+        self.editor_ai_menu.take().is_some()
+    }
+}
+
+/// The right-click AI actions on the editor: the inline bar, and panel actions on the
+/// selection or the note.
+pub fn ai_menu(theme: &Theme, state: &State) -> Option<El> {
+    let menu = state.editor_ai_menu?;
+    if !state.settings.config.ai.enabled {
+        return None;
+    }
+    use crate::ai::strings::Label;
+    let es = i18n::active() == i18n::Lang::Es;
+    let edit_label = if es { "Editar con IA" } else { "Edit with AI" };
+    let caps = crate::commands::hotkey(state, core_config::commands::AI_INLINE);
+    let inline_keys = (!caps.is_empty()).then(|| caps.join("+"));
+    let rows: [(&str, &str, &'static rune::Icon, Option<&str>); 4] = [
+        (
+            "editor-ai-menu:inline",
+            edit_label,
+            &icons::WAND,
+            inline_keys.as_deref(),
+        ),
+        (
+            "editor-ai-menu:explain",
+            Label::ContextMenuExplain.text(),
+            &icons::SPARKLE,
+            None,
+        ),
+        (
+            "editor-ai-menu:improve",
+            Label::ContextMenuImprove.text(),
+            &icons::PENCIL,
+            None,
+        ),
+        (
+            "editor-ai-menu:flashcards",
+            Label::SuggestCards.text(),
+            &icons::SPARKLE,
+            None,
+        ),
+    ];
+    const PADDING: f32 = 4.0;
+    const WIDTH: f32 = 240.0;
+    let height = rows.len() as f32 * theme.menu_row_height() + 2.0 * PADDING + 2.0;
+    let x = if state.window_width > 0.0 {
+        menu.x.min((state.window_width - WIDTH - 4.0).max(0.0))
+    } else {
+        menu.x
+    };
+    let y = if state.window_height > 0.0 {
+        menu.y.min((state.window_height - height).max(0.0))
+    } else {
+        menu.y
+    };
+    let mut list = rune::col()
+        .key("editor-ai-menu")
+        .role("menu")
+        .label(Label::Title.text())
+        .absolute(x, y)
+        .w(WIDTH)
+        .padding(PADDING)
+        .radius(8.0)
+        .fill(theme.bg_elevated)
+        .border(1.0, theme.modal_border)
+        .box_shadow(theme.menu_shadow())
+        .modal_tx(true, |state: &mut State, _: &mut Tx| {
+            state.editor_ai_menu = None;
+        });
+    for (index, (key, label, glyph, keys)) in rows.into_iter().enumerate() {
+        let mut item = rune::row()
+            .key(key)
+            .role("menuitem")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .hover_group_pointer()
+            .w_full()
+            .h(theme.menu_row_height())
+            .px(8.0)
+            .gap(10.0)
+            .radius(crate::theme::CONTROL_RADIUS)
+            .items_center()
+            .hover_fill(theme.menu_hover())
+            .focus_fill(theme.menu_hover())
+            .no_focus_ring()
+            .press_fill(theme.item_active)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                run_ai_menu_item(state, index, tx);
+            })
+            .child(
+                icon(glyph, 15.0)
+                    .color(theme.text_faint)
+                    .group_color(theme.text_normal),
+            )
+            .child(
+                text(label.to_owned())
+                    .font(theme.ui(400.0))
+                    .color(theme.text_normal)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if let Some(keys) = keys {
+            item = item.child(
+                text(keys)
+                    .font(theme.ui_small(400.0))
+                    .color(theme.text_faint)
+                    .nowrap(),
+            );
+        }
+        list = list.child(item);
+    }
+    Some(crate::motion::popover(list, state))
+}
+
+/// Runs the editor AI menu's `index`th action on the menu's tab.
+fn run_ai_menu_item(state: &mut State, index: usize, tx: &mut Tx) {
+    let Some(menu) = state.editor_ai_menu.take() else {
+        return;
+    };
+    if state.active_editor_tab_id() != Some(menu.tab_id) {
+        return;
+    }
+    match index {
+        0 => state.ai_inline_open(tx),
+        1 | 2 => {
+            state.open_ai_panel(tx);
+            state.ai_quick_action(if index == 1 {
+                core_ai::QuickAction::Explain
+            } else {
+                core_ai::QuickAction::ImproveWriting
+            });
+        }
+        _ => {
+            state.open_ai_panel(tx);
+            if state.ai_ready() {
+                state.ai_suggest_flashcards();
+            }
+        }
+    }
 }
 
 /// Mod+click on a `[[wikilink]]` follows it; a plain press falls through to caret placement.

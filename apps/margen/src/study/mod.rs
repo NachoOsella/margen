@@ -38,6 +38,9 @@ use crate::{LineTarget, State};
 pub use store::{CardView, ExamRow, Loaded, Mode, Overview, Scope};
 pub use view::{unsaved_bar, view};
 
+/// The palette command behind `e` in a session.
+pub const EXPLAIN_CARD: &str = "ai:explain-card";
+
 /// The ratings in key order: `1` through `4`.
 const RATINGS: [Rating; 4] = [Rating::Again, Rating::Hard, Rating::Good, Rating::Easy];
 
@@ -205,6 +208,9 @@ pub struct Session {
     pub remaining: Option<u64>,
     /// Mock exam answers by note: correct, then asked.
     results: BTreeMap<String, (usize, usize)>,
+    /// The card last rated Again, so "Explain with AI" still reaches it after the session moved
+    /// on to the next card.
+    pub last_failed: Option<CardView>,
 }
 
 /// A rating that is not in the log yet. It lives in `Study::pending`, not in the session, so
@@ -788,6 +794,11 @@ impl State {
         if let Some(slot) = RATINGS.iter().position(|known| *known == rating) {
             session.rated[slot] += 1;
         }
+        session.last_failed = if rating == Rating::Again {
+            session.cards.get(session.index).cloned()
+        } else {
+            None
+        };
         if session.mode == Mode::Mock
             && let Some(card) = session.cards.get(session.index)
         {
@@ -904,6 +915,7 @@ impl State {
                                 rated: [0; 4],
                                 dropped: 0,
                                 skipped: loaded.skipped.len(),
+                                last_failed: None,
                             };
                             Overlay::Card(Box::new(session))
                         }
@@ -1016,6 +1028,50 @@ impl State {
     }
 }
 
+impl State {
+    /// The card "Explain with AI" explains: the current one once its answer shows, otherwise the
+    /// one just rated Again. A mock exam offers no help while it runs.
+    pub(crate) fn study_card_to_explain(&self) -> Option<&CardView> {
+        if !self.settings.config.ai.enabled {
+            return None;
+        }
+        let Some(Overlay::Card(session)) = &self.study.overlay else {
+            return None;
+        };
+        if session.mode == Mode::Mock {
+            return None;
+        }
+        if session.revealed {
+            session.current()
+        } else {
+            session.last_failed.as_ref()
+        }
+    }
+
+    /// Closes the session, keeping any unsaved rating pending as Escape does, and asks the AI
+    /// panel to explain the card from its source note.
+    pub(crate) fn explain_study_card_with_ai(&mut self, tx: &mut Tx) {
+        let Some(card) = self.study_card_to_explain() else {
+            return;
+        };
+        let (note, front, back) = (card.note.clone(), card.front.clone(), card.back.clone());
+        let Ok(path) = core_vault::VaultPath::new(&note) else {
+            return;
+        };
+        self.close_study();
+        self.ai_explain_study_card(&path, &front, &back, tx);
+    }
+
+    /// Runs an AI study workflow from the hub: the overlay closes so the panel's answer shows.
+    pub(crate) fn study_ai_action(&mut self, tx: &mut Tx, run: impl FnOnce(&mut State, &mut Tx)) {
+        if !self.settings.config.ai.enabled {
+            return;
+        }
+        self.close_study();
+        run(self, tx);
+    }
+}
+
 fn count_notice(loaded: &Loaded) -> String {
     if loaded.due + loaded.new + loaded.later == 0 {
         return i18n::t(Msg::StudyNoCardsInVault).to_owned();
@@ -1054,6 +1110,7 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             "o" => state.open_card_note(tx),
             "s" => state.skip_card_from_input(tx),
             "r" => state.retry_unsaved(),
+            "e" => state.explain_study_card_with_ai(tx),
             digit => {
                 let rating = digit.parse::<u8>().ok().and_then(Rating::from_level);
                 if let Some(rating) = rating {
@@ -1108,6 +1165,10 @@ pub fn commands() -> Vec<Command> {
             "Study: Discard unsaved ratings",
             |state, _| state.discard_unsaved(),
         ),
+        Command::new(EXPLAIN_CARD, "Explain card with AI", |state, tx| {
+            state.explain_study_card_with_ai(tx)
+        })
+        .when(|state| state.study_card_to_explain().is_some()),
     ]
 }
 

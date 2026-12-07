@@ -626,6 +626,79 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
     row.child(content.ml(indent))
 }
 
+/// One AI action of the explorer's context menu, for `notes_ops`' menu to draw as a row.
+#[allow(
+    dead_code,
+    reason = "the file menu in notes_ops draws these rows once it is wired"
+)]
+pub struct AiMenuAction {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub glyph: &'static rune::Icon,
+    pub run: Box<dyn Fn(&mut State, &mut rune::Tx)>,
+}
+
+/// The AI rows of the explorer's context menu on `path`, empty while the assistant is off.
+/// A note gets Ask AI, its flashcards and a quiz; a folder gets flashcards from its notes.
+/// Each action closes the menu first.
+pub fn ai_menu_actions(state: &State, path: &str, is_dir: bool) -> Vec<AiMenuAction> {
+    use crate::ai::strings::Label;
+    if !state.settings.config.ai.enabled {
+        return Vec::new();
+    }
+    if is_dir {
+        let folder = path.to_owned();
+        return vec![AiMenuAction {
+            key: "notes-menu:ai-folder-flashcards",
+            label: Label::ContextMenuFolderFlashcards.text(),
+            glyph: &icons::SPARKLE,
+            run: Box::new(move |state: &mut State, tx: &mut rune::Tx| {
+                state.notes.menu = None;
+                state.ai_open_folder_cards_for(folder.as_str(), tx);
+            }),
+        }];
+    }
+    let Ok(note) = core_vault::VaultPath::new(path) else {
+        return Vec::new();
+    };
+    if !path.to_ascii_lowercase().ends_with(".md") {
+        return Vec::new();
+    }
+    let action =
+        |key: &'static str, label: Label, glyph: &'static rune::Icon, verb: &'static str| {
+            let note = note.clone();
+            AiMenuAction {
+                key,
+                label: label.text(),
+                glyph,
+                run: Box::new(move |state: &mut State, tx: &mut rune::Tx| {
+                    state.notes.menu = None;
+                    state.ai_open_with_note_action(&note, verb, tx);
+                }),
+            }
+        };
+    vec![
+        action(
+            "notes-menu:ai-ask",
+            Label::ContextMenuAskAi,
+            &icons::SPARKLE,
+            "ask",
+        ),
+        action(
+            "notes-menu:ai-flashcards",
+            Label::ContextMenuFlashcards,
+            &icons::CARDS,
+            "flashcards",
+        ),
+        action(
+            "notes-menu:ai-quiz",
+            Label::ContextMenuQuiz,
+            &icons::WAND,
+            "/quiz",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

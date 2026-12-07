@@ -67,6 +67,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
     let sync_active = state.sync_ui.open;
     let palette_active = state.palette.mode == Some(crate::palette::Mode::Commands);
     let zen_active = state.zen.active;
+    let ai_active = state.right.open && state.right.view == crate::rightpanel::View::Ai;
 
     let toggle = icon_button(
         theme,
@@ -90,7 +91,7 @@ pub fn view(theme: &Theme, state: &State) -> El {
         };
         tx.focus(target, tx.focus_visible());
     });
-    let top = col()
+    let mut top = col()
         .gap(theme::RIBBON_GAP)
         .items_center()
         .child(slot(
@@ -156,6 +157,24 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 state.open_planner();
             },
         ));
+    if state.settings.config.ai.enabled {
+        top = top.child(slot(
+            theme,
+            state,
+            "ribbon:ai",
+            crate::ai::strings::Label::Title.text(),
+            Some(core_config::commands::OPEN_AI),
+            &icons::SPARKLE,
+            ai_active,
+            move |state: &mut State, tx: &mut Tx| {
+                if ai_active {
+                    state.set_right_open(false, tx);
+                } else {
+                    state.open_ai_panel(tx);
+                }
+            },
+        ));
+    }
     let bottom = col()
         .gap(theme::RIBBON_GAP)
         .items_center()
