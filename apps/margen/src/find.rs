@@ -178,20 +178,16 @@ impl State {
             self.set_editor_mode(pane, Mode::Live);
         }
         let reopened = self.find.target == Some((pane, id));
-        let (start, end) = self
-            .tab_with_id(id)
-            .map_or((0, 0), |tab| tab.editor.text.range());
-        let selected = self
-            .tab_with_id(id)
-            .map(|tab| tab.editor.text.text[start..end].to_owned())
-            .unwrap_or_default();
-        if !selected.is_empty()
-            && !selected.contains('\n')
-            && selected.chars().count() <= SEED_MAX_CHARS
-        {
-            self.find.query.replace_text(selected);
-        }
-        if !reopened {
+        if !reopened && let Some(field) = self.tab_with_id(id).map(|tab| &tab.editor.text) {
+            let (start, end) = field.range();
+            let selected = &field.text[start..end];
+            if !selected.is_empty()
+                && !selected.contains('\n')
+                && selected.chars().count() <= SEED_MAX_CHARS
+            {
+                let selected = selected.to_owned();
+                self.find.query.replace_text(selected);
+            }
             self.find.origin = start;
         }
         self.find.target = Some((pane, id));

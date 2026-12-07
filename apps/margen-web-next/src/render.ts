@@ -187,13 +187,22 @@ export const underline: TokenizerAndRendererExtension = {
 
 function createParser(notePath: string, { folderOf, resolveNote, resolveImage, resolvePdf, noteHref }: Links) {
   const folder = folderOf(notePath);
-  const slugCounts = new Map<string, number>();
+  // Every assigned slug is a key, including generated ones. The value tracks the next suffix.
+  const slugs = new Map<string, number>();
 
   const uniqueSlug = (text: string) => {
     const base = slugify(text) || 'section';
-    const seen = slugCounts.get(base) ?? 0;
-    slugCounts.set(base, seen + 1);
-    return seen ? `${base}-${seen}` : base;
+    const next = slugs.get(base);
+    if (next === undefined) {
+      slugs.set(base, 1);
+      return base;
+    }
+    let suffix = next;
+    let candidate = `${base}-${suffix}`;
+    while (slugs.has(candidate)) candidate = `${base}-${++suffix}`;
+    slugs.set(base, suffix + 1);
+    slugs.set(candidate, 1);
+    return candidate;
   };
 
   const wikilink: TokenizerAndRendererExtension = {

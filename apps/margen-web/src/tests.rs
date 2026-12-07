@@ -310,6 +310,34 @@ fn settings_menu_switches_appearance_and_language_and_closes_with_escape() {
 }
 
 #[test]
+fn signing_out_with_pending_edits_requires_explicit_discard() {
+    let mut rt = runtime("mobile-note", (390.0, 844.0));
+    let path = rt.state.note.clone().unwrap();
+    let source = "# Offline change\n\nThis edit has not reached GitHub.\n";
+    ready(rt.state.preview.save_note(&path, source)).unwrap();
+
+    click(&mut rt, "menu");
+    click(&mut rt, "sign-out");
+    assert!(rt.state.connected);
+    assert_eq!(
+        ready(rt.state.preview.cache.get_file(path.as_str()))
+            .unwrap()
+            .as_deref(),
+        Some(source.as_bytes()),
+        "the ordinary action does not wipe a pending edit"
+    );
+    assert!(rt.find("sign-out").is_none());
+
+    click(&mut rt, "discard-sign-out");
+    assert!(!rt.state.connected);
+    assert!(
+        ready(rt.state.preview.cache.get_file(path.as_str()))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn sign_out_waits_for_an_open_draft() {
     let mut rt = runtime("mobile-edit", (390.0, 844.0));
     assert!(rt.find("menu").is_none(), "editing hides the menu trigger");

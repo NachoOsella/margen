@@ -93,7 +93,9 @@ pub(crate) enum Command {
         path: String,
         use_copy: bool,
     },
-    SignOut,
+    SignOut {
+        discard_pending: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,7 @@ pub(crate) enum Issue {
     Sync,
     Cache,
     Changed,
+    PendingSignOut,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,7 +220,15 @@ pub(crate) async fn execute<C: CacheBackend + Default, H: HttpClient>(
                 .await
                 .map_err(issue),
         ),
-        Command::SignOut => (Action::SignOut, store.sign_out().await.map_err(issue)),
+        Command::SignOut { discard_pending } => {
+            let pending = !store.dirty_paths().is_empty() || !store.deleted_paths().is_empty();
+            let result = if pending && !discard_pending {
+                Err(Issue::PendingSignOut)
+            } else {
+                store.sign_out().await.map_err(issue)
+            };
+            (Action::SignOut, result)
+        }
     };
     let connected = store.session.is_some();
     let refresh = match action {

@@ -4,13 +4,22 @@ use rune::{El, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::{
     WebAppState,
-    engine::Action,
+    engine::{Action, Issue},
     icons,
     theme::{RADIUS, RADIUS_LG, TNUM, Theme},
     workspace::{resolve_actions, sync_status},
 };
 
 pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool, top: f32) -> El {
+    let discard_pending = s.issue == Some(Issue::PendingSignOut) && s.sync_status.pending > 0;
+    let sign_out = if discard_pending {
+        s.t(
+            "Discard unsynced changes and sign out",
+            "Descartar cambios sin sincronizar y cerrar sesión",
+        )
+    } else {
+        s.t("Sign out", "Cerrar sesión")
+    };
     let panel = col()
         .key("settings")
         .role("dialog")
@@ -35,9 +44,13 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool, top: f32) -> El {
                 t.enabled(
                     t.tactile(
                         row()
-                            .key("sign-out")
+                            .key(if discard_pending {
+                                "discard-sign-out"
+                            } else {
+                                "sign-out"
+                            })
                             .role("button")
-                            .label(s.t("Sign out", "Cerrar sesión"))
+                            .label(sign_out)
                             .w_full()
                             .h(44.0)
                             .px(10.0)
@@ -46,15 +59,12 @@ pub(crate) fn view(s: &WebAppState, t: Theme, narrow: bool, top: f32) -> El {
                             .radius(RADIUS - 2.0)
                             .child(icon(&icons::LOG_OUT, 18.0).color(t.coral))
                             .child(
-                                text(s.t("Sign out", "Cerrar sesión"))
+                                text(sign_out)
                                     .font(TextStyle::new(14.0, 600.0))
                                     .color(t.coral),
                             ),
                     )
-                    .on_press_tx(|s: &mut WebAppState, tx| {
-                        s.menu_open = false;
-                        s.sign_out(tx);
-                    }),
+                    .on_press_tx(move |s: &mut WebAppState, tx| s.sign_out(discard_pending, tx)),
                     s.draft.is_none() && s.local_action.is_none(),
                 ),
             ),

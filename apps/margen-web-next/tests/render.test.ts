@@ -12,6 +12,12 @@ const links: Links = {
 };
 const html = (source: string) => renderMarkdown('Test.md', source, links).html.trim();
 
+test('headings with numeric suffixes do not share anchors with repeated headings', () => {
+  const ids = (source: string) => [...html(source).matchAll(/<h2 id="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(ids('## Plan\n## Plan-1\n## Plan\n## Plan'), ['plan', 'plan-1', 'plan-2', 'plan-3']);
+  assert.deepEqual(ids('## Plan\n## Plan\n## Plan-1'), ['plan', 'plan-1', 'plan-1-1']);
+});
+
 test('<u> renders as an underline, with Markdown inside it', () => {
   assert.equal(html('A <u>plain</u> word.'), '<p>A <u>plain</u> word.</p>');
   assert.equal(html('<u>Starts</u> the line.'), '<p><u>Starts</u> the line.</p>');

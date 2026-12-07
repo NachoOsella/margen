@@ -320,6 +320,24 @@ fn mod_f_finds_steps_and_escape_returns_to_the_editor() {
 }
 
 #[test]
+fn reopening_find_keeps_the_query_rather_than_the_selected_match() {
+    let vault = Vault::new(&[("Note.md", "One one\n")]);
+    let mut rt = open(&vault, "Note.md");
+    focus_editor_at(&mut rt, 0);
+    shortcut(&mut rt, 'f');
+    type_text(&mut rt, "one");
+    assert_eq!(selection(&rt), (0, 3));
+
+    shortcut(&mut rt, 'h');
+    assert_eq!(rt.state.find.query.text, "one");
+    assert_eq!(selection(&rt), (0, 3));
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(&pane_key(0, "find-replace-input")[..])
+    );
+}
+
+#[test]
 fn a_short_selection_seeds_the_query_and_no_match_says_so() {
     let vault = Vault::new(&[("Note.md", "alpha beta alpha\n")]);
     let mut rt = open(&vault, "Note.md");

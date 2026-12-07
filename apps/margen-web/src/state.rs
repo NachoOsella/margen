@@ -145,9 +145,20 @@ impl Draft {
     }
 
     pub(crate) fn words(&self) -> usize {
-        (0..self.chunks())
-            .map(|i| self.chunk(i).text.split_whitespace().count())
-            .sum()
+        let mut count = 0;
+        let mut in_word = false;
+        for i in 0..self.chunks() {
+            let text = &self.chunk(i).text;
+            if text.is_empty() {
+                continue;
+            }
+            count += text.split_whitespace().count();
+            if in_word && text.starts_with(|ch: char| !ch.is_whitespace()) {
+                count -= 1;
+            }
+            in_word = text.ends_with(|ch: char| !ch.is_whitespace());
+        }
+        count
     }
 
     pub(crate) fn row_estimate(&self) -> f32 {
@@ -186,39 +197,59 @@ fn chunk_starts(source: &str) -> Vec<usize> {
         }
         line_start = next;
     }
-    // One block longer than two chunks (a huge code block, a table, a single wrapped line) still
-    // has to fit a field: cut it at a newline, or mid-line when it has none.
-    let mut i = 0;
-    while i < starts.len() {
-        let start = starts[i];
-        let end = starts.get(i + 1).copied().unwrap_or(source.len());
-        if end - start <= EDITOR_CHUNK_BYTES * 2
-            && source[start..end].lines().count() <= EDITOR_CHUNK_LINES * 2
-        {
-            i += 1;
-            continue;
-        }
-        let mut cut = start;
-        let mut lines = 0;
-        let mut cursor = start;
-        while cursor < end {
-            let line_end = source[cursor..].find('\n').map_or(end, |k| cursor + k);
-            let next = (line_end + 1).min(end);
-            lines += 1;
-            if lines >= EDITOR_CHUNK_LINES || next - start >= EDITOR_CHUNK_BYTES * 2 {
-                cut = next;
-                break;
+    // A huge code block, table or wrapped line still has to fit a field. Inspect at most two
+    // chunks at a time, preferring a newline without exceeding the byte or line cap.
+    let mut bounded = Vec::with_capacity(starts.len());
+    for (mut start, end) in starts.iter().copied().zip(
+        starts
+            .iter()
+            .copied()
+            .skip(1)
+            .chain(std::iter::once(source.len())),
+    ) {
+        bounded.push(start);
+        loop {
+            let mut limit = end.min(start + EDITOR_CHUNK_BYTES * 2);
+            while !source.is_char_boundary(limit) {
+                limit -= 1;
             }
-            cursor = next;
+            let prefix = &source[start..limit];
+            let cut = if prefix.lines().count() > EDITOR_CHUNK_LINES * 2 {
+                start
+                    + prefix
+                        .match_indices('\n')
+                        .nth(EDITOR_CHUNK_LINES - 1)
+                        .unwrap()
+                        .0
+                    + 1
+            } else if limit < end {
+                start + prefix.rfind('\n').map_or(prefix.len(), |index| index + 1)
+            } else {
+                break;
+            };
+            bounded.push(cut);
+            start = cut;
         }
-        if cut <= start || cut >= end {
-            i += 1;
-            continue;
-        }
-        starts.insert(i + 1, cut);
-        i += 1;
     }
-    starts
+    bounded
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn the_source_editor_bounds_a_long_unicode_line_without_changing_it() {
+        let line = "é文".repeat(EDITOR_CHUNK_BYTES);
+        let source = format!("# Header\r\n\r\n{line}\r\n");
+        let draft = Draft::new(&source);
+
+        assert!(draft.chunks() > 1);
+        assert!((0..draft.chunks()).all(|i| draft.chunk(i).text.len() <= EDITOR_CHUNK_BYTES * 2));
+        assert_eq!(draft.text(), source);
+        assert_eq!(draft.words(), source.split_whitespace().count());
+        assert!(!draft.changed());
+    }
 }
 
 pub struct WebAppState {
@@ -392,13 +423,20 @@ impl WebAppState {
                 self.advance(true, tx);
             }
             (Action::Resolve, Ok(())) => self.issue = None,
+            (Action::SignOut, Err(Issue::PendingSignOut)) => {
+                self.issue = Some(Issue::PendingSignOut);
+                if self.menu_open {
+                    tx.focus_when_shown("menu-sync", false);
+                }
+            }
             (Action::Sync | Action::Session, Err(Issue::Offline)) if connected => {}
             (_, Err(issue)) => self.issue = Some(issue),
             (Action::Sync | Action::Session, Ok(())) => {
                 if matches!(
                     self.issue,
                     Some(Issue::Offline | Issue::Sync | Issue::Denied)
-                ) {
+                ) || (self.issue == Some(Issue::PendingSignOut) && self.sync_status.pending == 0)
+                {
                     self.issue = None;
                 }
             }
@@ -439,12 +477,12 @@ impl WebAppState {
         self.dispatch(Command::Sync, tx);
     }
 
-    pub(crate) fn sign_out(&mut self, tx: &mut Tx) {
+    pub(crate) fn sign_out(&mut self, discard_pending: bool, tx: &mut Tx) {
         if self.local_action.is_some() || self.draft.is_some() {
             return;
         }
         self.local_action = Some(Action::SignOut);
-        self.dispatch(Command::SignOut, tx);
+        self.dispatch(Command::SignOut { discard_pending }, tx);
     }
 
     pub(crate) fn open(&mut self, path: VaultPath, tx: &mut Tx) {
@@ -507,6 +545,9 @@ impl WebAppState {
     }
 
     pub(crate) fn edit(&mut self, tx: &mut Tx) {
+        if self.local_action == Some(Action::SignOut) {
+            return;
+        }
         if let Some(base) = self.note.as_ref().and_then(|path| self.vault.note(path)) {
             let draft = Draft::new(base);
             // A long note opens at its end, where appending a line is the common edit, with the

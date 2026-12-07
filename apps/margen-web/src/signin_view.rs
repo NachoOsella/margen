@@ -274,6 +274,10 @@ pub(crate) fn issue_view(s: &WebAppState, t: Theme, issue: Issue) -> El {
             "Could not access browser storage. Try again.",
             "No se pudo acceder al almacenamiento del navegador. Vuelve a intentarlo.",
         ),
+        Issue::PendingSignOut => s.t(
+            "Sync your local changes before signing out, or choose to discard them.",
+            "Sincroniza tus cambios locales antes de cerrar sesión o elige descartarlos.",
+        ),
         Issue::Changed => s.t(
             "The note changed during editing. Copy your draft before reopening it.",
             "La nota cambió durante la edición. Copia tu borrador antes de volver a abrirla.",

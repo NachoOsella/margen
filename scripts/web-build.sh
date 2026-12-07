@@ -16,7 +16,7 @@ usage="usage: ${0##*/} [--out DIR] [--debug] [--opt] [--check-only]
   --out DIR     static output folder (default: dist/web)
   --debug       fast build instead of a small one (web-dev profile; skips --opt)
   --opt         run wasm-opt -Oz on app_bg.wasm when wasm-opt is installed
-  --check-only  report the lockfile and toolchain state without building"
+  --check-only  validate the Wasm target and pinned wasm-bindgen CLI without building"
 
 while (($#)); do
     case "$1" in
@@ -127,13 +127,15 @@ if $check_only; then
             ;;
         missing)
             echo "  wasm-bindgen CLI:         missing"
-            echo "warning: wasm-bindgen $version is not installed; a build stops until it is:"
-            echo "  $install_hint"
+            echo "error: wasm-bindgen $version is not installed" >&2
+            echo "install it with: $install_hint" >&2
+            problems=$((problems + 1))
             ;;
         mismatch)
             echo "  wasm-bindgen CLI:         $bindgen_version (expected wasm-bindgen $version)"
-            echo "warning: the wasm-bindgen CLI does not match Cargo.lock; a build stops until it does:"
-            echo "  $install_hint --force"
+            echo "error: the wasm-bindgen CLI does not match Cargo.lock" >&2
+            echo "install the matching CLI with: $install_hint --force" >&2
+            problems=$((problems + 1))
             ;;
     esac
     if ((problems > 0)); then
@@ -401,12 +403,9 @@ body{font:16px/1.5 ui-monospace,"JetBrains Mono",SFMono-Regular,Menlo,monospace;
 </div>
 <div id="gpu-notice" role="status" hidden>Margen is running without GPU acceleration. Some effects may look simpler.<br><span lang="es">Margen funciona sin aceleración por GPU. Algunos efectos pueden verse más simples.</span></div>
 <script type="module">
-import init from './app.js';
-
 const status = document.getElementById('status');
 const notice = document.getElementById('notice');
 const gpuNotice = document.getElementById('gpu-notice');
-let failed = false;
 
 // Rune reports a permanent fallback off the GPU while it keeps drawing on its CPU canvas.
 window.addEventListener('runegpufallback', (event) => {
@@ -414,9 +413,15 @@ window.addEventListener('runegpufallback', (event) => {
     console.warn('Margen fell back off the GPU', event.detail && event.detail.stage, event.detail && event.detail.reason);
 });
 
-function fail(error) {
-    if (failed) return;
-    failed = true;
+try {
+    if (typeof WebAssembly !== 'object' || typeof WebAssembly.instantiate !== 'function') {
+        throw new Error('WebAssembly is not available in this browser.');
+    }
+    // Load inside the try block so a failed app.js or snippet load uses the same notice.
+    const { default: init } = await import('./app.js');
+    await init({ module_or_path: new URL('./app_bg.wasm', import.meta.url) });
+    status.remove();
+} catch (error) {
     status.hidden = true;
     notice.hidden = false;
     if (error) {
@@ -425,15 +430,8 @@ function fail(error) {
         detail.className = 'detail';
         detail.textContent = String((error && error.message) || error).split('#')[0];
         notice.querySelector('div').appendChild(detail);
-        console.error(error);
+        console.error(detail.textContent);
     }
-}
-
-if (typeof WebAssembly === 'object' && typeof WebAssembly.instantiate === 'function') {
-    // Relative to this page, so the folder works at / and under a project subpath alike.
-    init({ module_or_path: new URL('./app_bg.wasm', import.meta.url) }).then(() => status.remove()).catch(fail);
-} else {
-    fail(new Error('WebAssembly is not available in this browser.'));
 }
 </script>
 </body>

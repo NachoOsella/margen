@@ -70,6 +70,23 @@ jobs:
       - name: Test the workspace
         run: cargo test --workspace --locked
 
+  reader:
+    name: React reader tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/margen-web-next
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/margen-web-next/package-lock.json
+      - run: npm ci
+      - run: npm test
+
   wasm:
     name: Wasm core
     runs-on: ubuntu-latest
