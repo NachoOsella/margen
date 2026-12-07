@@ -333,7 +333,7 @@ fn deleting_a_note_matches_a_full_rebuild() {
             .all(|node| node.path.as_str() != "Solo"),
         "the emptied folder leaves the tree"
     );
-    assert!(store.deleted_paths().contains(solo.as_str()));
+    assert!(!store.deleted_paths().contains(solo.as_str()));
     assert!(
         pollster::block_on(store.cache.get_file(solo.as_str()))
             .unwrap()
@@ -451,17 +451,23 @@ fn a_warm_start_annotates_cards_once_and_keeps_their_ids() {
 }
 
 #[test]
-fn a_review_is_appended_in_canonical_order_without_touching_the_notes() {
+fn reviews_append_in_write_order_but_replay_in_timestamp_order() {
     let mut store = seeded(&fixture());
     let alpha = path("Notes/Alpha.md");
     let note_before = store.files[alpha.as_str()].clone();
     let revision_before = store.content_revision();
+    let mut expected = store.read_note(REVIEWS_PATH).unwrap();
 
     let later = OffsetDateTime::from_unix_timestamp(1_780_200_000).unwrap();
     let earlier = later - time::Duration::hours(6);
-    pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Good, later)).unwrap();
-    pollster::block_on(store.record_review("Notes/Beta.md#^c-bbbb", Rating::Easy, earlier))
-        .unwrap();
+    let first =
+        pollster::block_on(store.record_review("Notes/Alpha.md#^c-aaaa", Rating::Good, later))
+            .unwrap();
+    let second =
+        pollster::block_on(store.record_review("Notes/Beta.md#^c-bbbb", Rating::Easy, earlier))
+            .unwrap();
+    expected.push_str(&first.to_jsonl().unwrap());
+    expected.push_str(&second.to_jsonl().unwrap());
 
     assert_eq!(
         store.content_revision(),
@@ -471,21 +477,9 @@ fn a_review_is_appended_in_canonical_order_without_touching_the_notes() {
     assert_eq!(store.files[alpha.as_str()], note_before, "no note changed");
     assert_eq!(store.review_records.len(), 4, "the records include both");
 
-    let written = String::from_utf8(store.files[REVIEWS_PATH].clone()).unwrap();
-    let stamps: Vec<&str> = written
-        .lines()
-        .map(|line| {
-            line.split("\"ts\":\"")
-                .nth(1)
-                .unwrap()
-                .split('"')
-                .next()
-                .unwrap()
-        })
-        .collect();
-    let mut sorted = stamps.clone();
-    sorted.sort();
-    assert_eq!(stamps, sorted, "the log stays in canonical order");
+    let written = store.read_note(REVIEWS_PATH).unwrap();
+    assert_eq!(written, expected, "earlier reviews do not rewrite the log");
+    assert!(store.review_records.is_sorted());
     assert_eq!(
         pollster::block_on(store.cache.get_file(REVIEWS_PATH))
             .unwrap()

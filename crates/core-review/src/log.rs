@@ -167,10 +167,10 @@ impl ReviewLog {
             }
             match serde_json::from_str::<Record>(content) {
                 Ok(record) => {
-                    log.insert(Line::new(record, line.to_string()));
+                    log.lines.push(Line::new(record, line.to_string()));
                 }
                 Err(error) => {
-                    log.insert_unparsed(line.to_string());
+                    log.unparsed.push(line.to_string());
                     problems.push(LineProblem {
                         line: index + 1,
                         message: error.to_string(),
@@ -179,6 +179,10 @@ impl ReviewLog {
             }
         }
 
+        log.lines.sort();
+        log.lines.dedup();
+        log.unparsed.sort();
+        log.unparsed.dedup();
         (log, problems)
     }
 
@@ -284,12 +288,5 @@ impl ReviewLog {
         }
         self.lines.insert(index, line);
         true
-    }
-
-    fn insert_unparsed(&mut self, line: String) {
-        let index = self.unparsed.partition_point(|known| *known < line);
-        if self.unparsed.get(index) != Some(&line) {
-            self.unparsed.insert(index, line);
-        }
     }
 }

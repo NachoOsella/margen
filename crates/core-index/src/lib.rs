@@ -59,6 +59,7 @@ pub use tags::{TagCount, canonical_tag};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_vault::VaultPath;
 
@@ -77,6 +78,7 @@ fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
     build_chunked(&items, items.len().div_ceil(threads), |_| true)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_part(part: &[(VaultPath, String)]) -> Vec<Note> {
     part.iter()
         .map(|(path, source)| Note::build(path.clone(), source))
@@ -121,6 +123,9 @@ fn build_notes(items: Vec<(VaultPath, String)>) -> Vec<Note> {
         .collect()
 }
 
+// Search sessions can outlive an index or see different edits to cloned snapshots.
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
 /// In-memory index over the notes of one vault.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
@@ -152,7 +157,7 @@ impl Index {
         self.notes.is_empty()
     }
 
-    /// A counter that changes whenever the index changes.
+    /// An identifier for this snapshot, shared by its clones until they change.
     ///
     /// Views derive lists from the index; caching them by revision keeps a rebuild to the frames
     /// where the vault actually changed.
@@ -227,7 +232,7 @@ impl Index {
     }
 
     fn insert_note(&mut self, note: Note) {
-        self.revision += 1;
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         let path = note.path.clone();
         let previous = self.notes.remove(&path);
         if previous.is_none() {
@@ -253,7 +258,7 @@ impl Index {
         let Some(note) = self.notes.remove(path) else {
             return false;
         };
-        self.revision += 1;
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         Arc::make_mut(&mut self.paths).remove(path);
         self.detach_links(path, &note);
         true
@@ -273,7 +278,7 @@ impl Index {
         let Some(note) = self.notes.remove(from) else {
             return false;
         };
-        self.revision += 1;
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         Arc::make_mut(&mut self.paths).remove(from);
         self.detach_links(from, &note);
         if let Some(replaced) = self.notes.remove(&to) {

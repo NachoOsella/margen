@@ -798,6 +798,148 @@ fn deleting_a_note_pushes_a_remote_deletion() {
 }
 
 #[test]
+fn merge_retry_uses_the_last_remote_edit_as_its_base() {
+    pollster::block_on(async {
+        let base = b"First\n\nMiddle\n\nLast\n";
+        let remote = b"First\n\nRemote\n\nLast\n";
+        let newer = b"First\n\nRemote changed again\n\nLast\n";
+        let base_sha = blob_sha(base);
+        let remote_sha = blob_sha(remote);
+        let newer_sha = blob_sha(newer);
+        let final_note = "Local\n\nRemote changed again\n\nLast\n";
+        let final_sha = blob_sha(final_note.as_bytes());
+        let mut store = WebVaultStore::new(MemoryCache::new());
+        initial_pull(
+            &mut store,
+            &Mock::new(vec![
+                repo_info(),
+                user(),
+                ref_response("c1", None),
+                commit_info("c1", "t1"),
+                tree_recursive("t1", &[("Note.md", &base_sha)]),
+                blob(&base_sha, base),
+            ]),
+        )
+        .await;
+        store
+            .save_note(&path("Note.md"), "Local\n\nMiddle\n\nLast\n")
+            .await
+            .unwrap();
+
+        let mock = Mock::new(vec![
+            ref_response("c2", None),
+            commit_info("c2", "t2"),
+            tree_recursive("t2", &[("Note.md", &remote_sha)]),
+            blob(&remote_sha, remote),
+            commit_info("c2", "t2"),
+            blob_created(&blob_sha(b"Local\n\nRemote\n\nLast\n")),
+            tree_created("attempt-tree"),
+            commit_created("attempt-commit"),
+            ref_not_fast_forward(),
+            ref_response("c3", None),
+            commit_info("c3", "t3"),
+            tree_recursive("t3", &[("Note.md", &newer_sha)]),
+            blob(&newer_sha, newer),
+            commit_info("c3", "t3"),
+            blob_created(&final_sha),
+            tree_created("t4"),
+            commit_created("c4"),
+            ref_updated("c4"),
+        ]);
+        let report = store.sync(&mock, NOW).await.unwrap();
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(store.read_note("Note.md").as_deref(), Some(final_note));
+    });
+}
+
+#[test]
+fn a_dirty_path_missing_from_the_cache_is_not_a_remote_deletion() {
+    pollster::block_on(async {
+        let cache = seeded_cache();
+        cache.delete_file("Notes/One.md").await.unwrap();
+        cache.delete_file("Welcome.md").await.unwrap();
+        let mut meta = WebSyncMeta::from_json(&cache.get_meta("sync").await.unwrap().unwrap());
+        meta.dirty_paths.insert("Welcome.md".into());
+        cache.put_meta("sync", &meta.to_json()).await.unwrap();
+        let mut store = WebVaultStore::new(cache);
+        store.load_from_cache().await.unwrap();
+
+        let sha = blob_sha(b"# Welcome\n");
+        let mock = Mock::new(vec![
+            ref_response("c1", None),
+            commit_info("c1", "t1"),
+            tree_recursive("t1", &[("Welcome.md", &sha)]),
+            blob(&sha, b"# Welcome\n"),
+        ]);
+        let report = store.sync(&mock, NOW).await.unwrap();
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(
+            store.read_note("Welcome.md").as_deref(),
+            Some("# Welcome\n")
+        );
+        assert!(store.dirty_paths().is_empty());
+    });
+}
+
+#[test]
+fn deleting_a_new_note_does_not_send_a_deletion_for_a_path_github_never_had() {
+    let (mut store, _) = connected_store();
+    pollster::block_on(async {
+        let new = path("New.md");
+        store.save_note(&new, "Not pushed yet").await.unwrap();
+        store.delete_note(&new).await.unwrap();
+        let mock = Mock::new(vec![ref_not_modified("\"et-1\"")]);
+        assert!(store.sync(&mock, NOW).await.unwrap().up_to_date);
+        assert!(!store.files.contains_key(new.as_str()));
+    });
+}
+
+#[test]
+fn pushing_an_edit_does_not_acknowledge_an_excluded_deletion() {
+    let (mut store, _) = connected_store();
+    pollster::block_on(async {
+        let ignore = "Welcome.md\n";
+        store.save_note(&path(".syncignore"), ignore).await.unwrap();
+        store.delete_note(&path("Welcome.md")).await.unwrap();
+
+        let mock = Mock::new(vec![
+            ref_response("c1", None),
+            commit_info("c1", "t1"),
+            blob_created(&blob_sha(ignore.as_bytes())),
+            tree_created("t2"),
+            commit_created("c2"),
+            ref_updated("c2"),
+        ]);
+        assert_eq!(store.sync(&mock, NOW).await.unwrap().uploaded, 1);
+        assert!(store.deleted_paths().contains("Welcome.md"));
+        assert!(store.meta.sync_state.blob(&path("Welcome.md")).is_some());
+    });
+}
+
+#[test]
+fn a_rating_preserves_malformed_log_bytes_and_the_append_order() {
+    pollster::block_on(async {
+        let cache = seeded_cache();
+        let previous = b"{\"card_id\":\"Note.md#^q\",\"ts\":\"2026-01-06T00:00:00Z\",\"rating\":3,\"device\":\"other\"}\ninvalid \xff";
+        cache.put_file(REVIEWS_PATH, previous).await.unwrap();
+        let mut store = WebVaultStore::new(cache);
+        store.load_from_cache().await.unwrap();
+        let earlier = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+        let record = store
+            .record_review("Note.md#^q", Rating::Again, earlier)
+            .await
+            .unwrap();
+        let mut expected = previous.to_vec();
+        expected.push(b'\n');
+        expected.extend_from_slice(record.to_jsonl().unwrap().as_bytes());
+        assert_eq!(store.files[REVIEWS_PATH], expected);
+        assert_eq!(store.review_records.len(), 2);
+        assert_eq!(store.review_records[0], record);
+    });
+}
+
+#[test]
 fn session_and_meta_records_round_trip_through_the_cache() {
     let session = WebSession {
         repo_slug: REPO.to_owned(),

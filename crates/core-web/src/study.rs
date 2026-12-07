@@ -191,7 +191,7 @@ impl StudyHistory {
     /// Anything else (an empty cache, a clock that moved backwards, a log the sync rewrote) leaves
     /// the cache stale, and the next [`sync`](Self::sync) rebuilds it.
     pub fn advance(&mut self, record: &core_review::Record, revision: u64, scheduler: &Scheduler) {
-        if self.built.is_none() {
+        if self.built.and_then(|built| built.checked_add(1)) != Some(revision) {
             return;
         }
         if self.log.records().last().is_some_and(|last| last > record) {
@@ -514,6 +514,35 @@ mod tests {
     use crate::store::WebVaultStore;
     use core_review::Rating;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn recording_a_review_does_not_skip_unreplayed_remote_reviews() {
+        let scheduler = Scheduler::new();
+        let mut history = StudyHistory::default();
+        history.sync(1, &[], &scheduler);
+
+        let remote = core_review::Record::new(
+            "Remote.md#^one",
+            OffsetDateTime::UNIX_EPOCH,
+            Rating::Good,
+            "remote",
+            "remote-review",
+        )
+        .unwrap();
+        let local = core_review::Record::new(
+            "Local.md#^two",
+            OffsetDateTime::UNIX_EPOCH + Duration::days(1),
+            Rating::Good,
+            "web",
+            "local-review",
+        )
+        .unwrap();
+        // The pull advanced the records to revision 2 without refreshing the study view.
+        history.advance(&local, 3, &scheduler);
+        let (_, states) = history.sync(3, &[remote, local], &scheduler);
+        assert_eq!(states.len(), 2);
+        assert!(states.contains_key("Remote.md#^one"));
+    }
 
     fn date(year: i32, month: u8, day: u8) -> Date {
         Date::from_calendar_date(year, time::Month::try_from(month).unwrap(), day).unwrap()

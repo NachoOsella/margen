@@ -536,6 +536,17 @@ impl<C: CacheBackend> WebVaultStore<C> {
             .await
             .map_err(WebStoreError::Cache)?;
         files.retain(|path, _| VaultPath::new(path).is_ok());
+        let queued_files = self.meta.dirty_paths.len();
+        self.meta
+            .dirty_paths
+            .retain(|path| files.contains_key(path));
+        if self.meta.dirty_paths.len() != queued_files {
+            // Missing cached bytes are not an explicit deletion. Reconcile against the tree
+            // even if the remote ref is unchanged, so we can recover any remote copy.
+            self.meta.etag = None;
+            self.meta.last_commit = None;
+            split_needed = true;
+        }
         self.files = Arc::new(files);
 
         // Merge bases stay in the cache until a three-way merge reads the one it needs. Loading
@@ -1048,23 +1059,30 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// The derived views follow the deleted note alone, like a save: the rest of the index, the
     /// other cards and the study logs are left as they are.
     pub async fn delete_note(&mut self, path: &VaultPath) -> Result<(), WebStoreError> {
+        self.delete_cached_file(path).await?;
+        self.save_meta().await
+    }
+
+    async fn delete_cached_file(&mut self, path: &VaultPath) -> Result<(), WebStoreError> {
         let raw = path.as_str().to_owned();
-        if self.files_mut().remove(&raw).is_some() {
+        if self.files.contains_key(&raw) {
             self.cache
                 .delete_file(&raw)
                 .await
                 .map_err(WebStoreError::Cache)?;
+            self.files_mut().remove(&raw);
         }
         self.meta.dirty_paths.remove(&raw);
-        self.meta.deleted_paths.insert(raw);
+        if self.meta.sync_state.blob(path).is_some() {
+            self.meta.deleted_paths.insert(raw);
+        }
         self.refresh_unparsed_path(path);
-        self.save_meta().await?;
         Ok(())
     }
 
     /// Appends one review to the append-only study log and queues it for the next push.
     ///
-    /// The log keeps its canonical order and a retried line with the same bytes stays one line.
+    /// The cached log is append-only. The parsed records remain in canonical order for replay.
     /// Works offline: only the cache is touched.
     pub async fn record_review(
         &mut self,
@@ -1077,41 +1095,31 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 WebStoreError::Sync(format!("the review time is out of range: {error}"))
             })?;
         let raw = REVIEWS_PATH;
-        let current = self.files.get(raw).cloned().unwrap_or_default();
-        // A review newer than every line already recorded keeps the log canonical by gaining one
-        // line at the end, so the history does not have to be parsed and rewritten for it.
-        let (bytes, grew) = match appended_line(&current, &record) {
-            Some(bytes) => (bytes, true),
-            None => {
-                let (mut log, _) = ReviewLog::parse(&String::from_utf8_lossy(&current));
-                let before = log.len();
-                log.push(record.clone()).map_err(|error| {
-                    WebStoreError::Sync(format!("the review does not fit the log: {error}"))
-                })?;
-                // A byte-identical retry keeps one line, and its record is already in the view.
-                (log.to_jsonl().into_bytes(), log.len() == before + 1)
-            }
-        };
-        self.files_mut().insert(raw.to_owned(), bytes.clone());
+        let line = record.to_jsonl().map_err(|error| {
+            WebStoreError::Sync(format!("the review does not fit the log: {error}"))
+        })?;
+        let mut bytes = self.files.get(raw).cloned().unwrap_or_default();
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(line.as_bytes());
         self.cache
             .put_file(raw, &bytes)
             .await
             .map_err(WebStoreError::Cache)?;
+        self.files_mut().insert(raw.to_owned(), bytes);
         self.meta.dirty_paths.insert(raw.to_owned());
+        self.meta.deleted_paths.remove(raw);
         self.records_revision += 1;
-        if grew {
-            // One line joined the log, so one record joins the parsed view: cloning the whole
-            // history per rating is what made a review cost scale with the vault's age.
-            let at = self
-                .review_records
-                .partition_point(|stored| stored < &record);
-            self.review_records.insert(at, record.clone());
-            self.study.get_mut().advance(
-                &record,
-                self.records_revision,
-                &core_review::Scheduler::new(),
-            );
-        }
+        let at = self
+            .review_records
+            .partition_point(|stored| stored <= &record);
+        self.review_records.insert(at, record.clone());
+        self.study.get_mut().advance(
+            &record,
+            self.records_revision,
+            &core_review::Scheduler::new(),
+        );
         // A review changes the study log, not the notes: the reader, the explorer and the note
         // index keep the revision that publishes their caches, and the study views refresh from
         // the new records this event already carries.
@@ -1126,38 +1134,32 @@ impl<C: CacheBackend> WebVaultStore<C> {
         copy_path: &str,
         use_copy: bool,
     ) -> Result<(), WebStoreError> {
-        self.meta.conflict_copies.retain(|known| known != copy_path);
-        if use_copy
-            && let (Some(original), Some(bytes)) = (
-                original_of_conflict_copy(copy_path),
-                self.files.get(copy_path).cloned(),
-            )
+        if !self
+            .meta
+            .conflict_copies
+            .iter()
+            .any(|known| known == copy_path)
         {
-            self.files_mut().insert(original.clone(), bytes.clone());
-            self.cache
-                .put_file(&original, &bytes)
-                .await
-                .map_err(WebStoreError::Cache)?;
-            self.meta.dirty_paths.insert(original.clone());
-            self.pending_paths.insert(original);
+            return Ok(());
         }
-        if self.files_mut().remove(copy_path).is_some() {
-            self.cache
-                .delete_file(copy_path)
-                .await
-                .map_err(WebStoreError::Cache)?;
-            let copy = VaultPath::new(copy_path)
-                .map_err(|error| WebStoreError::Sync(format!("bad conflict copy path: {error}")))?;
-            if self.meta.sync_state.blob(&copy).is_some() {
-                // The copy reached the remote; removing it locally must remove it there too.
-                self.meta.deleted_paths.insert(copy_path.to_owned());
-            }
-            self.meta.sync_state.remove(&copy);
-            self.state_dirty = true;
-            self.drop_base(&copy).await?;
-            self.pending_paths.insert(copy_path.to_owned());
+        let copy = VaultPath::new(copy_path)
+            .map_err(|error| WebStoreError::Sync(format!("bad conflict copy path: {error}")))?;
+        if use_copy {
+            let original = original_of_conflict_copy(copy_path)
+                .and_then(|original| VaultPath::new(&original).ok())
+                .ok_or_else(|| WebStoreError::Sync(format!("no original path for {copy}")))?;
+            let bytes = self
+                .files
+                .get(copy_path)
+                .cloned()
+                .ok_or_else(|| WebStoreError::Sync(format!("missing conflict copy: {copy}")))?;
+            self.write_file(&original, &bytes).await?;
+            self.meta.dirty_paths.insert(original.as_str().to_owned());
+            self.meta.deleted_paths.remove(original.as_str());
         }
         self.apply_pending_views().await?;
+        self.delete_cached_file(&copy).await?;
+        self.meta.conflict_copies.retain(|known| known != copy_path);
         self.save_meta().await?;
         Ok(())
     }
@@ -1275,9 +1277,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         if self.pending_paths.is_empty() {
             return Ok(());
         }
-        let paths: Vec<String> = std::mem::take(&mut self.pending_paths)
-            .into_iter()
-            .collect();
+        let paths: Vec<String> = self.pending_paths.iter().cloned().collect();
         let mut used: Option<HashSet<String>> = None;
         let mut reviews = false;
         let mut exams = false;
@@ -1343,6 +1343,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
         if exams {
             self.reload_exams();
         }
+        self.pending_paths.clear();
         Ok(())
     }
 
@@ -1407,11 +1408,22 @@ impl<C: CacheBackend> WebVaultStore<C> {
         bytes: &[u8],
         sha: &str,
     ) -> Result<(), WebStoreError> {
-        self.meta.sync_state.set_blob(path, sha);
-        self.state_dirty = true;
+        self.remember_remote(path, bytes, sha).await?;
         self.meta.dirty_paths.remove(path.as_str());
         self.meta.deleted_paths.remove(path.as_str());
-        self.store_base(path, bytes).await
+        Ok(())
+    }
+
+    async fn remember_remote(
+        &mut self,
+        path: &VaultPath,
+        bytes: &[u8],
+        sha: &str,
+    ) -> Result<(), WebStoreError> {
+        self.store_base(path, bytes).await?;
+        self.meta.sync_state.set_blob(path, sha);
+        self.state_dirty = true;
+        Ok(())
     }
 
     /// Caches `bytes` as the merge base of `path`.
@@ -1421,11 +1433,13 @@ impl<C: CacheBackend> WebVaultStore<C> {
     async fn store_base(&mut self, path: &VaultPath, bytes: &[u8]) -> Result<(), WebStoreError> {
         // The index of bases is written as a split record (empty, since a base is read from the
         // cache on demand), so every cache that synced carries the same record set.
-        self.bases_dirty = true;
         self.cache
             .put_meta(&base_meta_key(path.as_str()), bytes)
             .await
-            .map_err(WebStoreError::Cache)
+            .map_err(WebStoreError::Cache)?;
+        self.bases.remove(path.as_str());
+        self.bases_dirty = true;
+        Ok(())
     }
 
     /// Forgets the merge base of `path`.
@@ -1606,7 +1620,8 @@ impl<C: CacheBackend> WebVaultStore<C> {
                         } else {
                             self.write_file(path, &merged).await?;
                             self.meta.dirty_paths.insert(path.as_str().to_owned());
-                            self.store_base(path, &remote_bytes).await?;
+                            self.remember_remote(path, &remote_bytes, remote_sha)
+                                .await?;
                         }
                     } else if let Some(merged) = self.merge_text(path, &local, &remote_bytes).await
                     {
@@ -1618,18 +1633,19 @@ impl<C: CacheBackend> WebVaultStore<C> {
                             let merged = merged.into_bytes();
                             self.write_file(path, &merged).await?;
                             self.meta.dirty_paths.insert(path.as_str().to_owned());
-                            self.store_base(path, &remote_bytes).await?;
+                            self.remember_remote(path, &remote_bytes, remote_sha)
+                                .await?;
                         }
                     } else {
                         // Conflict: keep the local note, save the remote bytes as a copy.
                         let copy = new_conflict_copy(path, &date, &taken)?;
                         taken.insert(copy.clone());
                         self.write_file(&copy, &remote_bytes).await?;
-                        self.store_base(&copy, &remote_bytes).await?;
                         self.meta.dirty_paths.insert(copy.as_str().to_owned());
                         self.meta.conflict_copies.push(copy.as_str().to_owned());
                         self.meta.dirty_paths.insert(path.as_str().to_owned());
-                        self.store_base(path, &remote_bytes).await?;
+                        self.remember_remote(path, &remote_bytes, remote_sha)
+                            .await?;
                     }
                 }
                 Some(_) => {
@@ -1646,9 +1662,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
                     let copy = new_conflict_copy(path, &date, &taken)?;
                     taken.insert(copy.clone());
                     self.write_file(&copy, &bytes).await?;
-                    self.store_base(&copy, &bytes).await?;
                     self.meta.dirty_paths.insert(copy.as_str().to_owned());
                     self.meta.conflict_copies.push(copy.as_str().to_owned());
+                    self.remember_remote(path, &bytes, remote_sha).await?;
                 }
                 None => {
                     // A new remote file.
@@ -1727,39 +1743,25 @@ impl<C: CacheBackend> WebVaultStore<C> {
         now_unix: i64,
     ) -> Result<usize, WebStoreError> {
         let ignore = self.ignore();
-        let mut deletes: Vec<String> = Vec::new();
-        let mut writes: Vec<(String, Vec<u8>)> = Vec::new();
-
-        for path in &self.meta.dirty_paths {
-            match self.files.get(path) {
-                Some(bytes) if (bytes.len() as u64) <= MAX_SYNC_BYTES => {
-                    writes.push((path.clone(), bytes.clone()));
-                }
-                Some(_) => {
-                    // Too large to upload; stays queued for the user to exclude or move.
-                }
-                None => deletes.push(path.clone()),
-            }
-        }
-        for path in &self.meta.deleted_paths {
-            if !self.files.contains_key(path) {
-                deletes.push(path.clone());
-            }
-        }
-
-        let mut changes: Vec<FileChange> = Vec::new();
-        for path in &deletes {
-            if let Ok(vault_path) = VaultPath::new(path)
-                && !ignore.is_file_ignored(&vault_path)
+        let deletes: Vec<VaultPath> = self
+            .meta
+            .deleted_paths
+            .iter()
+            .filter(|path| !self.files.contains_key(*path))
+            .filter_map(|path| VaultPath::new(path).ok())
+            .filter(|path| !ignore.is_file_ignored(path))
+            .collect();
+        let mut changes: Vec<FileChange> = deletes
+            .iter()
+            .map(|path| FileChange::delete(path.as_str().to_owned()))
+            .collect();
+        for raw in &self.meta.dirty_paths {
+            if let Ok(path) = VaultPath::new(raw)
+                && !ignore.is_file_ignored(&path)
+                && let Some(bytes) = self.files.get(raw)
+                && (bytes.len() as u64) <= MAX_SYNC_BYTES
             {
-                changes.push(FileChange::delete(path.clone()));
-            }
-        }
-        for (path, bytes) in &writes {
-            if let Ok(vault_path) = VaultPath::new(path)
-                && !ignore.is_file_ignored(&vault_path)
-            {
-                changes.push(FileChange::write(path.clone(), bytes.clone()));
+                changes.push(FileChange::write(raw.clone(), bytes.clone()));
             }
         }
 
@@ -1769,7 +1771,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
         let Some(parent) = self.meta.last_commit.clone() else {
             return Ok(0);
         };
-        let message = commit_message(writes.len(), WEB_DEVICE, &format_utc_minutes(now_unix));
+        let message = commit_message(
+            changes.len() - deletes.len(),
+            WEB_DEVICE,
+            &format_utc_minutes(now_unix),
+        );
         let batch = Batch::new(branch, parent, message, changes);
         let outcome = client
             .commit_batch(repo, &batch)
@@ -1795,14 +1801,11 @@ impl<C: CacheBackend> WebVaultStore<C> {
             uploaded += 1;
         }
         for path in &deletes {
-            let Ok(vault_path) = VaultPath::new(path) else {
-                continue;
-            };
-            self.meta.sync_state.remove(&vault_path);
+            self.meta.sync_state.remove(path);
             self.state_dirty = true;
-            self.meta.dirty_paths.remove(path);
-            self.meta.deleted_paths.remove(path);
-            self.drop_base(&vault_path).await?;
+            self.meta.dirty_paths.remove(path.as_str());
+            self.meta.deleted_paths.remove(path.as_str());
+            self.drop_base(path).await?;
         }
         self.meta.last_commit = Some(outcome.commit);
         self.meta.last_tree = Some(outcome.tree);
@@ -1900,44 +1903,14 @@ async fn walk_tree<H: HttpClient>(
     Ok(remote)
 }
 
-/// Monotonic identity of one review, unique per device per run: 16 hex digits of the review
-/// timestamp and 16 of a counter. A retry of the same review reuses the same line, which the
-/// log deduplicates by bytes.
+/// Identity of one review within this run: 16 hex digits of the review timestamp and 16 of a
+/// counter.
 static REVIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn review_id(now: &OffsetDateTime) -> String {
     let nanos = now.unix_timestamp_nanos() as u64;
     let counter = REVIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("{nanos:016x}{counter:016x}")
-}
-
-/// `current` with `record` as its last line, when the record belongs after every line there.
-///
-/// Only the tail of the log is parsed: a review newer than everything recorded keeps the log in
-/// canonical order by gaining one line, which is the case for every rating. An empty or unreadable
-/// tail, a record that belongs earlier, and a byte-identical retry all return `None`, so the
-/// caller keeps the full parse-and-rewrite path for them.
-fn appended_line(current: &[u8], record: &Record) -> Option<Vec<u8>> {
-    let line = record.to_jsonl().ok()?;
-    if current.is_empty() {
-        return Some(line.into_bytes());
-    }
-    let text = std::str::from_utf8(current).ok()?;
-    let tail = text.trim_end_matches('\n').rsplit('\n').next()?;
-    let (log, problems) = ReviewLog::parse(tail);
-    if !problems.is_empty() {
-        return None;
-    }
-    let last = log.records().last()?;
-    if last >= record {
-        return None;
-    }
-    let mut bytes = current.to_vec();
-    if !text.ends_with('\n') {
-        bytes.push(b'\n');
-    }
-    bytes.extend_from_slice(line.as_bytes());
-    Some(bytes)
 }
 
 /// `YYYY-MM-DD` in UTC, for conflict copy names.

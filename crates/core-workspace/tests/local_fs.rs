@@ -177,7 +177,7 @@ fn a_seeded_index_keeps_the_records_the_listing_proves_untouched() {
     write(root, "Kept.md", "kept\n");
     write(root, "Touched.md", "short\n");
     let (seed, listed) = read_vault(&storage);
-    let revision = seed.revision();
+    let original = seed.clone();
 
     write(root, "Touched.md", "other\n");
     stamp(
@@ -194,6 +194,10 @@ fn a_seeded_index_keeps_the_records_the_listing_proves_untouched() {
             .source(),
         "other\n"
     );
-    // One note was read and parsed again; the untouched one kept the record it was seeded with.
-    assert_eq!(workspace.index().revision(), revision + 1);
+    let kept = &path("Kept.md");
+    // Unchanged notes keep their shared source instead of allocating new text by reparsing.
+    assert!(std::ptr::eq(
+        workspace.index().note(kept).unwrap().source(),
+        original.note(kept).unwrap().source(),
+    ));
 }

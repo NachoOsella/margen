@@ -466,7 +466,7 @@ fn index_vault(root: &Path, plans: &[NotePlan]) -> Result<IndexReport, Box<dyn E
     let unresolved = index.unresolved_links().len();
     let with_backlinks = index
         .notes()
-        .filter(|note| !index.backlinks(&note.path).is_empty())
+        .filter(|note| index.backlink_count(&note.path) != 0)
         .count();
 
     if index.len() != plans.len() {

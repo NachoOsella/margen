@@ -304,7 +304,10 @@ fn scan_selected<'a>(index: &'a Index, query: &Query, positions: &[u32]) -> Vec<
     let mut found: Vec<u32> = Vec::with_capacity(positions.len());
     let mut notes: Vec<&Note> = Vec::with_capacity(positions.len());
     for (position, note) in index.notes.values().enumerate() {
-        if wanted.peek() != Some(&(position as u32)) {
+        let Some(&target) = wanted.peek() else {
+            break;
+        };
+        if target != position as u32 {
             continue;
         }
         wanted.next();
@@ -1242,6 +1245,20 @@ mod tests {
         ] {
             session_matches(&mut session, &index, query, 60, SearchOptions::default());
         }
+    }
+
+    #[test]
+    fn a_session_does_not_reuse_results_across_diverging_snapshots() {
+        let note = path("Note.md");
+        let mut left = Index::new();
+        left.upsert(note.clone(), "old text");
+        let mut right = left.clone();
+        left.upsert(note.clone(), "still old");
+        right.upsert(note.clone(), "new text");
+
+        let mut session = SearchSession::default();
+        assert!(session.search(&left, "new", 10).unwrap().is_empty());
+        assert_eq!(session.search(&right, "new", 10).unwrap()[0].path, note);
     }
 
     #[test]
