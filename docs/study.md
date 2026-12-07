@@ -42,6 +42,12 @@ Duplicate texts do not inherit by order: with `Q :: First` and `Q :: Second`, ed
 
 An older build wrote `cards.tsv` lines of three fields: note path, a hash of the card kind, question and occurrence, and the id. Those lines stay in the file and are read for migration only. A card takes such an id when its question is unique in the note, unchanged, and no current-format line records the id; it is then recorded again in the current format. Cards whose question repeats in the note do not migrate, because the old hash told them apart by order. Migration never writes a note.
 
+## Flashcards from a folder with AI
+
+On desktop, right-click a folder and choose **Flashcards from a folder**, or use the same action in the AI sidebar. Enter optional instructions such as `Focus on definitions and use short answers`, then choose **Generate flashcards**. Margen sends the folder's Markdown notes, including subfolders, to ChatGPT one note at a time. Cards follow the language of their source unless you ask for another language.
+
+Review the suggestions and uncheck any you don't want. **Save to AI Flashcards** adds the selected cards to `AI Flashcards.md` at the root of the vault. Suggestions from a single note go to the same file. Each group links to its source note. Study mode reads the AI cards from the central file; handwritten cards stay where they are.
+
 ## Reviews and exams
 
 - **Daily session.** Show due cards and a configurable number of new ones (`[study] new_cards_per_day`, 20 by default). Reveal with Space and rate with `1` through `4`: Again, Hard, Good, Easy. FSRS schedules the next review using `[study] desired_retention` (0.90 by default). Users can open the source note and filter by subject, exam, or note.
