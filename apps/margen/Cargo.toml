@@ -25,6 +25,8 @@ core-workspace = { workspace = true }
 # row so the highlight is exactly the match that ranked it.
 nucleo-matcher = "0.3.1"
 rune = { workspace = true, features = ["native-file-dialog"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # `core-review` takes every timestamp from the caller, so the app needs the type to read the clock.
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 # `reqwest` needs a runtime to drive its futures. Only the current-thread scheduler is enabled
@@ -42,4 +44,3 @@ rustix = { version = "1.1", features = ["fs", "process"] }
 # Sync tests drive a scripted GitHub through `HttpClient`; both crates are already in the build
 # through `core-github`, so this adds no download.
 base64 = "0.22"
-serde_json = "1.0"
