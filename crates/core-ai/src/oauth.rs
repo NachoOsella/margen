@@ -324,6 +324,7 @@ pub async fn exchange_code(
         account_email: labels.email,
         account_name: labels.name,
         scopes: scopes(token.scope.as_deref().unwrap_or_default()),
+        api_key: None,
     })
 }
 

@@ -71,3 +71,17 @@ pub trait HttpClient {
         on_chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
     ) -> Result<StreamHead, TransportError>;
 }
+
+impl<T: HttpClient + ?Sized> HttpClient for &T {
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        (**self).request(request).await
+    }
+
+    async fn request_stream(
+        &self,
+        request: HttpRequest,
+        on_chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<()>,
+    ) -> Result<StreamHead, TransportError> {
+        (**self).request_stream(request, on_chunk).await
+    }
+}

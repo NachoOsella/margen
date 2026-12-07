@@ -22,6 +22,13 @@ use crate::warn::{Warning, WarningKind, Warnings};
 pub mod commands {
     pub const OPEN_AI: &str = "ai:open";
     pub const AI_SUGGEST_FLASHCARDS: &str = "ai:suggest-flashcards";
+    pub const AI_FOLDER_FLASHCARDS: &str = "ai:folder-flashcards";
+    /// Open the inline AI bar at the editor cursor or selection.
+    pub const AI_INLINE: &str = "ai:inline";
+    /// Start a new AI conversation.
+    pub const AI_NEW_CHAT: &str = "ai:new-chat";
+    /// Switch the AI panel between Ask and Agent.
+    pub const AI_TOGGLE_MODE: &str = "ai:toggle-mode";
     /// Jump to a note by name.
     pub const QUICK_SWITCHER: &str = "switcher:open";
     /// Run any command.
@@ -813,6 +820,8 @@ const DEFAULT_HOTKEYS: &[(&str, &[&str])] = &[
     (commands::ZOOM_IN, &["Mod+="]),
     (commands::ZOOM_OUT, &["Mod+-"]),
     (commands::RESET_ZOOM, &["Mod+0"]),
+    (commands::OPEN_AI, &["Mod+Shift+A"]),
+    (commands::AI_INLINE, &["Mod+K"]),
 ];
 
 /// The VS Code preset. Every command the default map binds is overridden, so no key of the

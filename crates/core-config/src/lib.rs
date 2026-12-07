@@ -126,8 +126,9 @@ pub use keys::{
     Chord, ChordError, Conflict, HotkeyPreset, Key, KeySequence, Keybindings, Modifiers, Platform,
 };
 pub use settings::{
-    Ai, Appearance, DailyNotes, Editor, Files, General, Language, LinkFormat, MotionPreference,
-    NewNoteLocation, Settings, Study, ThemeMode, ViewMode,
+    AI_MAX_AGENT_STEPS, AI_MIN_AGENT_STEPS, Ai, AiMode, AiPedagogy, Appearance, DailyNotes, Editor,
+    FlashcardTarget, Files, General, Language, LinkFormat, MotionPreference, NewNoteLocation,
+    Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{
     ColorError, DEFAULT_THEME, MarkdownColors, Rgba, Theme, ThemePreset, load_theme,

@@ -532,12 +532,64 @@ impl Appearance {
     }
 }
 
-/// Optional AI preferences. Credentials are never part of vault settings.
+/// Whether the AI panel only answers (Ask) or may call tools over several steps (Agent).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiMode {
+    /// Answers from the visible context only.
+    Ask,
+    /// Multi-step tool use with read tools and reviewable proposals.
+    #[default]
+    Agent,
+}
+
+/// The study style the assistant follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiPedagogy {
+    /// A helpful assistant.
+    #[default]
+    Standard,
+    /// Progressive hints without giving the answer away.
+    SocraticTutor,
+    /// Checks the student's own explanation against the notes.
+    Feynman,
+    /// Exam practice with rubric-based grading.
+    ExamCoach,
+}
+
+/// Where accepted AI flashcards go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashcardTarget {
+    /// One central note, `AI Flashcards.md`.
+    #[default]
+    CentralFile,
+    /// The note the cards came from.
+    CurrentNote,
+}
+
+/// Fewest and most agent steps a vault may ask for.
+pub const AI_MIN_AGENT_STEPS: u8 = 1;
+pub const AI_MAX_AGENT_STEPS: u8 = 16;
+
+/// Optional AI preferences. Credentials are never part of vault settings: API keys and OAuth
+/// tokens live in the device-local `ai-auth.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Ai {
     pub enabled: bool,
     pub model: String,
+    /// `chatgpt`, `openai` (API key) or `ollama`.
     pub provider: String,
+    pub mode: AiMode,
+    pub pedagogy: AiPedagogy,
+    /// Whether agent read tools may inspect the vault.
+    pub allow_vault_reads: bool,
+    /// Model requests per agent turn, within `1..=16`.
+    pub max_agent_steps: u8,
+    /// Custom endpoint for the `openai` or `ollama` provider. Empty means the default.
+    pub base_url: String,
+    pub flashcard_target: FlashcardTarget,
 }
 
 impl Default for Ai {
@@ -546,6 +598,12 @@ impl Default for Ai {
             enabled: false,
             model: String::new(),
             provider: "chatgpt".into(),
+            mode: AiMode::Agent,
+            pedagogy: AiPedagogy::Standard,
+            allow_vault_reads: true,
+            max_agent_steps: 8,
+            base_url: String::new(),
+            flashcard_target: FlashcardTarget::CentralFile,
         }
     }
 }
@@ -558,10 +616,43 @@ impl Ai {
             enabled: reader::take(warnings, "ai", &mut table, "enabled", defaults.enabled),
             model: reader::take(warnings, "ai", &mut table, "model", defaults.model),
             provider: reader::take(warnings, "ai", &mut table, "provider", defaults.provider),
+            mode: reader::take(warnings, "ai", &mut table, "mode", defaults.mode),
+            pedagogy: reader::take(warnings, "ai", &mut table, "pedagogy", defaults.pedagogy),
+            allow_vault_reads: reader::take(
+                warnings,
+                "ai",
+                &mut table,
+                "allow_vault_reads",
+                defaults.allow_vault_reads,
+            ),
+            max_agent_steps: max_agent_steps(warnings, &mut table, defaults.max_agent_steps),
+            base_url: reader::take(warnings, "ai", &mut table, "base_url", defaults.base_url),
+            flashcard_target: reader::take(
+                warnings,
+                "ai",
+                &mut table,
+                "flashcard_target",
+                defaults.flashcard_target,
+            ),
         };
         reader::unknown(warnings, "ai", &table);
         ai
     }
+}
+
+/// A step limit within `1..=16`. Out-of-range values are clamped with a warning.
+fn max_agent_steps(warnings: &mut Warnings, table: &mut Table, default: u8) -> u8 {
+    let value: i64 = reader::take(warnings, "ai", table, "max_agent_steps", i64::from(default));
+    let clamped = value.clamp(i64::from(AI_MIN_AGENT_STEPS), i64::from(AI_MAX_AGENT_STEPS));
+    if clamped != value {
+        warnings.invalid(
+            "ai.max_agent_steps",
+            format!(
+                "expected {AI_MIN_AGENT_STEPS} to {AI_MAX_AGENT_STEPS}, found {value}; using {clamped}"
+            ),
+        );
+    }
+    clamped as u8
 }
 
 /// Vault settings, read from `.app/settings.toml`.
