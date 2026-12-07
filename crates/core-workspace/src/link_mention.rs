@@ -2,6 +2,7 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use core_config::LinkFormat;
+use core_index::Index;
 use core_markdown::{Block, BlockKind};
 use core_vault::VaultPath;
 
@@ -96,16 +97,7 @@ pub fn link_mention_in_source(
                 format!("[[{target}{separator}{matched}]]")
             }
         }
-        LinkFormat::Markdown => {
-            let label = matched
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]");
-            format!(
-                "[{label}]({})",
-                relative_destination(source_path, target_path)
-            )
-        }
+        LinkFormat::Markdown => relative_markdown_link(source_path, target_path, matched),
     };
     let mut updated = source.to_owned();
     updated.replace_range(span, &link);
@@ -160,6 +152,25 @@ fn folded_prefix_len(text: &str, folded: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Links to a note with a wikilink when it resolves unambiguously. Falls back to a
+/// relative Markdown link for filenames that a wikilink cannot represent.
+pub fn note_link(index: &Index, source: &VaultPath, target: &VaultPath) -> String {
+    let path = target.as_str();
+    if unsafe_wikilink_reason(path).is_none() && index.resolve(source, path) == Some(target) {
+        format!("[[{path}]]")
+    } else {
+        relative_markdown_link(source, target, &path.replace(['\r', '\n'], " "))
+    }
+}
+
+fn relative_markdown_link(source: &VaultPath, target: &VaultPath, label: &str) -> String {
+    let label = label
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    format!("[{label}]({})", relative_destination(source, target))
 }
 
 fn relative_destination(source: &VaultPath, target: &VaultPath) -> String {
@@ -251,6 +262,18 @@ mod tests {
         );
         let links = core_markdown::link_occurrences(&core_markdown::parse(&updated));
         assert_eq!(links[0].alias.as_deref(), Some("A mention"));
+    }
+
+    #[test]
+    fn note_link_falls_back_to_markdown_when_filename_contains_a_wikilink_delimiter() {
+        let from = VaultPath::new("AI Flashcards.md").unwrap();
+        let to = VaultPath::new("Units/Fotosíntesis #2.md").unwrap();
+        let mut index = Index::new();
+        index.upsert(to.clone(), "Content");
+        assert_eq!(
+            note_link(&index, &from, &to),
+            "[Units/Fotosíntesis #2.md](Units/Fotos%C3%ADntesis%20%232.md)"
+        );
     }
 
     #[test]

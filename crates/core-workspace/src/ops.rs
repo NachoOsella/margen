@@ -48,6 +48,42 @@ impl<S: Storage> Workspace<S> {
         }
     }
 
+    /// Writes a Markdown note only if it still holds `previous`, or creates it when `previous`
+    /// is `None` and the path is vacant. Updates the index only after the write succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the storage refuses the write, the note changed on disk, or the path is not Markdown.
+    pub async fn write_note_if(
+        &mut self,
+        path: &VaultPath,
+        previous: Option<&str>,
+        source: &str,
+    ) -> Result<()> {
+        if !path.is_markdown() {
+            return Err(VaultError::InvalidPath {
+                path: path.to_string(),
+                reason: "the path must be a Markdown note",
+            }
+            .into());
+        }
+        if let Some(previous) = previous {
+            if self
+                .storage
+                .replace_if(path, previous.as_bytes(), source.as_bytes())
+                .await?
+                == ReplaceOutcome::Changed
+            {
+                return Err(WorkspaceError::ChangedOnDisk { path: path.clone() });
+            }
+        } else {
+            self.storage.create_new(path, source.as_bytes()).await?;
+            self.insert_path(path, false);
+        }
+        self.index_mut().upsert(path.clone(), source);
+        Ok(())
+    }
+
     /// Creates a folder named `Untitled`, or `Untitled 1`... when those names are taken in
     /// `parent`. `None` means the vault root.
     ///

@@ -70,7 +70,7 @@ pub use bookmarks::{BOOKMARKS_PATH, Bookmark, Bookmarks, BookmarksError};
 pub use change::Change;
 pub use clock::Timestamp;
 pub use error::{Result, WorkspaceError};
-pub use link_mention::link_mention_in_source;
+pub use link_mention::{link_mention_in_source, note_link};
 pub use ops::DailyNote;
 pub use rename::{RenameReport, RewritePlan, RewriteReport};
 pub use template::render_template;
