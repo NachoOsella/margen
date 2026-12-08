@@ -20,6 +20,8 @@ pub enum VimReadingAction {
     NextHeading(usize),
     PrevHeading(usize),
     OpenFind,
+    /// `?`: Find, with `n` stepping backward.
+    OpenFindBackward,
     FindNext,
     FindPrev,
     EnterEditMode,
@@ -37,8 +39,7 @@ pub enum VimReadingAction {
 }
 
 /// Canonical action IDs and their primary default sequences. Empty means unbound.
-/// In the reader the pane to the left is the explorer, so `<C-w>h` defaults to
-/// `focus_explorer`. Bind `focus_pane_left` explicitly to request relative pane focus.
+/// `<C-w>h` focuses the explorer directly; `<C-h>` moves relative to the current pane.
 pub const READING_ACTIONS: &[(&str, &str)] = &[
     ("scroll_down", "j"),
     ("scroll_up", "k"),
@@ -51,6 +52,7 @@ pub const READING_ACTIONS: &[(&str, &str)] = &[
     ("next_heading", "]]"),
     ("prev_heading", "[["),
     ("open_find", "/"),
+    ("open_find_backward", "?"),
     ("find_next", "n"),
     ("find_prev", "N"),
     ("enter_edit", "i"),
@@ -61,7 +63,7 @@ pub const READING_ACTIONS: &[(&str, &str)] = &[
     ("prev_tab", "gT"),
     ("close_tab", "x"),
     ("focus_explorer", "<C-w>h"),
-    ("focus_pane_left", ""),
+    ("focus_pane_left", "<C-h>"),
     ("focus_pane_right", "<C-w>l"),
     ("cycle_pane", "<C-w>w"),
     ("quick_switcher", ""),
@@ -77,6 +79,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("enter_edit", "a"),
     ("go_back", "H"),
     ("go_forward", "L"),
+    ("focus_pane_right", "<C-l>"),
 ];
 
 impl VimReadingAction {
@@ -94,6 +97,7 @@ impl VimReadingAction {
             Self::NextHeading(_) => "next_heading",
             Self::PrevHeading(_) => "prev_heading",
             Self::OpenFind => "open_find",
+            Self::OpenFindBackward => "open_find_backward",
             Self::FindNext => "find_next",
             Self::FindPrev => "find_prev",
             Self::EnterEditMode => "enter_edit",
@@ -157,6 +161,7 @@ impl VimReadingEngine {
             "next_heading" => NextHeading(count),
             "prev_heading" => PrevHeading(count),
             "open_find" => OpenFind,
+            "open_find_backward" => OpenFindBackward,
             "find_next" => FindNext,
             "find_prev" => FindPrev,
             "enter_edit" => EnterEditMode,

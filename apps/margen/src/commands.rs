@@ -222,7 +222,11 @@ fn focus_explorer(state: &mut State, tx: &mut Tx) {
     });
     if let Some(path) = target {
         state.reveal_ancestors(&path);
-        tx.focus(format!("tree:{path}"), true);
+        // The tree builds only the rows near its viewport: reveal the row, then focus it once
+        // it is mounted.
+        let key = format!("tree:{path}");
+        tx.scroll_into_view_in(crate::sidebar::TREE_SCROLL, key.clone());
+        tx.focus_when_shown(key, true);
     }
 }
 

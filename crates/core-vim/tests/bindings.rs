@@ -42,7 +42,10 @@ fn reading_honors_counts_defaults_and_custom_overrides() {
         ("2]]", Action(VimReadingAction::NextHeading(2))),
         ("gt", Action(VimReadingAction::NextTab)),
         ("gg", Action(VimReadingAction::ScrollTop)),
+        ("<C-h>", Action(VimReadingAction::FocusPaneLeft)),
+        ("<C-l>", Action(VimReadingAction::FocusPaneRight)),
         ("<C-w>h", Action(VimReadingAction::FocusExplorer)),
+        ("<C-w>l", Action(VimReadingAction::FocusPaneRight)),
         ("<C-w>w", Action(VimReadingAction::CyclePane)),
         ("<S-Space>", Action(VimReadingAction::PageUp)),
         ("g<Esc>", Pending(String::new())),
@@ -58,6 +61,8 @@ fn reading_honors_counts_defaults_and_custom_overrides() {
     config.reading.extend([
         ("q".into(), "quick_switcher".into()),
         ("gg".into(), "".into()),
+        ("<C-h>".into(), "focus_pane_right".into()),
+        ("<C-l>".into(), "focus_pane_left".into()),
         ("<C-w>h".into(), "focus_pane_left".into()),
         ("j".into(), "scroll_up".into()),
         ("kk".into(), "scroll_down".into()),
@@ -65,6 +70,8 @@ fn reading_honors_counts_defaults_and_custom_overrides() {
     for (keys, expected) in [
         ("q", Action(VimReadingAction::QuickSwitcher)),
         ("gg", Ignored),
+        ("<C-h>", Action(VimReadingAction::FocusPaneRight)),
+        ("<C-l>", Action(VimReadingAction::FocusPaneLeft)),
         ("<C-w>h", Action(VimReadingAction::FocusPaneLeft)),
         ("3j", Action(VimReadingAction::ScrollUp(12))),
         ("kk", Action(VimReadingAction::ScrollDown(4))),
@@ -83,6 +90,7 @@ fn navigation_honors_counts_focus_and_custom_overrides() {
     let mut engine = VimNavEngine::new();
     let mut config = Vim::default();
     config.navigation.extend([
+        ("<C-l>".into(), "open_search".into()),
         ("Zz".into(), "open_in_new_tab".into()),
         ("D".into(), "".into()),
     ]);
@@ -93,6 +101,8 @@ fn navigation_honors_counts_focus_and_custom_overrides() {
         ("<CR>", Action(VimNavAction::Open)),
         ("zM", Action(VimNavAction::CollapseAll)),
         ("zR", Action(VimNavAction::ExpandAll)),
+        ("<C-h>", Ignored),
+        ("<C-l>", Action(VimNavAction::OpenSearch)),
         ("<C-w>l", Action(VimNavAction::FocusNote)),
         ("<Esc>", Action(VimNavAction::FocusNote)),
         ("g<Esc>", Pending(String::new())),
@@ -151,4 +161,34 @@ fn catalogs_name_reachable_actions() {
             "{id}"
         );
     }
+}
+
+#[test]
+fn navigation_previews_with_space_and_returns_to_note() {
+    let config = Vim::default();
+    for (keys, expected) in [
+        ("<Space>", VimNavAction::Preview),
+        ("<C-l>", VimNavAction::FocusNote),
+        ("<C-w>w", VimNavAction::FocusNote),
+        ("<C-w>l", VimNavAction::FocusNote),
+        ("q", VimNavAction::FocusNote),
+        ("<Esc>", VimNavAction::FocusNote),
+    ] {
+        let mut engine = VimNavEngine::new();
+        let mut outcome = VimNavOutcome::Ignored;
+        for key in parse_sequence(keys).unwrap() {
+            outcome = engine.handle_key(key, &config);
+        }
+        assert_eq!(outcome, VimNavOutcome::Action(expected), "{keys}");
+    }
+}
+
+#[test]
+fn reading_binds_question_mark_to_backward_find() {
+    let mut engine = VimReadingEngine::new();
+    let key = parse_sequence("?").unwrap()[0];
+    assert_eq!(
+        engine.handle_key(key, &Vim::default()),
+        VimReadingOutcome::Action(core_vim::VimReadingAction::OpenFindBackward)
+    );
 }

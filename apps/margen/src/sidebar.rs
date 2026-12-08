@@ -307,6 +307,7 @@ fn explorer(theme: &Theme, state: &State) -> El {
         )
         .virtual_rows_version(version);
     col()
+        .key(TREE_SCROLL)
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -314,6 +315,9 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .scroll(ScrollSpec::default())
         .child(tree)
 }
+
+/// The explorer's scroll viewport, the scope that reveals an unmounted row.
+pub(crate) const TREE_SCROLL: &str = "file-tree-scroll";
 
 /// An open vault with nothing in it: a calm line and the one action that fills it.
 fn empty_explorer(theme: &Theme) -> El {
@@ -424,6 +428,8 @@ struct RowStyle {
     item_active: Color,
     item_hover: Color,
     border: Color,
+    /// The keyboard cursor's tint, so the row Vim or the arrows are on is never in doubt.
+    focus: Color,
     dark: bool,
     /// One row's height, from the interface text size.
     row_height: f32,
@@ -443,6 +449,7 @@ impl RowStyle {
             item_active: theme.item_active,
             item_hover: theme.item_hover,
             border: theme.border,
+            focus: theme.accent,
             dark: theme.dark,
             row_height: theme.tree_row_height(),
         }
@@ -607,6 +614,12 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
         } else {
             style.item_hover
         })
+        // The keyboard's row reads at a glance, apart from the open note's pill: an accent
+        // tint and edge instead of the thin ring.
+        .border(1.0, Color::TRANSPARENT)
+        .focus_fill(style.focus.alpha(0.16))
+        .focus_border(style.focus.alpha(0.85))
+        .no_focus_ring()
         .items_center();
 
     // The context menu is the explorer's own command list: create beside this row, open the
@@ -626,7 +639,7 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
         let target = path.clone();
         row = row.on_press_tx(move |s: &mut State, tx: &mut rune::Tx| {
             let new_tab = tx.mods().cmd || tx.mods().ctrl;
-            s.open_path(&target, new_tab, tx);
+            s.open_path_and_focus(&target, new_tab, tx);
         });
         let middle = path.clone();
         row = row.on_middle_press(move |s: &mut State, tx: &mut rune::Tx| {

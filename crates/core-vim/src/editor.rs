@@ -66,16 +66,32 @@ pub enum VimEditorAction {
     Undo,
     Redo,
     YankToClipboard(String),
-    RequestPasteFromClipboard { before: bool, count: usize },
-    OpenFind { backward: bool },
+    RequestPasteFromClipboard {
+        before: bool,
+        count: usize,
+    },
+    OpenFind {
+        backward: bool,
+    },
     FindNext,
     FindPrev,
-    SearchWordUnderCursor { word: String, backward: bool },
+    SearchWordUnderCursor {
+        word: String,
+        backward: bool,
+    },
     ScrollHalfPageDown,
     ScrollHalfPageUp,
     ScrollPageDown,
     ScrollPageUp,
     CenterCursorLine,
+    /// `zt`: scroll so the caret's line is at the top of the viewport.
+    TopCursorLine,
+    /// `zb`: scroll so the caret's line is at the bottom of the viewport.
+    BottomCursorLine,
+    /// `gj`: one wrapped (visual) line down, which only the host's layout knows.
+    MoveVisualLineDown,
+    /// `gk`: one wrapped (visual) line up.
+    MoveVisualLineUp,
     FoldToggle,
     FoldOpen,
     FoldClose,
@@ -109,6 +125,10 @@ pub const EDITOR_ACTIONS: &[(&str, &str)] = &[
     ("page_down", "<C-f>"),
     ("page_up", "<C-b>"),
     ("center_cursor_line", "zz"),
+    ("top_cursor_line", "zt"),
+    ("bottom_cursor_line", "zb"),
+    ("visual_line_down", "gj"),
+    ("visual_line_up", "gk"),
     ("fold_toggle", "za"),
     ("fold_open", "zo"),
     ("fold_close", "zc"),
@@ -158,6 +178,19 @@ struct Insertion {
     open_line: bool,
 }
 
+impl Insertion {
+    /// An insertion begun without a command, which `.` repeats as `i`.
+    fn fresh() -> Self {
+        Self {
+            setup: None,
+            keys: Vec::new(),
+            changed: false,
+            count: 1,
+            open_line: false,
+        }
+    }
+}
+
 /// Modal state for one editor. Activation and timer scheduling belong to the adapter.
 /// Dot repeats engine-handled edits; text changes made directly by the adapter are not recorded.
 #[derive(Debug, Default)]
@@ -176,6 +209,11 @@ pub struct VimEditorEngine {
     last_change: Option<Repeat>,
     insertion: Option<Insertion>,
     replaying: bool,
+    /// The last Visual selection (mode, origin, cursor), which `gv` restores.
+    last_visual: Option<(VimMode, usize, usize)>,
+    /// The key being dispatched is the physical key just pressed, not one replayed from a
+    /// mapping buffer: in Insert mode the host may type it natively.
+    live: bool,
 }
 
 impl VimEditorEngine {
@@ -197,6 +235,7 @@ impl VimEditorEngine {
     /// Switches mode and clears unfinished input. Flush a buffered insert key with `tick` first
     /// if it belongs in the old note.
     pub fn set_mode(&mut self, mode: VimMode) {
+        self.remember_visual();
         self.mode = mode;
         self.clear_command();
         self.desired_col = None;
@@ -205,6 +244,30 @@ impl VimEditorEngine {
         self.remap_deadline = None;
         self.escape = None;
         self.insertion = None;
+    }
+
+    /// Enters Visual mode over a selection the host made (a mouse drag), from `anchor` to the
+    /// character before `focus`, as if `v` had been pressed and the cursor moved there.
+    /// Returns the inclusive selection the host should show.
+    pub fn begin_visual(&mut self, text: &str, anchor: usize, focus: usize) -> (usize, usize) {
+        self.set_mode(VimMode::Visual);
+        let (origin, cursor) = match anchor.cmp(&focus) {
+            std::cmp::Ordering::Less => (anchor, prev(text, boundary(text, focus))),
+            std::cmp::Ordering::Greater => (prev(text, boundary(text, anchor)), focus),
+            std::cmp::Ordering::Equal => (anchor, focus),
+        };
+        let origin = normal_cursor(text, origin);
+        let cursor = normal_cursor(text, cursor);
+        self.visual = Some((origin, cursor));
+        self.visual_selection(text, origin, cursor)
+    }
+
+    fn remember_visual(&mut self) {
+        if self.mode.visual()
+            && let Some((origin, cursor)) = self.visual
+        {
+            self.last_visual = Some((self.mode, origin, cursor));
+        }
     }
 
     /// Extends the Visual selection after a host-handled cursor move.
@@ -253,8 +316,11 @@ impl VimEditorEngine {
         display
     }
 
-    /// Processes one physical key. Plain editing keys in Insert and Replace produce patches;
-    /// unhandled keys (including platform shortcuts) may be processed by the host editor.
+    /// Processes one physical key. In Insert mode a typing key the engine does not need (no
+    /// buffered escape sequence or mapping) comes back unconsumed with no patches, so the host
+    /// field types it natively; the engine still records it for `.`. Replace mode and keys
+    /// replayed from a buffer produce patches. Unhandled keys (including platform shortcuts)
+    /// may be processed by the host editor.
     pub fn handle_key(
         &mut self,
         text: &str,
@@ -271,7 +337,9 @@ impl VimEditorEngine {
             remap_budget: MAX_REMAP_KEYS,
         };
         self.flush_expired(&mut frame, &mut input);
+        self.live = true;
         let consumed = self.dispatch(&mut frame, event.normalized(), &mut input, 0);
+        self.live = false;
         self.finish(frame, consumed)
     }
 
@@ -460,6 +528,10 @@ impl VimEditorEngine {
         let Some(&first) = keys.first() else {
             return false;
         };
+        // Only the key that just arrived may be typed by the host; buffered keys and mapping
+        // expansions are the engine's to insert.
+        let live = self.live && !expired;
+        self.live = false;
         let matched = found.exact.map(|target| (keys.len(), target)).or_else(|| {
             (1..keys.len()).rev().find_map(|len| {
                 bindings::custom(bindings, &keys[..len])
@@ -487,19 +559,24 @@ impl VimEditorEngine {
             }
             (len, true)
         } else {
+            self.live = live && keys.len() == 1;
             let consumed = self.builtin(frame, first, input);
+            self.live = false;
             if expired && let Some((literal, _)) = self.escape.take() {
                 self.apply_insert(frame, VimKeyEvent::character(literal), true);
             }
             (1, consumed)
         };
-        for &key in &keys[used..] {
+        for (index, &key) in keys.iter().enumerate().skip(used) {
+            self.live = live && index + 1 == keys.len();
             consumed = if expired {
                 self.builtin(frame, key, input)
             } else {
                 self.dispatch(frame, key, input, depth)
             };
+            self.live = false;
         }
+        self.live = live;
         consumed
     }
 
@@ -508,6 +585,7 @@ impl VimEditorEngine {
             return self.insert_key(frame, event, input);
         }
         if event.escape() {
+            self.remember_visual();
             let cursor = self.visual.take().map_or(frame.focus, |(_, cursor)| cursor);
             self.mode = VimMode::Normal;
             self.clear_command();
@@ -680,6 +758,21 @@ impl VimEditorEngine {
             self.desired_col = None;
             return true;
         }
+        if let [prefix, key] = motion_keys
+            && prefix.plain_char() == Some('g')
+            && key.plain_char() == Some('v')
+        {
+            if let Some((mode, origin, cursor)) = self.last_visual {
+                self.remember_visual();
+                self.mode = mode;
+                self.visual = Some((
+                    normal_cursor(&frame.text, origin),
+                    normal_cursor(&frame.text, cursor),
+                ));
+            }
+            self.desired_col = None;
+            return true;
+        }
         if !motion_keys
             .first()
             .is_some_and(|key| motion::vertical(*key))
@@ -727,7 +820,9 @@ impl VimEditorEngine {
                 | VimEditorAction::FindNext
                 | VimEditorAction::FindPrev
                 | VimEditorAction::JumpHeadingNext
-                | VimEditorAction::JumpHeadingPrev => count,
+                | VimEditorAction::JumpHeadingPrev
+                | VimEditorAction::MoveVisualLineDown
+                | VimEditorAction::MoveVisualLineUp => count,
                 _ => 1,
             };
             frame
@@ -973,10 +1068,16 @@ fn editor_action(keys: &[VimKeyEvent]) -> Option<VimEditorAction> {
             }
             _ if key.ctrl('o') => GoBack,
             _ if key.ctrl('i') => GoForward,
+            _ if key.ctrl('h') => FocusPaneLeft,
+            _ if key.ctrl('l') => FocusPaneRight,
             _ => return None,
         }),
         [first, next] => Some(match (first.plain_char(), next.plain_char()) {
             (Some('z'), Some('z')) => CenterCursorLine,
+            (Some('z'), Some('t')) => TopCursorLine,
+            (Some('z'), Some('b')) => BottomCursorLine,
+            (Some('g'), Some('j')) => MoveVisualLineDown,
+            (Some('g'), Some('k')) => MoveVisualLineUp,
             (Some('z'), Some('a')) => FoldToggle,
             (Some('z'), Some('o')) => FoldOpen,
             (Some('z'), Some('c')) => FoldClose,
@@ -1010,6 +1111,10 @@ fn named_action(id: &str) -> Option<VimEditorAction> {
         "page_down" | "scroll_page_down" => ScrollPageDown,
         "page_up" | "scroll_page_up" => ScrollPageUp,
         "center_cursor_line" => CenterCursorLine,
+        "top_cursor_line" => TopCursorLine,
+        "bottom_cursor_line" => BottomCursorLine,
+        "visual_line_down" => MoveVisualLineDown,
+        "visual_line_up" => MoveVisualLineUp,
         "fold_toggle" => FoldToggle,
         "fold_open" => FoldOpen,
         "fold_close" => FoldClose,

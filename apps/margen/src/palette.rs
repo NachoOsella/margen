@@ -418,7 +418,7 @@ fn result_row(theme: &Theme, state: &State, entry: &Entry, selected: bool) -> El
             let path = note.path.as_str().to_owned();
             row = row.on_press_tx(move |state: &mut State, tx: &mut Tx| {
                 state.palette.close();
-                state.open_path(&path, false, tx);
+                state.open_path_and_focus(&path, false, tx);
             });
         }
         Entry::Command(id) => {
@@ -436,7 +436,47 @@ fn parent_folder(path: &str) -> Option<String> {
     path.rsplit_once('/').map(|(folder, _)| folder.to_owned())
 }
 
+/// The letter of a plain Ctrl chord: `Key::Command` off macOS, text with `ctrl` on it.
+fn ctrl_letter(event: &KeyEvent) -> Option<char> {
+    let mods = event.mods;
+    if !mods.ctrl || mods.alt || mods.shift {
+        return None;
+    }
+    match &event.key {
+        Key::Command(character) => Some(character.to_ascii_lowercase()),
+        Key::Text(text) if text.chars().count() == 1 => {
+            text.chars().next().map(|c| c.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// Whether `event` begins a hotkey: Ctrl is the primary modifier off macOS, so Ctrl+P and
+/// Ctrl+K are `Mod+P` and the start of `Mod+K` sequences there, and those keep running.
+fn starts_hotkey(state: &State, event: &KeyEvent) -> bool {
+    let Some(pressed) =
+        crate::binding_chord(event).and_then(|chord| core_config::KeySequence::new(vec![chord]))
+    else {
+        return false;
+    };
+    let platform = state.hotkeys.platform();
+    state.hotkeys.bindings().iter().any(|(_, sequences)| {
+        sequences
+            .iter()
+            .any(|sequence| sequence.starts_with(&pressed, platform))
+    })
+}
+
 fn input_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Ctrl+J/Ctrl+N and Ctrl+K/Ctrl+P walk the list as in Vim, Emacs and most pickers, so the
+    // hands stay on the home row. With Vim on they always do; with it off, a chord a hotkey
+    // owns (Ctrl is `Mod` off macOS: `Mod+P`, `Mod+N`, `Mod+K …`) keeps running its command.
+    let picker = state.settings.config.vim.enabled || !starts_hotkey(state, event);
+    match ctrl_letter(event).filter(|_| picker) {
+        Some('j' | 'n') => return move_selection(state, 1, tx),
+        Some('k' | 'p') => return move_selection(state, -1, tx),
+        _ => {}
+    }
     match event.key {
         Key::Down => move_selection(state, 1, tx),
         Key::Up => move_selection(state, -1, tx),
@@ -480,7 +520,7 @@ fn activate(state: &mut State, mods: Mods, tx: &mut Tx) {
     };
     state.palette.close();
     match pick {
-        Pick::Note(path) => state.open_path(&path, mods.cmd, tx),
+        Pick::Note(path) => state.open_path_and_focus(&path, mods.cmd, tx),
         Pick::Command(id) => commands::run_from_palette(state, id, tx),
     }
 }

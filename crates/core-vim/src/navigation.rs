@@ -18,6 +18,8 @@ pub enum VimNavAction {
     CollapseOrParent,
     ExpandOrOpen,
     Open,
+    /// Opens the highlighted note in the active pane and keeps the keyboard in the explorer.
+    Preview,
     OpenInNewTab,
     NewNote,
     Rename,
@@ -43,6 +45,7 @@ pub const NAV_ACTIONS: &[(&str, &str)] = &[
     ("collapse_or_parent", "h"),
     ("expand_or_open", "l"),
     ("open", "o"),
+    ("preview", "<Space>"),
     ("open_in_new_tab", "t"),
     ("new_note", "a"),
     ("rename", "r"),
@@ -57,7 +60,13 @@ pub const NAV_ACTIONS: &[(&str, &str)] = &[
     ("open_search", "/"),
 ];
 
-const ALIASES: &[(&str, &str)] = &[("open", "<CR>"), ("focus_note", "<C-w>l")];
+const ALIASES: &[(&str, &str)] = &[
+    ("open", "<CR>"),
+    ("focus_note", "<C-l>"),
+    ("focus_note", "<C-w>l"),
+    ("focus_note", "<C-w>w"),
+    ("focus_note", "q"),
+];
 
 impl VimNavAction {
     /// Stable ID accepted as a custom binding target.
@@ -72,6 +81,7 @@ impl VimNavAction {
             Self::CollapseOrParent => "collapse_or_parent",
             Self::ExpandOrOpen => "expand_or_open",
             Self::Open => "open",
+            Self::Preview => "preview",
             Self::OpenInNewTab => "open_in_new_tab",
             Self::NewNote => "new_note",
             Self::Rename => "rename",
@@ -132,6 +142,7 @@ impl VimNavEngine {
             "collapse_or_parent" => CollapseOrParent,
             "expand_or_open" => ExpandOrOpen,
             "open" => Open,
+            "preview" => Preview,
             "open_in_new_tab" => OpenInNewTab,
             "new_note" => NewNote,
             "rename" => Rename,

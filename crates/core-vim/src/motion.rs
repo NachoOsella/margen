@@ -170,6 +170,37 @@ pub(crate) fn word_end(text: &str, mut pos: usize, big: bool, advance: bool) -> 
     pos
 }
 
+/// `ge`: the end of the word before `pos`, skipping whitespace and line breaks.
+fn word_end_backward(text: &str, pos: usize, big: bool) -> usize {
+    let mut pos = pos;
+    if let Some(class) = at_word(text, pos, big)
+        && class != WordClass::Space
+    {
+        while pos > 0 && at_word(text, prev(text, pos), big) == Some(class) {
+            pos = prev(text, pos);
+        }
+        if pos == 0 {
+            return 0;
+        }
+        pos = prev(text, pos);
+    }
+    while pos > 0 && at_word(text, pos, big) == Some(WordClass::Space) {
+        pos = prev(text, pos);
+    }
+    pos
+}
+
+/// The start of the file's last line. A final line break ends the last line rather than
+/// starting an empty one, as Vim counts lines.
+fn last_line_start(text: &str) -> usize {
+    let end = if text.ends_with('\n') {
+        text.len() - 1
+    } else {
+        text.len()
+    };
+    line_start(text, end)
+}
+
 pub(crate) fn blank_line(text: &str, start: usize) -> bool {
     text[start..line_end(text, start)].trim().is_empty()
 }
@@ -350,10 +381,35 @@ pub(crate) fn motion(
     let end = line_end(text, start);
     let mut kind = Kind::Exclusive;
     let to = match keys {
-        [first, second] if first.plain_char() == Some('g') && second.plain_char() == Some('g') => {
-            kind = Kind::Linewise;
-            first_nonblank(text, advance_lines(text, 0, count - 1, true))
-        }
+        [first, second] if first.plain_char() == Some('g') => match second.plain_char()? {
+            'g' => {
+                kind = Kind::Linewise;
+                first_nonblank(text, advance_lines(text, 0, count - 1, true))
+            }
+            key @ ('e' | 'E') => {
+                kind = Kind::Inclusive;
+                let mut pos = at;
+                for _ in 0..count {
+                    let target = word_end_backward(text, pos, key == 'E');
+                    if target == pos {
+                        break;
+                    }
+                    pos = target;
+                }
+                pos
+            }
+            '_' => {
+                kind = Kind::Inclusive;
+                let target = advance_lines(text, start, count - 1, true);
+                let limit = line_end(text, target);
+                text[target..limit]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !c.is_whitespace())
+                    .map_or(target, |(i, _)| target + i)
+            }
+            _ => return None,
+        },
         [event] => match motion_char(*event)? {
             key @ ('h' | 'l') => {
                 let mut pos = at;
@@ -416,7 +472,7 @@ pub(crate) fn motion(
                 let target = if has_count {
                     advance_lines(text, 0, count - 1, true)
                 } else {
-                    text.len()
+                    last_line_start(text)
                 };
                 first_nonblank(text, target)
             }

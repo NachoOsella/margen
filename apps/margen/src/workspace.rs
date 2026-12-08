@@ -744,6 +744,9 @@ fn note(theme: &Theme, state: &State, pane_index: usize, pane: &Pane) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .on_layout(move |state: &mut State, [_, _, _, height]| {
+            state.set_pane_height(pane_index, height);
+        })
         .on_scroll_offset(move |pos: ScrollPos| {
             if let Ok(mut scroll) = live.lock() {
                 *scroll = pos.offset[1];

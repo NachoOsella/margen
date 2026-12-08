@@ -245,6 +245,8 @@ pub struct Pane {
     pub weight: f32,
     /// The width layout gave this pane, in points; the divider reads it to compute the ratio.
     pub width: f32,
+    /// The height layout gave the note viewport, in points: what Vim pages by.
+    pub height: f32,
 }
 
 impl Pane {
@@ -256,6 +258,7 @@ impl Pane {
             tab_list_width: 0.0,
             weight: 1.0,
             width: 0.0,
+            height: 0.0,
         }
     }
 
@@ -732,6 +735,24 @@ impl State {
             && (pane.width - width).abs() > 0.5
         {
             pane.width = width;
+        }
+    }
+
+    pub fn set_pane_height(&mut self, pane: usize, height: f32) {
+        if let Some(pane) = self.panes.get_mut(pane)
+            && (pane.height - height).abs() > 0.5
+        {
+            pane.height = height;
+        }
+    }
+
+    /// Opens `path` as [`State::open_path`] does and, with Vim on, puts the keyboard in the note
+    /// so its motions work at once: the explorer, the quick switcher and bookmarks open notes
+    /// this way.
+    pub fn open_path_and_focus(&mut self, path: &str, new_tab: bool, tx: &mut Tx) {
+        self.open_path(path, new_tab, tx);
+        if self.settings.config.vim.enabled {
+            vim::focus_note(self, self.active_pane, tx);
         }
     }
 
@@ -1403,7 +1424,7 @@ impl State {
             tx,
             Some(entry.scroll),
         );
-        tx.focus(pane_viewport(pane), true);
+        vim::focus_note(self, pane, tx);
     }
 
     /// Appends and activates an empty tab in the active pane, for headless scenes.
@@ -1438,6 +1459,9 @@ impl State {
     pub fn activate_tab(&mut self, pane: usize, index: usize, tx: &mut Tx) {
         self.select_tab(pane, index, tx);
         self.active_pane = pane;
+        if self.settings.config.vim.enabled {
+            vim::focus_note(self, pane, tx);
+        }
         self.reveal_active_tab(pane, tx);
     }
 
@@ -1452,7 +1476,7 @@ impl State {
         let index = (pane_state.active as isize + delta).rem_euclid(len) as usize;
         self.select_tab(pane, index, tx);
         self.active_pane = pane;
-        tx.focus(pane_viewport(pane), true);
+        vim::focus_note(self, pane, tx);
         self.reveal_active_tab(pane, tx);
     }
 
@@ -1491,7 +1515,7 @@ impl State {
                 if was_active {
                     self.show_active_tab_view(pane, tx);
                 }
-                tx.focus(pane_viewport(pane), true);
+                vim::focus_note(self, pane, tx);
                 self.reveal_active_tab(pane, tx);
             }
             return;
@@ -1508,7 +1532,7 @@ impl State {
                 self.active_pane = pane.min(self.panes.len() - 1);
             }
             let active = self.active_pane;
-            tx.focus(pane_viewport(active), true);
+            vim::focus_note(self, active, tx);
             self.reveal_active_tab(active, tx);
             return;
         }
@@ -1549,7 +1573,7 @@ impl State {
         } else {
             tx.scroll_to_instant(pane_viewport(at), 0.0, 0.0);
         }
-        tx.focus(pane_viewport(at), true);
+        vim::focus_note(self, at, tx);
         self.reveal_active_tab(at, tx);
     }
 
@@ -1757,7 +1781,7 @@ impl State {
                 tx.scroll_to_instant(pane_viewport(pane), 0.0, scroll);
             }
             if matches!(kind, OpenKind::NewTab) {
-                tx.focus(pane_viewport(pane), true);
+                vim::focus_note(self, pane, tx);
             }
             return;
         }
@@ -1780,7 +1804,7 @@ impl State {
                 .start_note(self.root.clone(), request, path.to_owned());
         }
         if matches!(kind, OpenKind::NewTab) {
-            tx.focus(pane_viewport(pane), true);
+            vim::focus_note(self, pane, tx);
             self.reveal_active_tab(pane, tx);
         }
     }

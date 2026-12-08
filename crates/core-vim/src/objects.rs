@@ -13,7 +13,7 @@ pub(crate) fn object(
     count: usize,
 ) -> Option<(Range<usize>, bool)> {
     let (range, linewise) = match key {
-        'w' => (word(text, at, around, count)?, false),
+        'w' | 'W' => (word(text, at, around, count, key == 'W')?, false),
         '"' | '\'' | '`' => (quoted(text, at, key, around)?, false),
         '(' | ')' | '[' | ']' | '{' | '}' => (paired(text, at, key, around, count)?, false),
         'p' => (paragraph(text, at, around, count), true),
@@ -22,13 +22,13 @@ pub(crate) fn object(
     Some((range, linewise))
 }
 
-fn word(text: &str, at: usize, around: bool, count: usize) -> Option<Range<usize>> {
+fn word(text: &str, at: usize, around: bool, count: usize, big: bool) -> Option<Range<usize>> {
     let line = line_start(text, at);
     let end = line_end(text, line);
     if at >= end {
         return None;
     }
-    let class = |pos| char_at(text, pos).map(|c| word_class(c, false));
+    let class = |pos| char_at(text, pos).map(|c| word_class(c, big));
     let kind = class(at);
     let mut start = at;
     while start > line && class(prev(text, start)) == kind {

@@ -1,7 +1,7 @@
 use core_config::Vim;
 use core_vim::{
-    VimEditorAction as Action, VimEditorEngine, VimEditorOutcome, VimMode, format_sequence,
-    parse_sequence,
+    VimEditorAction as Action, VimEditorEngine, VimEditorOutcome, VimKey, VimKeyEvent, VimMode,
+    format_sequence, parse_sequence,
 };
 
 struct Edit {
@@ -50,9 +50,40 @@ impl Edit {
                 .engine
                 .handle_key(&self.text, anchor, focus, key, &self.config, self.now);
             self.apply(&last);
+            if !last.consumed && self.engine.mode() == VimMode::Insert {
+                self.host_type(key);
+            }
             self.now += 1;
         }
         last
+    }
+
+    /// What the host field does with a key Insert mode leaves to it.
+    fn host_type(&mut self, key: VimKeyEvent) {
+        let (a, b) = self.selection;
+        let (start, end) = (a.min(b), a.max(b));
+        let prev =
+            |text: &str, at: usize| text[..at].char_indices().next_back().map_or(0, |(i, _)| i);
+        let (range, replacement) = match key.key {
+            VimKey::Char(c) if !key.mods.ctrl && !key.mods.alt && !key.mods.meta => {
+                (start..end, c.to_string())
+            }
+            VimKey::Enter => (start..end, "\n".to_owned()),
+            VimKey::Tab => (start..end, "\t".to_owned()),
+            VimKey::Backspace if start == end => (prev(&self.text, start)..start, String::new()),
+            VimKey::Delete if start == end => {
+                let next = self.text[start..]
+                    .chars()
+                    .next()
+                    .map_or(start, |c| start + c.len_utf8());
+                (start..next, String::new())
+            }
+            VimKey::Backspace | VimKey::Delete => (start..end, String::new()),
+            _ => return,
+        };
+        let caret = range.start + replacement.len();
+        self.text.replace_range(range, &replacement);
+        self.selection = (caret, caret);
     }
 
     fn tick(&mut self, at: u64) -> Option<VimEditorOutcome> {
@@ -309,6 +340,61 @@ fn clipboard_effects_keep_exact_register_semantics_and_repeat_the_put() {
 }
 
 #[test]
+fn pane_shortcuts_work_in_normal_and_visual_modes_and_can_be_remapped() {
+    for (entry, mode) in [
+        ("", VimMode::Normal),
+        ("v", VimMode::Visual),
+        ("V", VimMode::VisualLine),
+    ] {
+        let mut edit = Edit::new("one");
+        edit.keys(entry);
+        assert_eq!(edit.engine.mode(), mode);
+        for (keys, action) in [
+            ("<C-h>", Action::FocusPaneLeft),
+            ("<C-l>", Action::FocusPaneRight),
+            ("<C-w>h", Action::FocusPaneLeft),
+            ("<C-w>l", Action::FocusPaneRight),
+            ("<C-w>w", Action::CyclePane),
+        ] {
+            let outcome = edit.keys(keys);
+            assert!(outcome.consumed, "{mode:?}: {keys}");
+            assert_eq!(outcome.actions, [action], "{mode:?}: {keys}");
+        }
+
+        let mappings = if mode == VimMode::Normal {
+            &mut edit.config.normal
+        } else {
+            &mut edit.config.visual
+        };
+        mappings.extend([
+            ("<C-h>".into(), "focus_pane_right".into()),
+            ("<C-l>".into(), "focus_pane_left".into()),
+        ]);
+        assert_eq!(edit.keys("<C-h>").actions, [Action::FocusPaneRight]);
+        assert_eq!(edit.keys("<C-l>").actions, [Action::FocusPaneLeft]);
+    }
+}
+
+#[test]
+fn pane_shortcuts_are_passive_in_insert_mode_unless_mapped() {
+    let mut edit = Edit::new("one");
+    edit.keys("i");
+    for (key, id, action) in [
+        ("<C-h>", "focus_pane_left", Action::FocusPaneLeft),
+        ("<C-l>", "focus_pane_right", Action::FocusPaneRight),
+    ] {
+        let outcome = edit.keys(key);
+        assert!(!outcome.consumed, "{key}");
+        assert!(outcome.actions.is_empty(), "{key}");
+
+        edit.config.insert.insert(key.into(), id.into());
+        let outcome = edit.keys(key);
+        assert!(outcome.consumed, "{key}");
+        assert_eq!(outcome.actions, [action], "{key}");
+    }
+}
+
+#[test]
 fn invalid_utf8_offsets_clamp_even_when_replacing_or_selecting_text() {
     let mut edit = Edit::new("á\u{1f3b5}\r\nñ");
     edit.at(1);
@@ -350,4 +436,118 @@ fn word_and_paragraph_motions_cross_blank_crlf_lines() {
     edit.cursor_at("niño");
     edit.keys("}");
     assert_eq!(edit.selection.1, "á\r\n\r\nniño otra\r\n".len());
+}
+
+#[test]
+fn capital_g_lands_on_the_last_real_line_not_after_the_final_newline() {
+    let mut edit = Edit::new("one\n  two\n");
+    edit.keys("G");
+    edit.cursor_at("two");
+    let mut edit = Edit::new("one\r\n  two\r\n");
+    edit.keys("G");
+    edit.cursor_at("two");
+    let mut edit = Edit::new("one\ntwo");
+    edit.keys("G");
+    edit.cursor_at("two");
+    edit.keys("ggdG");
+    assert_eq!(edit.text, "");
+}
+
+#[test]
+fn insert_mode_leaves_typing_to_the_host_and_dot_still_repeats_it() {
+    let mut edit = Edit::new("x\ny\n");
+    let typed = edit.keys("ihé");
+    assert!(!typed.consumed, "the host types the character");
+    assert!(typed.edits.is_empty(), "no patch for a plain insertion");
+    assert_eq!(edit.text, "héx\ny\n");
+    let enter = edit.keys("<CR>");
+    assert!(!enter.consumed && enter.edits.is_empty());
+    let back = edit.keys("<BS>");
+    assert!(!back.consumed && back.edits.is_empty());
+    assert!(edit.keys("<Esc>").consumed);
+    assert_eq!(edit.text, "héx\ny\n");
+    edit.keys("j0.");
+    assert_eq!(edit.text, "héx\nhéy\n", "dot repeats the typed insertion");
+
+    // A count repeats the typed text when Insert mode ends.
+    let mut edit = Edit::new("\n");
+    edit.keys("3ia<Esc>");
+    assert_eq!(edit.text, "aaa\n");
+
+    // Replace mode still overwrites through the engine.
+    let mut edit = Edit::new("abc");
+    let replaced = edit.keys("Rx");
+    assert!(replaced.consumed);
+    assert_eq!(edit.text, "xbc");
+}
+
+#[test]
+fn ge_g_underscore_and_big_word_objects() {
+    let mut edit = Edit::new("foo.bar baz  ");
+    edit.at("foo.bar ".len());
+    edit.keys("ge");
+    edit.cursor_at("r baz");
+    edit.keys("ge");
+    edit.cursor_at(".bar");
+    edit.at("foo.bar ".len());
+    edit.keys("gE");
+    edit.cursor_at("r baz");
+    edit.keys("0g_");
+    edit.cursor_at("z  ");
+
+    let mut edit = Edit::new("see [[Some/Path.md]] now");
+    edit.at(6);
+    edit.keys("diW");
+    assert_eq!(edit.text, "see  now");
+    let mut edit = Edit::new("see https://x.y/z now");
+    edit.at(6);
+    edit.keys("daW");
+    assert_eq!(edit.text, "see now");
+}
+
+#[test]
+fn gv_reselects_the_last_visual_selection() {
+    let mut edit = Edit::new("alpha beta");
+    edit.keys("vll<Esc>");
+    assert_eq!(edit.engine.mode(), VimMode::Normal);
+    edit.keys("$gv");
+    assert_eq!(edit.engine.mode(), VimMode::Visual);
+    assert_eq!(&edit.text[edit.selection.0..edit.selection.1], "alp");
+    edit.keys("d");
+    assert_eq!(edit.text, "ha beta");
+}
+
+#[test]
+fn visual_line_and_scroll_position_commands_are_host_actions() {
+    let mut edit = Edit::new("one\ntwo");
+    assert_eq!(edit.keys("gj").actions, [Action::MoveVisualLineDown]);
+    assert_eq!(
+        edit.keys("2gk").actions,
+        [Action::MoveVisualLineUp, Action::MoveVisualLineUp]
+    );
+    assert_eq!(edit.keys("zt").actions, [Action::TopCursorLine]);
+    assert_eq!(edit.keys("zb").actions, [Action::BottomCursorLine]);
+    assert_eq!(edit.keys("zz").actions, [Action::CenterCursorLine]);
+    assert_eq!(edit.text, "one\ntwo");
+}
+
+#[test]
+fn a_mouse_selection_becomes_visual_mode() {
+    let mut engine = VimEditorEngine::new(false);
+    let text = "hello world";
+    assert_eq!(engine.begin_visual(text, 0, 5), (0, 5));
+    assert_eq!(engine.mode(), VimMode::Visual);
+    let outcome = engine.handle_key(
+        text,
+        0,
+        5,
+        VimKeyEvent::character('d'),
+        &Vim {
+            use_system_clipboard: false,
+            ..Vim::default()
+        },
+        1,
+    );
+    assert_eq!(outcome.edits.len(), 1);
+    assert_eq!(outcome.edits[0].range, 0..5);
 }

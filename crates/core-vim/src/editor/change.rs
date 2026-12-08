@@ -218,7 +218,53 @@ impl VimEditorEngine {
             ));
             return true;
         }
-        self.apply_insert(frame, key, true)
+        // Replace mode overwrites in place, which no host field does; a key replayed from a
+        // mapping buffer was never seen by the host.
+        if self.mode == VimMode::Replace || !self.live {
+            return self.apply_insert(frame, key, true);
+        }
+        // Insert mode lets the host type the key itself, so its completion popups, list
+        // continuation, IME, dead keys, AltGr and undo coalescing behave as without Vim. The
+        // engine only records what was typed, so `.` and a count can repeat the insertion.
+        self.record_typed(key);
+        false
+    }
+
+    /// Notes a key the host typed in Insert mode for dot-repeat. A cursor move starts a fresh
+    /// insertion, as it does in Vim.
+    fn record_typed(&mut self, key: VimKeyEvent) {
+        let mods = key.mods;
+        let plain = mods == VimMods::default();
+        // AltGr arrives as Ctrl+Alt on some platforms and types a character.
+        let text_mods = !mods.meta && (mods.ctrl == mods.alt);
+        let typed = match key.key {
+            VimKey::Char(c) if !c.is_control() && text_mods => Some(VimKeyEvent::character(c)),
+            VimKey::Enter | VimKey::Tab | VimKey::Backspace | VimKey::Delete if plain => Some(key),
+            _ => None,
+        };
+        match typed {
+            Some(typed) => {
+                let insertion = self.insertion.get_or_insert_with(Insertion::fresh);
+                insertion.keys.push(typed);
+                insertion.changed = true;
+            }
+            None if plain
+                && matches!(
+                    key.key,
+                    VimKey::Up
+                        | VimKey::Down
+                        | VimKey::Left
+                        | VimKey::Right
+                        | VimKey::Home
+                        | VimKey::End
+                        | VimKey::PageUp
+                        | VimKey::PageDown
+                ) =>
+            {
+                self.insertion = Some(Insertion::fresh());
+            }
+            None => {}
+        }
     }
 
     pub(super) fn apply_insert(
@@ -268,13 +314,7 @@ impl VimEditorEngine {
         };
         let cursor = range.start + chars.len();
         if frame.patch(range, chars) && record {
-            let insertion = self.insertion.get_or_insert_with(|| Insertion {
-                setup: None,
-                keys: Vec::new(),
-                changed: false,
-                count: 1,
-                open_line: false,
-            });
+            let insertion = self.insertion.get_or_insert_with(Insertion::fresh);
             insertion.keys.push(key);
             insertion.changed = true;
         }
@@ -414,6 +454,7 @@ impl VimEditorEngine {
         };
         match c {
             'v' | 'V' => {
+                self.remember_visual();
                 self.visual = None;
                 self.mode = VimMode::Normal;
                 frame.caret(at);
@@ -443,6 +484,7 @@ impl VimEditorEngine {
             frame.text[range.clone()].chars().count()
         };
         let repeat = Repeat::visual(length, linewise, c);
+        self.remember_visual();
         self.mode = VimMode::Normal;
         self.visual = None;
         frame.caret(range.start);

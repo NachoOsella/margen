@@ -115,7 +115,7 @@ pub(crate) fn apply(state: &mut State, result: Result<Bookmarks, String>) {
 
 fn open(state: &mut State, item: &Bookmark, tx: &mut Tx) {
     match item {
-        Bookmark::Note { path, .. } => state.open_path(path.as_str(), false, tx),
+        Bookmark::Note { path, .. } => state.open_path_and_focus(path.as_str(), false, tx),
         Bookmark::Folder { path, .. } => {
             let path = path.as_str();
             state.sidebar_panel = Panel::Files;
@@ -140,6 +140,7 @@ fn open(state: &mut State, item: &Bookmark, tx: &mut Tx) {
 }
 
 pub fn view(theme: &Theme, state: &State) -> El {
+    crate::vim::list_begin(crate::vim::List::Bookmarks);
     let mut panel = col()
         .key("bookmarks:panel")
         .w_full()
@@ -222,7 +223,10 @@ pub fn view(theme: &Theme, state: &State) -> El {
                 .hover_fill(theme.item_hover)
                 .child(
                     row()
-                        .key(&key)
+                        .key(crate::vim::list_row(
+                            crate::vim::List::Bookmarks,
+                            key.as_str(),
+                        ))
                         .role("button")
                         .label(item.title())
                         .focusable(true)

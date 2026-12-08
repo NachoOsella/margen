@@ -335,6 +335,7 @@ pub fn divider(theme: &Theme, state: &State) -> El {
 pub fn view(theme: &Theme, state: &State) -> El {
     let note = state.active_note();
     let model = state.right.model(state, note);
+    crate::vim::list_begin(crate::vim::List::Right);
     col()
         .key("right-sidebar")
         .w(state.right_visible_width())
@@ -510,7 +511,10 @@ fn section_header(theme: &Theme, key: &str, title: &str, count: Option<usize>) -
 fn unlinked_header(theme: &Theme, open: bool, count: Option<usize>) -> El {
     let title = t(Msg::UnlinkedMentions);
     let mut row = row()
-        .key("right-unlinked-header")
+        .key(crate::vim::list_row(
+            crate::vim::List::Right,
+            "right-unlinked-header",
+        ))
         .role("button")
         .label(title)
         .expanded(open)
@@ -561,23 +565,26 @@ fn empty(theme: &Theme, key: &str, message: &str) -> El {
 }
 
 fn show_more(theme: &Theme, page: Page) -> El {
-    el().key(format!("right-show-more-{}", page.slug()))
-        .role("button")
-        .label(t(Msg::ShowMore))
-        .focusable(true)
-        .w_full()
-        .h(26.0)
-        .px(4.0)
-        .radius(theme::TREE_ROW_RADIUS)
-        .hover_fill(theme.item_hover)
-        .items_center()
-        .child(
-            text(t(Msg::ShowMore))
-                .font(theme.ui(400.0))
-                .color(theme.text_muted),
-        )
-        .press_on_return()
-        .on_press(move |state: &mut State| state.right.show_more(page))
+    el().key(crate::vim::list_row(
+        crate::vim::List::Right,
+        format!("right-show-more-{}", page.slug()),
+    ))
+    .role("button")
+    .label(t(Msg::ShowMore))
+    .focusable(true)
+    .w_full()
+    .h(26.0)
+    .px(4.0)
+    .radius(theme::TREE_ROW_RADIUS)
+    .hover_fill(theme.item_hover)
+    .items_center()
+    .child(
+        text(t(Msg::ShowMore))
+            .font(theme.ui(400.0))
+            .color(theme.text_muted),
+    )
+    .press_on_return()
+    .on_press(move |state: &mut State| state.right.show_more(page))
 }
 
 /// Which of the two mention sections a group or snippet belongs to.
@@ -745,7 +752,10 @@ fn group_row(theme: &Theme, group: &Group, open: bool, kind: Mentions) -> El {
     let count = group.mentions.len();
     let toggle = group.source.clone();
     row()
-        .key(group_key(kind, &group.source))
+        .key(crate::vim::list_row(
+            crate::vim::List::Right,
+            group_key(kind, &group.source),
+        ))
         .role("treeitem")
         .label(format!("{title}, {}", mention_summary(count)))
         .level(1)
@@ -834,7 +844,10 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
             .hover_border(theme.modal_border)
             .child(
                 row()
-                    .key(snippet_key(kind, &source, line, ordinal))
+                    .key(crate::vim::list_row(
+                        crate::vim::List::Right,
+                        snippet_key(kind, &source, line, ordinal),
+                    ))
                     .role("treeitem")
                     .label(item_label)
                     .level(2)
@@ -884,7 +897,10 @@ fn snippet(theme: &Theme, backlink: &Backlink, ordinal: usize, kind: Mentions) -
             );
     }
     row()
-        .key(snippet_key(kind, &source, line, ordinal))
+        .key(crate::vim::list_row(
+            crate::vim::List::Right,
+            snippet_key(kind, &source, line, ordinal),
+        ))
         .role("treeitem")
         .label(item_label)
         .level(2)
@@ -1145,7 +1161,11 @@ fn outgoing_row(
     let resolved = same_note || state.index.resolve(source, &link.target).is_some();
     let label = outgoing_label(link);
     let row = row()
-        .key(format!("right-outgoing:{ordinal}"))
+        .key(if resolved {
+            crate::vim::list_row(crate::vim::List::Right, format!("right-outgoing:{ordinal}"))
+        } else {
+            format!("right-outgoing:{ordinal}")
+        })
         .role("listitem")
         .focusable(resolved)
         .h(theme.tree_row_height())
@@ -1356,7 +1376,7 @@ fn tag_row(theme: &Theme, state: &State, tree: &TagTree, node: usize) -> El {
     );
     content = content.child(widgets::count_pill(theme, node.count));
     row()
-        .key(tag_key(node))
+        .key(crate::vim::list_row(crate::vim::List::Right, tag_key(node)))
         .role("treeitem")
         .label(format!(
             "{}, {}",
@@ -1459,7 +1479,10 @@ fn flashcards_view(theme: &Theme, note: Option<&LoadedNote>, cache: &Cache) -> E
         let line = card.line + 1;
         list = list.child(
             col()
-                .key(format!("right-flashcards-card:{index}"))
+                .key(crate::vim::list_row(
+                    crate::vim::List::Right,
+                    format!("right-flashcards-card:{index}"),
+                ))
                 .role("button")
                 .label(format!("{kind}: {front}"))
                 .focusable(true)
@@ -1535,44 +1558,47 @@ fn outline_view(theme: &Theme, cache: &Cache) -> El {
 fn outline_row(theme: &Theme, row: &OutlineRow) -> El {
     let anchor = row.anchor.clone();
     let offset = row.offset;
-    el().key(format!("right-outline:{}", row.anchor))
-        .role("treeitem")
-        .label(row.text.clone())
-        .level(row.level as u32)
-        .focusable(true)
-        .w_full()
-        .h(theme.tree_row_height() + 2.0)
-        .pl(8.0)
-        .pr(4.0)
-        .radius(theme::TREE_ROW_RADIUS)
-        .hover_fill(theme.item_hover)
-        .hover_group_pointer()
-        .items_center()
-        .child(
-            text(row.text.clone())
-                .font(theme.ui(if row.level <= 1 { 500.0 } else { 400.0 }))
-                .color(if row.level <= 1 {
-                    theme.text_normal
-                } else {
-                    theme.text_muted
-                })
-                .group_color(theme.text_normal)
-                .grow(1.0)
-                .truncate()
-                .help_when_truncated(row.text.clone())
-                .ml(row.level.saturating_sub(1) as f32 * 14.0),
-        )
-        .press_on_return()
-        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-            let pane = state.active_pane;
-            if !state.reveal_heading(pane, &anchor, tx)
-                && let Some(tab) = state.active_tab_mut()
-            {
-                // The outline read a buffer the note no longer matches: land on its offset.
-                tab.editor.reveal_source_offset(offset);
-                tx.focus(pane_key(pane, "editor"), true);
-            }
-        })
+    el().key(crate::vim::list_row(
+        crate::vim::List::Right,
+        format!("right-outline:{}", row.anchor),
+    ))
+    .role("treeitem")
+    .label(row.text.clone())
+    .level(row.level as u32)
+    .focusable(true)
+    .w_full()
+    .h(theme.tree_row_height() + 2.0)
+    .pl(8.0)
+    .pr(4.0)
+    .radius(theme::TREE_ROW_RADIUS)
+    .hover_fill(theme.item_hover)
+    .hover_group_pointer()
+    .items_center()
+    .child(
+        text(row.text.clone())
+            .font(theme.ui(if row.level <= 1 { 500.0 } else { 400.0 }))
+            .color(if row.level <= 1 {
+                theme.text_normal
+            } else {
+                theme.text_muted
+            })
+            .group_color(theme.text_normal)
+            .grow(1.0)
+            .truncate()
+            .help_when_truncated(row.text.clone())
+            .ml(row.level.saturating_sub(1) as f32 * 14.0),
+    )
+    .press_on_return()
+    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+        let pane = state.active_pane;
+        if !state.reveal_heading(pane, &anchor, tx)
+            && let Some(tab) = state.active_tab_mut()
+        {
+            // The outline read a buffer the note no longer matches: land on its offset.
+            tab.editor.reveal_source_offset(offset);
+            tx.focus(pane_key(pane, "editor"), true);
+        }
+    })
 }
 
 struct OutlineRow {

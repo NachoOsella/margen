@@ -1012,6 +1012,11 @@ impl State {
         self.set_editor_mode(pane, next);
         if next == Mode::Reading {
             tx.focus(pane_viewport(pane), true);
+            if self.settings.config.vim.enabled {
+                self.vim.context = crate::vim::Context::Reading;
+            }
+        } else if self.settings.config.vim.enabled {
+            crate::vim::focus_note(self, pane, tx);
         }
     }
 
@@ -1961,13 +1966,14 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     }
     let key = pane_key(pane, "editor");
     let tab_id = tab.id;
+    // Vim's Normal and Replace modes draw a block over the character in place of the bar, so
+    // they never read as Insert.
+    let (caret, block) = crate::vim::cursor_look(state, tab, theme);
     let press_key = key.clone();
     let hover_key = key.clone();
     if source_mode {
         let mut spans = source_spans(theme, tab);
-        if let Some(cursor) = crate::vim::block_cursor(state, tab) {
-            spans.push(Span::new(cursor.start, cursor.end).bg(theme.accent.alpha(0.32), 2.0));
-        }
+        spans.extend(block);
         if let Some((found, current)) = crate::find::highlights(state, tab.id) {
             for (index, range) in found.into_iter().enumerate() {
                 let fill = if Some(index) == current {
@@ -1990,7 +1996,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .label(format!("{} source editor", vault::note_title(&note.path)))
         .w_full()
         .color(theme.text_normal)
-        .caret(theme.accent, theme.selection_bg)
+        .caret(caret, theme.selection_bg)
         .reveal_caret_on_focus(true)
         .spans(spans)
         .on_edit(move |state: &mut State| state.editor_text_mut(tab_id))
@@ -2019,11 +2025,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         return content.child(with_ai_menu(state, field, pane, tab_id));
     }
     let (mut spans, strikes, fills) = decorate(theme, state, note, tab);
-    // Vim's Normal mode draws its cursor as a block over the character, so it never reads as
-    // the Insert-mode bar.
-    if let Some(cursor) = crate::vim::block_cursor(state, tab) {
-        spans.push(Span::new(cursor.start, cursor.end).bg(theme.accent.alpha(0.32), 2.0));
-    }
+    spans.extend(block);
     let gutter = fold_gutter(theme, editor, tab_id);
     let (accent, soft, on_accent) = (theme.accent, theme.accent_soft, theme.on_accent);
     // A task pill's id names its line; whether it is ticked is read from the text it covers.
@@ -2067,7 +2069,7 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .rich_style(rich_style)
         .w_full()
         .color(theme.text_normal)
-        .caret(theme.accent, theme.selection_bg)
+        .caret(caret, theme.selection_bg)
         .reveal_caret_on_focus(true)
         .spans(spans)
         .strikes(strikes)

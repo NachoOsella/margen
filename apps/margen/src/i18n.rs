@@ -764,6 +764,7 @@ catalog! {
     VimModeNav => "NAV", "NAV";
     VimModeVim => "VIM", "VIM";
     VimModeBadge => "Vim mode: {}", "Modo Vim: {}";
+    VimCopied => "Copied the selection", "Selección copiada";
     VimOpenSettings => "Vim settings", "Ajustes de Vim";
     PageVim => "Vim", "Vim";
     SettingsVimSummary => "Modal editing, reading and explorer motions, and your own key mappings.",
