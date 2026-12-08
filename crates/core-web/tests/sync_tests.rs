@@ -268,7 +268,7 @@ fn ref_not_fast_forward() -> Step {
 fn contents_seeded(commit: &str, tree: &str) -> Step {
     step(
         Method::Put,
-        &format!("{BASE}/repos/{REPO}/contents/.app/local/.keep"),
+        &format!("{BASE}/repos/{REPO}/contents/.app/.keep"),
         201,
         Vec::new(),
         format!(r#"{{"commit":{{"sha":"{commit}","tree":{{"sha":"{tree}"}}}}}}"#).into_bytes(),
@@ -368,12 +368,12 @@ fn seeded_cache() -> MemoryCache {
         cache
             .put_meta(
                 "session",
-                &serde_json::to_vec(&WebSession {
-                    repo_slug: REPO.to_owned(),
-                    branch: BRANCH.to_owned(),
-                    token: "github_pat_synthetic_test_only".to_owned(),
-                    login: Some("nacho".to_owned()),
-                })
+                &serde_json::to_vec(&WebSession::new(
+                    &repo(),
+                    BRANCH.to_owned(),
+                    &token(),
+                    Some("nacho".to_owned()),
+                ))
                 .unwrap(),
             )
             .await
@@ -382,6 +382,197 @@ fn seeded_cache() -> MemoryCache {
         cache.put_meta("base:Welcome.md", &welcome).await.unwrap();
     });
     cache
+}
+
+fn oauth_status(id: u64, target: Option<(&str, &str)>) -> Step {
+    get(
+        "/api/session",
+        serde_json::json!({
+            "authenticated": true, "expired": false, "user": {"id": id, "login": "owner"},
+            "repo": target.map(|(repo, _)| repo), "branch": target.map(|(_, branch)| branch),
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+fn oauth_bind() -> Step {
+    step(
+        Method::Post,
+        "/api/session/target",
+        200,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn via_service(mut step: Step) -> Step {
+    step.url = format!("/api/github/vault{}", step.url.strip_prefix(BASE).unwrap());
+    step
+}
+
+#[test]
+fn oauth_expiry_keeps_edits_and_reviews_and_reconnect_pushes_the_original_queue() {
+    pollster::block_on(async {
+        let bound = Some((REPO, BRANCH));
+        let mock = Mock::new(
+            vec![
+                oauth_status(42, None),
+                oauth_bind(),
+                oauth_status(42, bound),
+            ]
+            .into_iter()
+            .chain(initial_script().into_iter().skip(2).map(via_service))
+            .collect(),
+        );
+        let mut store = WebVaultStore::new(MemoryCache::new());
+        store
+            .open_oauth(repo(), BRANCH.into(), "", &mock, NOW)
+            .await
+            .unwrap();
+        let baseline = store.meta.sync_state.clone();
+        let cached = store.cache.get_meta("session").await.unwrap().unwrap();
+        assert!(!String::from_utf8(cached.clone()).unwrap().contains("token"));
+        assert!(!store.is_legacy_pat_origin());
+
+        let note = "# Edited offline\n";
+        store.save_note(&path("Welcome.md"), note).await.unwrap();
+        let record = store
+            .record_review(
+                "Study.md#^c-test",
+                Rating::Good,
+                OffsetDateTime::from_unix_timestamp(NOW).unwrap(),
+            )
+            .await
+            .unwrap();
+        let review_bytes = store.files[REVIEWS_PATH].clone();
+        assert_eq!(store.pending_count(), 2);
+
+        let mut rejected_write = blob_created("rejected");
+        rejected_write.status = 401;
+        rejected_write.body = b"{\"error\":\"session_expired\"}".to_vec();
+        *mock.script.borrow_mut() = [
+            oauth_status(42, bound),
+            via_service(ref_response("c1", None)),
+            via_service(commit_info("c1", "t1")),
+            via_service(rejected_write),
+        ]
+        .into();
+        assert!(matches!(
+            store.sync(&mock, NOW + 1).await,
+            Err(WebStoreError::SessionExpired)
+        ));
+        assert_eq!(store.meta.sync_state, baseline);
+        assert_eq!(store.pending_count(), 2);
+        assert_eq!(
+            store.cache.get_meta("session").await.unwrap().unwrap(),
+            cached
+        );
+
+        // Reload from persistent storage before reconnecting, as on a return from OAuth.
+        let mut store = WebVaultStore::new(store.cache);
+        assert!(store.load_from_cache().await.unwrap());
+        assert_eq!(store.review_records, [record]);
+        assert_eq!(store.read_note("Welcome.md").as_deref(), Some(note));
+        assert_eq!(store.meta.sync_state, baseline);
+        assert!(matches!(
+            store
+                .open_oauth(repo(), "other-branch".into(), "", &mock, NOW + 2)
+                .await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        assert!(matches!(
+            store
+                .open_oauth(
+                    Repo::parse("owner/another-vault").unwrap(),
+                    BRANCH.into(),
+                    "",
+                    &mock,
+                    NOW + 2
+                )
+                .await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        *mock.script.borrow_mut() = [oauth_status(43, None)].into();
+        assert!(matches!(
+            store
+                .open_oauth(repo(), BRANCH.into(), "", &mock, NOW + 2)
+                .await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        *mock.script.borrow_mut() = [oauth_status(43, bound)].into();
+        assert!(matches!(
+            store.sync(&mock, NOW + 2).await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        *mock.script.borrow_mut() = [oauth_status(43, None)].into();
+        assert!(matches!(
+            store.reconnect_same_target(&mock, NOW + 2).await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        assert!(matches!(
+            store.sign_out_keeping_no_token(&mock, false, false).await,
+            Err(WebStoreError::TargetSwitchHasPendingChanges)
+        ));
+        assert!(!store.can_switch_target());
+
+        let note_sha = blob_sha(note.as_bytes());
+        let review_sha = blob_sha(&review_bytes);
+        *mock.script.borrow_mut() = [
+            oauth_status(42, None),
+            oauth_bind(),
+            oauth_status(42, bound),
+        ]
+        .into_iter()
+        .chain(
+            [
+                ref_response("c1", None),
+                commit_info("c1", "t1"),
+                blob_created(&review_sha),
+                blob_created(&note_sha),
+                tree_created("t2"),
+                commit_created("c2"),
+                ref_updated("c2"),
+            ]
+            .into_iter()
+            .map(via_service),
+        )
+        .collect();
+        let report = store.reconnect_same_target(&mock, NOW + 3).await.unwrap();
+        assert_eq!(report.uploaded, 2);
+        assert_eq!(report.downloaded, 0);
+        assert_eq!(report.head_sha.as_deref(), Some("c2"));
+        assert!(store.can_switch_target());
+        assert_eq!(store.files[REVIEWS_PATH], review_bytes);
+        assert_eq!(store.read_note("Welcome.md").as_deref(), Some(note));
+        assert_eq!(
+            store.meta.sync_state.blob(&path(REVIEWS_PATH)),
+            Some(review_sha.as_str())
+        );
+        assert!(mock.requests().iter().all(|request| {
+            request
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("Authorization"))
+        }));
+        assert!(mock.script.borrow().is_empty());
+
+        *mock.script.borrow_mut() = [step(
+            Method::Post,
+            "/api/session/logout",
+            204,
+            Vec::new(),
+            Vec::new(),
+        )]
+        .into();
+        store
+            .sign_out_keeping_no_token(&mock, false, false)
+            .await
+            .unwrap();
+        assert!(store.session.is_none());
+        assert!(store.cache.list_files().await.unwrap().is_empty());
+        assert!(store.cache.get_meta("session").await.unwrap().is_none());
+    });
 }
 
 // --- tests -----------------------------------------------------------------
@@ -941,12 +1132,7 @@ fn a_rating_preserves_malformed_log_bytes_and_the_append_order() {
 
 #[test]
 fn session_and_meta_records_round_trip_through_the_cache() {
-    let session = WebSession {
-        repo_slug: REPO.to_owned(),
-        branch: BRANCH.to_owned(),
-        token: "github_pat_synthetic_test_only".to_owned(),
-        login: None,
-    };
+    let session = WebSession::legacy_pat(&repo(), BRANCH.to_owned(), &token());
     let json = serde_json::to_vec(&session).unwrap();
     let restored: WebSession = serde_json::from_slice(&json).unwrap();
     assert_eq!(restored, session);

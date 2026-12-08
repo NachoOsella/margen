@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use core_github::{Repo, Token};
 use core_sync::SyncState;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 
 /// Something the cache could not do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,32 +212,92 @@ impl CacheBackend for MemoryCache {
     }
 }
 
-/// The signed-in session persisted in the cache.
-///
-/// `Debug` redacts the token: a session must be printable in logs and error paths without
-/// exposing the credential. Serialization keeps the token, because it is what the browser
-/// stores locally and the transport needs on the next warm start.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// How the browser authenticates to the vault.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAuthMode {
+    #[default]
+    LegacyPat,
+    OAuthCookie,
+}
+
+/// The signed-in session persisted in the cache. Cookie sessions persist only metadata.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct WebSession {
     /// `owner/name` of the vault repository.
     pub repo_slug: String,
     /// Branch to sync, for example `main`.
     pub branch: String,
-    /// The fine-grained token, scoped to the vault repository.
+    /// The fine-grained token, scoped to the vault repository. Unused for OAuth.
+    #[serde(default)]
     pub token: String,
-    /// The GitHub login of the authenticated user, when the API reported one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub auth_mode: WebAuthMode,
+    #[serde(default)]
+    pub account_id: Option<u64>,
+    #[serde(default)]
     pub login: Option<String>,
+    #[serde(default)]
+    pub service_origin: Option<String>,
 }
 
 impl WebSession {
     /// A session for `repo` and `branch` under `token`.
     pub fn new(repo: &Repo, branch: String, token: &Token, login: Option<String>) -> Self {
+        let mut session = Self::legacy_pat(repo, branch, token);
+        session.login = login;
+        session
+    }
+
+    pub fn legacy_pat(repo: &Repo, branch: String, token: &Token) -> Self {
         Self {
             repo_slug: repo.slug(),
             branch,
             token: token.expose().to_owned(),
-            login,
+            auth_mode: WebAuthMode::LegacyPat,
+            account_id: None,
+            login: None,
+            service_origin: None,
+        }
+    }
+
+    /// Session metadata for a vault authenticated by a same-origin cookie.
+    /// An empty origin uses paths relative to the current origin.
+    pub fn oauth(
+        repo: &Repo,
+        branch: String,
+        login: String,
+        account_id: u64,
+        service_origin: String,
+    ) -> Self {
+        Self {
+            repo_slug: repo.slug(),
+            branch,
+            token: String::new(),
+            auth_mode: WebAuthMode::OAuthCookie,
+            account_id: Some(account_id),
+            login: Some(login),
+            service_origin: Some(service_origin.trim_end_matches('/').to_owned()),
+        }
+    }
+
+    pub fn is_oauth(&self) -> bool {
+        self.auth_mode == WebAuthMode::OAuthCookie
+    }
+
+    pub fn same_target(&self, repo: &Repo, branch: &str) -> bool {
+        self.repo_slug.eq_ignore_ascii_case(&repo.slug()) && self.branch == branch
+    }
+
+    /// Prefer stable GitHub account IDs. Old PAT records only had the login.
+    pub fn same_account(&self, account_id: Option<u64>, login: Option<&str>) -> bool {
+        match (self.account_id, account_id) {
+            (Some(old), Some(new)) => old == new,
+            _ => self
+                .login
+                .as_deref()
+                .zip(login)
+                .is_some_and(|(old, new)| !old.is_empty() && old.eq_ignore_ascii_case(new)),
         }
     }
 
@@ -249,12 +309,34 @@ impl WebSession {
 
     /// The credential the transport uses.
     pub fn token(&self) -> Token {
-        Token::new(self.token.clone())
+        Token::new(if self.is_oauth() { "" } else { &self.token })
     }
 
-    /// Whether the stored coordinates name a usable session.
+    /// Whether the stored coordinates name a usable session (not whether its cookie is live).
     pub fn is_usable(&self) -> bool {
-        !self.token.is_empty() && !self.branch.is_empty() && Repo::parse(&self.repo_slug).is_ok()
+        let has_auth = if self.is_oauth() {
+            self.account_id.is_some() && self.service_origin.is_some()
+        } else {
+            !self.token.is_empty()
+        };
+        has_auth && !self.branch.is_empty() && Repo::parse(&self.repo_slug).is_ok()
+    }
+}
+
+impl Serialize for WebSession {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state =
+            serializer.serialize_struct("WebSession", if self.is_oauth() { 6 } else { 7 })?;
+        state.serialize_field("repo_slug", &self.repo_slug)?;
+        state.serialize_field("branch", &self.branch)?;
+        state.serialize_field("auth_mode", &self.auth_mode)?;
+        state.serialize_field("account_id", &self.account_id)?;
+        state.serialize_field("login", &self.login)?;
+        state.serialize_field("service_origin", &self.service_origin)?;
+        if !self.is_oauth() {
+            state.serialize_field("token", &self.token)?;
+        }
+        state.end()
     }
 }
 
@@ -264,6 +346,8 @@ impl fmt::Debug for WebSession {
             .field("repo_slug", &self.repo_slug)
             .field("branch", &self.branch)
             .field("token", &"<redacted>")
+            .field("auth_mode", &self.auth_mode)
+            .field("account_id", &self.account_id)
             .field("login", &self.login)
             .finish()
     }
@@ -495,20 +579,45 @@ mod tests {
 
     #[test]
     fn unusable_sessions_are_rejected() {
-        let empty_token = WebSession {
-            repo_slug: "owner/vault".to_owned(),
-            branch: "main".to_owned(),
-            token: String::new(),
-            login: None,
-        };
-        assert!(!empty_token.is_usable());
+        for data in [
+            r#"{"repo_slug":"owner/vault","branch":"main","token":""}"#,
+            r#"{"repo_slug":"not-a-slug","branch":"main","token":"t"}"#,
+        ] {
+            assert!(
+                !serde_json::from_str::<WebSession>(data)
+                    .unwrap()
+                    .is_usable()
+            );
+        }
+    }
 
-        let bad_slug = WebSession {
-            repo_slug: "not-a-slug".to_owned(),
-            branch: "main".to_owned(),
-            token: "t".to_owned(),
-            login: None,
-        };
-        assert!(!bad_slug.is_usable());
+    #[test]
+    fn old_pat_records_remain_usable() {
+        let data =
+            r#"{"repo_slug":"owner/vault","branch":"main","token":"old-pat","login":"Alice"}"#;
+        let session: WebSession = serde_json::from_str(data).unwrap();
+        assert!(session.is_usable());
+        assert_eq!(session.auth_mode, WebAuthMode::LegacyPat);
+        assert_eq!(session.token().expose(), "old-pat");
+        assert!(session.same_account(None, Some("alice")));
+        assert!(session.same_target(&Repo::parse("OWNER/Vault").unwrap(), "main"));
+        assert_eq!(serde_json::to_value(&session).unwrap()["token"], "old-pat");
+    }
+
+    #[test]
+    fn oauth_metadata_never_serializes_a_token() {
+        let repo = Repo::parse("owner/vault").unwrap();
+        let mut session = WebSession::oauth(&repo, "main".into(), "alice".into(), 42, "".into());
+        assert!(session.is_usable());
+        assert!(session.token.is_empty());
+        session.token = "must-not-persist".into();
+        let data = serde_json::to_string(&session).unwrap();
+        assert!(!data.contains("token"));
+        assert!(!data.contains("must-not-persist"));
+        let restored: WebSession = serde_json::from_str(&data).unwrap();
+        assert!(restored.is_oauth());
+        assert!(restored.same_account(Some(42), Some("renamed")));
+        assert!(!restored.same_account(Some(41), Some("alice")));
+        assert!(restored.token().expose().is_empty());
     }
 }

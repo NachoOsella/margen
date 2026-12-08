@@ -113,12 +113,12 @@ fn seed(cache: &MemoryCache, files: &BTreeMap<String, Vec<u8>>, bases: bool) {
         .set_target(SyncTarget::new("demo/vault", "main"));
     meta.last_commit = Some("c0ffee".to_owned());
     meta.last_tree = Some("7ree".to_owned());
-    let session = WebSession {
-        repo_slug: "demo/vault".to_owned(),
-        branch: "main".to_owned(),
-        token: "synthetic-token".to_owned(),
-        login: Some("synthetic".to_owned()),
-    };
+    let session = WebSession::new(
+        &core_github::Repo::parse("demo/vault").unwrap(),
+        "main".to_owned(),
+        &core_github::Token::new("synthetic-token"),
+        Some("synthetic".to_owned()),
+    );
     pollster::block_on(async {
         cache
             .put_meta(SESSION_META_KEY, &serde_json::to_vec(&session).unwrap())

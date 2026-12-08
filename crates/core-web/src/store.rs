@@ -49,9 +49,11 @@ use crate::cache::{
     base_meta_key,
 };
 
+use crate::oauth_http::{ServiceHttp, WebAuthClient, WebAuthError, WebAuthStatus, WebAuthUser};
+
 /// Path of the commit that seeds an empty repository, inside the reserved `.app/local/` tree so
 /// it never syncs back as a note.
-const SEED_PATH: &str = ".app/local/.keep";
+const SEED_PATH: &str = ".app/.keep";
 /// Device name written into commit messages and review records.
 pub const WEB_DEVICE: &str = "web";
 /// How many times a push is rebuilt after the branch moved underneath it.
@@ -77,6 +79,12 @@ const PREVIEW_NOTES: usize = 32;
 pub enum WebStoreError {
     /// No session is connected.
     NotConnected,
+    /// The same-origin cookie session must be reconnected.
+    SessionExpired,
+    /// Queued notes, deletions or reviews still belong to the current destination.
+    TargetSwitchHasPendingChanges,
+    /// A same-origin authentication request failed.
+    Auth(WebAuthError),
     /// The repository slug is not an `owner/name` pair.
     InvalidRepo,
     /// The branch name cannot be used in a GitHub URL.
@@ -97,6 +105,11 @@ impl fmt::Display for WebStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotConnected => f.write_str("no vault is connected"),
+            Self::SessionExpired => f.write_str("the GitHub session expired; reconnect to sync"),
+            Self::TargetSwitchHasPendingChanges => {
+                f.write_str("sync or discard pending changes before switching vaults or accounts")
+            }
+            Self::Auth(error) => error.fmt(f),
             Self::InvalidRepo => f.write_str("the repository name is not owner/name"),
             Self::InvalidBranch => f.write_str("the branch name is not valid"),
             Self::PublicRepository => {
@@ -116,6 +129,7 @@ impl std::error::Error for WebStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Github(error) => Some(error),
+            Self::Auth(error) => Some(error),
             Self::Cache(error) => Some(error),
             _ => None,
         }
@@ -130,6 +144,22 @@ fn map_github(error: GithubError) -> WebStoreError {
         GithubError::InvalidBranch(_) => WebStoreError::InvalidBranch,
         other => WebStoreError::Github(other),
     }
+}
+
+impl From<WebAuthError> for WebStoreError {
+    fn from(error: WebAuthError) -> Self {
+        match error {
+            WebAuthError::SessionExpired => Self::SessionExpired,
+            other => Self::Auth(other),
+        }
+    }
+}
+
+fn authenticated_user(status: &WebAuthStatus) -> Result<&WebAuthUser, WebStoreError> {
+    if status.expired || !status.authenticated {
+        return Err(WebStoreError::SessionExpired);
+    }
+    status.user.as_ref().ok_or(WebAuthError::Protocol.into())
 }
 
 /// What one sync did, for the sync panel.
@@ -471,6 +501,23 @@ impl<C: CacheBackend> WebVaultStore<C> {
         &self.meta.deleted_paths
     }
 
+    /// Number of queued paths, including study logs with pending reviews.
+    pub fn pending_count(&self) -> usize {
+        self.meta.dirty_paths.len() + self.meta.deleted_paths.len()
+    }
+
+    /// Reviews are queued as dirty files by `record_review`, just like note edits.
+    pub fn can_switch_target(&self) -> bool {
+        self.pending_count() == 0
+    }
+
+    /// Whether this origin's cache uses the legacy PAT flow.
+    pub fn is_legacy_pat_origin(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| !session.is_oauth())
+    }
+
     /// Conflict copies waiting for the user.
     pub fn conflict_copies(&self) -> &[String] {
         &self.meta.conflict_copies
@@ -515,12 +562,15 @@ impl<C: CacheBackend> WebVaultStore<C> {
             Ok(None) => None,
             Err(error) => return Err(WebStoreError::Cache(error)),
         };
-        self.session = session.clone();
-
         let (mut meta, mut split_needed) = self.read_sync_meta().await?;
-        if let Some(session) = &self.session {
+        if let Some(session) = &session {
             let target = SyncTarget::new(session.repo_slug.clone(), session.branch.clone());
             if meta.sync_state.target() != Some(&target) {
+                if meta.sync_state.target().is_some()
+                    && (!meta.dirty_paths.is_empty() || !meta.deleted_paths.is_empty())
+                {
+                    return Err(WebStoreError::TargetSwitchHasPendingChanges);
+                }
                 meta.sync_state.retarget(target);
                 meta.etag = None;
                 meta.last_commit = None;
@@ -528,6 +578,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                 split_needed = true;
             }
         }
+        self.session = session;
         self.meta = meta;
 
         let mut files = self
@@ -787,6 +838,8 @@ impl<C: CacheBackend> WebVaultStore<C> {
         now_unix: i64,
         allow_public: bool,
     ) -> Result<SyncReport, WebStoreError> {
+        self.load_session_if_needed().await?;
+        self.check_destination(&repo, &branch, None)?;
         let client = GithubClient::new(HttpRef(http), token.clone());
         let info = client.repo(&repo).await.map_err(map_github)?;
         if !info.private && !allow_public {
@@ -797,27 +850,162 @@ impl<C: CacheBackend> WebVaultStore<C> {
         {
             return Err(WebStoreError::MissingWritePermission);
         }
-        let login = client.user().await.ok().map(|user| user.login);
+        let mut session = WebSession::legacy_pat(&repo, branch, &token);
+        if let Ok(user) = client.user().await {
+            session.login = Some(user.login);
+            session.account_id = Some(user.id);
+        } else if let Some(old) = &self.session
+            && !old.is_oauth()
+            && old.token == session.token
+        {
+            session.account_id = old.account_id;
+            session.login.clone_from(&old.login);
+        }
+        let keep_baseline = self.check_session_change(&session)?;
+        self.save_session(session, keep_baseline).await?;
+        self.sync(http, now_unix).await
+    }
 
-        let session = WebSession::new(&repo, branch.clone(), &token, login);
-        self.session = Some(session.clone());
+    /// Verifies the cookie account, binds the selected vault, and runs the first sync.
+    /// Pass the underlying same-origin transport, not a `ServiceHttp` wrapper. An empty
+    /// `service_origin` uses relative URLs. No different target is bound over queued work.
+    pub async fn open_oauth<H: HttpClient>(
+        &mut self,
+        repo: Repo,
+        branch: String,
+        service_origin: &str,
+        http: &H,
+        now_unix: i64,
+    ) -> Result<SyncReport, WebStoreError> {
+        self.load_session_if_needed().await?;
+        let service_origin = service_origin.trim_end_matches('/');
+        self.check_destination(&repo, &branch, Some(service_origin))?;
+        let auth = WebAuthClient::new(HttpRef(http), service_origin);
+        let status = auth.get_session().await?;
+        let user = authenticated_user(&status)?;
+        let session = WebSession::oauth(
+            &repo,
+            branch,
+            user.login.clone(),
+            user.id,
+            service_origin.to_owned(),
+        );
+        let keep_baseline = self.check_session_change(&session)?;
+        auth.bind_target(&repo, &session.branch).await?;
+        self.save_session(session, keep_baseline).await?;
+        self.sync(http, now_unix).await
+    }
+
+    /// Restores the cached target after sign-in without replacing the sync baseline or queue.
+    /// The new cookie must belong to the original account, even when the queue is empty.
+    pub async fn reconnect_same_target<H: HttpClient>(
+        &mut self,
+        http: &H,
+        now_unix: i64,
+    ) -> Result<SyncReport, WebStoreError> {
+        self.load_session_if_needed().await?;
+        let mut session = self
+            .session
+            .clone()
+            .filter(WebSession::is_oauth)
+            .ok_or(WebStoreError::NotConnected)?;
+        let origin = session
+            .service_origin
+            .as_deref()
+            .ok_or(WebStoreError::NotConnected)?;
+        let auth = WebAuthClient::new(HttpRef(http), origin);
+        let status = auth.get_session().await?;
+        let user = authenticated_user(&status)?;
+        if session.account_id != Some(user.id) {
+            return Err(self.wrong_oauth_session());
+        }
+        let repo = Repo::parse(&session.repo_slug).map_err(|_| WebStoreError::InvalidRepo)?;
+        auth.bind_target(&repo, &session.branch).await?;
+        session.login = Some(user.login.clone());
+        self.save_session(session, true).await?;
+        self.sync(http, now_unix).await
+    }
+
+    async fn load_session_if_needed(&mut self) -> Result<(), WebStoreError> {
+        if self.session.is_none() && self.can_switch_target() && self.files.is_empty() {
+            self.load_cached_vault().await?;
+        }
+        Ok(())
+    }
+
+    fn check_destination(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        origin: Option<&str>,
+    ) -> Result<(), WebStoreError> {
+        if branch.is_empty() {
+            return Err(WebStoreError::InvalidBranch);
+        }
+        if !self.can_switch_target()
+            && !self.session.as_ref().is_some_and(|old| {
+                old.same_target(repo, branch)
+                    && old.is_oauth() == origin.is_some()
+                    && old.service_origin.as_deref() == origin
+            })
+        {
+            return Err(WebStoreError::TargetSwitchHasPendingChanges);
+        }
+        Ok(())
+    }
+
+    fn check_session_change(&self, session: &WebSession) -> Result<bool, WebStoreError> {
+        let keep = self.session.as_ref().is_some_and(|old| {
+            old.same_target(&session.repo(), &session.branch)
+                && old.auth_mode == session.auth_mode
+                && old.service_origin == session.service_origin
+                && (old.same_account(session.account_id, session.login.as_deref())
+                    || (!old.is_oauth()
+                        && old.token == session.token
+                        && (old.account_id.is_none() || session.account_id.is_none())))
+        });
+        if !keep && !self.can_switch_target() {
+            return Err(WebStoreError::TargetSwitchHasPendingChanges);
+        }
+        Ok(keep)
+    }
+
+    async fn save_session(
+        &mut self,
+        mut session: WebSession,
+        keep_baseline: bool,
+    ) -> Result<(), WebStoreError> {
+        if keep_baseline {
+            // GitHub repository names are case-insensitive, but the persisted sync key is not.
+            if let Some(old) = &self.session {
+                session.repo_slug.clone_from(&old.repo_slug);
+            }
+        } else if self.session.is_some()
+            || !self.files.is_empty()
+            || self.meta.sync_state.target().is_some()
+        {
+            self.clear_cached_vault().await?;
+        }
         let session_json = serde_json::to_vec(&session).map_err(WebStoreError::codec)?;
         self.cache
             .put_meta(SESSION_META_KEY, &session_json)
             .await
             .map_err(WebStoreError::Cache)?;
-
-        let target = SyncTarget::new(repo.slug(), branch);
-        if self.meta.sync_state.target() != Some(&target) {
+        self.session = Some(session);
+        if !keep_baseline && let Some(target) = self.target() {
             self.meta.sync_state.retarget(target);
             self.state_dirty = true;
-            self.meta.etag = None;
-            self.meta.last_commit = None;
-            self.meta.last_tree = None;
             self.save_meta().await?;
         }
+        Ok(())
+    }
 
-        self.sync(http, now_unix).await
+    fn wrong_oauth_session(&self) -> WebStoreError {
+        if self.can_switch_target() {
+            WebStoreError::SessionExpired
+        } else {
+            WebStoreError::TargetSwitchHasPendingChanges
+        }
     }
 
     /// Runs one sync against the connected repository.
@@ -859,11 +1047,52 @@ impl<C: CacheBackend> WebVaultStore<C> {
             return Err(WebStoreError::NotConnected);
         }
         let repo = Repo::parse(&session.repo_slug).map_err(|_| WebStoreError::InvalidRepo)?;
-        let branch = session.branch.clone();
-        let client = GithubClient::new(HttpRef(http), Token::new(session.token.clone()));
+        let branch = session.branch.as_str();
+        if session.is_oauth() {
+            let origin = session
+                .service_origin
+                .as_deref()
+                .ok_or(WebStoreError::NotConnected)?;
+            let auth = WebAuthClient::new(HttpRef(http), origin);
+            let status = auth.get_session().await?;
+            let user = authenticated_user(&status)?;
+            if session.account_id != Some(user.id)
+                || !status
+                    .repo
+                    .as_deref()
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(&session.repo_slug))
+                || status.branch.as_deref() != Some(branch)
+            {
+                return Err(self.wrong_oauth_session());
+            }
+            let client = GithubClient::new(
+                ServiceHttp::new(HttpRef(http), origin),
+                Token::new("cookie-session"),
+            );
+            match self.sync_repository(&client, &repo, branch, now_unix).await {
+                Err(WebStoreError::Github(GithubError::Unauthorized { .. })) => {
+                    Err(WebStoreError::SessionExpired)
+                }
+                other => other,
+            }
+        } else {
+            let client = GithubClient::new(HttpRef(http), session.token());
+            self.sync_repository(&client, &repo, branch, now_unix).await
+        }
+    }
 
-        let target = SyncTarget::new(repo.slug(), branch.clone());
+    async fn sync_repository<H: HttpClient>(
+        &mut self,
+        client: &GithubClient<H>,
+        repo: &Repo,
+        branch: &str,
+        now_unix: i64,
+    ) -> Result<SyncReport, WebStoreError> {
+        let target = SyncTarget::new(repo.slug(), branch);
         if self.meta.sync_state.target() != Some(&target) {
+            if self.meta.sync_state.target().is_some() && !self.can_switch_target() {
+                return Err(WebStoreError::TargetSwitchHasPendingChanges);
+            }
             self.meta.sync_state.retarget(target);
             self.state_dirty = true;
             self.meta.etag = None;
@@ -876,28 +1105,28 @@ impl<C: CacheBackend> WebVaultStore<C> {
         loop {
             // 1. Poll the branch ref.
             let ref_response = match client
-                .get_ref(&repo, &branch, self.meta.etag.as_deref())
+                .get_ref(repo, branch, self.meta.etag.as_deref())
                 .await
             {
                 Ok(response) => response,
                 Err(GithubError::EmptyRepository { .. }) => {
                     let initial = client
-                        .initialize_empty_repo(&repo, SEED_PATH, "Initialize the Margen vault")
+                        .initialize_empty_repo(repo, SEED_PATH, "Initialize the Margen vault")
                         .await
                         .map_err(map_github)?;
-                    match client.get_ref(&repo, &branch, None).await {
+                    match client.get_ref(repo, branch, None).await {
                         Ok(response) => response,
                         Err(GithubError::NotFound { .. }) => {
                             client
                                 .create_branch(
-                                    &repo,
+                                    repo,
                                     &format!("refs/heads/{branch}"),
                                     &initial.commit,
                                 )
                                 .await
                                 .map_err(map_github)?;
                             client
-                                .get_ref(&repo, &branch, None)
+                                .get_ref(repo, branch, None)
                                 .await
                                 .map_err(map_github)?
                         }
@@ -928,7 +1157,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
                     // Local work waits; the ETag alone cannot name the parent commit, so read
                     // the ref in full before pushing.
                     let full = client
-                        .get_ref(&repo, &branch, None)
+                        .get_ref(repo, branch, None)
                         .await
                         .map_err(map_github)?;
                     let Some(git_ref) = full.git_ref else {
@@ -944,9 +1173,9 @@ impl<C: CacheBackend> WebVaultStore<C> {
 
             // 3. Pull and merge the remote tree when the branch moved.
             if self.meta.last_commit.as_deref() != Some(head.as_str()) {
-                let commit = client.get_commit(&repo, &head).await.map_err(map_github)?;
-                let remote = walk_tree(&client, &repo, &commit.tree.sha).await?;
-                report.downloaded += self.reconcile(&client, &repo, &remote, now_unix).await?;
+                let commit = client.get_commit(repo, &head).await.map_err(map_github)?;
+                let remote = walk_tree(client, repo, &commit.tree.sha).await?;
+                report.downloaded += self.reconcile(client, repo, &remote, now_unix).await?;
                 self.meta.last_commit = Some(head);
                 self.meta.last_tree = Some(commit.tree.sha);
             }
@@ -959,7 +1188,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
             }
 
             // 5. Push local work in one guarded batch.
-            match self.push(&client, &repo, &branch, now_unix).await {
+            match self.push(client, repo, branch, now_unix).await {
                 Ok(uploaded) => {
                     report.uploaded = uploaded;
                     break;
@@ -1164,9 +1393,54 @@ impl<C: CacheBackend> WebVaultStore<C> {
         Ok(())
     }
 
-    /// Signs out: wipes the cache (credential, sync state, and cached vault) and every derived
-    /// view. The remote vault is untouched; a fresh sign-in pulls it again.
+    /// Clears the legacy PAT session and vault. The caller must have confirmed any discard.
+    /// OAuth callers must use `sign_out_keeping_no_token` to end the cookie session as well.
     pub async fn sign_out(&mut self) -> Result<(), WebStoreError> {
+        self.load_session_if_needed().await?;
+        if self.session.as_ref().is_some_and(WebSession::is_oauth) {
+            return Err(WebAuthError::Protocol.into());
+        }
+        self.clear_cached_vault().await
+    }
+
+    /// Ends the cookie session before clearing this origin's cache. Pass `discard_pending`
+    /// only after explicitly confirming local data loss. `revoke_github` also revokes the
+    /// GitHub grant instead of just signing out of this browser.
+    pub async fn sign_out_keeping_no_token<H: HttpClient>(
+        &mut self,
+        http: &H,
+        revoke_github: bool,
+        discard_pending: bool,
+    ) -> Result<(), WebStoreError> {
+        self.load_session_if_needed().await?;
+        if !discard_pending && !self.can_switch_target() {
+            return Err(WebStoreError::TargetSwitchHasPendingChanges);
+        }
+        let session = self
+            .session
+            .as_ref()
+            .filter(|session| session.is_oauth())
+            .ok_or(WebStoreError::NotConnected)?;
+        let origin = session
+            .service_origin
+            .as_deref()
+            .ok_or(WebStoreError::NotConnected)?;
+        let auth = WebAuthClient::new(HttpRef(http), origin);
+        if revoke_github {
+            let status = auth.get_session().await?;
+            let user = authenticated_user(&status)?;
+            if session.account_id != Some(user.id) {
+                return Err(self.wrong_oauth_session());
+            }
+        }
+        match auth.logout(revoke_github).await {
+            Ok(()) => self.clear_cached_vault().await,
+            Err(WebAuthError::SessionExpired) if !revoke_github => self.clear_cached_vault().await,
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn clear_cached_vault(&mut self) -> Result<(), WebStoreError> {
         self.cache.clear_all().await.map_err(WebStoreError::Cache)?;
         self.session = None;
         self.meta = WebSyncMeta::default();
@@ -1537,7 +1811,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// - a remote deletion of an untouched local file removes the local copy.
     async fn reconcile<H: HttpClient>(
         &mut self,
-        client: &GithubClient<HttpRef<'_, H>>,
+        client: &GithubClient<H>,
         repo: &Repo,
         remote: &BTreeMap<VaultPath, String>,
         now_unix: i64,
@@ -1737,7 +2011,7 @@ impl<C: CacheBackend> WebVaultStore<C> {
     /// Pushes the queued local edits in one guarded batch, returning how many files uploaded.
     async fn push<H: HttpClient>(
         &mut self,
-        client: &GithubClient<HttpRef<'_, H>>,
+        client: &GithubClient<H>,
         repo: &Repo,
         branch: &str,
         now_unix: i64,
@@ -1822,7 +2096,7 @@ impl WebStoreError {
 
 /// Fetches and decodes one blob.
 async fn fetch_blob<H: HttpClient>(
-    client: &GithubClient<HttpRef<'_, H>>,
+    client: &GithubClient<H>,
     repo: &Repo,
     sha: &str,
 ) -> Result<Vec<u8>, WebStoreError> {
@@ -1863,7 +2137,7 @@ fn original_of_conflict_copy(copy_path: &str) -> Option<String> {
 /// Reads the complete remote tree, walking subtrees one level at a time when GitHub truncated
 /// the recursive listing.
 async fn walk_tree<H: HttpClient>(
-    client: &GithubClient<HttpRef<'_, H>>,
+    client: &GithubClient<H>,
     repo: &Repo,
     tree_sha: &str,
 ) -> Result<BTreeMap<VaultPath, String>, WebStoreError> {

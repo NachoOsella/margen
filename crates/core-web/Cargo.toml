@@ -25,4 +25,8 @@ pollster = "1.0"
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-web-sys = { workspace = true, features = ["Window", "Location", "History", "Storage"] }
+web-sys = { workspace = true, features = [
+    "Headers", "History", "Location", "Request", "RequestCache", "RequestCredentials",
+    "RequestInit", "RequestMode", "RequestRedirect", "Response", "Storage", "Window",
+    "WorkerGlobalScope",
+] }

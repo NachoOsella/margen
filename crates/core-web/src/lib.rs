@@ -17,6 +17,7 @@
 
 pub mod cache;
 pub mod clock;
+pub mod oauth_http;
 pub mod store;
 pub mod study;
 
@@ -25,9 +26,15 @@ pub mod idb;
 
 pub use cache::{
     BASE_META_PREFIX, CacheBackend, CacheError, MemoryCache, SESSION_META_KEY, SYNC_META_KEY,
-    WebSession, WebSyncMeta, base_meta_key,
+    WebAuthMode, WebSession, WebSyncMeta, base_meta_key,
 };
 pub use clock::{now_unix_secs, now_utc, today_utc};
+#[cfg(target_arch = "wasm32")]
+pub use oauth_http::SameOriginFetchHttp;
+pub use oauth_http::{
+    ServiceHttp, StartLoginResponse, WebAuthClient, WebAuthError, WebAuthStatus, WebAuthUser,
+    WebRepoItem, WebRepoList,
+};
 pub use store::{SyncReport, VaultCards, WEB_DEVICE, WebStoreError, WebVaultStore};
 pub use study::{
     SessionQueue, StudyHistory, StudySnapshot, WebCardPrompt, WebDeckSummary, WebExamSummary,
