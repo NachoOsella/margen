@@ -211,6 +211,12 @@ pub static FILE_PLUS: Icon = Icon {
         <path d="M11 11v4M9 13h4" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 
+pub static FIT: Icon = Icon {
+    name: "margen-fit",
+    view: 16.0,
+    body: r#"<path d="M6 2.5H2.5V6m7.5-3.5h3.5V6m0 4v3.5H10m-4 0H2.5V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static GRAPH: Icon = Icon {
     name: "margen-graph",
     view: 16.0,

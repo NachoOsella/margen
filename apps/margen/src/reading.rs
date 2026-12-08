@@ -141,11 +141,21 @@ pub fn content(theme: &Theme, state: &State, pane: usize, note: &LoadedNote) -> 
     let links: LinkSeq = Rc::new(Cell::new(0));
     let lines = Lines::new(&note.source);
     EMBEDS.with(|count| count.set(0));
+    // One selection across the note, as a web page's paragraphs are: a drag runs from the
+    // title through headings, lists, tables and code, and Mod+A takes the whole note.
     let mut content = col()
         .key(pane_key(pane, "note-content"))
         .w_full()
         .pb(96.0)
-        .gap(12.0);
+        .gap(12.0)
+        .selection_group(true)
+        // Vim's reader motions, while a link or other control in the note has focus. With the
+        // viewport itself focused, the window's key handler routes them.
+        .on_key(
+            move |state: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                crate::vim::reading_key(state, pane, event, tx)
+            },
+        );
     if theme.readable_line_length {
         content = content.max_w(theme.readable_width);
     }
@@ -219,6 +229,25 @@ pub(crate) fn title(theme: &Theme, pane: usize, note: &LoadedNote) -> El {
         .w_full()
         .wrap()
         .mb(8.0)
+        .selectable(true)
+        .selection_color(theme.selection_bg)
+        .copy_breaks(2, 2)
+}
+
+/// Note text people can select and copy: drag, double- and triple-click, Mod+A and Mod+C, with
+/// the I-beam over it (links keep the hand). The hover preview stays inert, so a press on it
+/// never starts a selection in a card that closes when the pointer leaves.
+fn readable(element: El, theme: &Theme) -> El {
+    if scope().preview {
+        return element;
+    }
+    element.selectable(true).selection_color(theme.selection_bg)
+}
+
+/// A block-level text copies with a blank line around it, as Markdown separates blocks; texts
+/// inside a list item or a table keep the single newline or tab between them.
+fn block_text(element: El, theme: &Theme) -> El {
+    readable(element, theme).copy_breaks(2, 2)
 }
 
 pub(crate) fn properties(
@@ -396,16 +425,22 @@ fn property_pill(theme: &Theme, pane: usize, value: &str) -> El {
     .radius(10.0)
     .px(8.0)
     .py(1.0)
-    .child(
-        text(label)
+    .child({
+        let label = text(label)
             .font(theme.ui(400.0))
             .color(if is_link {
                 theme.link
             } else {
                 theme.text_normal
             })
-            .nowrap(),
-    )
+            .nowrap();
+        // A link pill is a button and keeps the hand; a plain value selects like the body.
+        if is_link {
+            label
+        } else {
+            readable(label, theme)
+        }
+    })
 }
 
 fn property_flow(
@@ -526,21 +561,25 @@ pub(crate) fn block_view(
             links,
         ),
         BlockKind::ThematicBreak => el().w_full().h(1.0).fill(theme.border).mt(8.0).mb(8.0),
-        BlockKind::Html(html) => text(html.clone())
-            .font(theme.note_code())
-            .color(theme.text_faint)
-            .w_full()
-            .wrap(),
+        BlockKind::Html(html) => block_text(
+            text(html.clone())
+                .font(theme.note_code())
+                .color(theme.text_faint)
+                .w_full()
+                .wrap(),
+            theme,
+        ),
         BlockKind::FootnoteDefinition(footnote) => col()
             .key(key)
             .w_full()
             .gap(4.0)
             .mt(4.0)
-            .child(
+            .child(readable(
                 text(format!("[{}]", footnote.label))
                     .font(theme.ui(400.0))
                     .color(theme.text_faint),
-            )
+                theme,
+            ))
             .child(blocks_view(
                 theme,
                 state,
@@ -586,6 +625,7 @@ fn heading_view(
         font,
         theme.md.headings[usize::from(heading.level.clamp(1, 6)) - 1],
     )
+    .copy_breaks(2, 2)
     .key(pane_key(pane, &format!("heading-{}", heading.id)))
     .w_full()
     .mt(margin)
@@ -662,6 +702,7 @@ fn paragraph(
         links,
     )
     .into_el(theme, theme.note(400.0), theme.text_normal)
+    .copy_breaks(2, 2)
     .w_full()
     .key(format!("pane:{pane}:paragraph-{start}"))
 }
@@ -747,6 +788,13 @@ fn callout_view(
         links,
     )
     .into_el(theme, title_font, tint);
+    // A foldable header is a button: its title keeps the hand and a click folds, rather than
+    // starting a selection. A fixed header's title selects like the body.
+    let title_view = if callout.folded.is_some() {
+        title_view.selectable(false)
+    } else {
+        title_view.copy_breaks(2, 2)
+    };
     header = header
         .child(
             el().size(24.0, 24.0)
@@ -997,13 +1045,14 @@ fn code_block(theme: &Theme, pane: usize, lang: Option<&str>, source: &str, star
         );
     }
     block.child(
-        el().w_full().px(16.0).py(12.0).child(
+        el().w_full().px(16.0).py(12.0).child(block_text(
             rich(source.to_owned(), code_spans(theme, lang, source, 0))
                 .font(theme.note_code())
                 .color(theme.text_normal)
                 .w_full()
                 .wrap(),
-        ),
+            theme,
+        )),
     )
 }
 
@@ -1059,12 +1108,13 @@ fn math_block(theme: &Theme, pane: usize, source: &str, start: usize) -> El {
         .px(16.0)
         .py(12.0)
         .justify_center()
-        .child(
+        .child(block_text(
             text(core_markdown::format_math(source))
                 .font(theme.note(400.0))
                 .color(theme.text_normal)
                 .wrap(),
-        )
+            theme,
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1808,11 +1858,14 @@ impl Flow {
             strikes,
             boxes,
         } = self;
-        let mut element = rich(value, spans)
-            .font(font)
-            .color(color)
-            .w_full()
-            .span_radius(4.0);
+        let mut element = readable(
+            rich(value, spans)
+                .font(font)
+                .color(color)
+                .w_full()
+                .span_radius(4.0),
+            theme,
+        );
         if !strikes.is_empty() {
             element = element.strikes(
                 strikes

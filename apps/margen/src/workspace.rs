@@ -58,18 +58,22 @@ pub fn view(theme: &Theme, state: &State) -> El {
         };
         // The box sits over the last pane's corner, so that pane's width is all it may take.
         let room = state.panes.last().map_or(0.0, |pane| pane.width);
-        workspace = workspace.child(match counts {
-            Some((words, characters)) => statusbar::view_counts_fitted(
-                theme,
+        let counts = match counts {
+            Some((words, characters)) => statusbar::Counts {
                 backlinks,
-                note.document.properties.len(),
+                properties: note.document.properties.len(),
                 words,
                 characters,
-                sync,
-                room,
-            ),
-            None => statusbar::view_with_sync(theme, note, backlinks, sync, room),
-        });
+            },
+            None => statusbar::Counts::of(note, backlinks),
+        };
+        workspace = workspace.child(statusbar::view_with_badge(
+            theme,
+            counts,
+            sync,
+            room,
+            crate::vim::badge(theme, state),
+        ));
     }
     if let Some(notice) = &state.notice {
         workspace = workspace.child(notice_view(theme, state, notice));
@@ -169,6 +173,9 @@ fn pane_view(theme: &Theme, state: &State, index: usize, pane: &Pane, floor: f32
         .on_background_press_tx(move |state: &mut State, _| {
             state.set_active_pane(index);
         })
+        // A background press only activates the pane: it isn't a control, so the gaps between
+        // blocks keep the arrow rather than the shell's pointing hand for pressables.
+        .cursor(rune::Cursor::Default)
         .child(tab_strip(theme, state, index, pane))
         .child(view_header(theme, state, index, pane))
         .child(note(theme, state, index, pane));
@@ -303,7 +310,7 @@ fn tab_view(
         .corners(if active {
             [theme::TAB_RADIUS, theme::TAB_RADIUS, 0.0, 0.0]
         } else {
-            [0.0; 4]
+            [theme::TAB_RADIUS; 4]
         })
         .fill(if active {
             theme.tab_active

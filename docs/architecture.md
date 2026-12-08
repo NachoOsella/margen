@@ -14,7 +14,8 @@ The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`t
 | `crates/core-sync` | Track synced blobs, classify changes, merge text/`reviews.jsonl`/`exams.jsonl`, and build sync plans with conflict safety. | Exists |
 | `crates/core-study` | Extract flashcards from Markdown notes cleanly on native and wasm. | Exists |
 | `crates/core-review` | Schedule reviews with FSRS-5, manage append-only logs, exam plans, and study calendar data. | Exists |
-| `crates/core-config` | Load and validate vault and device TOML configuration, including the optional `[ai]` table and default hotkeys. | Exists |
+| `crates/core-config` | Load and validate vault and device TOML configuration, including optional `[ai]` and `[vim]` settings and default hotkeys. | Exists |
+| `crates/core-vim` | Interpret Vim keys for editing, reading, and navigation without depending on Rune. | Exists |
 | `crates/core-ai` | Multi-provider AI protocol (ChatGPT sign-in, OpenAI API key, Ollama), the async agent loop, 12 typed agent tools, pedagogy prompts, bounded note context and resilient flashcard parsing. | Exists (native transport; core builds for wasm) |
 | `crates/core-workspace` | Desktop filesystem vault operations, mention linking, templates, bookmarks, and trash recovery. | Exists |
 | `crates/core-web` | Browser-compatible IndexedDB/memory cache, wasm clock, ETag sync reconciliation, and study queue for Margen Web. | Exists |
@@ -29,6 +30,12 @@ The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`t
 - Markdown is the source of truth. Desktop saves to a temporary file and renames it. Saving, indexing, and network requests stay off the rendering path. The desktop watcher detects changes made in other editors.
 - `.app/` holds vault state. TOML settings, exams, and study progress sync with the notes. Window size, recent vaults, and credentials are device-specific. Search indexes do not sync.
 
+### Desktop graph
+
+The [Obsidian graph](https://help.obsidian.md/plugins/graph) is the interaction reference. Drag the background to pan and use the wheel or pinch to zoom at the pointer. Hover to highlight links, click a node to open its note without replacing the graph tab, and right-click for note actions. The gear opens the filters and local depth controls. The fit button or `0` frames the visible notes.
+
+Margen builds topology from the vault index and runs the force layout on a Rune task thread. A local graph lays out only the selected note and its neighbours. The renderer consumes the most recent position snapshot and draws each dot as a rounded GPU primitive. At overview zoom it fades long links and hides labels that would crowd the view. Hovering a note always shows its label and links.
+
 ### Vault appearance
 
 `[appearance].theme` in `.app/settings.toml` names a built-in palette or a file at `.app/themes/<name>.toml`. Empty names and the Obsidian names follow `[appearance].mode`. Other built-in palettes use their own colors. A custom theme can declare a built-in `base` and override tokens under `[colors]`. Without a base, missing colors follow the Obsidian mode. The palette editor fixes the base to the one shown when the first edit is made, so saved edits look the same when reopened.
@@ -36,6 +43,14 @@ The Rust core does not depend on Rune. `apps/margen` holds the desktop shell (`t
 The colors of the note itself live in an optional `[markdown]` table: `title`, `h1` to `h6`, `bold`, `italic`, `underline`, `strike`, `code_text`, `highlight_bg`, `tag_text`, `link_underline`, `quote_border` and `list_marker`. A role a theme does not name follows the interface token it belongs to: the Obsidian presets keep their neutral ink, a custom theme inherits its base's roles, and a file written before the table existed loads without warnings. `to_toml` writes only the roles that differ from the base. The note text roles a reader draws pass through a contrast floor of 4.5:1 against the surface they sit on, so a dim custom pick still reads; surfaces, rails and link strokes are drawn as chosen.
 
 Theme names use lowercase ASCII letters, numbers, hyphens, and underscores. Palette edits preview in memory until **Save theme** writes the file. A save refuses to overwrite a file changed since it was loaded. Deleting a theme moves its file to the vault trash. Font preferences store family names or comma-separated fallback lists, not font files. The fonts need to be installed on each device.
+
+### Vim input
+
+Vim is off by default. `[vim]` in `.app/settings.toml` controls activation, starting mode, clipboard use, and scrolling. `escape_sequence` accepts two printable, non-whitespace ASCII characters, such as `"jk"`. The `[vim.normal]`, `[vim.visual]`, and `[vim.insert]` tables map Vim notation to a key sequence or action ID. `[vim.reading]` and `[vim.navigation]` map Vim notation to action IDs, such as `"<C-d>" = "half_page_down"`. An empty target unbinds a key.
+
+The shell decides when to route input to the engines. The editor engine returns UTF-8 byte patches, selection endpoints, and requests for effects such as clipboard access or scrolling. Apply patches in order within one undo group and then set the selection. When the engine supplies a sequence deadline, call `tick` with the current editor text and selection if the deadline expires.
+
+In the app, `apps/margen/src/vim.rs` is the adapter. The editor field offers each key to its tab's engine before Markdown commands and hotkeys; Insert mode leaves Enter and Tab to the editor so lists continue, and a plain insertion is typed so a typing run stays one undo step. The reading view and the explorer tree route keys to their engines before the shell's hotkeys, so `<C-d>` or `<C-o>` scroll and navigate while unbound shortcuts such as `Mod+P` still reach the shell. `editor:toggle-vim` toggles `vim.enabled` and can be bound in Settings → Hotkeys. Settings → Vim edits every `[vim]` key and validates mappings with `parse_sequence` before saving them; removing a mapping deletes its key so the default applies again. The status bar shows the mode while `show_mode_indicator` is on.
 
 ## Dependency evaluation
 

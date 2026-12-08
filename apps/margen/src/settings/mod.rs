@@ -16,6 +16,7 @@ mod picker;
 mod search;
 pub mod study;
 pub(crate) mod themes;
+pub(crate) mod vim;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -44,11 +45,12 @@ pub enum Page {
     Appearance,
     Study,
     Ai,
+    Vim,
     Hotkeys,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
         Page::Editor,
         Page::Files,
@@ -56,6 +58,7 @@ impl Page {
         Page::Hotkeys,
         Page::Study,
         Page::Ai,
+        Page::Vim,
     ];
 
     const OPTIONS: [Page; 5] = [
@@ -66,7 +69,7 @@ impl Page {
         Page::Hotkeys,
     ];
 
-    const FEATURES: [Page; 2] = [Page::Study, Page::Ai];
+    const FEATURES: [Page; 3] = [Page::Study, Page::Ai, Page::Vim];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -76,6 +79,7 @@ impl Page {
             Page::Appearance => t(Msg::PageAppearance),
             Page::Study => t(Msg::PageStudy),
             Page::Ai => t(Msg::PageAi),
+            Page::Vim => t(Msg::PageVim),
             Page::Hotkeys => t(Msg::PageHotkeys),
         }
     }
@@ -88,6 +92,7 @@ impl Page {
             Self::Appearance => Msg::SettingsAppearanceSummary,
             Self::Study => Msg::SettingsStudySummary,
             Self::Ai => Msg::SettingsAiSummary,
+            Self::Vim => Msg::SettingsVimSummary,
             Self::Hotkeys => Msg::SettingsHotkeysSummary,
         })
     }
@@ -101,6 +106,7 @@ impl Page {
             Self::Appearance => &icons::PALETTE,
             Self::Study => &icons::BOOK_OPEN,
             Self::Ai => &icons::SPARKLE,
+            Self::Vim => &icons::TERMINAL,
             Self::Hotkeys => &icons::KEYBOARD,
         }
     }
@@ -114,6 +120,7 @@ impl Page {
             Page::Appearance => "appearance",
             Page::Study => "study",
             Page::Ai => "ai",
+            Page::Vim => "vim",
             Page::Hotkeys => "hotkeys",
         }
     }
@@ -254,6 +261,10 @@ const COMMANDS: &[Command] = &[
         id: command_ids::REPLACE,
         name: Msg::ReplaceCommand,
     },
+    Command {
+        id: command_ids::TOGGLE_VIM,
+        name: Msg::ToggleVim,
+    },
 ];
 
 /// The commands this module knows, until a shared `commands.rs` owns the registry.
@@ -285,6 +296,8 @@ pub struct SettingsUi {
     pub ai_key_notice: Option<String>,
     /// The result of the last local chat cleanup on the AI page.
     pub ai_sessions_notice: Option<String>,
+    /// Settings → Vim's fields: the escape sequence and the mapping being added.
+    pub vim: vim::VimForm,
     fonts: [TextEdit; 3],
     /// The family lists as the settings file has them, so a live preview is only written when
     /// the typed value really changed.
@@ -335,6 +348,7 @@ impl SettingsUi {
             ai_key_saved: std::cell::Cell::new(None),
             ai_key_notice: None,
             ai_sessions_notice: None,
+            vim: vim::VimForm::new(&config.vim),
             fonts: Default::default(),
             fonts_saved: Default::default(),
             applied_font_slots: None,
@@ -368,6 +382,7 @@ impl SettingsUi {
         self.ai_key_saved.set(None);
         self.ai_key_notice = None;
         self.ai_sessions_notice = None;
+        self.vim = vim::VimForm::new(&self.config.vim);
         self.fonts = [
             edit_of(&self.config.appearance.ui_font),
             edit_of(&self.config.appearance.text_font),
@@ -404,6 +419,20 @@ impl SettingsUi {
         };
         let path: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
         if !saver.send(SaveRequest::Setting(path, value)) {
+            self.error = Some(t(Msg::SettingsWriterStopped).to_owned());
+        }
+    }
+
+    /// Queues the removal of one key, so its default applies again.
+    pub fn persist_remove(&mut self, path: &[&str]) {
+        if !self.writable {
+            return;
+        }
+        let Some(saver) = &self.saver else {
+            return;
+        };
+        let path: Vec<String> = path.iter().map(|segment| (*segment).to_owned()).collect();
+        if !saver.send(SaveRequest::Remove(path)) {
             self.error = Some(t(Msg::SettingsWriterStopped).to_owned());
         }
     }
@@ -493,6 +522,7 @@ impl SettingsUi {
 
 enum SaveRequest {
     Setting(Vec<String>, SettingValue),
+    Remove(Vec<String>),
     Theme {
         id: String,
         expected: Option<String>,
@@ -530,8 +560,9 @@ impl Saver {
         let served = rune::task::serve("margen-settings", incoming, move |request| {
             let result = match request {
                 SaveRequest::Setting(path, value) => {
-                    SaveResult::Setting(write_setting(&root, &path, value))
+                    SaveResult::Setting(write_setting(&root, &path, Some(value)))
                 }
+                SaveRequest::Remove(path) => SaveResult::Setting(write_setting(&root, &path, None)),
                 SaveRequest::Theme {
                     id,
                     expected,
@@ -578,9 +609,10 @@ impl Saver {
     }
 }
 
-/// Re-reads the file, replaces one key and saves it atomically. A file that is not TOML is
-/// reported instead of replaced, so editing settings never destroys a file with a typo.
-fn write_setting(root: &Path, path: &[String], value: SettingValue) -> Result<(), String> {
+/// Re-reads the file, replaces one key (or removes it, with `None`) and saves it atomically. A
+/// file that is not TOML is reported instead of replaced, so editing settings never destroys a
+/// file with a typo.
+fn write_setting(root: &Path, path: &[String], value: Option<SettingValue>) -> Result<(), String> {
     let storage = LocalFs::open(root).map_err(|error| format!("{}: {error}", root.display()))?;
     let target =
         VaultPath::new(core_config::VAULT_SETTINGS_PATH).expect("the settings path is valid");
@@ -590,8 +622,11 @@ fn write_setting(root: &Path, path: &[String], value: SettingValue) -> Result<()
         Err(error) => return Err(format!("{}: {error}", target.as_str())),
     };
     let segments: Vec<&str> = path.iter().map(String::as_str).collect();
-    let next = core_config::edit::set(&source, &segments, value)
-        .map_err(|error| format!("{}: {error}", target.as_str()))?;
+    let next = match value {
+        Some(value) => core_config::edit::set(&source, &segments, value),
+        None => core_config::edit::remove(&source, &segments),
+    }
+    .map_err(|error| format!("{}: {error}", target.as_str()))?;
     block_on(storage.write_atomic(&target, next.as_bytes()))
         .map_err(|error| format!("{}: {error}", target.as_str()))
 }

@@ -295,6 +295,8 @@ fn explorer(theme: &Theme, state: &State) -> El {
         .role("tree")
         .label(t(Msg::VaultFiles))
         .focus_group()
+        // Vim's explorer motions see a row's keys before the tree's own arrows and typeahead.
+        .on_key(crate::vim::nav_key)
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
@@ -357,6 +359,31 @@ fn visible_rows(state: &State) -> (Vec<ExplorerRow>, u64) {
     let mut hasher = DefaultHasher::new();
     collect_rows(&mut rows, &mut hasher, state.tree.children(), state, 0);
     (rows, hasher.finish())
+}
+
+/// The explorer's visible rows as `(path, is_dir)`, top to bottom, for keyboard navigation that
+/// moves by rows rather than through the focus group (Vim's `j`, `G`, `<C-d>`).
+pub(crate) fn visible_entries(state: &State) -> Vec<(String, bool)> {
+    visible_rows(state)
+        .0
+        .into_iter()
+        .map(|row| (row.path, row.is_dir))
+        .collect()
+}
+
+/// Opens every folder of the vault, as Vim's `zR` does in the explorer.
+pub(crate) fn expand_all_folders(state: &mut State) {
+    fn walk(nodes: &[Node], expanded: &mut std::collections::HashSet<String>) {
+        for node in nodes {
+            if node.is_dir {
+                expanded.insert(node.path.as_str().to_owned());
+                walk(&node.children, expanded);
+            }
+        }
+    }
+    let mut expanded = std::mem::take(&mut state.expanded);
+    walk(state.tree.children(), &mut expanded);
+    state.expanded = expanded;
 }
 
 fn collect_rows(

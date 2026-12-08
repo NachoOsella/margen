@@ -836,6 +836,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-vim"
+version = "0.0.1"
+dependencies = [
+ "core-config",
+ "core-editor",
+]
+
+[[package]]
 name = "core-web"
 version = "0.0.1"
 dependencies = [
@@ -2104,6 +2112,7 @@ dependencies = [
  "core-study",
  "core-sync",
  "core-vault",
+ "core-vim",
  "core-workspace",
  "nucleo-matcher",
  "rune",

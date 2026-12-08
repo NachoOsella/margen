@@ -1965,6 +1965,9 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
     let hover_key = key.clone();
     if source_mode {
         let mut spans = source_spans(theme, tab);
+        if let Some(cursor) = crate::vim::block_cursor(state, tab) {
+            spans.push(Span::new(cursor.start, cursor.end).bg(theme.accent.alpha(0.32), 2.0));
+        }
         if let Some((found, current)) = crate::find::highlights(state, tab.id) {
             for (index, range) in found.into_iter().enumerate() {
                 let fill = if Some(index) == current {
@@ -2001,9 +2004,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_input_selection(move |state: &mut State, _: &mut Tx| {
             state.editor_caret_changed(tab_id);
             state.link_complete_changed(tab_id, false);
+            crate::vim::editor_selection_changed(state, tab_id);
         })
         .on_focus_change(move |state: &mut State, focused, _: &mut Tx| {
-            if !focused {
+            if focused {
+                crate::vim::editor_focused(state);
+            } else {
                 state.link_complete_blur(tab_id);
             }
         })
@@ -2012,7 +2018,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         });
         return content.child(with_ai_menu(state, field, pane, tab_id));
     }
-    let (spans, strikes, fills) = decorate(theme, state, note, tab);
+    let (mut spans, strikes, fills) = decorate(theme, state, note, tab);
+    // Vim's Normal mode draws its cursor as a block over the character, so it never reads as
+    // the Insert-mode bar.
+    if let Some(cursor) = crate::vim::block_cursor(state, tab) {
+        spans.push(Span::new(cursor.start, cursor.end).bg(theme.accent.alpha(0.32), 2.0));
+    }
     let gutter = fold_gutter(theme, editor, tab_id);
     let (accent, soft, on_accent) = (theme.accent, theme.accent_soft, theme.on_accent);
     // A task pill's id names its line; whether it is ticked is read from the text it covers.
@@ -2114,9 +2125,12 @@ pub fn view(theme: &Theme, state: &State, pane: usize, note: &LoadedNote, tab: &
         .on_input_selection(move |state: &mut State, _: &mut Tx| {
             state.editor_caret_changed(tab_id);
             state.link_complete_changed(tab_id, false);
+            crate::vim::editor_selection_changed(state, tab_id);
         })
         .on_focus_change(move |state: &mut State, focused, _: &mut Tx| {
-            if !focused {
+            if focused {
+                crate::vim::editor_focused(state);
+            } else {
                 state.link_complete_blur(tab_id);
             }
         })
@@ -2218,7 +2232,16 @@ fn command_for(event: &KeyEvent) -> Option<Command> {
 }
 
 fn input_key(state: &mut State, tab_id: u64, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if crate::link_complete::input_key(state, tab_id, event, tx) {
+    // The link popup belongs to typing: Vim's Normal and Visual mode never see it.
+    if crate::vim::editor_inserting(state, tab_id)
+        && crate::link_complete::input_key(state, tab_id, event, tx)
+    {
+        return true;
+    }
+    // Vim sees the key before the editor's Markdown commands and the shell's hotkeys; a key it
+    // leaves alone (a platform shortcut, Enter in Insert mode) goes on to them.
+    if crate::vim::editor_active(state, tab_id) && crate::vim::editor_key(state, tab_id, event, tx)
+    {
         return true;
     }
     // The field sees the key before the shell's hotkeys, and `Mod+K` is its insert-link
@@ -2619,7 +2642,7 @@ fn set_hover_line(state: &mut State, tab_id: u64, line: Option<usize>) {
     }
 }
 
-fn follow_wikilink(state: &mut State, tab_id: u64, at: usize, tx: &mut Tx) {
+pub(crate) fn follow_wikilink(state: &mut State, tab_id: u64, at: usize, tx: &mut Tx) {
     let Some((pane, target, heading)) = wikilink_at(state, tab_id, at) else {
         return;
     };

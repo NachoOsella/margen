@@ -111,6 +111,7 @@ pub fn content(theme: &Theme, state: &State, system_dark: bool) -> El {
             Page::Appearance => appearance(theme, state, system_dark, studio.map(|s| s.body)),
             Page::Study => crate::settings::study::view(theme, state),
             Page::Ai => crate::settings::ai::view(theme, state),
+            Page::Vim => crate::settings::vim::view(theme, state),
             Page::Hotkeys => hotkeys(theme, state),
         }
     };

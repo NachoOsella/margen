@@ -20,6 +20,8 @@ use crate::warn::{Warning, WarningKind, Warnings};
 
 /// The command ids the default hotkeys bind, named as Obsidian names them.
 pub mod commands {
+    /// Toggle Vim mode. Unbound by default.
+    pub const TOGGLE_VIM: &str = "editor:toggle-vim";
     pub const OPEN_AI: &str = "ai:open";
     pub const AI_SUGGEST_FLASHCARDS: &str = "ai:suggest-flashcards";
     pub const AI_FOLDER_FLASHCARDS: &str = "ai:folder-flashcards";

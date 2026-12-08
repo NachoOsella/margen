@@ -255,6 +255,61 @@ impl State {
         self.select_match(found[index].clone(), tx);
     }
 
+    /// Vim's `n` and `N` (and `*` and `#` with `word`): moves the caret of the active editable
+    /// note to the start of the next match of the query after it, or the last one before it,
+    /// wrapping at either end. Unlike [`Self::find_step`] it works with the bar closed, keeps the
+    /// keyboard in the editor and leaves a caret rather than a selection, as a Normal-mode cursor
+    /// is. Returns whether the caret moved to a match.
+    pub(crate) fn vim_find_step(
+        &mut self,
+        forward: bool,
+        word: Option<String>,
+        tx: &mut Tx,
+    ) -> bool {
+        let pane = self.active_pane;
+        let Some(tab) = self.panes.get(pane).map(|pane| pane.active_tab()) else {
+            return false;
+        };
+        if tab.graph || tab.note.is_none() || tab.editor.path.is_empty() {
+            return false;
+        }
+        let id = tab.id;
+        if !tab.editor.mode.is_editable() {
+            self.set_editor_mode(pane, Mode::Live);
+        }
+        if let Some(word) = word {
+            self.find.query.replace_text(word);
+        }
+        if self.find.query.text.is_empty() {
+            return false;
+        }
+        self.find.target = Some((pane, id));
+        let found = self.find_matches();
+        let Some(caret) = self.tab_with_id(id).map(|tab| tab.editor.text.focus) else {
+            return false;
+        };
+        let next = if forward {
+            found
+                .iter()
+                .find(|range| range.start > caret)
+                .or(found.first())
+        } else {
+            found
+                .iter()
+                .rev()
+                .find(|range| range.start < caret)
+                .or(found.last())
+        };
+        let Some(start) = next.map(|range| range.start) else {
+            return false;
+        };
+        if let Some(tab) = self.tab_with_id_mut(id) {
+            tab.editor.select_body_range(start..start);
+        }
+        reveal(pane, start, tx);
+        true
+    }
+
     fn select_match(&mut self, range: Range<usize>, tx: &mut Tx) {
         let Some((pane, id)) = self.find_target() else {
             return;

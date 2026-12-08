@@ -369,6 +369,7 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
         ),
     ];
     hits.extend(ai_entries(state));
+    hits.extend(vim_entries());
     hits.push(entry(
         Page::Hotkeys,
         Msg::HotkeyPresetLabel,
@@ -414,6 +415,98 @@ pub(super) fn index(state: &State) -> Vec<Hit> {
         }
     }
     hits
+}
+
+/// Settings → Vim's rows. Every row shares the Vim words in both languages, so `vim`, `modal`
+/// or `atajos` lists the whole page.
+fn vim_entries() -> Vec<Hit> {
+    const VIM: &str = "vim, modal, motions, keymap, escape, normal, visual, insert, reading, navigation, atajos, lectura, navegacion, movimientos, insertar";
+    vec![
+        entry(
+            Page::Vim,
+            Msg::VimSectionMode,
+            Msg::VimEnable,
+            "settings:toggle:vim-enabled",
+            VIM,
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimContexts,
+            Msg::VimEditorMotions,
+            "settings:toggle:vim-editor-motions",
+            "vim, editor, modal, motions, normal, insert, visual, movimientos, editar",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimContexts,
+            Msg::VimReadingMotions,
+            "settings:toggle:vim-reading-motions",
+            "vim, reading, scroll, motions, lectura, desplazar, movimientos",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimContexts,
+            Msg::VimNavigationMotions,
+            "settings:toggle:vim-navigation-motions",
+            "vim, navigation, explorer, files, navegacion, explorador, archivos",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimStartInsert,
+            "settings:toggle:vim-start-insert",
+            "vim, insert, start, insertar, empezar",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimSystemClipboard,
+            "settings:toggle:vim-system-clipboard",
+            "vim, clipboard, yank, paste, portapapeles, copiar, pegar",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimShowIndicator,
+            "settings:toggle:vim-show-indicator",
+            "vim, mode, status bar, indicator, modo, barra de estado, indicador",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimEscapeSequence,
+            "settings:text:vim-escape-sequence",
+            "vim, escape, jk, jj, insert, salida, escapar, insertar",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimEscapeTimeout,
+            "settings:slider:vim-escape-timeout",
+            "vim, timeout, escape, sequence, espera, tiempo, secuencia",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimScrollStep,
+            "settings:slider:vim-scroll-step",
+            "vim, scroll, reading, lines, desplazamiento, lectura, lineas",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimBehavior,
+            Msg::VimHalfPage,
+            "settings:slider:vim-half-page",
+            "vim, scroll, half page, ctrl+d, media pagina, desplazamiento",
+        ),
+        entry(
+            Page::Vim,
+            Msg::VimKeymaps,
+            Msg::VimKeymaps,
+            "settings:text:vim-keymap-keys",
+            VIM,
+        ),
+    ]
 }
 
 /// The hits whose label, group, page or keywords contain the query.

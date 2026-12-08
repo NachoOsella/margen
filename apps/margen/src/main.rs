@@ -45,6 +45,7 @@ mod theme;
 mod trash_ui;
 mod vault;
 mod vault_switcher;
+mod vim;
 mod widgets;
 mod wikilinks;
 mod workspace;
@@ -332,6 +333,8 @@ pub struct State {
     pub wikilinks: wikilinks::Links,
     pub find: find::Find,
     pub link_complete: link_complete::Completion,
+    /// Vim input: per-tab editor engines, the reader's and the explorer's, and the badge's mode.
+    pub vim: vim::VimState,
     /// The editor's right-click AI menu, while it is open.
     pub editor_ai_menu: Option<editor_view::EditorAiMenu>,
     pub study: study::Study,
@@ -433,6 +436,7 @@ impl State {
             wikilinks: wikilinks::Links::default(),
             find: find::Find::default(),
             link_complete: link_complete::Completion::default(),
+            vim: vim::VimState::default(),
             editor_ai_menu: None,
             study: study::Study::new(sync),
             props: properties::PropsUi::default(),
@@ -2588,6 +2592,7 @@ fn command_registry() -> Vec<Command> {
     commands.extend(help::commands());
     commands.extend(vault_switcher::commands());
     commands.extend(zoom::commands());
+    commands.extend(vim::commands());
     commands
 }
 
@@ -2659,6 +2664,12 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.key == Key::Escape && (state.more_menu.is_some() || state.tab_menu.is_some()) {
         tab_menu::dismiss_open_menu(state, tx);
+        return true;
+    }
+    // Vim's reader motions see the key before the hotkeys, so `<C-d>`, `<C-o>` and `<C-w>`
+    // scroll and navigate instead of running the shortcuts bound to the same chords. Keys Vim
+    // does not bind (Mod+P, Mod+,) fall through to them.
+    if vim::shell_key(state, event, tx) {
         return true;
     }
     if let Some(chord) = binding_chord(event) {
@@ -2818,6 +2829,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.drop_stale_props();
     changed |= editor_view::poll(state, now, tx);
+    changed |= vim::poll(state, tx);
     changed |= state.poll_preview(now, tx);
     changed |= search::poll(state, now, tx);
     changed |= rightpanel::poll(state);
@@ -3522,6 +3534,22 @@ fn scene_settings_study(state: &mut State) {
     state.settings.open = true;
 }
 
+fn scene_settings_vim(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    state.settings.config.vim.enabled = true;
+    state
+        .settings
+        .config
+        .vim
+        .normal
+        .insert("H".into(), "^".into());
+    state.settings.page = settings::Page::Vim;
+    state.settings.open = true;
+}
+
 fn scene_settings_hotkeys(state: &mut State) {
     if !state.sync {
         return;
@@ -3813,6 +3841,7 @@ fn main() {
             ("settings-hotkeys", scene_settings_hotkeys),
             ("settings-hotkeys-recording", scene_settings_recording),
             ("settings-study", scene_settings_study),
+            ("settings-vim", scene_settings_vim),
             ("settings-files", |state| {
                 settings::scene(state, settings::SettingsScene::Files)
             }),
@@ -3911,3 +3940,5 @@ mod perf;
 mod tests;
 #[cfg(test)]
 mod tests_editor_tools;
+#[cfg(test)]
+mod tests_vim;

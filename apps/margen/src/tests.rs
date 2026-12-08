@@ -3753,9 +3753,8 @@ fn the_ribbon_graph_button_opens_a_graph_tab_in_the_active_pane() {
 
     for key in [
         graph::canvas_key(0),
-        pane_key(0, "graph-filter"),
-        pane_key(0, "graph-orphans"),
-        pane_key(0, "graph-filters"),
+        pane_key(0, "graph-settings"),
+        pane_key(0, "graph-fit"),
     ] {
         assert!(rt.find(&key).is_some(), "{key} is in the graph pane");
     }
@@ -3777,6 +3776,9 @@ fn the_ribbon_graph_button_opens_a_graph_tab_in_the_active_pane() {
             .is_some_and(|label| label.contains("Graph of")),
         "the canvas is announced"
     );
+    assert!(rt.find(&pane_key(0, "graph-filters")).is_none());
+    click(&mut rt, &pane_key(0, "graph-settings"));
+    assert!(rt.find(&pane_key(0, "graph-filters")).is_some());
     let orphans = rt
         .elements()
         .into_iter()
@@ -3784,6 +3786,12 @@ fn the_ribbon_graph_button_opens_a_graph_tab_in_the_active_pane() {
         .expect("orphans switch");
     assert_eq!(orphans.role, "switch");
     assert!(orphans.focusable);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find(&pane_key(0, "graph-filters")).is_none());
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(pane_key(0, "graph-settings").as_str())
+    );
     assert!(rt.find(&pane_viewport(0)).is_some());
 }
 
@@ -3817,7 +3825,7 @@ fn ctrl_g_opens_the_graph_and_reuses_the_empty_tab() {
 }
 
 #[test]
-fn clicking_a_node_opens_the_note_and_a_modifier_click_opens_a_tab() {
+fn clicking_a_node_opens_the_note_without_replacing_the_graph() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);
     let index = node_named(&rt, "Pitches/Self-hosting");
@@ -3830,33 +3838,33 @@ fn clicking_a_node_opens_the_note_and_a_modifier_click_opens_a_tab() {
     for _ in 0..4 {
         rt.frame(0.0);
     }
-    assert!(!rt.state.panes[0].active_tab().graph, "the graph closes");
     assert_eq!(active_path(&rt), path);
+    assert!(rt.state.panes[0].tabs.iter().any(|tab| tab.graph));
 
-    command(&mut rt, 'g');
-    for _ in 0..4 {
-        rt.frame(0.0);
-    }
-    let index = node_named(&rt, "Welcome");
-    let path = rt.state.graph.data.as_ref().expect("data").nodes[index]
-        .path
-        .clone();
     let tabs = rt.state.panes[0].tabs.len();
+    command(&mut rt, 'g');
+    settle(&mut rt);
+    assert!(rt.state.panes[0].active_tab().graph);
+    assert_eq!(rt.state.panes[0].tabs.len(), tabs);
     let (x, y) = node_point(&rt, index);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    rt.update(|_, tx| {
-        let _ = tx;
-    });
-    // A modifier-click opens the note in a new tab without closing the graph.
-    // Runtime::pointer_* does not set modifiers, so drive the same path through state.
-    rt.update(|state, tx| {
-        state.set_active_pane(0);
-        state.open_path(&path, true, tx);
-    });
-    rt.frame(0.0);
-    assert_eq!(rt.state.panes[0].tabs.len(), tabs + 1);
+    settle(&mut rt);
+    assert_eq!(rt.state.panes[0].tabs.len(), tabs);
     assert_eq!(active_path(&rt), path);
+}
+
+#[test]
+fn right_clicking_a_graph_node_opens_its_note_menu() {
+    let mut rt = graph_shell((1500.0, 844.0));
+    open_graph(&mut rt);
+    let index = node_named(&rt, "Pitches/Self-hosting");
+    let (x, y) = node_point(&rt, index);
+    rt.button_down(x, y, rune::PointerButton::Secondary);
+    rt.button_up(x, y, rune::PointerButton::Secondary);
+    settle(&mut rt);
+    assert!(rt.find("notes-menu:rename").is_some());
+    assert!(rt.state.panes[0].active_tab().graph);
 }
 
 #[test]
@@ -4195,6 +4203,7 @@ fn the_orphans_toggle_hides_notes_without_links() {
         .count();
     assert!(orphans > 0, "the fixture vault has orphans");
     let shown = rt.state.graph.visible_count();
+    click(&mut rt, &pane_key(0, "graph-settings"));
     click(&mut rt, &pane_key(0, "graph-orphans"));
     assert!(!rt.state.graph.show_orphans);
     assert_eq!(rt.state.graph.visible_count(), shown - orphans);
@@ -4239,10 +4248,11 @@ fn hover_highlights_a_node_and_dims_the_rest() {
 
     let theme = theme::Theme::obsidian_dark();
     let data = rt.state.graph.data.as_ref().expect("data");
-    let hovered = graph::node_color(&theme, &rt.state.graph, data, index, None);
+    let hover = rt.state.graph.hovered;
+    let hovered = graph::node_color(&theme, &rt.state.graph, data, index, None, hover);
     assert_eq!(hovered, theme.accent, "the hovered dot is accent");
     let neighbour = data.nodes[index].neighbors[0] as usize;
-    let neighbour_color = graph::node_color(&theme, &rt.state.graph, data, neighbour, None);
+    let neighbour_color = graph::node_color(&theme, &rt.state.graph, data, neighbour, None, hover);
     assert_eq!(neighbour_color, theme.text_normal);
     let away = data
         .nodes
@@ -4250,7 +4260,7 @@ fn hover_highlights_a_node_and_dims_the_rest() {
         .position(|node| node.path != data.nodes[index].path)
         .filter(|other| !data.nodes[index].neighbors.contains(&(*other as u32)))
         .expect("an unrelated note");
-    let away_color = graph::node_color(&theme, &rt.state.graph, data, away, None);
+    let away_color = graph::node_color(&theme, &rt.state.graph, data, away, None, hover);
     assert!(away_color.a < 0.5, "unrelated notes dim: {:?}", away_color);
 
     // Moving off the dots clears the highlight.
@@ -4274,21 +4284,20 @@ fn the_graph_scene_settles_and_can_be_snapshotted() {
         rt.frame(0.0);
     }
     assert!(rt.find(&graph::canvas_key(0)).is_some());
-    assert!(rt.find(&pane_key(0, "graph-label-0")).is_some());
-    let count = rt.state.graph.data.as_ref().map_or(0, |data| data.len());
-    for index in 0..count {
-        assert!(
-            rt.find(&pane_key(0, &format!("graph-label-{index}")))
-                .is_some(),
-            "a small vault labels node {index}"
-        );
-    }
+    let has_labels = rt.elements().iter().any(|element| {
+        element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("pane:0:graph-label-"))
+    });
+    assert!(has_labels, "a small vault shows labels at its initial zoom");
 }
 
 #[test]
 fn typing_in_the_filter_and_toggling_orphans_from_the_keyboard() {
     let mut rt = graph_shell((1500.0, 844.0));
     open_graph(&mut rt);
+    click(&mut rt, &pane_key(0, "graph-settings"));
     let field = pane_key(0, "graph-filter");
     click(&mut rt, &field);
     for character in "pitch".chars() {
@@ -6487,6 +6496,7 @@ fn graph_labels_paint_under_the_filter_card_and_its_switches_stay_reachable() {
     state.graph.toggle_local();
     let mut rt = runtime(state, (900.0, 600.0));
     settle(&mut rt);
+    click(&mut rt, &pane_key(0, "graph-settings"));
     let elements = rt.elements();
     let card = elements
         .iter()
@@ -6589,4 +6599,196 @@ fn an_empty_vault_explorer_offers_a_first_note() {
     settle(&mut rt);
     assert!(rt.find("file-tree-empty").is_some());
     assert!(rt.find("file-tree-empty-new-note").is_some());
+}
+
+/// Reading-mode text selection and the pointer shapes over note text.
+mod reading_selection {
+    use super::*;
+
+    const NOTE: &str = "# Topic\n\nFirst paragraph mentions [[B]] here.\n\nSecond paragraph ends it.\n\n```rust\nlet answer = 42;\n```\n";
+
+    fn reading_note() -> (TempVault, Runtime<State>) {
+        let vault = TempVault::new("reading-selection");
+        vault.write("A.md", NOTE);
+        vault.write("B.md", "# B\n");
+        let mut state = State::open(vec![vault.path()], true);
+        state.open_sync("A.md").expect("A opens");
+        let mut rt = runtime(state, (1200.0, 800.0));
+        settle(&mut rt);
+        (vault, rt)
+    }
+
+    /// The first drawn text that contains `needle`, as its rect.
+    fn text_rect(rt: &Runtime<State>, needle: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+            .unwrap_or_else(|| panic!("{needle:?} is drawn"))
+            .rect
+    }
+
+    fn hover(rt: &mut Runtime<State>, x: f32, y: f32) -> rune::Cursor {
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.cursor()
+    }
+
+    #[test]
+    fn reading_text_shows_the_i_beam_and_links_keep_the_hand() {
+        let (_vault, mut rt) = reading_note();
+        for needle in [
+            "A",
+            "Topic",
+            "First paragraph",
+            "Second paragraph",
+            "let answer",
+        ] {
+            let rect = if needle == "A" {
+                let (x, y) = rt.find(&pane_key(0, "note-title")).expect("the title");
+                [x - 1.0, y - 1.0, 2.0, 2.0]
+            } else {
+                text_rect(&rt, needle)
+            };
+            assert_eq!(
+                hover(&mut rt, rect[0] + 3.0, rect[1] + rect[3] / 2.0),
+                rune::Cursor::Text,
+                "{needle} shows the I-beam"
+            );
+        }
+        // The gap between two blocks is not text: the arrow, not the I-beam or the hand.
+        let first = text_rect(&rt, "First paragraph");
+        let second = text_rect(&rt, "Second paragraph");
+        let gap = (first[1] + first[3] + second[1]) / 2.0;
+        assert_eq!(hover(&mut rt, first[0] + 3.0, gap), rune::Cursor::Default);
+        let link = vault_link(0, 0, "B");
+        let (x, y) = rt.find(&link).expect("the wikilink is drawn");
+        assert_eq!(hover(&mut rt, x, y), rune::Cursor::Pointer, "a link points");
+        assert!(
+            rt.state.wikilinks.preview.is_some(),
+            "hovering the link still opens its preview"
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert_eq!(
+            active_path(&rt),
+            "B.md",
+            "a click on the link still opens it"
+        );
+    }
+
+    #[test]
+    fn a_drag_selects_within_and_across_paragraphs_and_mod_c_copies_it() {
+        let (_vault, mut rt) = reading_note();
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+
+        // Within one paragraph: a double-click takes a word.
+        let first = text_rect(&rt, "First paragraph");
+        let (x, y) = (first[0] + 4.0, first[1] + first[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.selected_text().as_deref(), Some("First"));
+
+        // Across paragraphs: one drag runs from the first into the second.
+        let second = text_rect(&rt, "Second paragraph");
+        let from = (first[0] + 1.0, first[1] + first[3] / 2.0);
+        let to = (second[0] + 60.0, second[1] + second[3] / 2.0);
+        // Past the double-click interval, so the press starts a fresh drag.
+        rt.frame(1.0);
+        rt.pointer_down(from.0, from.1);
+        rt.frame(0.05);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            rt.pointer_move(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            rt.frame(0.03);
+        }
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.05);
+        let selected = rt.selected_text().expect("the drag selected text");
+        assert!(
+            selected.starts_with("First paragraph mentions B here.") && selected.contains("Second"),
+            "the selection spans both paragraphs: {selected:?}"
+        );
+        command(&mut rt, 'c');
+        let copied = board.content().expect("Mod+C copied").text().to_owned();
+        assert!(
+            copied.starts_with("First paragraph mentions B here.\n\nSecond"),
+            "paragraphs copy with a blank line between them: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn mod_a_selects_the_whole_note() {
+        let (_vault, mut rt) = reading_note();
+        let board = rune::clipboard::memory();
+        rt.use_clipboard(&board);
+        let first = text_rect(&rt, "First paragraph");
+        let (x, y) = (first[0] + 4.0, first[1] + first[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        command(&mut rt, 'a');
+        command(&mut rt, 'c');
+        let copied = board.content().expect("Mod+C copied").text().to_owned();
+        assert_eq!(
+            copied,
+            "A\n\nTopic\n\nFirst paragraph mentions B here.\n\nSecond paragraph ends it.\n\nlet answer = 42;"
+        );
+    }
+
+    #[test]
+    fn a_foldable_callout_header_points_and_folds_while_its_body_selects() {
+        let vault = TempVault::new("reading-callout");
+        vault.write("A.md", "> [!note]- Folded title\n> Callout body text.\n");
+        let mut state = State::open(vec![vault.path()], true);
+        state.open_sync("A.md").expect("A opens");
+        let mut rt = runtime(state, (1200.0, 800.0));
+        settle(&mut rt);
+        let header = pane_key(0, "callout-header-0");
+        click(&mut rt, &header);
+        settle(&mut rt);
+        let body = text_rect(&rt, "Callout body");
+        assert_eq!(
+            hover(&mut rt, body[0] + 3.0, body[1] + body[3] / 2.0),
+            rune::Cursor::Text,
+            "the unfolded body selects"
+        );
+        let title = text_rect(&rt, "Folded title");
+        assert_eq!(
+            hover(&mut rt, title[0] + 3.0, title[1] + title[3] / 2.0),
+            rune::Cursor::Pointer,
+            "the header title is part of the button"
+        );
+        click(&mut rt, &header);
+        settle(&mut rt);
+        assert!(
+            !texts(&rt).iter().any(|t| t.contains("Callout body")),
+            "a second click folds it again"
+        );
+    }
+
+    #[test]
+    fn the_editor_and_its_title_show_the_i_beam() {
+        for mode in [editor_view::Mode::Live, editor_view::Mode::Source] {
+            let vault = TempVault::new("editor-cursor");
+            vault.write("A.md", "Some body text.\n");
+            let mut state = State::open(vec![vault.path()], true);
+            state.open_sync("A.md").expect("A opens");
+            for pane in &mut state.panes {
+                for tab in &mut pane.tabs {
+                    tab.editor.mode = mode;
+                }
+            }
+            let mut rt = runtime_live(state, (1200.0, 800.0));
+            settle(&mut rt);
+            let (x, y) = rt.find(&pane_key(0, "note-title")).expect("the title");
+            assert_eq!(hover(&mut rt, x, y), rune::Cursor::Text, "{mode:?} title");
+            let (x, y) = rt.find(&pane_key(0, "editor")).expect("the editor");
+            assert_eq!(hover(&mut rt, x, y), rune::Cursor::Text, "{mode:?} editor");
+        }
+    }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "core-vim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-config.workspace = true
+core-editor.workspace = true

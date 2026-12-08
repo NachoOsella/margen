@@ -10,6 +10,7 @@ use crate::error::{ConfigError, Result};
 use crate::keys::{Keybindings, Platform};
 use crate::reader;
 use crate::theme::{DEFAULT_THEME, Theme};
+use crate::vim::Vim;
 use crate::warn::{Loaded, Warnings};
 
 /// Most new cards a day a vault may ask for. A larger number is almost always a typo, and reading
@@ -664,6 +665,7 @@ fn max_agent_steps(warnings: &mut Warnings, table: &mut Table, default: u8) -> u
 pub struct Settings {
     pub general: General,
     pub editor: Editor,
+    pub vim: Vim,
     pub daily_notes: DailyNotes,
     pub files: Files,
     pub study: Study,
@@ -678,6 +680,7 @@ impl Default for Settings {
         Self {
             general: General::default(),
             editor: Editor::default(),
+            vim: Vim::default(),
             daily_notes: DailyNotes::default(),
             files: Files::default(),
             study: Study::default(),
@@ -706,6 +709,7 @@ impl Settings {
 
         let general = General::read(&mut warnings, &mut root);
         let editor = Editor::read(&mut warnings, &mut root);
+        let vim = Vim::read(&mut warnings, &mut root);
         let daily_notes = DailyNotes::read(&mut warnings, &mut root);
         let files = Files::read(&mut warnings, &mut root);
         let study = Study::read(&mut warnings, &mut root);
@@ -722,6 +726,7 @@ impl Settings {
             value: Self {
                 general,
                 editor,
+                vim,
                 daily_notes,
                 files,
                 study,

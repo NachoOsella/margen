@@ -19,6 +19,8 @@ core-review = { workspace = true }
 core-study = { workspace = true }
 core-sync = { workspace = true }
 core-vault = { workspace = true }
+# Vim input engines: the app adapts Rune keys and applies their patches and effects.
+core-vim = { workspace = true }
 # Vault operations: creating, renaming with link rewriting, trashing, daily notes and the watcher.
 core-workspace = { workspace = true }
 # The same matcher `core-index` scores the switcher with: the palette pays for one alignment per

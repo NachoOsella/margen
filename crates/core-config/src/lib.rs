@@ -43,6 +43,13 @@
 //! readable_line_length = true
 //! view_mode = "live"            # source | live | reading
 //!
+//! [vim]
+//! enabled = false              # opt in to Vim input
+//! escape_sequence = ""          # two printable ASCII keys, e.g. "jk", or empty
+//!
+//! [vim.normal]
+//! "H" = "^"                     # optional Vim notation overrides
+//!
 //! [daily_notes]
 //! folder = ""                   # empty means the vault root
 //! date_format = "YYYY-MM-DD"    # moment tokens, as in Obsidian
@@ -114,6 +121,7 @@ mod keys;
 mod reader;
 mod settings;
 mod theme;
+mod vim;
 mod warn;
 
 pub use ai_credentials::{AI_CREDENTIAL_FILENAME, AiCredential};
@@ -133,6 +141,10 @@ pub use settings::{
 pub use theme::{
     ColorError, DEFAULT_THEME, MarkdownColors, Rgba, Theme, ThemePreset, load_theme,
     load_theme_with_base,
+};
+pub use vim::{
+    VIM_MAX_ESCAPE_TIMEOUT_MS, VIM_MAX_HALF_PAGE_RATIO, VIM_MAX_SCROLL_STEP_LINES,
+    VIM_MIN_ESCAPE_TIMEOUT_MS, VIM_MIN_HALF_PAGE_RATIO, VIM_MIN_SCROLL_STEP_LINES, Vim,
 };
 pub use warn::{Loaded, Warning, WarningKind};
 

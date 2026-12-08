@@ -20,8 +20,8 @@ const THETA: f32 = 0.85;
 /// Per-step pull toward the centre, as a fraction of the distance. Weak enough to leave connected
 /// notes alone and strong enough to keep separate components from drifting apart.
 const GRAVITY: f32 = 0.12;
-/// Steps between progress reports, so a settle animates instead of jumping.
-pub const TICKS: usize = 8;
+/// Number of batches a settle publishes while cooling.
+const TICKS: usize = 8;
 /// Neighbours that follow a dragged note. A hub with hundreds of links would otherwise pull
 /// its whole neighbourhood on every frame; the rest of the vault keeps its arrangement.
 const FOLLOW_LIMIT: usize = 48;
@@ -49,9 +49,9 @@ pub fn spacing(nodes: usize) -> f32 {
 /// the background task bounded.
 pub fn planned_iterations(nodes: usize) -> usize {
     match nodes {
-        0..=400 => 400,
-        401..=2000 => 300,
-        _ => 200,
+        0..=256 => 144,
+        257..=2000 => 112,
+        _ => 80,
     }
 }
 
@@ -80,8 +80,21 @@ pub fn settle(
     iterations: usize,
     mut tick: impl FnMut(&[[f32; 2]], bool),
 ) {
+    settle_while(positions, edges, iterations, |points, done| {
+        tick(points, done);
+        true
+    });
+}
+
+/// Stop cooling as soon as the receiver no longer needs this layout.
+pub fn settle_while(
+    positions: &mut [[f32; 2]],
+    edges: &[[u32; 2]],
+    iterations: usize,
+    mut tick: impl FnMut(&[[f32; 2]], bool) -> bool,
+) {
     let nodes = positions.len();
-    if nodes == 0 {
+    if nodes == 0 || edges.is_empty() {
         tick(positions, true);
         return;
     }
@@ -96,12 +109,13 @@ pub fn settle(
         connected[*a as usize] = true;
         connected[*b as usize] = true;
     }
+    let connected_count = connected.iter().filter(|&&linked| linked).count();
     let mut displacement = vec![[0.0_f32; 2]; nodes];
 
     for step in 0..iterations {
         let temperature = k * 0.12 * (1.0 - step as f32 / iterations as f32);
         displacement.fill([0.0; 2]);
-        if nodes <= 256 {
+        if connected_count <= 64 && nodes <= 256 {
             repulse_direct(positions, &connected, k2, &mut displacement);
         } else {
             Tree::build(positions, &connected).repel(positions, k2, &mut displacement);
@@ -128,7 +142,9 @@ pub fn settle(
         if (step + 1) % chunk == 0 || step + 1 == iterations {
             let done = step + 1 == iterations;
             ring_orphans(positions, &connected, k);
-            tick(positions, done);
+            if !tick(positions, done) {
+                return;
+            }
         }
     }
 }

@@ -94,6 +94,55 @@ pub fn view_counts_fitted(
     sync: crate::sync::SyncStatus,
     room: f32,
 ) -> El {
+    view_with_badge(
+        theme,
+        Counts {
+            backlinks,
+            properties,
+            words,
+            characters,
+        },
+        sync,
+        room,
+        None,
+    )
+}
+
+/// The note's counts the box shows.
+pub struct Counts {
+    pub backlinks: usize,
+    pub properties: usize,
+    pub words: usize,
+    pub characters: usize,
+}
+
+impl Counts {
+    /// The counts of a note as saved, for the reading view.
+    pub fn of(note: &LoadedNote, backlinks: usize) -> Self {
+        Self {
+            backlinks,
+            properties: note.document.properties.len(),
+            words: note.document.word_count(&note.source),
+            characters: note.document.char_count(&note.source),
+        }
+    }
+}
+
+/// The box with Vim's mode badge first, when Vim shows one. The badge always stays: on a narrow
+/// pane the counts give way first.
+pub fn view_with_badge(
+    theme: &Theme,
+    counts: Counts,
+    sync: crate::sync::SyncStatus,
+    room: f32,
+    badge: Option<El>,
+) -> El {
+    let Counts {
+        backlinks,
+        properties,
+        words,
+        characters,
+    } = counts;
     // The thresholds were measured at 13 px interface text; larger text needs more room.
     let scale = theme.ui_scale().max(1.0);
     let fits = |min: f32| room <= 0.0 || room >= min * scale;
@@ -112,6 +161,9 @@ pub fn view_counts_fitted(
         .corners([theme::STATUS_RADIUS, 0.0, 0.0, 0.0]);
     if room > 0.0 {
         bar = bar.max_w(room).clip_soft(0.0);
+    }
+    if let Some(badge) = badge {
+        bar = bar.child(badge);
     }
     // An unlinked vault has nothing to report, so the box keeps to the note's counts.
     if sync != crate::sync::SyncStatus::Disconnected {

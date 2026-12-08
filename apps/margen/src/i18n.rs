@@ -137,6 +137,7 @@ pub fn command_name(id: &str, english: &'static str) -> &'static str {
         ids::ZOOM_IN => Msg::ZoomIn,
         ids::ZOOM_OUT => Msg::ZoomOut,
         ids::RESET_ZOOM => Msg::ResetZoom,
+        ids::TOGGLE_VIM => Msg::ToggleVim,
         _ => return english,
     };
     t(key)
@@ -749,6 +750,88 @@ catalog! {
         "Una sesión empieza con las tarjetas nuevas que aún caben hoy y después muestra todas las que tocan. La retención deseada es la proporción de repasos que quieres recordar cuando una tarjeta vuelve. En la última semana antes de un examen el objetivo sube a la retención del examen para que los últimos repasos caigan más cerca del día del examen.";
     StudyCardOne => "{} card", "{} tarjeta";
     StudyCardMany => "{} cards", "{} tarjetas";
+
+    // Vim mode: the status badge, the command and Settings → Vim
+    ToggleVim => "Toggle Vim mode", "Activar o desactivar el modo Vim";
+    VimEnabled => "Vim mode on", "Modo Vim activado";
+    VimDisabled => "Vim mode off", "Modo Vim desactivado";
+    VimModeNormal => "NORMAL", "NORMAL";
+    VimModeInsert => "INSERT", "INSERTAR";
+    VimModeVisual => "VISUAL", "VISUAL";
+    VimModeVisualLine => "V-LINE", "V-LÍNEA";
+    VimModeReplace => "REPLACE", "REEMPLAZAR";
+    VimModeRead => "READ", "LECTURA";
+    VimModeNav => "NAV", "NAV";
+    VimModeVim => "VIM", "VIM";
+    VimModeBadge => "Vim mode: {}", "Modo Vim: {}";
+    VimOpenSettings => "Vim settings", "Ajustes de Vim";
+    PageVim => "Vim", "Vim";
+    SettingsVimSummary => "Modal editing, reading and explorer motions, and your own key mappings.",
+        "Edición modal, movimientos de lectura y del explorador, y tus propios atajos.";
+    VimSectionMode => "Vim mode", "Modo Vim";
+    VimEnable => "Enable Vim mode", "Activar modo Vim";
+    VimEnableHelp => "Use Vim keys to edit, read and move around the vault. Off by default.",
+        "Usa las teclas de Vim para editar, leer y moverte por la bóveda. Desactivado por defecto.";
+    VimContexts => "Where Vim works", "Dónde funciona Vim";
+    VimEditorMotions => "Editor", "Editor";
+    VimEditorMotionsHelp => "Normal, Insert and Visual mode in Live Preview and Source mode.",
+        "Modos Normal, Insertar y Visual en Vista previa en vivo y en el modo Código fuente.";
+    VimReadingMotions => "Reading view", "Vista de lectura";
+    VimReadingMotionsHelp => "Scroll with j and k, jump with gg, G, ]] and [[, and press i to edit.",
+        "Desplázate con j y k, salta con gg, G, ]] y [[, y pulsa i para editar.";
+    VimNavigationMotions => "File explorer", "Explorador de archivos";
+    VimNavigationMotionsHelp => "Move with j and k, open with l or o, collapse with h, and Esc back to the note.",
+        "Muévete con j y k, abre con l u o, contrae con h, y vuelve a la nota con Esc.";
+    VimBehavior => "Behavior", "Comportamiento";
+    VimStartInsert => "Start in Insert mode", "Empezar en modo Insertar";
+    VimStartInsertHelp => "Open notes ready to type instead of in Normal mode.",
+        "Abre las notas listas para escribir en lugar de en modo Normal.";
+    VimSystemClipboard => "Use the system clipboard", "Usar el portapapeles del sistema";
+    VimSystemClipboardHelp => "y copies and p pastes through the clipboard other apps share.",
+        "y copia y p pega a través del portapapeles que comparten las demás apps.";
+    VimShowIndicator => "Show mode in the status bar", "Mostrar el modo en la barra de estado";
+    VimShowIndicatorHelp => "A badge with the current mode and any unfinished command.",
+        "Una etiqueta con el modo actual y cualquier comando sin terminar.";
+    VimEscapeSequence => "Insert-mode escape", "Salida del modo Insertar";
+    VimEscapeSequenceHelp => "Two keys typed quickly that leave Insert mode, such as jk. Empty turns it off.",
+        "Dos teclas pulsadas rápido que salen del modo Insertar, como jk. Vacío lo desactiva.";
+    VimEscapeInvalid => "Use two printable characters without spaces, such as jk.",
+        "Usa dos caracteres imprimibles sin espacios, como jk.";
+    VimEscapeTimeout => "Key sequence timeout", "Tiempo de espera entre teclas";
+    VimEscapeTimeoutHelp => "How long Vim waits for the next key of an escape or a mapping.",
+        "Cuánto espera Vim la siguiente tecla de una salida o de un atajo.";
+    VimScrollStep => "Reading scroll step", "Paso de desplazamiento en lectura";
+    VimScrollStepHelp => "Lines j and k scroll in the reading view.",
+        "Líneas que desplazan j y k en la vista de lectura.";
+    VimHalfPage => "Half-page scroll", "Desplazamiento de media página";
+    VimHalfPageHelp => "Share of the view Ctrl+D and Ctrl+U move.",
+        "Parte de la vista que mueven Ctrl+D y Ctrl+U.";
+    VimLineOne => "{} line", "{} línea";
+    VimLineMany => "{} lines", "{} líneas";
+    VimKeymaps => "Custom key mappings", "Atajos personalizados";
+    VimKeymapsHelp => "Map keys in Vim notation, such as H, gp or <C-d>, to keys or an action. An empty target unbinds a default.",
+        "Asigna teclas en notación de Vim, como H, gp o <C-d>, a otras teclas o a una acción. Un destino vacío desactiva un atajo por defecto.";
+    VimKeymapContext => "Mapping context", "Contexto del atajo";
+    VimContextNormal => "Normal", "Normal";
+    VimContextVisual => "Visual", "Visual";
+    VimContextInsert => "Insert", "Insertar";
+    VimContextReading => "Reading", "Lectura";
+    VimContextNavigation => "Explorer", "Explorador";
+    VimKeymapKeys => "Keys", "Teclas";
+    VimKeymapTarget => "Target", "Destino";
+    VimKeymapKeysPlaceholder => "e.g. H or <C-d>", "p. ej. H o <C-d>";
+    VimKeymapTargetPlaceholder => "e.g. ^ or scroll_down", "p. ej. ^ o scroll_down";
+    VimKeymapAdd => "Add mapping", "Añadir atajo";
+    VimKeymapRemove => "Remove", "Quitar";
+    VimKeymapRemoveNamed => "Remove mapping {}", "Quitar el atajo {}";
+    VimKeymapReset => "Clear mappings", "Borrar atajos";
+    VimKeymapEmpty => "No custom mappings in this context yet.", "Aún no hay atajos personalizados en este contexto.";
+    VimKeymapInvalid => "Invalid key notation: {}", "Notación de teclas no válida: {}";
+    VimKeymapNeedsKeys => "Type the keys to map first.", "Escribe primero las teclas del atajo.";
+    VimKeymapUnbound => "unbound", "sin asignar";
+    VimActions => "Available actions", "Acciones disponibles";
+    VimActionsHelp => "Press an action to use it as the target. Defaults are shown beside each one.",
+        "Pulsa una acción para usarla como destino. Junto a cada una se muestra su atajo por defecto.";
 
     // AI settings and commands
     PageAi => "AI", "IA";

@@ -19,6 +19,7 @@ core-review = { path = "crates/core-review" }
 core-study = { path = "crates/core-study" }
 core-sync = { path = "crates/core-sync" }
 core-vault = { path = "crates/core-vault" }
+core-vim = { path = "crates/core-vim" }
 core-web = { path = "crates/core-web" }
 core-workspace = { path = "crates/core-workspace" }
 js-sys = "0.3.107"

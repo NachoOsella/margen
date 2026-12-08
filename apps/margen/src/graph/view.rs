@@ -12,11 +12,12 @@ use crate::theme::{self, Theme};
 use crate::{State, pane_key, pane_viewport};
 
 use super::{
-    ANIMATE_LIMIT, GraphScope, LABEL_LIMIT, drawn_radius, edge_color, label_alpha, label_style,
-    node_color, normalized_filter,
+    GraphData, GraphScope, GraphState, LABEL_LIMIT, alpha_at_spacing, circle_intersects_view,
+    edge_color, node_color, normalized_filter, radius_at_spacing,
 };
 
 pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
+    let graph = &state.graph;
     let mut root = col()
         .key(pane_viewport(pane))
         .role("tabpanel")
@@ -28,33 +29,54 @@ pub fn view(theme: &Theme, state: &State, pane: usize, tab_id: u64) -> El {
         .h_full()
         .clip_soft(0.0)
         .fill(theme.bg_primary)
-        .child(canvas_view(theme, state, pane, tab_id));
-    let graph = &state.graph;
-    let Some(data) = &graph.data else {
-        return root.child(empty(
-            theme,
-            localized("Loading graph...", "Cargando el grafo..."),
-        ));
-    };
-    if data.is_empty() {
-        return root.child(empty(
-            theme,
-            localized("No notes to graph yet", "Aún no hay notas para el grafo"),
-        ));
+        .on_key_preview(move |state: &mut State, event, tx| {
+            if event.key != rune::Key::Escape
+                || tx.key_repeat()
+                || !state.graph.settings_open(tab_id)
+            {
+                return false;
+            }
+            state.graph.toggle_settings(tab_id);
+            tx.focus(pane_key(pane, "graph-settings"), true);
+            true
+        });
+    let frame = graph
+        .data
+        .as_deref()
+        .map(|data| GraphFrame::new(graph, data, pane, tab_id));
+    let shape = frame
+        .as_ref()
+        .map_or_else(Shape::new, |frame| frame.shape(theme));
+    root = root.child(canvas_view(state, pane, tab_id, shape));
+    match frame {
+        None => {
+            root = root.child(empty(
+                theme,
+                localized("Loading graph...", "Cargando el grafo..."),
+            ))
+        }
+        Some(frame) if !frame.has_matches => {
+            let message = if frame.data.is_empty() {
+                localized("No notes to graph yet", "Aún no hay notas para el grafo")
+            } else if graph.scope_len(frame.data.len()) == 0 {
+                localized(
+                    "Open a note to use the local graph",
+                    "Abrí una nota para ver su grafo local",
+                )
+            } else {
+                localized("No matching notes", "No hay notas que coincidan")
+            };
+            root = root.child(empty(theme, message));
+        }
+        Some(frame) => {
+            for label in frame.labels(theme, pane) {
+                root = root.child(label);
+            }
+        }
     }
-    if graph.positions.len() != data.len() {
-        return root.child(empty(
-            theme,
-            localized("Laying out the graph...", "Distribuyendo el grafo..."),
-        ));
-    }
-    // Later children paint on top: labels go first so the filter card covers them.
-    for label in labels(theme, state, pane) {
-        root = root.child(label);
-    }
-    root = root.child(filters(theme, state, pane));
-    if !graph.layout_done {
-        root = root.child(progress(theme, graph.layout_percent()));
+    root = root.child(toolbar(theme, graph, pane, tab_id));
+    if graph.settings_open(tab_id) {
+        root = root.child(filters(theme, state, pane));
     }
     root
 }
@@ -68,23 +90,49 @@ fn empty(theme: &Theme, message: &str) -> El {
         .child(text(message).font(theme.ui(400.0)).color(theme.text_faint))
 }
 
-/// Shown over the canvas while the task thread settles the layout, so the spiral that draws
-/// first reads as work in progress.
-fn progress(theme: &Theme, percent: usize) -> El {
-    text(format!(
-        "{} {percent}%",
-        localized("Laying out the graph...", "Distribuyendo el grafo...")
-    ))
-    .key("graph-progress")
-    .inert()
-    .absolute(12.0, 12.0)
-    .font(label_style())
-    .color(theme.text_muted)
+fn toolbar(theme: &Theme, graph: &GraphState, pane: usize, tab: u64) -> El {
+    let open = graph.settings_open(tab);
+    row()
+        .pin(None, Some(GRAPH_INSET), Some(GRAPH_INSET), None)
+        .gap(4.0)
+        .radius(theme::CONTROL_RADIUS)
+        .fill(theme.bg_primary)
+        .child(
+            crate::widgets::icon_button(
+                theme,
+                &pane_key(pane, "graph-fit"),
+                localized("Fit graph", "Centrar grafo"),
+                &icons::FIT,
+            )
+            .help_keys(["0"])
+            .on_press_tx(move |state: &mut State, tx| {
+                let size = state.graph.view_size_for(pane);
+                state.graph.fit_in(size);
+                tx.focus(super::canvas_key(pane), true);
+            }),
+        )
+        .child(
+            crate::widgets::icon_toggle(
+                theme,
+                &pane_key(pane, "graph-settings"),
+                localized("Graph settings", "Ajustes del grafo"),
+                &icons::SETTINGS,
+                open,
+            )
+            .expanded(open)
+            .controls(pane_key(pane, "graph-filters"))
+            .on_press_tx(move |state: &mut State, tx| {
+                state.graph.toggle_settings(tab);
+                if !open {
+                    tx.focus(pane_key(pane, "graph-filter"), true);
+                }
+            }),
+        )
 }
 
-fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
+fn canvas_view(state: &State, pane: usize, tab: u64, shape: Shape) -> El {
     let data = state.graph.data.as_ref();
-    let count = data.map_or(0, |data| data.len());
+    let count = data.map_or(0, |data| state.graph.scope_len(data.len()));
     let description = match crate::i18n::active() {
         crate::i18n::Lang::Es => format!(
             "Grafo de {count} notas. Las flechas desplazan, más y menos acercan, Intro abre la nota resaltada."
@@ -93,11 +141,12 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
             "Graph of {count} notes. Arrow keys pan, plus and minus zoom, Enter opens the highlighted note."
         ),
     };
-    canvas(shape(theme, &state.graph, pane))
+    canvas(shape)
         .key(super::canvas_key(pane))
         .role("img")
         .label(description)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .pixel_snap(false)
         .focusable(true)
         .no_focus_ring()
         .cursor(state.graph.canvas_cursor(tab))
@@ -107,16 +156,16 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
                 .graph
                 .set_pane_view_size(pane, [width, height], is_active);
         })
-        .on_pointer_move_local(move |state: &mut State, event: PointerEvent, _tx| {
-            if super::canvas_tab(state, pane) == Some(tab) {
-                let size = state.graph.view_size_for(pane);
-                // A press holds the note it grabbed, so the highlight stays on it while it
-                // follows the pointer.
-                let hit = match state.graph.pressed_node(tab) {
-                    Some(index) => Some(index),
-                    None => state.graph.hit_in([event.x, event.y], size),
-                };
-                state.graph.set_hover(tab, hit);
+        .on_pointer_move_local(move |state: &mut State, event: PointerEvent, tx| {
+            if super::canvas_tab(state, pane) != Some(tab) {
+                tx.live_only();
+                return;
+            }
+            let graph = &mut state.graph;
+            let size = graph.view_size_for(pane);
+            let hit = graph.hover_at(tab, [event.x, event.y], size);
+            if !graph.set_hover(tab, hit) {
+                tx.live_only();
             }
         })
         .on_hover_change(move |state: &mut State, hovered, _| {
@@ -129,14 +178,35 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
                 super::drag(state, pane, tab, drag, tx);
             },
         )
-        .on_wheel(move |state: &mut State, event: WheelEvent, _tx: &mut Tx| {
-            if event.mods.cmd || event.mods.ctrl {
+        .on_secondary_press_local(move |state: &mut State, event, tx| {
+            if super::canvas_tab(state, pane) != Some(tab) {
+                return;
+            }
+            let graph = &state.graph;
+            if let Some(index) = graph.hit_in([event.x, event.y], graph.view_size_for(pane))
+                && let Some(data) = &graph.data
+            {
+                let path = data.nodes[index].path.clone();
+                state.set_active_pane(pane);
+                state.open_note_menu(path, false, event.window(), tx);
+            }
+        })
+        .on_wheel(move |state: &mut State, event: WheelEvent, tx: &mut Tx| {
+            if event.mods.cmd || event.mods.ctrl || (event.dx == 0.0 && event.dy == 0.0) {
                 // Ctrl + wheel arrives as a magnify gesture too.
+                tx.live_only();
                 return true;
             }
-            let factor = 1.0015_f32.powf(-event.dy);
-            let size = state.graph.view_size_for(pane);
-            state.graph.zoom_in(factor, [event.x, event.y], size);
+            if event.touch {
+                state.graph.pan(event.dx, event.dy);
+            } else if event.dy != 0.0 {
+                let sensitivity = if event.precise { 0.0025 } else { 0.0045 };
+                let factor = (-event.dy * sensitivity).exp();
+                let size = state.graph.view_size_for(pane);
+                state.graph.zoom_in(factor, [event.x, event.y], size);
+                let hit = state.graph.hover_at(tab, [event.x, event.y], size);
+                state.graph.set_hover(tab, hit);
+            }
             true
         })
         .on_magnify(
@@ -150,198 +220,191 @@ fn canvas_view(theme: &Theme, state: &State, pane: usize, tab: u64) -> El {
         )
 }
 
-/// The dots and edges as one shape. Coordinates are pane points, so the camera is applied here
-/// and the element paints at its laid-out size.
-pub(super) fn shape(theme: &Theme, graph: &super::GraphState, pane: usize) -> Shape {
-    let Some(data) = &graph.data else {
-        return Shape::new();
-    };
-    let filter = normalized_filter(&graph.filter.text);
-    let visible: Vec<bool> = data
-        .nodes
-        .iter()
-        .map(|node| graph.is_visible(node, &filter))
-        .collect();
-    let current = graph.current.as_deref();
-    let size = graph.view_size_for(pane);
-    let [width, height] = size;
-    let scale = graph.camera.scale;
-    // Zoomed far out, a dense vault's edges are invisible under the dots and cost a paint
-    // instance each; hover still draws them so a note's neighbourhood stands out.
-    let draw_edges = graph.hovered.is_some() || super::layout::spacing(data.len()) * scale >= 5.0;
-    let mut shape = Shape::new();
-
-    for edge in data.edges.iter().filter(|_| draw_edges) {
-        let (from, to) = (edge[0] as usize, edge[1] as usize);
-        if !visible[from] || !visible[to] {
-            continue;
-        }
-        let (Some(a), Some(b)) = (graph.positions.get(from), graph.positions.get(to)) else {
-            continue;
-        };
-        let a = graph.screen_in(*a, size);
-        let b = graph.screen_in(*b, size);
-        if outside(a, 2.0, width, height) && outside(b, 2.0, width, height) {
-            continue;
-        }
-        shape = shape.line(a, b, 1.0, LineCap::Butt, edge_color(theme, graph, *edge));
-    }
-
-    for (index, shown) in visible.iter().enumerate() {
-        if !shown {
-            continue;
-        }
-        let Some((_, at, radius)) = graph.visible_dot_in(data, index, &filter, size) else {
-            continue;
-        };
-        shape = shape.fill(
-            circle(at, radius),
-            node_color(theme, graph, data, index, current),
-        );
-    }
-    shape
+/// Project once per frame. Edges and labels share the same filtered screen positions as dots.
+struct GraphFrame<'a> {
+    graph: &'a GraphState,
+    data: &'a GraphData,
+    dots: Vec<Option<[f32; 2]>>,
+    size: [f32; 2],
+    spacing: f32,
+    hovered: Option<usize>,
+    has_matches: bool,
 }
 
-fn circle(at: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
-    let segments = if radius < 2.5 {
-        6
-    } else if radius < 4.0 {
-        8
-    } else if radius < 8.0 {
-        12
-    } else {
-        16
-    };
-    (0..segments)
-        .map(|step| {
-            let angle = step as f32 / segments as f32 * std::f32::consts::TAU;
-            [at[0] + radius * angle.cos(), at[1] + radius * angle.sin()]
-        })
-        .collect()
-}
-
-fn outside(at: [f32; 2], radius: f32, width: f32, height: f32) -> bool {
-    !super::circle_intersects_view(at, radius, [width, height])
-}
-
-fn labels(theme: &Theme, state: &State, pane: usize) -> Vec<El> {
-    let graph = &state.graph;
-    let Some(data) = &graph.data else {
-        return Vec::new();
-    };
-    let alpha = label_alpha(data, graph.camera.scale);
-    if alpha <= 0.01 {
-        return Vec::new();
-    }
-    let filter = normalized_filter(&graph.filter.text);
-    let size = graph.view_size_for(pane);
-    let [width, height] = size;
-    let hovered = graph.hovered;
-    // Huge graphs label only the hovered node and its neighbours: a label per dot would cost
-    // more than the shapes do.
-    let limit = if data.len() > ANIMATE_LIMIT {
-        0
-    } else {
-        LABEL_LIMIT
-    };
-
-    // Hubs first, then the rest in path order, so a dense cluster spends its labels on the
-    // notes that carry the structure. Greedy boxes skip labels that would overlap one already
-    // placed, which keeps the centre legible without hiding every label in a cluster.
-    let mut order: Vec<usize> = (0..data.nodes.len())
-        .filter(|index| graph.is_visible(&data.nodes[*index], &filter))
-        .collect();
-    order.sort_by(|a, b| {
-        data.nodes[*b]
-            .neighbors
-            .len()
-            .cmp(&data.nodes[*a].neighbors.len())
-            .then_with(|| a.cmp(b))
-    });
-
-    let panel_bottom = filters_bottom(graph, show_filter_lists(graph, width));
-    let mut placed: Vec<[f32; 4]> = Vec::new();
-    let mut labels = Vec::new();
-    for index in order {
-        let node = &data.nodes[index];
-        let forced = hovered.is_some_and(|hover| {
-            hover == index || data.nodes[hover].neighbors.contains(&(index as u32))
-        });
-        if !forced && labels.len() >= limit {
-            continue;
-        }
-        let Some(world) = graph.positions.get(index) else {
-            continue;
-        };
-        let at = graph.screen_in(*world, size);
-        let radius = drawn_radius(data, index, graph.camera.scale);
-        if outside(at, radius, width, height) {
-            continue;
-        }
-        let label_width = (node.title.chars().count() as f32 * 5.9 + 10.0).clamp(36.0, 240.0);
-        // Below the dot first, then above, right and left. A small vault labels every node, so
-        // when no spot is free the label goes below anyway and may overlap a neighbour.
-        let candidates = [
-            [at[0] - label_width / 2.0, at[1] + radius + 3.0],
-            [at[0] - label_width / 2.0, at[1] - radius - 19.0],
-            [at[0] + radius + 4.0, at[1] - 8.0],
-            [at[0] - radius - 4.0 - label_width, at[1] - 8.0],
-        ];
-        let fits = |[left, top]: [f32; 2]| {
-            let rect = [left - 3.0, top - 1.0, label_width + 6.0, 16.0];
-            // The filter card floats over the canvas; keep labels out from under it.
-            let under_panel =
-                rect[0] + rect[2] > width - FILTERS_WIDTH - 20.0 && rect[1] < panel_bottom;
-            let inside = rect[0] + rect[2] <= width + 8.0 && rect[1] <= height + 4.0;
-            (inside && !under_panel).then_some(rect)
-        };
-        let free = candidates
-            .iter()
-            .filter_map(|spot| fits(*spot).map(|rect| (*spot, rect)))
-            .find(|(_, rect)| !placed.iter().any(|other| overlaps(other, rect)));
-        let ([left, top], rect) = match free {
-            Some(found) => found,
-            None if data.len() <= LABEL_LIMIT => {
-                let spot = candidates[0];
-                (
-                    spot,
-                    [spot[0] - 3.0, spot[1] - 1.0, label_width + 6.0, 16.0],
-                )
+impl<'a> GraphFrame<'a> {
+    fn new(graph: &'a GraphState, data: &'a GraphData, pane: usize, tab: u64) -> Self {
+        let size = graph.view_size_for(pane);
+        let filter = normalized_filter(&graph.filter.text);
+        let mut dots = vec![None; data.len()];
+        let mut has_matches = false;
+        for index in graph.slots(data.len()) {
+            if let Some(&point) = graph.positions.get(index)
+                && graph.matches(&data.nodes[index], &filter)
+            {
+                dots[index] = Some(graph.screen_in(point, size));
+                has_matches = true;
             }
-            None => continue,
-        };
-        placed.push(rect);
-        let (color, opacity) = match hovered {
-            Some(_) if !forced => (theme.text_faint, 0.35),
-            Some(_) => (theme.text_normal, 1.0),
-            None => (theme.text_muted, alpha),
-        };
-        labels.push(
-            text(node.title.clone())
-                .key(pane_key(pane, &format!("graph-label-{index}")))
-                .inert()
-                .absolute(left, top)
-                .w(label_width)
-                .align(Align::Center)
-                .font(label_style())
-                .color(color)
-                .opacity(opacity)
-                .nowrap()
-                .truncate(),
-        );
+        }
+        Self {
+            graph,
+            data,
+            dots,
+            size,
+            spacing: graph.spacing(data),
+            hovered: graph.hovered.filter(|_| graph.hovered_tab == Some(tab)),
+            has_matches,
+        }
     }
-    labels
+
+    fn shape(&self, theme: &Theme) -> Shape {
+        let graph = self.graph;
+        let mut shape = Shape::new();
+        let detail = alpha_at_spacing(self.spacing);
+        for &edge @ [from, to] in graph.edges(self.data) {
+            let highlighted = self
+                .hovered
+                .is_some_and(|index| edge.contains(&(index as u32)));
+            if self.spacing < 5.0 && !highlighted {
+                continue;
+            }
+            let (Some(a), Some(b)) = (self.dots[from as usize], self.dots[to as usize]) else {
+                continue;
+            };
+            // Both ends may be outside the pane even when the link crosses it.
+            if (0..2)
+                .any(|axis| a[axis].max(b[axis]) < 0.0 || a[axis].min(b[axis]) > self.size[axis])
+            {
+                continue;
+            }
+            let mut color = edge_color(theme, self.hovered, edge);
+            if !highlighted && detail < 1.0 {
+                // Long diagonals obscure clusters and fill large GPU bounds at overview zoom.
+                // Fade them out with distance; a hovered note still shows every connection.
+                let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+                let near = (1.5 - length / (self.spacing * 4.0)).clamp(0.0, 1.0);
+                let opacity = detail.powi(2).max(near);
+                if opacity < 0.08 {
+                    continue;
+                }
+                color = color.alpha(color.a * opacity);
+            }
+            shape = shape.line(a, b, 1.0, LineCap::Butt, color);
+        }
+        for index in graph.slots(self.data.len()) {
+            let Some(([x, y], radius)) = self.dot(index) else {
+                continue;
+            };
+            let color = node_color(
+                theme,
+                graph,
+                self.data,
+                index,
+                graph.current.as_deref(),
+                self.hovered,
+            );
+            let diameter = 2.0 * radius;
+            // Rune paints a rounded quad directly. Polygon dots require tessellation per frame.
+            shape = shape.rounded_rect([x - radius, y - radius, diameter, diameter], radius, color);
+        }
+        shape
+    }
+
+    fn dot(&self, index: usize) -> Option<([f32; 2], f32)> {
+        let at = self.dots[index]?;
+        let radius = radius_at_spacing(self.data, index, self.spacing);
+        circle_intersects_view(at, radius, self.size).then_some((at, radius))
+    }
+
+    fn labels(&self, theme: &Theme, pane: usize) -> Vec<El> {
+        let alpha = alpha_at_spacing(self.spacing);
+        let normal = alpha > 0.12;
+        if self.hovered.is_none() && !normal {
+            return Vec::new();
+        }
+        let order = self.hovered.into_iter().chain(
+            normal
+                .then_some(self.graph.label_order.iter().copied())
+                .into_iter()
+                .flatten()
+                .filter(|&index| self.hovered != Some(index)),
+        );
+        let mut placed = Vec::new();
+        let mut labels = Vec::new();
+        for index in order {
+            let Some((at, radius)) = self.dot(index) else {
+                continue;
+            };
+            let node = &self.data.nodes[index];
+            let hovered = self.hovered == Some(index);
+            let width = (node.title.chars().count() as f32 * 7.0 + 8.0)
+                .clamp(36.0, 280.0)
+                .min(self.size[0]);
+            let left = (at[0] - width / 2.0).clamp(0.0, self.size[0] - width);
+            let below = at[1] + radius + 4.0;
+            let top = if below + 16.0 <= self.size[1] {
+                below
+            } else {
+                at[1] - radius - 19.0
+            };
+            let rect = [left - 3.0, top, width + 6.0, 16.0];
+            if !hovered && placed.iter().any(|other| overlaps(other, &rect)) {
+                continue;
+            }
+            let (color, opacity) = match self.hovered {
+                Some(_) if hovered => (theme.text_normal, 1.0),
+                Some(hover)
+                    if self.data.nodes[hover]
+                        .neighbors
+                        .binary_search(&(index as u32))
+                        .is_err() =>
+                {
+                    (theme.text_faint, alpha * 0.35)
+                }
+                _ => (theme.text_muted, alpha),
+            };
+            placed.push(rect);
+            labels.push(
+                text(node.title.clone())
+                    .key(pane_key(pane, &format!("graph-label-{index}")))
+                    .inert()
+                    .absolute(left, top)
+                    .w(width)
+                    .align(Align::Center)
+                    .font(
+                        rune::TextStyle {
+                            size: 12.0,
+                            ..theme.ui(400.0)
+                        }
+                        .lh(16.0),
+                    )
+                    .color(color)
+                    .opacity(opacity)
+                    .nowrap()
+                    .truncate(),
+            );
+            if labels.len() >= LABEL_LIMIT {
+                break;
+            }
+        }
+        labels
+    }
+}
+
+#[cfg(test)]
+pub(super) fn shape(theme: &Theme, graph: &GraphState, pane: usize) -> Shape {
+    graph.data.as_deref().map_or_else(Shape::new, |data| {
+        GraphFrame::new(graph, data, pane, graph.hovered_tab.unwrap_or(0)).shape(theme)
+    })
 }
 
 fn overlaps(a: &[f32; 4], b: &[f32; 4]) -> bool {
     a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
 }
 
-/// The filter card's width, and the band at the top right that node labels keep clear of.
+const GRAPH_INSET: f32 = 12.0;
+const FILTERS_TOP: f32 = GRAPH_INSET + theme::BUTTON_SIZE + 8.0;
 const FILTERS_WIDTH: f32 = 240.0;
-/// Minimum pane width before inline folder/tag scroll lists expand inside the filter card.
 const SHOW_LISTS_MIN_WIDTH: f32 = 480.0;
-/// The tallest a folder or tag list grows before it scrolls.
 const OPTION_LIST_HEIGHT: f32 = 120.0;
 const OPTION_ROW_HEIGHT: f32 = 24.0;
 /// Depths the local graph offers. `GraphState::set_scope` clamps deeper requests to two.
@@ -354,43 +417,6 @@ fn show_filter_lists(graph: &super::GraphState, width: f32) -> bool {
         || width >= SHOW_LISTS_MIN_WIDTH
         || graph.folder_filter.is_some()
         || graph.tag_filter.is_some()
-}
-
-/// Where the filter card ends, from the controls it shows, so labels can stay clear of it
-/// without waiting for a layout pass.
-fn filters_bottom(graph: &super::GraphState, show_lists: bool) -> f32 {
-    let list = |count: usize| {
-        if !show_lists || count == 0 {
-            0.0
-        } else {
-            // Hairline, title and the list, capped where it starts to scroll.
-            let rows = (count + 1) as f32 * OPTION_ROW_HEIGHT;
-            1.0 + 10.0 + 15.0 + 4.0 + rows.min(OPTION_LIST_HEIGHT) + 10.0
-        }
-    };
-    let depth = if matches!(graph.scope, GraphScope::Local { .. }) {
-        24.0 + 10.0
-    } else {
-        0.0
-    };
-    // Margin, padding, heading, field, scope switch, depth, lists, then two switches.
-    12.0 + 12.0
-        + 26.0
-        + 10.0
-        + theme::CONTROL_HEIGHT
-        + 10.0
-        + 28.0
-        + 10.0
-        + depth
-        + list(graph.available_folders().len())
-        + list(graph.available_tags().len())
-        + 1.0
-        + 10.0
-        + 26.0
-        + 10.0
-        + 26.0
-        + 12.0
-        + 8.0
 }
 
 fn filters(theme: &Theme, state: &State, pane: usize) -> El {
@@ -421,8 +447,8 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
         .key(pane_key(pane, "graph-filters"))
         .role("group")
         .label(localized("Graph filters", "Filtros del grafo"))
-        .pin(None, Some(12.0), Some(12.0), None)
-        .w(FILTERS_WIDTH)
+        .pin(None, Some(GRAPH_INSET), Some(FILTERS_TOP), None)
+        .w(FILTERS_WIDTH.min((graph.view_size_for(pane)[0] - 2.0 * GRAPH_INSET).max(0.0)))
         .padding(12.0)
         .gap(10.0)
         .fill(theme.bg_elevated)
@@ -508,7 +534,7 @@ fn filters(theme: &Theme, state: &State, pane: usize) -> El {
     // A short pane scrolls the card instead of cutting off its last switches.
     if view_size[1] > 0.0 {
         card = card
-            .max_h((view_size[1] - 24.0).max(120.0))
+            .max_h((view_size[1] - FILTERS_TOP - GRAPH_INSET).max(0.0))
             .scroll(ScrollSpec::default());
     }
     card
@@ -869,6 +895,7 @@ mod view_tests {
             rt.frame(0.0);
         }
 
+        click(&mut rt, "pane:0:graph-settings");
         click(&mut rt, "pane:0:graph-scope-local");
         assert_eq!(rt.state.graph.scope, GraphScope::Local { depth: 1 });
         assert!(rt.find("pane:0:graph-depth-2").is_some());
@@ -895,7 +922,7 @@ mod view_tests {
         click(&mut rt, "pane:0:graph-folder-all");
         assert!(rt.state.graph.folder_filter.is_none());
 
-        let tags = rt.state.graph.available_tags();
+        let tags = rt.state.graph.available_tags().to_vec();
         assert!(!tags.is_empty());
         click(&mut rt, "pane:0:graph-tag-0");
         assert_eq!(rt.state.graph.tag_filter.as_deref(), Some(tags[0].as_str()));
