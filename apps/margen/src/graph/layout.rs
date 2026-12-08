@@ -1,6 +1,6 @@
 //! Force-directed layout for the graph view.
 //!
-//! Fruchterman-Reingold with repulsion from a Barnes-Hut quadtree, so a vault with ten thousand
+//! Damped springs with repulsion from a Barnes-Hut quadtree, so a vault with ten thousand
 //! notes settles in bounded time: O(n log n) per step instead of O(n²). Positions are world
 //! coordinates and deterministic for a given node count and edge list, which keeps headless
 //! snapshots repeatable. Notes without links are placed on a ring around the settled graph (the
@@ -20,6 +20,8 @@ const THETA: f32 = 0.85;
 /// Per-step pull toward the centre, as a fraction of the distance. Weak enough to leave connected
 /// notes alone and strong enough to keep separate components from drifting apart.
 const GRAVITY: f32 = 0.12;
+use super::GraphForces;
+
 /// Number of batches a settle publishes while cooling.
 const TICKS: usize = 8;
 /// Neighbours that follow a dragged note. A hub with hundreds of links would otherwise pull
@@ -71,7 +73,7 @@ pub fn spiral(nodes: usize) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// Settle `positions` with `iterations` Fruchterman-Reingold steps, reporting the positions
+/// Settle `positions` with `iterations` damped steps, reporting the positions
 /// every few steps and once at the end (`done`). Notes without links are ringed around the
 /// connected graph before each report, so intermediate frames stay legible.
 pub fn settle(
@@ -91,61 +93,139 @@ pub fn settle_while(
     positions: &mut [[f32; 2]],
     edges: &[[u32; 2]],
     iterations: usize,
+    tick: impl FnMut(&[[f32; 2]], bool) -> bool,
+) {
+    settle_while_with_forces(positions, edges, iterations, GraphForces::default(), tick);
+}
+
+pub fn settle_while_with_forces(
+    positions: &mut [[f32; 2]],
+    edges: &[[u32; 2]],
+    iterations: usize,
+    forces: GraphForces,
     mut tick: impl FnMut(&[[f32; 2]], bool) -> bool,
 ) {
-    let nodes = positions.len();
-    if nodes == 0 || edges.is_empty() {
+    if edges.is_empty() {
         tick(positions, true);
         return;
     }
     let iterations = iterations.max(1);
     let chunk = (iterations / TICKS).max(1);
-    let k = (AREA / nodes as f32).sqrt();
-    let k2 = k * k;
-    let limit = k * (nodes as f32).sqrt() * 4.0;
-
-    let mut connected = vec![false; nodes];
-    for [a, b] in edges {
-        connected[*a as usize] = true;
-        connected[*b as usize] = true;
-    }
-    let connected_count = connected.iter().filter(|&&linked| linked).count();
-    let mut displacement = vec![[0.0_f32; 2]; nodes];
-
-    for step in 0..iterations {
-        let temperature = k * 0.12 * (1.0 - step as f32 / iterations as f32);
-        displacement.fill([0.0; 2]);
-        if connected_count <= 64 && nodes <= 256 {
-            repulse_direct(positions, &connected, k2, &mut displacement);
-        } else {
-            Tree::build(positions, &connected).repel(positions, k2, &mut displacement);
-        }
-        for [a, b] in edges {
-            attract(positions, &mut displacement, *a as usize, *b as usize, k);
-        }
-        for (index, point) in positions.iter_mut().enumerate() {
-            if !connected[index] {
-                continue;
-            }
-            let force = &mut displacement[index];
-            force[0] -= point[0] * GRAVITY;
-            force[1] -= point[1] * GRAVITY;
-            let length = (force[0] * force[0] + force[1] * force[1]).sqrt();
-            if length.is_finite() && length > 0.0 {
-                let travel = length.min(temperature);
-                point[0] += force[0] / length * travel;
-                point[1] += force[1] / length * travel;
-            }
-            point[0] = point[0].clamp(-limit, limit);
-            point[1] = point[1].clamp(-limit, limit);
-        }
-        if (step + 1) % chunk == 0 || step + 1 == iterations {
-            let done = step + 1 == iterations;
-            ring_orphans(positions, &connected, k);
-            if !tick(positions, done) {
+    let mut sim = LiveSim::new(positions.len(), edges, forces, iterations);
+    for step in 1..=iterations {
+        sim.step(positions, edges);
+        if step % chunk == 0 || step == iterations {
+            ring_orphans(positions, &sim.connected, sim.spacing, 1.0);
+            if !tick(positions, step == iterations) {
                 return;
             }
         }
+    }
+}
+
+/// A fixed-step simulation. The caller schedules one step per animation frame and stops
+/// scheduling when alpha is below the cooling threshold.
+pub(super) struct LiveSim {
+    connected: Vec<bool>,
+    direct: bool,
+    displacement: Vec<[f32; 2]>,
+    velocity: Vec<[f32; 2]>,
+    tree: Tree,
+    spacing: f32,
+    forces: GraphForces,
+    alpha: f32,
+    cooling: f32,
+    has_orphans: bool,
+}
+
+impl LiveSim {
+    pub(super) fn new(nodes: usize, edges: &[[u32; 2]], forces: GraphForces, steps: usize) -> Self {
+        let mut connected = vec![false; nodes];
+        for &[a, b] in edges {
+            connected[a as usize] = true;
+            connected[b as usize] = true;
+        }
+        let linked = connected.iter().filter(|&&linked| linked).count();
+        Self {
+            connected,
+            direct: linked <= 64 && nodes <= 256,
+            displacement: vec![[0.0; 2]; nodes],
+            velocity: vec![[0.0; 2]; nodes],
+            tree: Tree::default(),
+            spacing: spacing(nodes),
+            forces,
+            alpha: 1.0,
+            cooling: 0.004_f32.powf(1.0 / steps.max(1) as f32),
+            has_orphans: linked < nodes,
+        }
+    }
+
+    pub(super) fn reheat(&mut self, forces: GraphForces) {
+        self.forces = forces;
+        self.alpha = 1.0;
+    }
+
+    pub(super) fn cooled(&self) -> bool {
+        self.alpha < 0.005
+    }
+
+    pub(super) fn advance(&mut self, positions: &mut [[f32; 2]], edges: &[[u32; 2]]) {
+        self.step(positions, edges);
+        if self.has_orphans {
+            let blend = if self.cooled() { 1.0 } else { 0.12 };
+            ring_orphans(positions, &self.connected, self.spacing, blend);
+        }
+    }
+
+    fn step(&mut self, positions: &mut [[f32; 2]], edges: &[[u32; 2]]) {
+        let k = self.spacing;
+        let k2 = k * k * (self.forces.repel_force / 10.0);
+        let rest = k * self.forces.link_distance;
+        self.displacement.fill([0.0; 2]);
+        if k2 > 0.0 {
+            if self.direct {
+                repulse_direct(positions, &self.connected, k2, &mut self.displacement);
+            } else {
+                self.tree.rebuild(positions, &self.connected);
+                self.tree
+                    .repel(positions, &self.connected, k2, &mut self.displacement);
+            }
+        }
+        if self.forces.link_force > 0.0 {
+            for &[a, b] in edges {
+                attract(
+                    positions,
+                    &mut self.displacement,
+                    a as usize,
+                    b as usize,
+                    rest,
+                    self.forces.link_force,
+                );
+            }
+        }
+        let gravity = GRAVITY * self.forces.center_force / 0.5;
+        let limit = AREA.sqrt() * 4.0;
+        let max_speed = k * 0.55;
+        for (index, point) in positions.iter_mut().enumerate() {
+            if !self.connected[index] {
+                continue;
+            }
+            let speed = &mut self.velocity[index];
+            for axis in 0..2 {
+                let force = self.displacement[index][axis] - point[axis] * gravity;
+                speed[axis] = speed[axis] * 0.65 + force * 0.085;
+            }
+            let length = (speed[0] * speed[0] + speed[1] * speed[1]).sqrt();
+            if length > max_speed {
+                for axis_speed in speed.iter_mut() {
+                    *axis_speed *= max_speed / length;
+                }
+            }
+            for axis in 0..2 {
+                point[axis] = (point[axis] + speed[axis] * self.alpha).clamp(-limit, limit);
+            }
+        }
+        self.alpha *= self.cooling;
     }
 }
 
@@ -165,24 +245,28 @@ fn repulse_direct(
             }
             let dx = positions[a][0] - positions[b][0];
             let dy = positions[a][1] - positions[b][1];
-            let distance = (dx * dx + dy * dy).sqrt().max(0.01);
-            let force = k2 / distance;
-            let ux = dx / distance;
-            let uy = dy / distance;
-            displacement[a][0] += ux * force;
-            displacement[a][1] += uy * force;
-            displacement[b][0] -= ux * force;
-            displacement[b][1] -= uy * force;
+            let force = k2 / (dx * dx + dy * dy).max(0.0001);
+            displacement[a][0] += dx * force;
+            displacement[a][1] += dy * force;
+            displacement[b][0] -= dx * force;
+            displacement[b][1] -= dy * force;
         }
     }
 }
 
-/// Fruchterman-Reingold attraction: `distance² / k` along an edge.
-fn attract(positions: &[[f32; 2]], displacement: &mut [[f32; 2]], a: usize, b: usize, k: f32) {
+/// A spring with a rest length and a stronger pull on long links.
+fn attract(
+    positions: &[[f32; 2]],
+    displacement: &mut [[f32; 2]],
+    a: usize,
+    b: usize,
+    rest: f32,
+    strength: f32,
+) {
     let dx = positions[a][0] - positions[b][0];
     let dy = positions[a][1] - positions[b][1];
     let distance = (dx * dx + dy * dy).sqrt().max(0.01);
-    let force = distance * distance / k;
+    let force = (distance - rest) * (1.0 + distance / rest) * strength;
     let ux = dx / distance;
     let uy = dy / distance;
     displacement[a][0] -= ux * force;
@@ -192,7 +276,7 @@ fn attract(positions: &[[f32; 2]], displacement: &mut [[f32; 2]], a: usize, b: u
 }
 
 /// Place the notes without links evenly on a ring outside the connected graph.
-fn ring_orphans(positions: &mut [[f32; 2]], connected: &[bool], k: f32) {
+fn ring_orphans(positions: &mut [[f32; 2]], connected: &[bool], k: f32, blend: f32) {
     let mut extent: f32 = 0.0;
     for (index, point) in positions.iter().enumerate() {
         if connected[index] {
@@ -218,8 +302,8 @@ fn ring_orphans(positions: &mut [[f32; 2]], connected: &[bool], k: f32) {
         let jitter = jitter(index);
         let angle = placed as f32 * step - std::f32::consts::FRAC_PI_2 + jitter * 0.6;
         let radius = orbit * (0.94 + jitter * 0.14);
-        point[0] = radius * angle.cos();
-        point[1] = radius * angle.sin();
+        point[0] += (radius * angle.cos() - point[0]) * blend;
+        point[1] += (radius * angle.sin() - point[1]) * blend;
         placed += 1;
     }
 }
@@ -234,6 +318,7 @@ fn jitter(slot: usize) -> f32 {
 }
 
 /// Barnes-Hut quadtree over the connected notes.
+#[derive(Default)]
 struct Tree {
     cells: Vec<Cell>,
 }
@@ -283,7 +368,7 @@ impl Cell {
 }
 
 impl Tree {
-    fn build(positions: &[[f32; 2]], connected: &[bool]) -> Self {
+    fn rebuild(&mut self, positions: &[[f32; 2]], connected: &[bool]) {
         let mut min = [f32::MAX; 2];
         let mut max = [f32::MIN; 2];
         for (index, point) in positions.iter().enumerate() {
@@ -302,22 +387,19 @@ impl Tree {
         let cx = (min[0] + max[0]) / 2.0;
         let cy = (min[1] + max[1]) / 2.0;
         let half = ((max[0] - min[0]).max(max[1] - min[1]) / 2.0 + 0.01).max(0.01);
-        let mut tree = Tree {
-            cells: vec![Cell::new(cx, cy, half)],
-        };
+        self.cells.clear();
+        self.cells.push(Cell::new(cx, cy, half));
         for (index, linked) in connected.iter().enumerate() {
             if *linked {
-                tree.insert(index, positions, 0);
+                self.insert(index, positions, 0, 0);
             }
         }
-        tree
     }
 
     /// Add `body` to cell `at` and its descendants. Ancestors already counted it, so nothing
     /// above `at` changes.
-    fn insert(&mut self, body: usize, positions: &[[f32; 2]], mut at: usize) {
+    fn insert(&mut self, body: usize, positions: &[[f32; 2]], mut at: usize, mut depth: usize) {
         let point = positions[body];
-        let mut depth = 0;
         loop {
             self.cells[at].add_mass(point);
             if self.cells[at].leaf {
@@ -349,7 +431,7 @@ impl Tree {
                 let previous = previous as usize;
                 let quadrant = self.cells[at].child(positions[previous]);
                 let child = self.cells[at].children[quadrant] as usize;
-                self.insert(previous, positions, child);
+                self.insert(previous, positions, child, depth + 1);
             }
             let quadrant = self.cells[at].child(point);
             at = self.cells[at].children[quadrant] as usize;
@@ -357,12 +439,17 @@ impl Tree {
         }
     }
 
-    fn repel(&self, positions: &[[f32; 2]], k2: f32, displacement: &mut [[f32; 2]]) {
-        for (index, point) in positions.iter().enumerate() {
-            let mut force = [0.0_f32; 2];
-            self.force_at(0, index as i32, *point, k2, &mut force);
-            displacement[index][0] += force[0];
-            displacement[index][1] += force[1];
+    fn repel(
+        &self,
+        positions: &[[f32; 2]],
+        connected: &[bool],
+        k2: f32,
+        displacement: &mut [[f32; 2]],
+    ) {
+        for (index, &point) in positions.iter().enumerate() {
+            if connected[index] {
+                self.force_at(0, index as i32, point, k2, &mut displacement[index]);
+            }
         }
     }
 
@@ -371,22 +458,15 @@ impl Tree {
         if cell.mass == 0.0 {
             return;
         }
-        let dx = cell.com[0] - point[0];
-        let dy = cell.com[1] - point[1];
-        let distance = (dx * dx + dy * dy).sqrt().max(0.01);
-        if cell.leaf {
-            if cell.body == me {
-                return;
-            }
-            let force = k2 * cell.mass / distance;
-            out[0] += dx / distance * force;
-            out[1] += dy / distance * force;
-            return;
-        }
-        if cell.half * 2.0 / distance < THETA {
-            let force = k2 * cell.mass / distance;
-            out[0] += dx / distance * force;
-            out[1] += dy / distance * force;
+        let dx = point[0] - cell.com[0];
+        let dy = point[1] - cell.com[1];
+        let distance2 = (dx * dx + dy * dy).max(0.0001);
+        let width2 = cell.half * cell.half * 4.0;
+        if cell.leaf || width2 < distance2 * (THETA * THETA) {
+            let mass = cell.mass - if cell.body == me { 1.0 } else { 0.0 };
+            let force = k2 * mass / distance2;
+            out[0] += dx * force;
+            out[1] += dy * force;
             return;
         }
         for child in cell.children {
@@ -644,6 +724,38 @@ mod tests {
     }
 
     #[test]
+    fn barnes_hut_repels_connected_notes_outward_like_direct_repulsion() {
+        let count = 96;
+        let mut positions: Vec<_> = (0..count)
+            .map(|index| {
+                let angle = index as f32 / count as f32 * std::f32::consts::TAU;
+                [100.0 * angle.cos(), 100.0 * angle.sin()]
+            })
+            .collect();
+        positions.push([200.0, 200.0]);
+        let mut connected = vec![true; count];
+        connected.push(false);
+        let mut tree = Tree::default();
+        tree.rebuild(&positions, &connected);
+        let mut approximate = vec![[0.0; 2]; positions.len()];
+        let mut exact = approximate.clone();
+        tree.repel(&positions, &connected, 500.0, &mut approximate);
+        repulse_direct(&positions, &connected, 500.0, &mut exact);
+        let dot = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+        for index in 0..count {
+            assert!(
+                dot(approximate[index], positions[index]) > 0.0,
+                "slot {index} must move outward"
+            );
+            assert!(
+                dot(approximate[index], exact[index]) > 0.0,
+                "slot {index} must agree with direct repulsion"
+            );
+        }
+        assert_eq!(approximate[count], [0.0; 2]);
+    }
+
+    #[test]
     fn the_quadtree_path_stays_finite_for_large_graphs() {
         let mut positions = spiral(1200);
         let edges: Vec<[u32; 2]> = (0..1199_u32).map(|index| [index, index + 1]).collect();
@@ -672,6 +784,7 @@ mod tests {
                 node("Far.md", vec![]),
             ],
             edges: vec![[0, 1]],
+            edge_dirs: vec![1],
         }
     }
 
@@ -771,6 +884,7 @@ mod tests {
         let data = super::super::GraphData {
             nodes,
             edges: (1..=count as u32).map(|index| [0, index]).collect(),
+            edge_dirs: vec![1; count],
         };
         let mut positions = spiral(count + 1);
         let k = spacing(count + 1);

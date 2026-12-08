@@ -8,6 +8,7 @@
 mod layout;
 mod view;
 
+use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +19,11 @@ use rune::{Color, Cursor, Key, KeyEvent, Mods, TextEdit, Tx, Waker, task};
 use crate::theme::Theme;
 use crate::{State, pane_key};
 
-pub use view::view;
+pub fn view(theme: &Theme, state: &State, pane: usize, tab: u64) -> rune::El {
+    // Rune traverses focus on Tab before calling the app-wide key handler.
+    view::view(theme, state, pane, tab)
+        .on_key(|state: &mut State, event, tx| event.key == Key::Tab && on_key(state, event, tx))
+}
 
 /// Nodes smaller than this many points radius would vanish at a glance.
 const MIN_RADIUS: f32 = 2.5;
@@ -28,11 +33,15 @@ const MAX_RADIUS: f32 = 7.0;
 const LABEL_SPACING_MIN: f32 = 18.0;
 /// Labels go fully opaque once notes sit this far apart on screen.
 const LABEL_SPACING_FULL: f32 = 30.0;
-/// Maximum number of labels per pane. The hovered note takes the first slot.
-const LABEL_LIMIT: usize = 160;
-/// Graphs larger than this do not animate between layout snapshots: rebuilding ten thousand
-/// nodes every frame would cost more than the settle shows.
-const ANIMATE_LIMIT: usize = 1500;
+/// Maximum number of labels per pane. The hovered note takes the first slot. Each label is a
+/// laid-out text element, so a low cap keeps pan and zoom smooth.
+const LABEL_LIMIT: usize = 64;
+/// Beyond this size, run physics on a worker and interpolate its snapshots.
+const LIVE_LIMIT: usize = 1200;
+/// Even a small vault can have a dense edge set; bound spring work on the UI thread too.
+const LIVE_EDGE_LIMIT: usize = 20_000;
+const CAMERA_SECONDS: f32 = 0.18;
+const HOVER_SECONDS: f32 = 0.14;
 /// Seconds an animated settle takes between snapshots.
 const SETTLE_SECONDS: f32 = 0.09;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -77,11 +86,73 @@ pub enum GraphScope {
     Local { depth: u8 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphForces {
+    pub center_force: f32,
+    pub repel_force: f32,
+    pub link_force: f32,
+    pub link_distance: f32,
+}
+
+impl Default for GraphForces {
+    fn default() -> Self {
+        Self {
+            center_force: 0.5,
+            repel_force: 10.0,
+            link_force: 1.0,
+            link_distance: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphColorMode {
+    #[default]
+    Uniform,
+    Folder,
+    Tag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphDisplay {
+    pub show_arrows: bool,
+    pub text_fade_threshold: f32,
+    pub node_size: f32,
+    pub link_thickness: f32,
+    pub color_mode: GraphColorMode,
+}
+
+impl Default for GraphDisplay {
+    fn default() -> Self {
+        Self {
+            show_arrows: false,
+            text_fade_threshold: 0.0,
+            node_size: 1.0,
+            link_thickness: 1.0,
+            color_mode: GraphColorMode::Uniform,
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "graph sliders are implemented in the view separately"
+)]
+fn finite_clamp(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback
+    } else {
+        value.clamp(min, max)
+    }
+}
+
 /// The global graph: every indexed note, plus one edge per linked pair.
 #[derive(Clone, Debug, Default)]
 pub struct GraphData {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<[u32; 2]>,
+    /// Parallel to `edges`: bit 0 points from the lower slot to the higher, bit 1 back.
+    pub edge_dirs: Vec<u8>,
 }
 
 impl GraphData {
@@ -102,7 +173,7 @@ impl GraphData {
             positions.insert(node.path.clone(), slot as u32);
         }
 
-        let mut pairs = BTreeSet::new();
+        let mut pairs = BTreeMap::<[u32; 2], u8>::new();
         for note in index.notes() {
             let Some(&from) = positions.get(note.path.as_str()) else {
                 continue;
@@ -118,16 +189,21 @@ impl GraphData {
                     continue;
                 };
                 if from != to {
-                    pairs.insert((from.min(to), from.max(to)));
+                    *pairs.entry([from.min(to), from.max(to)]).or_default() |=
+                        if from < to { 1 } else { 2 };
                 }
             }
         }
-        let edges: Vec<[u32; 2]> = pairs.into_iter().map(|(from, to)| [from, to]).collect();
+        let (edges, edge_dirs): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
         for [from, to] in &edges {
             nodes[*from as usize].neighbors.push(*to);
             nodes[*to as usize].neighbors.push(*from);
         }
-        Self { nodes, edges }
+        Self {
+            nodes,
+            edges,
+            edge_dirs,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -210,6 +286,7 @@ impl GraphEngine {
         data: Arc<GraphData>,
         local: Option<Arc<LocalGraph>>,
         mut positions: Vec<[f32; 2]>,
+        forces: GraphForces,
     ) -> bool {
         let engine = self.clone();
         let iterations = layout::planned_iterations(positions.len());
@@ -218,13 +295,19 @@ impl GraphEngine {
             let edges = local
                 .as_ref()
                 .map_or(&data.edges, |local| &local.layout_edges);
-            layout::settle_while(&mut positions, edges, iterations, |points, done| {
-                engine.deliver(generation, || LayoutMessage::Positions {
-                    generation,
-                    positions: points.to_vec(),
-                    done,
-                })
-            });
+            layout::settle_while_with_forces(
+                &mut positions,
+                edges,
+                iterations,
+                forces,
+                |points, done| {
+                    engine.deliver(generation, || LayoutMessage::Positions {
+                        generation,
+                        positions: points.to_vec(),
+                        done,
+                    })
+                },
+            );
         })
         .is_ok()
     }
@@ -268,6 +351,7 @@ struct Press {
     /// The note under the press and the world offset from the pointer to its dot, so grabbing
     /// a note does not snap its centre onto the cursor.
     grab: Option<(usize, [f32; 2])>,
+    grabbed_start: Option<[f32; 2]>,
     /// Pointer travel so far, in points.
     travel: f32,
     /// Whether the press passed the click slop and is moving a note or the camera.
@@ -279,6 +363,73 @@ struct LocalGraph {
     slots: Vec<usize>,
     edges: Vec<[u32; 2]>,
     layout_edges: Vec<[u32; 2]>,
+    edge_dirs: Vec<u8>,
+}
+
+struct LiveLayout {
+    sim: layout::LiveSim,
+    points: Vec<[f32; 2]>,
+}
+
+#[derive(Default)]
+struct FilterCache {
+    key: Option<FilterKey>,
+    version: u64,
+    visible_mask: Vec<bool>,
+    visible_slots: Vec<usize>,
+    visible_edges: Vec<usize>,
+    visible_edge_count: usize,
+}
+
+struct FilterKey {
+    text: String,
+    folder: Option<String>,
+    tag: Option<String>,
+    orphans: bool,
+    scope: GraphScope,
+    revision: Option<u64>,
+}
+
+#[derive(Default)]
+struct SpatialGrid {
+    versions: Option<(u64, u64)>,
+    cell_size: f32,
+    heads: HashMap<(i32, i32), usize>,
+    next: Vec<Option<usize>>,
+}
+
+impl SpatialGrid {
+    fn cell(&self, [x, y]: [f32; 2]) -> (i32, i32) {
+        (
+            (x / self.cell_size).floor() as i32,
+            (y / self.cell_size).floor() as i32,
+        )
+    }
+
+    fn rebuild(
+        &mut self,
+        versions: (u64, u64),
+        cell_size: f32,
+        positions: &[[f32; 2]],
+        slots: &[usize],
+    ) {
+        if self.versions == Some(versions) {
+            return;
+        }
+        self.versions = Some(versions);
+        self.cell_size = cell_size;
+        self.heads.clear();
+        self.next.resize(positions.len(), None);
+        for &index in slots {
+            if let Some(&point) = positions.get(index) {
+                self.next[index] = self.heads.insert(self.cell(point), index);
+            }
+        }
+    }
+
+    fn slots_in(&self, cell: (i32, i32)) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.heads.get(&cell).copied(), |&index| self.next[index])
+    }
 }
 
 /// Everything the graph tab keeps: the topology, the settled positions, the camera and filters.
@@ -290,11 +441,18 @@ pub struct GraphState {
     target: Vec<[f32; 2]>,
     settle_remaining: f32,
     pub camera: Camera,
+    camera_target: Option<Camera>,
+    camera_start: Camera,
+    camera_elapsed: f32,
     /// The note the graph was opened from: its dot takes the accent colour, and a local scope
     /// spans its links. Change it through [`Self::set_current`], which rebuilds that span.
     pub current: Option<String>,
     pub hovered: Option<usize>,
     hovered_tab: Option<u64>,
+    pub(super) hover_fade: f32,
+    pub(super) hover_visual: Option<usize>,
+    pub(super) hover_visual_tab: Option<u64>,
+    keyboard_node: Option<(u64, usize)>,
     /// "Search files" text.
     pub filter: TextEdit,
     /// Whether notes without links are shown.
@@ -310,11 +468,21 @@ pub struct GraphState {
     pub tag_filter: Option<String>,
     /// Colour dots by the folder they live in instead of one dot colour.
     pub color_by_folder: bool,
+    pub(super) forces: GraphForces,
+    pub(super) display: GraphDisplay,
+    filter_cache: RefCell<FilterCache>,
+    spatial_grid: RefCell<SpatialGrid>,
+    positions_version: u64,
+    sync: bool,
+    live: Option<LiveLayout>,
     local: Option<Arc<LocalGraph>>,
     layout_dirty: bool,
     settings_tab: Option<u64>,
+    /// Which graph settings sections are expanded, as `view::SECTION_*` bits.
+    pub(super) settings_sections: u8,
     folder_groups: BTreeMap<String, usize>,
     tags: Vec<String>,
+    tag_groups: Vec<Option<usize>>,
     label_order: Vec<usize>,
     /// Pane size in points, reported by the canvas layout.
     pub view_size: [f32; 2],
@@ -339,20 +507,36 @@ impl Default for GraphState {
             target: Vec::new(),
             settle_remaining: 0.0,
             camera: Camera::default(),
+            camera_target: None,
+            camera_start: Camera::default(),
+            camera_elapsed: 0.0,
             current: None,
             hovered: None,
             hovered_tab: None,
+            hover_fade: 0.0,
+            hover_visual: None,
+            hover_visual_tab: None,
+            keyboard_node: None,
             filter: TextEdit::new(""),
             show_orphans: true,
             scope: GraphScope::Global,
             folder_filter: None,
             tag_filter: None,
             color_by_folder: false,
+            forces: GraphForces::default(),
+            display: GraphDisplay::default(),
+            filter_cache: RefCell::default(),
+            spatial_grid: RefCell::default(),
+            positions_version: 0,
+            sync: false,
+            live: None,
             local: None,
             layout_dirty: true,
             settings_tab: None,
+            settings_sections: view::SECTIONS_OPEN_BY_DEFAULT,
             folder_groups: BTreeMap::new(),
             tags: Vec::new(),
+            tag_groups: Vec::new(),
             label_order: Vec::new(),
             view_size: DEFAULT_VIEW,
             pane_sizes: BTreeMap::new(),
@@ -423,6 +607,15 @@ impl GraphState {
         self.reset_hover();
     }
 
+    /// Whether the settings section `bit` (a `view::SECTION_*` flag) is expanded.
+    fn section_open(&self, bit: u8) -> bool {
+        self.settings_sections & bit != 0
+    }
+
+    fn toggle_section(&mut self, bit: u8) {
+        self.settings_sections ^= bit;
+    }
+
     /// How many links out the local graph reaches, from one to two, and show it.
     pub fn set_local_depth(&mut self, depth: u8) {
         self.set_scope(GraphScope::Local { depth });
@@ -442,7 +635,122 @@ impl GraphState {
 
     /// Switch between one dot colour and a colour per folder.
     pub fn toggle_color_by_folder(&mut self) {
-        self.color_by_folder = !self.color_by_folder;
+        self.set_color_mode(if self.color_by_folder {
+            GraphColorMode::Uniform
+        } else {
+            GraphColorMode::Folder
+        });
+    }
+
+    pub fn set_color_mode(&mut self, mode: GraphColorMode) {
+        self.display.color_mode = mode;
+        self.color_by_folder = mode == GraphColorMode::Folder;
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph controls are implemented in the view separately"
+    )]
+    pub fn reset_display(&mut self) {
+        self.display = GraphDisplay::default();
+        self.set_color_mode(self.display.color_mode);
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph controls are implemented in the view separately"
+    )]
+    pub fn reset_forces(&mut self) {
+        self.forces = GraphForces::default();
+        self.reanimate();
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph controls are implemented in the view separately"
+    )]
+    pub fn set_show_arrows(&mut self, show: bool) {
+        self.display.show_arrows = show;
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_center_force(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.0, 1.0, GraphForces::default().center_force);
+        if self.forces.center_force != value {
+            self.forces.center_force = value;
+            self.reanimate();
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_repel_force(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.0, 20.0, GraphForces::default().repel_force);
+        if self.forces.repel_force != value {
+            self.forces.repel_force = value;
+            self.reanimate();
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_link_force(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.0, 1.0, GraphForces::default().link_force);
+        if self.forces.link_force != value {
+            self.forces.link_force = value;
+            self.reanimate();
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_link_distance(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.25, 3.0, GraphForces::default().link_distance);
+        if self.forces.link_distance != value {
+            self.forces.link_distance = value;
+            self.reanimate();
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_text_fade_threshold(&mut self, value: f32) {
+        let value = finite_clamp(
+            value,
+            -3.0,
+            3.0,
+            GraphDisplay::default().text_fade_threshold,
+        );
+        self.display.text_fade_threshold = value;
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_node_size(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.4, 2.5, GraphDisplay::default().node_size);
+        self.display.node_size = value;
+    }
+
+    #[allow(
+        dead_code,
+        reason = "graph sliders are implemented in the view separately"
+    )]
+    pub fn set_link_thickness(&mut self, value: f32) {
+        let value = finite_clamp(value, 0.4, 3.0, GraphDisplay::default().link_thickness);
+        self.display.link_thickness = value;
     }
 
     /// The folders the graph holds, sorted and unique, without the vault root.
@@ -469,6 +777,7 @@ impl GraphState {
     /// its links. A global scope has no local set, and a current note missing from the topology
     /// leaves it empty.
     fn recompute_local(&mut self) {
+        self.filter_cache.get_mut().key = None;
         let GraphScope::Local { depth } = self.scope else {
             self.local = None;
             self.update_label_order();
@@ -502,13 +811,23 @@ impl GraphState {
         let slots: Vec<_> = visible.into_iter().collect();
         let mut edges = Vec::new();
         let mut layout_edges = Vec::new();
+        let mut edge_dirs = Vec::new();
         if let Some(data) = &self.data {
             for (from, &slot) in slots.iter().enumerate() {
                 for &neighbor in &data.nodes[slot].neighbors {
                     if neighbor as usize > slot
                         && let Ok(to) = slots.binary_search(&(neighbor as usize))
                     {
-                        edges.push([slot as u32, neighbor]);
+                        let edge = [slot as u32, neighbor];
+                        edges.push(edge);
+                        edge_dirs.push(
+                            data.edges
+                                .binary_search(&edge)
+                                .ok()
+                                .and_then(|i| data.edge_dirs.get(i))
+                                .copied()
+                                .unwrap_or(0),
+                        );
                         layout_edges.push([from as u32, to as u32]);
                     }
                 }
@@ -518,6 +837,7 @@ impl GraphState {
             slots,
             edges,
             layout_edges,
+            edge_dirs,
         }));
         self.update_label_order();
     }
@@ -545,6 +865,16 @@ impl GraphState {
             .map_or(&data.edges, |local| &local.edges)
     }
 
+    #[allow(
+        dead_code,
+        reason = "arrow rendering is implemented in the view separately"
+    )]
+    pub(super) fn edge_dirs<'a>(&'a self, data: &'a GraphData) -> &'a [u8] {
+        self.local
+            .as_ref()
+            .map_or(&data.edge_dirs, |local| &local.edge_dirs)
+    }
+
     fn scope_len(&self, total: usize) -> usize {
         self.local.as_ref().map_or(total, |local| local.slots.len())
     }
@@ -570,6 +900,20 @@ impl GraphState {
                 tags.entry(tag.to_lowercase()).or_insert(tag);
             }
         }
+        let groups: BTreeMap<_, _> = tags
+            .keys()
+            .enumerate()
+            .map(|(index, tag)| (tag, index))
+            .collect();
+        self.tag_groups = data
+            .nodes
+            .iter()
+            .map(|node| {
+                node.tags
+                    .first()
+                    .and_then(|tag| groups.get(&tag.to_lowercase()).copied())
+            })
+            .collect();
         self.tags = tags.into_values().cloned().collect();
         self.data = Some(data);
         self.recompute_local();
@@ -583,12 +927,16 @@ impl GraphState {
 
     fn invalidate(&mut self, revision: u64) {
         self.index_revision = Some(revision);
+        self.filter_cache.get_mut().key = None;
+        self.live = None;
+        self.camera_target = None;
         self.data = None;
         self.folder_groups.clear();
         self.local = None;
         self.tags.clear();
         self.label_order.clear();
         self.positions.clear();
+        self.positions_moved();
         self.target.clear();
         self.settle_remaining = 0.0;
         self.layout_dirty = true;
@@ -622,42 +970,124 @@ impl GraphState {
         false
     }
 
+    fn positions_moved(&mut self) {
+        self.positions_version = self.positions_version.wrapping_add(1);
+    }
+
     fn start_layout(&mut self, sync: bool) {
-        // A fresh spiral has nothing in common with the notes a press was holding.
+        self.sync = sync;
         self.drop_press();
         let Some(data) = &self.data else {
             return;
         };
-        let data = Arc::clone(data);
-        let local = self.local.clone();
-        let nodes = self.scope_len(data.len());
-        let mut initial = layout::spiral(nodes);
-        self.generation += 1;
-        self.engine.invalidate(self.generation);
-        self.layout_dirty = false;
-        self.target.clear();
-        self.settle_remaining = 0.0;
+        let initial = layout::spiral(self.scope_len(data.len()));
         self.positions.resize(data.len(), [0.0; 2]);
-        let edges = local
-            .as_ref()
-            .map_or(&data.edges, |local| &local.layout_edges);
-        if sync {
-            layout::settle(
-                &mut initial,
-                edges,
-                layout::planned_iterations(nodes),
-                |_, _| {},
-            );
-        }
-        for (index, point) in initial.iter().copied().enumerate() {
-            let slot = local.as_ref().map_or(index, |local| local.slots[index]);
-            self.positions[slot] = point;
-        }
-        self.layout_done =
-            sync || edges.is_empty() || !self.engine.start(self.generation, data, local, initial);
+        self.layout_dirty = false;
+        self.run_layout(initial);
         if self.fit_pending {
             self.fit();
         }
+    }
+
+    /// Restart cooling from the displayed positions rather than replacing them with a spiral.
+    pub fn reanimate(&mut self) {
+        if self.layout_dirty || self.data.is_none() {
+            return;
+        }
+        self.drop_press();
+        if let Some(live) = &mut self.live {
+            live.sim.reheat(self.forces);
+            self.layout_done = false;
+            self.engine.wake();
+            return;
+        }
+        let nodes = self.data.as_ref().map_or(0, |data| data.len());
+        let initial = self.slots(nodes).map(|slot| self.positions[slot]).collect();
+        self.run_layout(initial);
+        self.engine.wake();
+    }
+
+    fn run_layout(&mut self, mut points: Vec<[f32; 2]>) {
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        let local = self.local.clone();
+        let edges = local
+            .as_ref()
+            .map_or(&data.edges, |local| &local.layout_edges);
+        self.generation += 1;
+        self.engine.invalidate(self.generation);
+        self.live = None;
+        self.target.clear();
+        self.settle_remaining = 0.0;
+        self.layout_done = true;
+
+        let nodes = points.len();
+        let steps = layout::planned_iterations(nodes);
+        if self.sync {
+            if self.forces == GraphForces::default() {
+                layout::settle(&mut points, edges, steps, |_, _| {});
+            } else {
+                layout::settle_while_with_forces(&mut points, edges, steps, self.forces, |_, _| {
+                    true
+                });
+            }
+        }
+        Self::copy_positions(&mut self.positions, local.as_deref(), &points);
+        self.positions_moved();
+
+        if self.sync || edges.is_empty() {
+            return;
+        }
+        if nodes <= LIVE_LIMIT && edges.len() <= LIVE_EDGE_LIMIT {
+            self.live = Some(LiveLayout {
+                sim: layout::LiveSim::new(nodes, edges, self.forces, steps),
+                points,
+            });
+            self.layout_done = false;
+            self.engine.wake();
+        } else {
+            self.layout_done =
+                !self
+                    .engine
+                    .start(self.generation, data, local, points, self.forces);
+        }
+    }
+
+    fn copy_positions(positions: &mut [[f32; 2]], local: Option<&LocalGraph>, points: &[[f32; 2]]) {
+        if let Some(local) = local {
+            for (&slot, &point) in local.slots.iter().zip(points) {
+                positions[slot] = point;
+            }
+        } else {
+            positions.copy_from_slice(points);
+        }
+    }
+
+    fn advance_live(&mut self, tx: &mut Tx) -> bool {
+        if self.press.is_some() {
+            return false;
+        }
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        if live.sim.cooled() {
+            return false;
+        }
+        let Some(data) = &self.data else {
+            return false;
+        };
+        let edges = self
+            .local
+            .as_ref()
+            .map_or(&data.edges, |local| &local.layout_edges);
+        live.sim.advance(&mut live.points, edges);
+        Self::copy_positions(&mut self.positions, self.local.as_deref(), &live.points);
+        self.layout_done = live.sim.cooled();
+        if !self.layout_done {
+            tx.wake_after(FRAME_INTERVAL);
+        }
+        true
     }
 
     /// Drain layout snapshots, advance the settle animation and step the relaxation around a
@@ -687,11 +1117,7 @@ impl GraphState {
             _ => {}
         }
         if self.settle_remaining > 0.0 {
-            let step = if self.target.len() > ANIMATE_LIMIT {
-                1.0
-            } else {
-                (dt / self.settle_remaining).min(1.0)
-            };
+            let step = (dt / self.settle_remaining).min(1.0);
             for (index, target) in self.target.iter().enumerate() {
                 let slot = self
                     .local
@@ -708,6 +1134,11 @@ impl GraphState {
             }
             changed |= step > 0.0;
         }
+        changed |= self.advance_live(tx);
+        let relaxed = self.relax(dt, tx);
+        if changed || relaxed {
+            self.positions_moved();
+        }
         if self.layout_done
             && self.settle_remaining == 0.0
             && self.fit_pending
@@ -716,8 +1147,9 @@ impl GraphState {
             changed |= self.fit();
             self.fit_pending = false;
         }
-        changed |= self.relax(dt, tx);
-        changed
+        let camera = self.advance_camera(dt, tx);
+        let hover = self.advance_hover(dt, tx);
+        changed || relaxed || camera || hover
     }
 
     /// Step the local relaxation around a dragged note: its neighbours follow while the pointer
@@ -782,18 +1214,25 @@ impl GraphState {
     }
 
     pub fn fit_in(&mut self, view_size: [f32; 2]) -> bool {
-        let mut min = [f32::MAX; 2];
-        let mut max = [f32::MIN; 2];
-        let filter = normalized_filter(&self.filter.text);
-        let Some(data) = &self.data else {
+        self.camera_target = None;
+        let Some(camera) = self.fit_camera(view_size) else {
             return false;
         };
-        for index in self.slots(data.len()) {
-            let Some(point) = self
-                .positions
-                .get(index)
-                .filter(|_| self.matches(&data.nodes[index], &filter))
-            else {
+        let changed = self.camera != camera;
+        self.camera = camera;
+        changed
+    }
+
+    pub fn fit_animated(&mut self, view_size: [f32; 2]) -> bool {
+        self.fit_camera(view_size)
+            .is_some_and(|camera| self.animate_camera(camera))
+    }
+
+    fn fit_camera(&self, view_size: [f32; 2]) -> Option<Camera> {
+        let mut min = [f32::MAX; 2];
+        let mut max = [f32::MIN; 2];
+        for &index in self.cached_visible_slots().iter() {
+            let Some(point) = self.positions.get(index) else {
                 continue;
             };
             for axis in 0..2 {
@@ -802,7 +1241,7 @@ impl GraphState {
             }
         }
         if min[0] > max[0] {
-            return false;
+            return None;
         }
         let [width, height] = view_size;
         let padding = 64.0;
@@ -810,15 +1249,72 @@ impl GraphState {
         let scale = ((width - padding * 2.0) / extent[0])
             .min((height - padding * 2.0) / extent[1])
             .clamp(MIN_ZOOM, 1.6);
-        let camera = Camera {
+        Some(Camera {
             scale,
             center: [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0],
-        };
-        if camera == self.camera {
+        })
+    }
+
+    pub fn focus_node(&mut self, index: usize) -> bool {
+        if !self
+            .cached_visible_mask()
+            .get(index)
+            .copied()
+            .unwrap_or(false)
+        {
             return false;
         }
-        self.camera = camera;
+        let Some(&center) = self.positions.get(index) else {
+            return false;
+        };
+        self.animate_camera(Camera {
+            center,
+            ..self.camera
+        })
+    }
+
+    fn animate_camera(&mut self, target: Camera) -> bool {
+        self.fit_pending = false;
+        let changed = target != self.camera;
+        self.camera_target = None;
+        if self.sync {
+            self.camera = target;
+        } else if changed {
+            self.camera_start = self.camera;
+            self.camera_target = Some(target);
+            self.camera_elapsed = 0.0;
+            self.engine.wake();
+        }
+        changed
+    }
+
+    fn advance_camera(&mut self, dt: f32, tx: &mut Tx) -> bool {
+        let Some(target) = self.camera_target else {
+            return false;
+        };
+        self.camera_elapsed += dt;
+        let progress = (self.camera_elapsed / CAMERA_SECONDS).min(1.0);
+        if progress >= 1.0 || dt == 0.0 {
+            self.camera_target = None;
+            self.camera = target;
+        } else {
+            let blend = 1.0 - (1.0 - progress).powi(3);
+            self.camera = Camera {
+                center: std::array::from_fn(|axis| {
+                    self.camera_start.center[axis]
+                        + (target.center[axis] - self.camera_start.center[axis]) * blend
+                }),
+                scale: self.camera_start.scale + (target.scale - self.camera_start.scale) * blend,
+            };
+            tx.wake_after(FRAME_INTERVAL);
+        }
         true
+    }
+
+    fn zoom_animated(&mut self, factor: f32) {
+        let mut target = self.camera_target.unwrap_or(self.camera);
+        target.scale = (target.scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.animate_camera(target);
     }
 
     /// Where a world point lands in the pane, in points from its top-left.
@@ -854,6 +1350,7 @@ impl GraphState {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        self.camera_target = None;
         let anchor = self.world_in(at, view_size);
         let scale = (self.camera.scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.camera.scale = scale;
@@ -866,6 +1363,7 @@ impl GraphState {
 
     /// Pan by a screen-space delta.
     pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera_target = None;
         self.camera.center[0] -= dx / self.camera.scale;
         self.camera.center[1] -= dy / self.camera.scale;
         self.fit_pending = false;
@@ -885,25 +1383,47 @@ impl GraphState {
             return None;
         }
         let data = self.data.as_ref()?;
-        let filter = normalized_filter(&self.filter.text);
+        self.ensure_filter_cache();
+        let cache = self.filter_cache.borrow();
+        let mut grid = self.spatial_grid.borrow_mut();
+        let cell_size = layout::spacing(self.scope_len(data.len())).max(32.0);
+        grid.rebuild(
+            (self.positions_version, cache.version),
+            cell_size,
+            &self.positions,
+            &cache.visible_slots,
+        );
+
+        let [x, y] = self.world_in(screen, view_size);
+        let reach = (MAX_RADIUS * self.display.node_size + 4.0) / self.camera.scale;
+        let (min_x, min_y) = grid.cell([x - reach, y - reach]);
+        let (max_x, max_y) = grid.cell([x + reach, y + reach]);
         let mut found = None;
         let mut best = f32::MAX;
-        for index in self.slots(data.len()) {
-            let Some((_, at, radius)) = self.visible_dot_in(data, index, &filter, view_size) else {
-                continue;
-            };
-            let dx = screen[0] - at[0];
-            let dy = screen[1] - at[1];
-            let distance = dx * dx + dy * dy;
-            if distance <= (radius + 4.0).powi(2) && distance < best {
-                best = distance;
-                found = Some(index);
+        for row in min_y..=max_y {
+            for col in min_x..=max_x {
+                for index in grid.slots_in((col, row)) {
+                    let at = self.screen_in(self.positions[index], view_size);
+                    let radius = self.dot_radius(data, index);
+                    if !circle_intersects_view(at, radius, view_size) {
+                        continue;
+                    }
+                    let distance = (screen[0] - at[0]).powi(2) + (screen[1] - at[1]).powi(2);
+                    if distance <= (radius + 4.0).powi(2)
+                        && (distance < best
+                            || (distance == best && found.is_some_and(|old| index < old)))
+                    {
+                        best = distance;
+                        found = Some(index);
+                    }
+                }
             }
         }
         found
     }
 
     /// The drawn dot, excluding nodes hidden by the filters or outside the canvas.
+    #[cfg(test)]
     fn visible_dot_in<'a>(
         &self,
         data: &'a GraphData,
@@ -958,10 +1478,12 @@ impl GraphState {
             size,
             center: self.camera.center,
             grab,
+            grabbed_start: grab.map(|(index, _)| self.positions[index]),
             travel: 0.0,
             moved: false,
         });
         self.springs = None;
+        self.camera_target = None;
     }
 
     /// Follow a live press: past the click slop the note under the pointer tracks it 1:1, or the
@@ -993,6 +1515,7 @@ impl GraphState {
         let pointer = self.world_in(screen, size);
         let pinned = [pointer[0] - offset[0], pointer[1] - offset[1]];
         if !moved_before {
+            self.live = None;
             // A late layout snapshot must never overwrite the dot under the pointer.
             if !self.layout_done || self.settle_remaining > 0.0 {
                 self.generation += 1;
@@ -1016,6 +1539,7 @@ impl GraphState {
                 }
             }
         }
+        self.positions_moved();
         true
     }
 
@@ -1033,8 +1557,15 @@ impl GraphState {
         }
         let press = self.press.take()?;
         if cancelled {
-            if let Some(springs) = self.springs.take() {
-                springs.restore(&mut self.positions);
+            if press.moved
+                && let Some((index, _)) = press.grab
+            {
+                if let Some(springs) = self.springs.take() {
+                    springs.restore(&mut self.positions);
+                } else if let Some(point) = press.grabbed_start {
+                    self.positions[index] = point;
+                }
+                self.positions_moved();
             }
             self.camera.center = press.center;
             return None;
@@ -1059,22 +1590,87 @@ impl GraphState {
     }
 
     fn set_hover(&mut self, tab: u64, hit: Option<usize>) -> bool {
+        self.keyboard_node = None;
         let owner = hit.map(|_| tab);
         let changed = self.hovered != hit || self.hovered_tab != owner;
         self.hovered = hit;
         self.hovered_tab = owner;
+        if changed {
+            self.engine.wake();
+        }
         changed
     }
 
     fn clear_hover(&mut self, tab: u64) {
         if self.hovered_tab == Some(tab) {
-            self.reset_hover();
+            self.set_hover(tab, None);
         }
     }
 
     fn reset_hover(&mut self) {
         self.hovered = None;
         self.hovered_tab = None;
+        self.hover_visual = None;
+        self.hover_visual_tab = None;
+        self.hover_fade = 0.0;
+        self.keyboard_node = None;
+    }
+
+    fn advance_hover(&mut self, dt: f32, tx: &mut Tx) -> bool {
+        let old = (self.hover_visual, self.hover_visual_tab, self.hover_fade);
+        let target = if let Some(index) = self.hovered {
+            if self.hover_visual != Some(index) || self.hover_visual_tab != self.hovered_tab {
+                self.hover_visual = Some(index);
+                self.hover_visual_tab = self.hovered_tab;
+                self.hover_fade = 0.0;
+            }
+            1.0
+        } else {
+            0.0
+        };
+        let step = if self.sync || dt == 0.0 {
+            1.0
+        } else {
+            dt / HOVER_SECONDS
+        };
+        self.hover_fade += (target - self.hover_fade).clamp(-step, step);
+        if self.hover_fade == 0.0 && target == 0.0 {
+            self.hover_visual = None;
+            self.hover_visual_tab = None;
+        }
+        if self.hover_fade != target {
+            tx.wake_after(FRAME_INTERVAL);
+        }
+        old != (self.hover_visual, self.hover_visual_tab, self.hover_fade)
+    }
+
+    fn cycle_node(&mut self, tab: u64, backwards: bool) -> bool {
+        let index = {
+            let slots = self.cached_visible_slots();
+            if slots.is_empty() || self.positions.is_empty() {
+                return false;
+            }
+            let selected = self
+                .keyboard_node
+                .filter(|&(owner, _)| owner == tab)
+                .or_else(|| {
+                    self.hovered
+                        .zip(self.hovered_tab)
+                        .map(|(index, tab)| (tab, index))
+                        .filter(|&(owner, _)| owner == tab)
+                });
+            let next = selected
+                .and_then(|(_, index)| slots.binary_search(&index).ok())
+                .map_or_else(
+                    || if backwards { slots.len() - 1 } else { 0 },
+                    |at| (at + if backwards { slots.len() - 1 } else { 1 }) % slots.len(),
+                );
+            slots[next]
+        };
+        self.set_hover(tab, Some(index));
+        self.keyboard_node = Some((tab, index));
+        self.focus_node(index);
+        true
     }
 
     /// Filters within the active scope. `filter` is already normalized.
@@ -1098,19 +1694,92 @@ impl GraphState {
         true
     }
 
-    /// Visible node indices in path order. A local scope only visits its neighbourhood.
-    pub fn visible_nodes(&self) -> Vec<usize> {
+    /// Read-side refresh also catches direct edits to the Rune TextEdit.
+    pub(super) fn ensure_filter_cache(&self) {
+        if self.filter_cache.borrow().key.as_ref().is_some_and(|key| {
+            key.text == self.filter.text
+                && key.folder == self.folder_filter
+                && key.tag == self.tag_filter
+                && key.orphans == self.show_orphans
+                && key.scope == self.scope
+                && key.revision == self.index_revision
+        }) {
+            return;
+        }
+
+        let mut cache = self.filter_cache.borrow_mut();
+        cache.key = Some(FilterKey {
+            text: self.filter.text.clone(),
+            folder: self.folder_filter.clone(),
+            tag: self.tag_filter.clone(),
+            orphans: self.show_orphans,
+            scope: self.scope,
+            revision: self.index_revision,
+        });
+        cache.version = cache.version.wrapping_add(1);
+        cache.visible_mask.clear();
+        cache.visible_slots.clear();
+        cache.visible_edges.clear();
+        cache.visible_edge_count = 0;
         let Some(data) = &self.data else {
-            return Vec::new();
+            return;
         };
         let filter = normalized_filter(&self.filter.text);
-        self.slots(data.len())
-            .filter(|&index| self.matches(&data.nodes[index], &filter))
-            .collect()
+        cache.visible_mask.resize(data.len(), false);
+        for index in self.slots(data.len()) {
+            if self.matches(&data.nodes[index], &filter) {
+                cache.visible_mask[index] = true;
+                cache.visible_slots.push(index);
+            }
+        }
+        for (index, &[a, b]) in self.edges(data).iter().enumerate() {
+            if cache.visible_mask[a as usize] && cache.visible_mask[b as usize] {
+                cache.visible_edges.push(index);
+            }
+        }
+        cache.visible_edge_count = cache.visible_edges.len();
+    }
+
+    pub(super) fn cached_visible_slots(&self) -> Ref<'_, [usize]> {
+        // Check without an exclusive borrow so callers can hold multiple slices at once.
+        self.ensure_filter_cache();
+        Ref::map(self.filter_cache.borrow(), |cache| {
+            cache.visible_slots.as_slice()
+        })
+    }
+
+    #[allow(
+        dead_code,
+        reason = "edge rendering is implemented in the view separately"
+    )]
+    pub(super) fn cached_visible_edges(&self) -> Ref<'_, [usize]> {
+        self.ensure_filter_cache();
+        Ref::map(self.filter_cache.borrow(), |cache| {
+            cache.visible_edges.as_slice()
+        })
+    }
+
+    pub(super) fn cached_visible_mask(&self) -> Ref<'_, [bool]> {
+        self.ensure_filter_cache();
+        Ref::map(self.filter_cache.borrow(), |cache| {
+            cache.visible_mask.as_slice()
+        })
+    }
+
+    pub fn visible_stats(&self) -> (usize, usize) {
+        self.ensure_filter_cache();
+        let cache = self.filter_cache.borrow();
+        (cache.visible_slots.len(), cache.visible_edge_count)
+    }
+
+    /// Visible node indices in path order.
+    #[allow(dead_code, reason = "owned compatibility accessor")]
+    pub fn visible_nodes(&self) -> Vec<usize> {
+        self.cached_visible_slots().to_vec()
     }
 
     pub fn visible_count(&self) -> usize {
-        self.visible_nodes().len()
+        self.visible_stats().0
     }
 
     fn spacing(&self, data: &GraphData) -> f32 {
@@ -1118,8 +1787,80 @@ impl GraphState {
     }
 
     fn dot_radius(&self, data: &GraphData, index: usize) -> f32 {
-        radius_at_spacing(data, index, self.spacing(data))
+        radius_at_spacing(data, index, self.spacing(data)) * self.display.node_size
     }
+}
+
+/// Clip a projected edge before it becomes a GPU segment.
+#[allow(
+    dead_code,
+    reason = "edge rendering is implemented in the view separately"
+)]
+pub(super) fn clip_segment(
+    a: [f32; 2],
+    b: [f32; 2],
+    size: [f32; 2],
+) -> Option<([f32; 2], [f32; 2])> {
+    let mut enter = 0.0_f64;
+    let mut exit = 1.0_f64;
+    for axis in 0..2 {
+        if !a[axis].is_finite()
+            || !b[axis].is_finite()
+            || !size[axis].is_finite()
+            || size[axis] < 0.0
+        {
+            return None;
+        }
+        let origin = f64::from(a[axis]);
+        let delta = f64::from(b[axis]) - origin;
+        if delta == 0.0 {
+            if !(0.0..=size[axis]).contains(&a[axis]) {
+                return None;
+            }
+        } else {
+            let near = -origin / delta;
+            let far = (f64::from(size[axis]) - origin) / delta;
+            enter = enter.max(near.min(far));
+            exit = exit.min(near.max(far));
+            if enter > exit {
+                return None;
+            }
+        }
+    }
+    let point_at = |t| {
+        std::array::from_fn(|axis| {
+            let origin = f64::from(a[axis]);
+            let delta = f64::from(b[axis]) - origin;
+            ((origin + delta * t) as f32).clamp(0.0, size[axis])
+        })
+    };
+    Some((point_at(enter), point_at(exit)))
+}
+
+/// Divide projected lines into at most eight small AABBs, with no allocation.
+#[allow(
+    dead_code,
+    reason = "edge rendering is implemented in the view separately"
+)]
+pub(super) fn subdivided_segments(
+    a: [f32; 2],
+    b: [f32; 2],
+    max_aabb_area: f32,
+) -> impl Iterator<Item = ([f32; 2], [f32; 2])> {
+    let delta = [b[0] - a[0], b[1] - a[1]];
+    let area = (delta[0] * delta[1]).abs();
+    let pieces = (area / max_aabb_area.max(f32::MIN_POSITIVE))
+        .sqrt()
+        .ceil()
+        .clamp(1.0, 8.0) as u8;
+    let point_at = move |index| {
+        if index == pieces {
+            return b;
+        }
+        let t = f32::from(index) / f32::from(pieces);
+        [a[0] + delta[0] * t, a[1] + delta[1] * t]
+    };
+    (0..pieces).map(move |index| (point_at(index), point_at(index + 1)))
 }
 
 pub(super) fn circle_intersects_view(at: [f32; 2], radius: f32, view_size: [f32; 2]) -> bool {
@@ -1172,19 +1913,28 @@ fn canvas_tab(state: &State, pane: usize) -> Option<u64> {
 
 fn open_node(state: &mut State, pane: usize, index: usize, tx: &mut Tx) -> bool {
     let graph = &state.graph;
-    let size = graph.view_size_for(pane);
-    if graph
-        .local
-        .as_ref()
-        .is_some_and(|local| local.slots.binary_search(&index).is_err())
+    if !graph
+        .cached_visible_mask()
+        .get(index)
+        .copied()
+        .unwrap_or(false)
     {
         return false;
     }
-    let Some((node, _, _)) = graph.data.as_ref().and_then(|data| {
-        graph.visible_dot_in(data, index, &normalized_filter(&graph.filter.text), size)
-    }) else {
+    let Some(data) = &graph.data else {
         return false;
     };
+    let (Some(node), Some(&point)) = (data.nodes.get(index), graph.positions.get(index)) else {
+        return false;
+    };
+    let size = graph.view_size_for(pane);
+    if !circle_intersects_view(
+        graph.screen_in(point, size),
+        graph.dot_radius(data, index),
+        size,
+    ) {
+        return false;
+    }
     let path = node.path.clone();
     let new_tab = tx.mods().cmd || tx.mods().ctrl;
     state.set_active_pane(pane);
@@ -1313,7 +2063,14 @@ pub fn node_color(
             if is_current {
                 theme.accent
             } else if graph.color_by_folder {
-                folder_color(graph.node_group_index(node))
+                folder_color(graph.node_group_index(node), theme.dark)
+            } else if graph.display.color_mode == GraphColorMode::Tag {
+                graph
+                    .tag_groups
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map_or(theme.graph_node, |group| tag_color(group, theme.dark))
             } else {
                 theme.graph_node
             }
@@ -1323,10 +2080,18 @@ pub fn node_color(
 
 /// A stable colour per folder group. Golden-angle hues keep neighbouring folders apart, and the
 /// lightness stays readable on a light and a dark palette.
-fn folder_color(group: usize) -> Color {
+pub(super) fn folder_color(group: usize, dark: bool) -> Color {
+    group_color(group, dark, 0.0)
+}
+
+pub(super) fn tag_color(group: usize, dark: bool) -> Color {
+    group_color(group, dark, 35.0)
+}
+
+fn group_color(group: usize, dark: bool, offset: f32) -> Color {
     const GOLDEN_ANGLE: f32 = 137.50776;
-    let hue = (group as f32 * GOLDEN_ANGLE) % 360.0;
-    rune::color::oklch(0.72, 0.13, hue)
+    let hue = (group as f32 * GOLDEN_ANGLE + offset) % 360.0;
+    rune::color::oklch(if dark { 0.75 } else { 0.53 }, 0.13, hue)
 }
 
 /// Colour of an edge, dimmed unless it touches the hovered node.
@@ -1390,62 +2155,50 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(tab) = canvas_tab(state, pane) else {
         return false;
     };
-    let plain =
-        event.mods == Mods::default() || (event.mods.shift && !event.mods.cmd && !event.mods.ctrl);
-    if !plain {
+    if event.mods
+        != (Mods {
+            shift: event.mods.shift,
+            ..Mods::default()
+        })
+    {
         return false;
     }
-    let step = if event.mods.shift { 240.0 } else { 72.0 };
-    let size = state.graph.view_size_for(pane);
-    match &event.key {
-        Key::Left => {
-            state.graph.pan(step, 0.0);
-            true
+    let text = match &event.key {
+        Key::Text(text) => text.as_str(),
+        _ => "",
+    };
+    let step = if event.mods.shift || matches!(text, "H" | "J" | "K" | "L") {
+        240.0
+    } else {
+        72.0
+    };
+    let graph = &mut state.graph;
+    let size = graph.view_size_for(pane);
+    match (&event.key, text) {
+        (Key::Left, _) | (_, "h" | "H") => graph.pan(step, 0.0),
+        (Key::Right, _) | (_, "l" | "L") => graph.pan(-step, 0.0),
+        (Key::Up, _) | (_, "k" | "K") => graph.pan(0.0, step),
+        (Key::Down, _) | (_, "j" | "J") => graph.pan(0.0, -step),
+        (_, "+" | "=") => graph.zoom_animated(1.2),
+        (_, "-") => graph.zoom_animated(1.0 / 1.2),
+        (_, "0") => {
+            graph.fit_animated(size);
         }
-        Key::Right => {
-            state.graph.pan(-step, 0.0);
-            true
+        (_, "r") => graph.reanimate(),
+        (_, "g") => graph.toggle_local(),
+        (Key::Tab, _) => return graph.cycle_node(tab, event.mods.shift),
+        (Key::Enter, _) => {
+            let index = graph
+                .keyboard_node
+                .filter(|&(owner, _)| owner == tab)
+                .map(|(_, index)| index)
+                .or_else(|| graph.hovered.filter(|_| graph.hovered_tab == Some(tab)));
+            return index.is_some_and(|index| open_node(state, pane, index, tx));
         }
-        Key::Up => {
-            state.graph.pan(0.0, step);
-            true
-        }
-        Key::Down => {
-            state.graph.pan(0.0, -step);
-            true
-        }
-        Key::Text(text) => match text.as_str() {
-            "+" | "=" => {
-                state.graph.zoom_in(1.2, center_of(size), size);
-                true
-            }
-            "-" => {
-                state.graph.zoom_in(1.0 / 1.2, center_of(size), size);
-                true
-            }
-            "0" => {
-                state.graph.fit_in(size);
-                true
-            }
-            _ => false,
-        },
-        Key::Enter => {
-            state.graph.hovered_tab == Some(tab)
-                && state
-                    .graph
-                    .hovered
-                    .is_some_and(|index| open_node(state, pane, index, tx))
-        }
-        Key::Escape if state.graph.hovered_tab == Some(tab) => {
-            state.graph.clear_hover(tab);
-            true
-        }
-        _ => false,
+        (Key::Escape, _) if graph.hovered_tab == Some(tab) => graph.clear_hover(tab),
+        _ => return false,
     }
-}
-
-fn center_of(size: [f32; 2]) -> [f32; 2] {
-    [size[0] / 2.0, size[1] / 2.0]
+    true
 }
 
 /// Whether `key` names a graph canvas, and which pane holds it.
@@ -1641,6 +2394,74 @@ mod tests {
     }
 
     #[test]
+    fn edges_keep_both_link_directions_in_global_and_local_scope() {
+        let data = GraphData::from_index(&index(&[
+            ("A.md", "[[B]]"),
+            ("B.md", "[[A]]"),
+            ("C.md", "[[B]]"),
+        ]));
+        assert_eq!(data.edges, [[0, 1], [1, 2]]);
+        assert_eq!(data.edge_dirs, [3, 2]);
+        let mut graph = graph_of(data);
+        graph.set_current(Some("C.md".to_owned()));
+        graph.set_local_depth(1);
+        let data = graph.data.as_ref().unwrap();
+        assert_eq!(graph.edges(data), [[1, 2]]);
+        assert_eq!(graph.edge_dirs(data), [2]);
+    }
+
+    #[test]
+    fn visibility_cache_tracks_filters_and_edge_endpoints() {
+        let mut graph = graph_of(chain());
+        assert_eq!(graph.visible_stats(), (4, 3));
+        graph.set_folder_filter(Some("A".to_owned()));
+        let slots = graph.cached_visible_slots();
+        let edges = graph.cached_visible_edges();
+        assert_eq!(&*slots, &[1, 2]);
+        assert_eq!(&*edges, &[1]);
+        assert_eq!(&*graph.cached_visible_mask(), &[false, true, true, false]);
+        drop((edges, slots));
+        graph.filter = TextEdit::new("no match");
+        assert_eq!(graph.visible_stats(), (0, 0));
+    }
+
+    #[test]
+    fn segments_clip_to_the_viewport_and_keep_direction() {
+        let size = [100.0, 50.0];
+        assert_eq!(
+            clip_segment([-50.0, 25.0], [150.0, 25.0], size),
+            Some(([0.0, 25.0], [100.0, 25.0]))
+        );
+        assert_eq!(
+            clip_segment([150.0, 25.0], [-50.0, 25.0], size),
+            Some(([100.0, 25.0], [0.0, 25.0]))
+        );
+        assert_eq!(
+            clip_segment([-10.0, 10.0], [10.0, -10.0], size),
+            Some(([0.0, 0.0], [0.0, 0.0]))
+        );
+        assert_eq!(clip_segment([-10.0, 5.0], [5.0, -10.0], size), None);
+        assert_eq!(clip_segment([0.0, -1.0], [100.0, -1.0], size), None);
+    }
+
+    #[test]
+    fn subdivision_keeps_endpoints_and_reduces_diagonal_bounds() {
+        let segments: Vec<_> = subdivided_segments([0.0, 0.0], [100.0, 100.0], 625.0).collect();
+        assert_eq!(segments.len(), 4);
+        assert_eq!(segments[0], ([0.0, 0.0], [25.0, 25.0]));
+        assert_eq!(segments[3].1, [100.0, 100.0]);
+        assert!(segments.windows(2).all(|pair| pair[0].1 == pair[1].0));
+        assert_eq!(
+            subdivided_segments([0.0, 3.0], [100.0, 3.0], 10.0).count(),
+            1
+        );
+        assert_eq!(
+            subdivided_segments([0.0, 0.0], [1000.0, 1000.0], 10.0).count(),
+            8
+        );
+    }
+
+    #[test]
     fn node_radius_grows_with_links_and_stays_in_range() {
         let node = |links: usize| GraphNode {
             path: format!("{links}.md"),
@@ -1652,7 +2473,7 @@ mod tests {
         };
         let data = GraphData {
             nodes: vec![node(0), node(1), node(9), node(200)],
-            edges: Vec::new(),
+            ..GraphData::default()
         };
         assert_eq!(node_radius(&data, 0), MIN_RADIUS);
         let one = node_radius(&data, 1);
@@ -1673,7 +2494,7 @@ mod tests {
                     search: String::new(),
                 })
                 .collect(),
-            edges: Vec::new(),
+            ..GraphData::default()
         };
         assert_eq!(label_alpha(&data, 0.05), 0.0, "too dense to read");
         assert_eq!(label_alpha(&data, 1.5), 1.0, "zoomed in");
@@ -1704,6 +2525,7 @@ mod tests {
                 },
             ],
             edges: vec![[0, 1]],
+            edge_dirs: vec![1],
         };
         let mut graph = GraphState {
             data: Some(Arc::new(data)),
@@ -1734,7 +2556,7 @@ mod tests {
                 neighbors: Vec::new(),
                 search: "corner corner.md".to_owned(),
             }],
-            edges: Vec::new(),
+            ..GraphData::default()
         };
         let radius = drawn_radius(&data, 0, 1.0);
         let size = [500.0, 400.0];
@@ -1756,6 +2578,61 @@ mod tests {
                 .is_none()
         );
         assert_eq!(graph.hit_in([size[0] - 0.5, size[1] - 0.5], size), None);
+    }
+
+    #[test]
+    fn tab_cycles_visible_nodes_and_enter_opens_the_highlighted_note() {
+        let mut rt = graph_shell();
+        open_graph(&mut rt);
+        rt.update(|state, _| state.graph.filter = TextEdit::new("pitches/"));
+        rt.frame(0.0);
+        let slots = rt.state.graph.visible_nodes();
+        assert!(slots.len() >= 2);
+        let last = *slots.last().unwrap();
+        for (shift, expected) in [(false, slots[0]), (true, last)] {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.state.graph.hovered, Some(expected));
+            assert_eq!(
+                rt.state.graph.camera.center,
+                rt.state.graph.positions[expected]
+            );
+        }
+        let path = rt.state.graph.data.as_ref().unwrap().nodes[last]
+            .path
+            .clone();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(active_path(&rt), path);
+    }
+
+    #[test]
+    fn live_layout_cools_and_reheats_from_the_displayed_positions() {
+        let mut graph = graph_of(chain());
+        graph.start_layout(false);
+        let initial = graph.positions.clone();
+        let mut tx = Tx::default();
+        for step in 0..=layout::planned_iterations(initial.len()) {
+            graph.poll(step as f64 / 60.0, &mut tx);
+        }
+        assert!(graph.layout_done);
+        let settled = graph.positions.clone();
+        assert_ne!(settled, initial);
+        assert!(!graph.poll(3.0, &mut tx));
+        graph.set_repel_force(30.0);
+        assert_eq!(graph.forces.repel_force, 20.0);
+        assert_eq!(graph.positions, settled);
+        assert!(graph.poll(3.016, &mut tx));
+        assert_ne!(graph.positions, settled);
     }
 
     #[test]
@@ -2029,7 +2906,11 @@ mod tests {
             node.path = format!("Notes/{index}.md");
             node.title = format!("Note {index}");
         }
-        let data = GraphData { nodes, edges };
+        let data = GraphData {
+            nodes,
+            edge_dirs: vec![1; edges.len()],
+            edges,
+        };
 
         let start = Instant::now();
         let mut positions = layout::spiral(count);
@@ -2044,6 +2925,10 @@ mod tests {
             },
         );
         let layout_time = start.elapsed();
+        let spread = positions
+            .iter()
+            .map(|p| p[0].hypot(p[1]))
+            .fold(0.0_f32, f32::max);
         assert!(positions.iter().all(|point| point[0].is_finite()));
         assert!(
             layout_time < Duration::from_secs(10),
@@ -2062,7 +2947,7 @@ mod tests {
         let shape = view::shape(&Theme::obsidian_dark(), &graph, 0);
         let shape_time = start.elapsed();
         eprintln!(
-            "10k: layout {:?} ({ticks} ticks), shape {:?} ({} ops), scale {}",
+            "10k: layout {:?} ({ticks} ticks), shape {:?} ({} ops), radial spread {spread:.1}, scale {}",
             layout_time,
             shape_time,
             shape.ops.len(),
@@ -2089,6 +2974,7 @@ mod tests {
                 node("C/Three.md", "C", vec![2]),
             ],
             edges: vec![[0, 1], [1, 2], [2, 3]],
+            edge_dirs: vec![1, 2, 3],
         }
     }
 
