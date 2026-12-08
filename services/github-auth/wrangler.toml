@@ -1,0 +1,41 @@
+name = "margen-github-auth"
+main = "src/worker.mjs"
+compatibility_date = "2026-04-01"
+preview_urls = false
+
+[observability]
+enabled = false
+
+[assets]
+directory = "./assets"
+binding = "ASSETS"
+run_worker_first = ["/api", "/api/*"]
+
+[triggers]
+crons = ["17 * * * *"]
+
+# Bind GITHUB_CLIENT_SECRET and SESSION_ENCRYPTION_KEY with wrangler secret put.
+# GITHUB_CLIENT_ID is public. Use separate apps, origins, keys, and D1 databases.
+[env.staging.vars]
+GITHUB_CLIENT_ID = "replace-with-staging-client-id"
+ALLOWED_ORIGIN = "https://staging.example.invalid"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_OAUTH_BASE = "https://github.com"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "margen-github-auth-staging"
+database_id = "00000000-0000-0000-0000-000000000001"
+migrations_dir = "migrations"
+
+[env.production.vars]
+GITHUB_CLIENT_ID = "replace-with-production-client-id"
+ALLOWED_ORIGIN = "https://app.example.invalid"
+GITHUB_API_BASE = "https://api.github.com"
+GITHUB_OAUTH_BASE = "https://github.com"
+
+[[env.production.d1_databases]]
+binding = "DB"
+database_name = "margen-github-auth-production"
+database_id = "00000000-0000-0000-0000-000000000002"
+migrations_dir = "migrations"
