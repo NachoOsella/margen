@@ -5,7 +5,8 @@ use crate::{
     engine::{Action, Issue},
     explorer::{files, note_title, search},
     icons, note_view,
-    signin_view::issue_view,
+    oauth::Service,
+    signin_view::{info, issue_view},
     state::{Pane, Study},
     study_view,
     theme::{RADIUS, TNUM, Theme, column, scroll},
@@ -87,6 +88,12 @@ fn main_pane(s: &WebAppState, t: Theme, narrow: bool) -> El {
 fn notices(s: &WebAppState, t: Theme, narrow: bool) -> Vec<El> {
     let mut out = Vec::new();
     let wrap = |e: El| column(narrow).pt(12.0).child(e);
+    if s.expired {
+        out.push(wrap(session_expired(s, t)));
+    }
+    if s.sync_status.legacy() && s.sync_status.pending > 0 && s.auth.service != Service::Available {
+        out.push(wrap(migration_notice(s, t)));
+    }
     if let Some(issue) = s.issue {
         out.push(wrap(issue_view(s, t, issue)));
     }
@@ -148,8 +155,146 @@ fn notices(s: &WebAppState, t: Theme, narrow: bool) -> Vec<El> {
     out
 }
 
+/// A word for the queued work, such as "3 edits and reviews", in the interface language.
+pub(crate) fn pending_summary(s: &WebAppState) -> String {
+    let pending = s.sync_status.pending;
+    let reviews = s.sync_status.reviews.min(pending);
+    let edits = pending - reviews;
+    match (edits, reviews, s.spanish) {
+        (_, 0, false) => format!(
+            "{edits} unsynced {}",
+            if edits == 1 { "edit" } else { "edits" }
+        ),
+        (_, 0, true) => format!(
+            "{edits} {} sin sincronizar",
+            if edits == 1 { "edición" } else { "ediciones" }
+        ),
+        (0, _, false) => "unsynced reviews".to_owned(),
+        (0, _, true) => "repasos sin sincronizar".to_owned(),
+        (_, _, false) => format!(
+            "{edits} unsynced {} and reviews",
+            if edits == 1 { "edit" } else { "edits" }
+        ),
+        (_, _, true) => format!(
+            "{edits} {} y repasos sin sincronizar",
+            if edits == 1 { "edición" } else { "ediciones" }
+        ),
+    }
+}
+
+/// Session expiry is not a sign-out: everything stays here until the user reconnects.
+fn session_expired(s: &WebAppState, t: Theme) -> El {
+    let mut detail = s
+        .t(
+            "Pending edits and reviews are safe on this device. Reconnect to keep syncing.",
+            "Las ediciones y los repasos pendientes están a salvo en este dispositivo. Vuelve a conectar para seguir sincronizando.",
+        )
+        .to_owned();
+    if s.sync_status.pending > 0 {
+        detail = format!("{detail} ({})", pending_summary(s));
+    }
+    let starting = s.auth.busy.is_some() || s.auth.redirect.is_some();
+    col()
+        .key("session-expired")
+        .role("status")
+        .w_full()
+        .gap(12.0)
+        .padding(14.0)
+        .radius(RADIUS)
+        .fill(t.hard.surface)
+        .border(1.0, t.hard.border)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(icon(&icons::LOCK, 17.0).color(t.hard.ink))
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .gap(3.0)
+                        .child(
+                            text(s.t(
+                                "Your GitHub session expired.",
+                                "Tu sesión de GitHub caducó.",
+                            ))
+                            .font(TextStyle::new(14.0, 650.0).lh(19.0))
+                            .color(t.hard.ink)
+                            .wrap()
+                            .w_full(),
+                        )
+                        .child(
+                            text(detail)
+                                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                                .color(t.ink)
+                                .wrap()
+                                .w_full(),
+                        ),
+                ),
+        )
+        .child(
+            t.enabled(
+                t.primary(
+                    "reconnect-oauth",
+                    Some(&icons::GITHUB),
+                    if starting {
+                        s.t("Opening GitHub…", "Abriendo GitHub…")
+                    } else {
+                        s.t("Reconnect", "Reconectar")
+                    },
+                )
+                .w_full()
+                .h(44.0)
+                .on_press_tx(|s: &mut WebAppState, tx| s.reconnect(tx)),
+                !starting && s.local_action.is_none(),
+            ),
+        )
+}
+
+/// On the old token route, queued work cannot follow the user to the new sign-in address.
+fn migration_notice(s: &WebAppState, t: Theme) -> El {
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(info(
+            t,
+            "migration-notice",
+            &icons::ALERT,
+            &format!(
+                "{} · {}",
+                s.t(
+                    "Sync before moving to GitHub sign-in",
+                    "Sincroniza antes de pasar al inicio de sesión con GitHub",
+                ),
+                pending_summary(s)
+            ),
+            s.t(
+                "Margen Web now signs in with GitHub at a new address, and browser storage doesn’t move between addresses. Sync or export your pending edits and reviews here first. Your token is never copied to the new address.",
+                "Margen Web ahora inicia sesión con GitHub en una nueva dirección, y el almacenamiento del navegador no se traslada entre direcciones. Sincroniza o exporta aquí primero tus ediciones y repasos pendientes. Tu token nunca se copia a la nueva dirección.",
+            ),
+        ))
+        .child(t.enabled(
+            t.button(
+                "migration-sync",
+                Some(&icons::SYNC),
+                s.t("Sync now", "Sincronizar ahora"),
+            )
+            .w_full()
+            .on_press_tx(|s: &mut WebAppState, tx| s.sync(tx)),
+            !s.syncing && s.local_action.is_none(),
+        ))
+}
+
 /// The label and dot colour of the vault's sync state.
 pub(crate) fn sync_status(s: &WebAppState, t: Theme) -> (String, Color) {
+    if s.expired {
+        return (
+            s.t("Reconnect to sync", "Reconecta para sincronizar")
+                .to_owned(),
+            t.amber,
+        );
+    }
     if s.syncing {
         return (s.t("Syncing…", "Sincronizando…").to_owned(), t.accent);
     }

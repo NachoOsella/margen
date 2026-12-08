@@ -22,6 +22,13 @@ fn main() {
         scenes: &[
             ("signin", |s| scene("signin", s)),
             ("signin-es", |s| scene("signin-es", s)),
+            ("signin-repos", |s| scene("signin-repos", s)),
+            ("signin-repos-es", |s| scene("signin-repos-es", s)),
+            ("signin-review", |s| scene("signin-review", s)),
+            ("desktop-signin-repos", |s| scene("desktop-signin-repos", s)),
+            ("mobile-expired", |s| scene("mobile-expired", s)),
+            ("mobile-legacy", |s| scene("mobile-legacy", s)),
+            ("mobile-menu-oauth", |s| scene("mobile-menu-oauth", s)),
             ("mobile-note", |s| scene("mobile-note", s)),
             ("mobile-note-light", |s| scene("mobile-note-light", s)),
             ("mobile-edit", |s| scene("mobile-edit", s)),

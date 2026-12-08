@@ -20,9 +20,8 @@ fn credential() -> GithubCredential {
         repository: "margen/notes".to_owned(),
         branch: "main".to_owned(),
         login: Some("octocat".to_owned()),
-        scopes: vec!["repo".to_owned()],
         token: "gho_test_secret_value".to_owned(),
-        last_synced_at: None,
+        ..GithubCredential::default()
     }
 }
 
@@ -1441,7 +1440,9 @@ fn a_rejected_pat_is_redacted_and_keeps_the_previous_link() {
     ));
     assert!(!format!("{event:?}").contains(&pending.token));
     assert_eq!(ui.apply(event), vec![Effect::Scan, Effect::CheckScope]);
-    assert!(ui.error.as_deref().unwrap().contains("<redacted>"));
+    let error = ui.error.as_deref().unwrap();
+    assert!(error.contains("Bad credentials"));
+    assert!(!error.contains(&pending.token));
     assert_eq!(ui.credential, credential());
     assert_eq!(ui.phase, Phase::Idle);
     assert!(ui.pat_field.text.is_empty());
@@ -1909,4 +1910,767 @@ fn stale_device_flow_events_are_ignored_after_cancelling() {
     assert_eq!(state.sync_ui.phase, Phase::SignedOut);
     assert_eq!(state.sync_ui.user_code, None);
     assert_eq!(state.sync_ui.error, None);
+}
+
+fn oauth_account() -> core_github::User {
+    core_github::User {
+        id: 42,
+        login: "octocat".into(),
+        name: None,
+    }
+}
+
+fn oauth_link() -> GithubCredential {
+    GithubCredential {
+        auth_kind: GithubAuthKind::OAuthKeyring,
+        account_id: Some(42),
+        credential_ref: Some("gh-oauth-42".into()),
+        token: String::new(),
+        scopes: vec!["repo".into()],
+        ..credential()
+    }
+}
+
+fn oauth_url() -> Event {
+    Event::OAuthUrlReady(OAuthPhase::WaitingForBrowser {
+        authorize_url: "https://github.com/login/oauth/authorize?state=synthetic".into(),
+        handoff_id: "private-handoff-id".into(),
+    })
+}
+
+#[test]
+fn oauth_consent_and_cancellation_do_not_change_the_vault_link() {
+    let mut ui = writable();
+    let link = ui.credential.clone();
+    assert!(ui.oauth_start().is_empty());
+    ui.oauth_consent(false);
+    assert_eq!(ui.oauth.phase, OAuthPhase::ConsentReview);
+    assert_eq!(ui.oauth_start(), vec![Effect::StartOAuthLogin]);
+    let attempt = ui.auth_attempt;
+    assert_eq!(ui.apply(oauth_url()), vec![Effect::PollOAuthPickup]);
+    assert!(!format!("{:?}", oauth_url()).contains("private-handoff-id"));
+    ui.oauth_cancel();
+    ui.worker.deliver_event(
+        Some(attempt),
+        Event::OAuthSignedIn {
+            user: oauth_account(),
+            credential_ref: "gh-oauth-42".into(),
+            scopes: vec![],
+        },
+    );
+    assert!(ui.take_events().is_empty());
+    for failure in [OAuthFailure::Declined, OAuthFailure::Expired] {
+        ui.oauth_consent(false);
+        ui.oauth_start();
+        ui.apply(oauth_url());
+        ui.apply(Event::OAuthFailed(failure.clone()));
+        assert_eq!(ui.oauth.phase, OAuthPhase::Failed(failure));
+        assert_eq!(ui.credential, link);
+    }
+}
+
+#[test]
+fn switching_github_accounts_requests_the_account_picker_after_consent() {
+    let mut state = State::open(vec![], false);
+    state.sync_oauth_switch_account();
+    assert_eq!(state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+    state.sync_oauth_start_login();
+    state.sync_ui.apply(oauth_url());
+    assert!(
+        matches!(&state.sync_ui.oauth.phase, OAuthPhase::WaitingForBrowser { authorize_url, .. }
+        if authorize_url.ends_with("&prompt=select_account"))
+    );
+}
+
+#[test]
+fn oauth_sign_in_loads_searchable_repos_without_changing_the_vault_link() {
+    let mut ui = writable();
+    let link = ui.credential.clone();
+    ui.oauth_consent(false);
+    ui.oauth_start();
+    ui.apply(oauth_url());
+    let listed = ui.apply(Event::OAuthSignedIn {
+        user: oauth_account(),
+        credential_ref: "gh-oauth-42".into(),
+        scopes: vec!["repo".into()],
+    });
+    assert_eq!(
+        listed,
+        vec![Effect::ListOAuthRepos {
+            credential_ref: "gh-oauth-42".into(),
+            account_id: 42
+        }]
+    );
+    let repo = serde_json::from_str::<core_github::RepoInfo>(
+        r#"{"name":"Notes","full_name":"Octocat/Notes","private":true,"default_branch":"journal"}"#,
+    )
+    .unwrap();
+    ui.apply(Event::OAuthReposLoaded(core_github::PrivateRepoList {
+        repos: vec![repo],
+        skipped_public: 1,
+        skipped_archived: 2,
+        org_restricted: true,
+    }));
+    assert_eq!(ui.oauth.phase, OAuthPhase::SelectingRepo);
+    ui.oauth.repo_query = "CAT/NO".into();
+    assert_eq!(ui.oauth.filtered_repos()[0].full_name, "Octocat/Notes");
+    assert_eq!(ui.oauth.skipped_public, 1);
+    assert_eq!(ui.oauth.skipped_archived, 2);
+    assert!(ui.oauth.org_restricted);
+    assert_eq!(ui.credential, link);
+}
+
+#[test]
+fn oauth_reconnect_keeps_pending_edits_and_disables_auto_sync_and_pairing() {
+    let mut ui = SyncUi::new();
+    let link = oauth_link();
+    ui.apply(Event::LinkLoaded(Ok(link.clone())));
+    ui.phase = Phase::Idle;
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(!ui.can_pair_browser());
+    assert!(ui.pairing_qr().is_err());
+    ui.pending = Pending::Known(PendingChanges {
+        modified: 1,
+        ..PendingChanges::default()
+    });
+    ui.apply(Event::OAuthRuntimeReconnect {
+        credential_ref: "gh-oauth-42".into(),
+        generation: 0,
+    });
+    assert_eq!(ui.oauth.phase, OAuthPhase::NeedsReconnect);
+    assert!(ui.tick(120.0, true).is_empty());
+    assert!(ui.sync_on_close().is_none());
+    assert_eq!(ui.credential, link);
+    assert!(matches!(
+        ui.pending,
+        Pending::Known(PendingChanges { modified: 1, .. })
+    ));
+    assert_eq!(
+        ui.request_sign_out(),
+        vec![Effect::SignOutOAuth {
+            revoke_github: false
+        }]
+    );
+}
+
+#[test]
+fn a_broad_legacy_repo_token_cannot_be_paired_even_with_a_stale_safe_scope() {
+    let mut ui = linked();
+    ui.credential.scopes = vec!["repo".into()];
+    ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    assert!(!ui.can_pair_browser());
+    assert!(ui.pairing_qr().is_err());
+}
+
+// --- Desktop OAuth link UI: headless keyboard flows -----------------------------------------
+
+fn oauth_repo(full_name: &str, branch: &str, push: bool) -> core_github::RepoInfo {
+    serde_json::from_value(serde_json::json!({
+        "name": full_name.split('/').nth(1).unwrap(),
+        "full_name": full_name,
+        "private": true,
+        "default_branch": branch,
+        "permissions": { "admin": false, "push": push, "pull": true },
+    }))
+    .unwrap()
+}
+
+fn oauth_repos() -> core_github::PrivateRepoList {
+    core_github::PrivateRepoList {
+        repos: vec![
+            oauth_repo("Octocat/Notes", "journal", true),
+            oauth_repo("Octocat/Archive", "main", false),
+            oauth_repo("margen/notes", "main", true),
+        ],
+        skipped_public: 1,
+        skipped_archived: 2,
+        org_restricted: true,
+    }
+}
+
+fn signed_in() -> Event {
+    Event::OAuthSignedIn {
+        user: oauth_account(),
+        credential_ref: "gh-oauth-42".into(),
+        scopes: vec!["repo".into()],
+    }
+}
+
+fn key_press(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+}
+
+fn type_into(rt: &mut Runtime<State>, value: &str) {
+    for character in value.chars() {
+        key_press(rt, Key::Text(character.to_string()));
+    }
+}
+
+/// Moves focus with Tab until `key` holds it, so a flow is driven from the keyboard alone.
+fn tab_to(rt: &mut Runtime<State>, key: &str) {
+    for _ in 0..40 {
+        if rt.presented_focus_key() == Some(key) {
+            return;
+        }
+        key_press(rt, Key::Tab);
+    }
+    panic!(
+        "{key} never took focus; ended on {:?}",
+        rt.presented_focus_key()
+    );
+}
+
+fn apply(rt: &mut Runtime<State>, event: Event) {
+    rt.update(move |state, _| {
+        for effect in state.sync_ui.apply(event) {
+            state.run_sync_effect(effect);
+        }
+        state.sync_ui.sync_oauth_fields();
+    });
+    rt.frame(0.0);
+}
+
+fn signed_out_panel() -> Runtime<State> {
+    let mut rt = runtime(State::open(vec![sample_vault()], true));
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+    rt
+}
+
+fn oauth_linked_panel() -> Runtime<State> {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.sync_ui.apply(Event::LinkLoaded(Ok(oauth_link())));
+    state.sync_ui.phase = Phase::Idle;
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+    rt
+}
+
+fn has_text(rt: &Runtime<State>, needle: &str) -> bool {
+    texts(rt).iter().any(|text| text.contains(needle))
+}
+
+#[test]
+fn oauth_keyboard_flow_consents_signs_in_picks_a_repo_and_reviews_a_non_main_branch() {
+    let mut rt = signed_out_panel();
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:start"));
+    assert!(rt.find("sync:oauth:open-from-github").is_some());
+    assert!(
+        rt.find("sync:pat-field").is_none(),
+        "tokens hide behind the toggle"
+    );
+    assert!(rt.find("sync:pat-toggle").is_some());
+
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+    assert!(rt.find("sync:oauth:consent").is_some());
+    assert!(has_text(&rt, "repo scope"));
+    assert!(has_text(&rt, "only syncs the one repository"));
+    assert!(has_text(&rt, ".app/local/github.toml"));
+    assert!(rt.find("sync:oauth:use-token").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:continue"));
+
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Starting);
+    assert!(rt.find("sync:oauth:waiting").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:cancel"));
+
+    apply(&mut rt, oauth_url());
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Finish signing in in your browser"));
+    assert_eq!(
+        rt.take_url_requests(),
+        vec!["https://github.com/login/oauth/authorize?state=synthetic".to_owned()],
+        "the browser opens once the URL is ready"
+    );
+    click(&mut rt, "sync:oauth:reopen");
+    assert_eq!(
+        rt.take_url_requests().len(),
+        1,
+        "Reopen browser opens it again"
+    );
+    assert!(
+        !texts(&rt)
+            .iter()
+            .any(|text| text.contains("private-handoff-id") || text.contains("state=synthetic")),
+        "the handoff never reaches the screen"
+    );
+
+    apply(&mut rt, signed_in());
+    assert!(rt.find("sync:oauth:loading").is_some());
+    assert!(has_text(&rt, "Signed in as @octocat"));
+    apply(&mut rt, Event::OAuthReposLoaded(oauth_repos()));
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::SelectingRepo);
+    assert!(rt.find("sync:oauth:read-only:1").is_some());
+    assert!(has_text(&rt, "Not listed: 1 public · 2 archived."));
+    assert!(rt.find("sync:oauth:org-note").is_some());
+    assert!(rt.find("sync:oauth:switch-account").is_some());
+    assert!(rt.find("sync:oauth:refresh-repos").is_some());
+
+    rt.update(|_, tx| tx.focus("sync:oauth:repo-search", true));
+    rt.frame(0.0);
+    type_into(&mut rt, "octocat/n");
+    assert_eq!(rt.state.sync_ui.oauth.repo_query, "octocat/n");
+    assert!(rt.find("sync:oauth:repo:0").is_some());
+    assert!(
+        rt.find("sync:oauth:repo:1").is_none(),
+        "the filter narrows the list"
+    );
+
+    tab_to(&mut rt, "sync:oauth:repo:0");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ReviewingLink);
+    assert_eq!(rt.state.sync_ui.oauth.selected_branch, "journal");
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:confirm-link"));
+    assert!(has_text(&rt, "@octocat"));
+    assert!(has_text(&rt, "Octocat/Notes (private)"));
+    assert!(texts(&rt).iter().any(|text| text == "journal"));
+    assert!(
+        rt.find("sync:oauth:branch").is_none(),
+        "the branch override waits behind Advanced"
+    );
+
+    tab_to(&mut rt, "sync:oauth:advanced");
+    key_press(&mut rt, Key::Enter);
+    assert!(rt.state.sync_ui.oauth.advanced_open);
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:branch"));
+    assert!(has_text(&rt, "default branch, journal"));
+    for _ in 0.."journal".len() {
+        key_press(&mut rt, Key::Backspace);
+    }
+    type_into(&mut rt, "drafts");
+    assert_eq!(rt.state.sync_ui.oauth.selected_branch, "drafts");
+
+    tab_to(&mut rt, "sync:oauth:confirm-link");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Linking);
+    assert!(rt.find("sync:oauth:linking").is_some());
+
+    let linked = GithubCredential {
+        repository: "Octocat/Notes".into(),
+        branch: "drafts".into(),
+        ..oauth_link()
+    };
+    apply(
+        &mut rt,
+        Event::OAuthLinked {
+            credential: linked.clone(),
+            folder: None,
+        },
+    );
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Idle);
+    assert_eq!(rt.state.sync_ui.credential, linked);
+    assert!(rt.find("sync:oauth:keyring-note").is_some());
+    assert!(has_text(&rt, "Stored in OS credential store"));
+}
+
+#[test]
+fn the_create_private_repository_form_only_creates_on_an_explicit_submit() {
+    let mut rt = signed_out_panel();
+    rt.update(|state, _| {
+        state.sync_oauth_open_consent();
+        state.sync_oauth_start_login();
+    });
+    apply(&mut rt, oauth_url());
+    apply(&mut rt, signed_in());
+    apply(
+        &mut rt,
+        Event::OAuthReposLoaded(core_github::PrivateRepoList::default()),
+    );
+    assert!(has_text(&rt, "No private repositories yet"));
+    assert!(rt.find("sync:oauth:create-name").is_none());
+
+    tab_to(&mut rt, "sync:oauth:create-toggle");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:create-name"));
+    click(&mut rt, "sync:oauth:create-submit");
+    assert_eq!(
+        rt.state.sync_ui.oauth.phase,
+        OAuthPhase::SelectingRepo,
+        "an empty name creates nothing"
+    );
+
+    rt.update(|_, tx| tx.focus("sync:oauth:create-name", true));
+    rt.frame(0.0);
+    type_into(&mut rt, "vault");
+    tab_to(&mut rt, "sync:oauth:create-description");
+    type_into(&mut rt, "Notes");
+    assert_eq!(rt.state.sync_ui.oauth.new_repo_name, "vault");
+    assert_eq!(rt.state.sync_ui.oauth.new_repo_description, "Notes");
+    tab_to(&mut rt, "sync:oauth:create-submit");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::CreatingRepo);
+    assert!(rt.find("sync:oauth:creating").is_some());
+
+    apply(
+        &mut rt,
+        Event::OAuthRepoCreated(oauth_repo("octocat/vault", "main", true)),
+    );
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ReviewingLink);
+    assert!(has_text(&rt, "octocat/vault (private)"));
+    assert!(rt.find("sync:oauth:confirm-link").is_some());
+}
+
+#[test]
+fn declined_expired_and_network_failures_explain_themselves_and_retry() {
+    let mut rt = signed_out_panel();
+    for (failure, words) in [
+        (OAuthFailure::Declined, "You declined access on GitHub"),
+        (OAuthFailure::Expired, "expired before it finished"),
+        (
+            OAuthFailure::Remote("GitHub request failed".into()),
+            "Could not reach GitHub",
+        ),
+        (
+            OAuthFailure::OrgOAuthRestricted,
+            "organization restricts OAuth apps",
+        ),
+    ] {
+        rt.update(|state, _| {
+            state.sync_oauth_open_consent();
+            state.sync_oauth_start_login();
+        });
+        apply(&mut rt, oauth_url());
+        apply(&mut rt, Event::OAuthFailed(failure.clone()));
+        assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Failed(failure));
+        assert!(rt.find("sync:oauth:failed").is_some());
+        assert!(has_text(&rt, "Sign-in did not finish"));
+        assert!(has_text(&rt, words), "{words}: {:?}", texts(&rt));
+        assert_eq!(rt.presented_focus_key(), Some("sync:oauth:retry"));
+        key_press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+        assert!(!rt.state.sync_ui.is_linked());
+        click(&mut rt, "sync:oauth:cancel");
+        assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Idle);
+    }
+}
+
+#[test]
+fn the_reconnect_banner_keeps_the_link_and_reconnect_goes_through_consent() {
+    let mut rt = oauth_linked_panel();
+    let link = rt.state.sync_ui.credential.clone();
+    rt.update(|state, _| {
+        state.sync_ui.pending = Pending::Known(PendingChanges {
+            modified: 2,
+            ..PendingChanges::default()
+        });
+    });
+    apply(
+        &mut rt,
+        Event::OAuthRuntimeReconnect {
+            credential_ref: "gh-oauth-42".into(),
+            generation: 0,
+        },
+    );
+    assert!(rt.find("sync:oauth:reconnect-banner").is_some());
+    assert!(has_text(
+        &rt,
+        "Your local notes and pending edits are untouched"
+    ));
+    assert!(!has_text(&rt, "Signed out"), "expiry is not a sign-out");
+    assert!(has_text(&rt, "2 not synced yet"));
+
+    tab_to(&mut rt, "sync:oauth:reconnect");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:continue"));
+    assert!(
+        rt.find("sync:oauth:use-token").is_none(),
+        "a linked vault keeps OAuth"
+    );
+
+    click(&mut rt, "sync:oauth:cancel");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::NeedsReconnect);
+    assert!(rt.find("sync:oauth:reconnect-banner").is_some());
+    assert_eq!(rt.state.sync_ui.credential, link);
+}
+
+#[test]
+fn changing_the_target_with_pending_edits_warns_before_relinking() {
+    let mut rt = oauth_linked_panel();
+    let link = rt.state.sync_ui.credential.clone();
+    rt.update(|state, _| {
+        state.sync_ui.pending = Pending::Known(PendingChanges {
+            added: 1,
+            ..PendingChanges::default()
+        });
+    });
+    rt.frame(0.0);
+
+    click(&mut rt, "sync:oauth:change-target");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::LoadingRepos);
+    apply(&mut rt, Event::OAuthReposLoaded(oauth_repos()));
+    assert_eq!(
+        rt.state.sync_ui.oauth.phase,
+        OAuthPhase::ReviewingLink,
+        "the current target is preselected"
+    );
+    assert!(rt.find("sync:oauth:switch-warning").is_none());
+
+    click(&mut rt, "sync:oauth:change-repo");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::SelectingRepo);
+    click(&mut rt, "sync:oauth:repo:0");
+    assert!(rt.state.sync_ui.oauth.pending_switch_warning);
+    assert!(rt.find("sync:oauth:switch-warning").is_some());
+    assert!(has_text(&rt, "will not silently send them"));
+    assert!(rt.find("sync:oauth:confirm-link").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("sync:oauth:cancel"));
+
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Idle);
+    assert_eq!(rt.state.sync_ui.credential, link, "cancel changes nothing");
+
+    click(&mut rt, "sync:oauth:change-target");
+    apply(&mut rt, Event::OAuthReposLoaded(oauth_repos()));
+    click(&mut rt, "sync:oauth:change-repo");
+    click(&mut rt, "sync:oauth:repo:0");
+    click(&mut rt, "sync:oauth:confirm-switch");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Linking);
+
+    // The worker can still refuse; the review comes back with the warning.
+    apply(
+        &mut rt,
+        Event::OAuthFailed(OAuthFailure::TargetSwitchBlocked),
+    );
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ReviewingLink);
+    assert!(rt.find("sync:oauth:switch-warning").is_some());
+    assert_eq!(rt.state.sync_ui.credential, link);
+}
+
+#[test]
+fn switching_accounts_from_the_connected_panel_starts_a_fresh_consent() {
+    let mut rt = oauth_linked_panel();
+    click(&mut rt, "sync:oauth:switch-account");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+    assert!(rt.state.sync_ui.oauth.choose_account);
+    assert!(
+        rt.state.sync_ui.is_linked(),
+        "the old link stays until review"
+    );
+}
+
+#[test]
+fn sign_out_and_sign_out_with_revoke_are_separate_controls() {
+    let mut rt = oauth_linked_panel();
+    assert!(has_text(&rt, "Sign out"));
+    assert!(has_text(&rt, "Sign out & revoke GitHub access"));
+    assert!(has_text(&rt, "Revoking also removes"));
+
+    click(&mut rt, "sync:sign-out");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::SigningOut);
+    assert!(rt.find("sync:oauth:signing-out").is_some());
+
+    let mut rt = oauth_linked_panel();
+    click(&mut rt, "sync:oauth:sign-out-revoke");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::SigningOut);
+
+    let mut ui = SyncUi::new();
+    ui.apply(Event::LinkLoaded(Ok(oauth_link())));
+    ui.phase = Phase::Idle;
+    assert_eq!(
+        ui.oauth_sign_out(true),
+        vec![Effect::SignOutOAuth {
+            revoke_github: true
+        }]
+    );
+}
+
+#[test]
+fn an_oauth_link_offers_no_qr_pairing_and_points_to_web_sign_in() {
+    let mut rt = oauth_linked_panel();
+    rt.update(|state, _| {
+        state.sync_ui.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("sync:pair-browser").is_none());
+    assert!(rt.find("sync:scope").is_none());
+    assert!(
+        rt.find("sync:repository").is_none(),
+        "the target changes only through review"
+    );
+    assert!(rt.find("sync:oauth:pair-note").is_some());
+    assert!(has_text(&rt, "do not pair by QR code"));
+    assert!(has_text(&rt, "Signed in as @octocat"));
+    assert!(!rt.state.sync_ui.open_pairing());
+    assert!(rt.state.sync_ui.pairing_qr().is_err());
+}
+
+#[test]
+fn use_a_token_instead_returns_to_the_expanded_fallback() {
+    let mut rt = signed_out_panel();
+    click(&mut rt, "sync:oauth:start");
+    click(&mut rt, "sync:oauth:use-token");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Idle);
+    assert!(rt.state.sync_ui.oauth.show_pat_fallback);
+    assert!(rt.find("sync:pat-field").is_some());
+    assert!(rt.find("sync:get-code").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("sync:repository"));
+}
+
+#[test]
+fn open_from_github_asks_for_a_destination_folder_before_linking() {
+    let mut rt = signed_out_panel();
+    click(&mut rt, "sync:oauth:open-from-github");
+    assert!(rt.state.sync_ui.oauth.open_from_github_mode);
+    assert!(has_text(&rt, "a folder on this computer"));
+    key_press(&mut rt, Key::Enter);
+    apply(&mut rt, oauth_url());
+    apply(&mut rt, signed_in());
+    apply(&mut rt, Event::OAuthReposLoaded(oauth_repos()));
+    click(&mut rt, "sync:oauth:repo:2");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ReviewingLink);
+    assert!(rt.find("sync:oauth:review-vault").is_none());
+    assert!(rt.find("sync:oauth:browse-folder").is_some());
+    assert!(has_text(&rt, "Download & open vault"));
+
+    click(&mut rt, "sync:oauth:confirm-link");
+    assert_eq!(
+        rt.state.sync_ui.oauth.phase,
+        OAuthPhase::ReviewingLink,
+        "no folder, no download"
+    );
+
+    click(&mut rt, "sync:oauth:browse-folder");
+    assert!(matches!(
+        rt.file_dialog(),
+        Some((rune::FileDialogKind::Folder, _))
+    ));
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from(
+        "/tmp/margen-synthetic-vault",
+    )))
+    .unwrap();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.sync_ui.oauth_fields.folder.text,
+        "/tmp/margen-synthetic-vault"
+    );
+    click(&mut rt, "sync:oauth:confirm-link");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::Linking);
+}
+
+#[test]
+fn the_no_vault_panel_offers_open_from_github() {
+    let mut rt = runtime(State::open(vec![], true));
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+    assert!(rt.find("sync:primary").is_some());
+    click(&mut rt, "sync:oauth:open-from-github");
+    assert_eq!(rt.state.sync_ui.oauth.phase, OAuthPhase::ConsentReview);
+    assert!(rt.state.sync_ui.oauth.open_from_github_mode);
+    assert!(rt.find("sync:oauth:consent").is_some());
+}
+
+#[test]
+fn the_oauth_screens_read_in_spanish() {
+    let mut state = State::open(vec![sample_vault()], true);
+    state.settings.config.general.language = core_config::Language::Es;
+    let mut rt = runtime(state);
+    rt.update(|state, tx| state.open_sync_panel(tx));
+    rt.frame(0.0);
+    assert!(has_text(&rt, "Iniciar sesión con GitHub"));
+    assert!(has_text(&rt, "Abrir desde GitHub"));
+    assert!(has_text(
+        &rt,
+        "Usar un token de grano fino o un código de dispositivo"
+    ));
+
+    click(&mut rt, "sync:oauth:start");
+    for words in [
+        "Antes de continuar",
+        "alcance repo",
+        "almacén de credenciales del sistema",
+        "Continuar en el navegador",
+        "Usar un token de grano fino",
+    ] {
+        assert!(has_text(&rt, words), "{words}: {:?}", texts(&rt));
+    }
+    key_press(&mut rt, Key::Enter);
+    apply(&mut rt, oauth_url());
+    assert!(has_text(&rt, "Termina de iniciar sesión en el navegador"));
+    assert!(has_text(&rt, "Volver a abrir el navegador"));
+    apply(&mut rt, signed_in());
+    assert!(has_text(&rt, "Cargando tus repositorios privados"));
+    apply(&mut rt, Event::OAuthReposLoaded(oauth_repos()));
+    for words in [
+        "Sesión iniciada como @octocat",
+        "Cambiar de cuenta",
+        "Actualizar",
+        "Elige un repositorio privado",
+        "Solo lectura",
+        "No se muestran: 1 públicos · 2 archivados.",
+        "administrador apruebe la aplicación OAuth",
+        "Nuevo repositorio privado",
+    ] {
+        assert!(has_text(&rt, words), "{words}: {:?}", texts(&rt));
+    }
+    click(&mut rt, "sync:oauth:repo:0");
+    click(&mut rt, "sync:oauth:advanced");
+    for words in [
+        "Revisa el enlace",
+        "Cuenta de GitHub",
+        "Octocat/Notes (privado)",
+        "Bóveda local",
+        "Avanzado",
+        "rama predeterminada, journal",
+        "Enlazar y sincronizar",
+        "Elegir otro repositorio",
+    ] {
+        assert!(has_text(&rt, words), "{words}: {:?}", texts(&rt));
+    }
+    apply(&mut rt, Event::OAuthFailed(OAuthFailure::RulesetBlocked));
+    assert!(has_text(&rt, "Una regla de GitHub bloquea"));
+    assert!(has_text(&rt, "Volver a intentarlo"));
+    click(&mut rt, "sync:oauth:cancel");
+
+    rt.update(|state, _| {
+        state.sync_ui.apply(Event::LinkLoaded(Ok(oauth_link())));
+        state.sync_ui.phase = Phase::Idle;
+        state.sync_ui.apply(Event::OAuthRuntimeReconnect {
+            credential_ref: "gh-oauth-42".into(),
+            generation: 0,
+        });
+    });
+    rt.frame(0.0);
+    for words in [
+        "La autorización de GitHub caducó o se revocó",
+        "Reconectar",
+        "Guardado en el llavero del sistema",
+        "Cambiar de repositorio",
+        "Cerrar sesión y revocar el acceso a GitHub",
+        "no se emparejan con código QR",
+    ] {
+        assert!(has_text(&rt, words), "{words}: {:?}", texts(&rt));
+    }
+    crate::i18n::set(core_config::Language::En);
+}
+
+#[test]
+fn oauth_failures_have_distinct_localized_copy() {
+    use super::strings::oauth_failure;
+    crate::i18n::set(core_config::Language::En);
+    let ruleset = oauth_failure(&OAuthFailure::RulesetBlocked);
+    let org = oauth_failure(&OAuthFailure::OrgOAuthRestricted);
+    assert_ne!(ruleset, org);
+    assert!(ruleset.contains("ruleset"), "{ruleset}");
+    assert!(org.contains("organization"), "{org}");
+    assert!(oauth_failure(&OAuthFailure::Keyring("locked".into())).contains("(locked)"));
+    assert_eq!(
+        super::strings::skipped_repos(0, 0),
+        None,
+        "nothing skipped, no note"
+    );
+    assert_eq!(
+        super::strings::skipped_repos(0, 3).as_deref(),
+        Some("Not listed: 3 archived.")
+    );
+    crate::i18n::set(core_config::Language::Es);
+    assert!(oauth_failure(&OAuthFailure::OrgOAuthRestricted).contains("organización"));
+    assert!(oauth_failure(&OAuthFailure::Declined).contains("Rechazaste"));
+    crate::i18n::set(core_config::Language::En);
 }

@@ -5,12 +5,14 @@
 //! on a task thread, so pressing Sync returns the frame immediately and the panel keeps
 //! reporting the phase the machine is in.
 
+use std::path::PathBuf;
+
 use core_sync::DiffLine;
 use rune::{Color, Cursor, El, ScrollSpec, Shape, Tx, col, el, icon, row, text};
 
 use super::history::restore_blocker;
 use super::strings::{self, Label, label};
-use super::{ConflictChoice, Pending, Phase, Scope};
+use super::{ConflictChoice, OAuthFailure, OAuthPhase, Pending, Phase, Scope};
 use crate::State;
 use crate::icons;
 use crate::settings::controls;
@@ -69,6 +71,11 @@ fn header(theme: &Theme, state: &State) -> El {
                 || state.sync_ui.pairing.open
             {
                 el().w(0.0).h(0.0)
+            } else if state.sync_ui.credential.uses_keyring()
+                && (state.sync_ui.oauth.phase == OAuthPhase::NeedsReconnect
+                    || state.sync_ui.oauth.reconnect_required)
+            {
+                phase_pill(theme, Label::Reconnect.text(), theme.warning)
             } else {
                 phase(theme, state.sync_ui.phase)
             },
@@ -93,16 +100,21 @@ fn phase(theme: &Theme, phase: Phase) -> El {
         Phase::Failed => theme.warning,
         _ => theme.text_faint,
     };
+    phase_pill(theme, phase.title(), ink)
+}
+
+fn phase_pill(theme: &Theme, title: &str, ink: Color) -> El {
+    let title = title.to_owned();
     row()
         .key("sync:phase")
         .role("status")
-        .label(phase.title())
+        .label(title.clone())
         .gap(6.0)
         .ml(4.0)
         .items_center()
         .child(el().size(6.0, 6.0).radius(3.0).fill(ink).a11y_hidden())
         .child(
-            text(phase.title())
+            text(title)
                 .font(theme.ui_small(400.0))
                 .color(theme.text_muted)
                 .nowrap(),
@@ -130,6 +142,9 @@ fn body(theme: &Theme, state: &State) -> El {
     if ui.pairing.open {
         return body.child(pairing_view(theme, state));
     }
+    if let Some(flow) = oauth_flow(theme, state) {
+        return body.child(flow);
+    }
 
     if ui.root().is_none() {
         if state.loading {
@@ -141,12 +156,24 @@ fn body(theme: &Theme, state: &State) -> El {
         }
         return body
             .child(muted(theme, "sync:no-vault", Label::NeedsVault))
-            .child(row().child(primary(
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .flex_wrap()
+                    .child(primary(
+                        theme,
+                        crate::i18n::t(crate::i18n::Msg::OpenVault),
+                        true,
+                        |state, tx| state.open_vault_switcher(tx),
+                    ))
+                    .child(open_from_github_button(theme)),
+            )
+            .child(muted(
                 theme,
-                crate::i18n::t(crate::i18n::Msg::OpenVault),
-                true,
-                |state, tx| state.open_vault_switcher(tx),
-            )));
+                "sync:oauth:open-from-github-help",
+                Label::OAuthOpenFromGitHubHelp,
+            ));
     }
 
     if let Some(error) = &ui.error {
@@ -223,6 +250,79 @@ fn link_button(theme: &Theme, key: &str, label: Label, url: &'static str) -> El 
 }
 
 fn signed_out(theme: &Theme, state: &State) -> El {
+    let fallback_open = state.sync_ui.oauth.show_pat_fallback;
+    let mut view = col()
+        .key("sync:signed-out")
+        .w_full()
+        .gap(12.0)
+        .child(oauth_card(theme))
+        .child(disclosure(
+            theme,
+            "sync:pat-toggle",
+            if fallback_open {
+                Label::OAuthFallbackHide
+            } else {
+                Label::OAuthFallbackShow
+            },
+            fallback_open,
+            |state, tx| {
+                let oauth = &mut state.sync_ui.oauth;
+                oauth.show_pat_fallback = !oauth.show_pat_fallback;
+                if oauth.show_pat_fallback {
+                    tx.focus("sync:repository", true);
+                }
+            },
+        ));
+    if fallback_open {
+        view = view.child(legacy_sign_in(theme, state));
+    }
+    view
+}
+
+/// The recommended path: one browser sign-in, then a repository picked from a list.
+fn oauth_card(theme: &Theme) -> El {
+    card(theme, "sync:oauth:card")
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(&icons::SYNC, 14.0).color(theme.accent).a11y_hidden())
+                .child(heading(theme, Label::OAuthSignIn)),
+        )
+        .child(muted(theme, "sync:oauth:help", Label::OAuthSignInHelp))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    primary(theme, Label::OAuthSignIn.text(), true, |state, tx| {
+                        state.sync_oauth_open_consent();
+                        tx.focus("sync:oauth:continue", true);
+                    })
+                    .key("sync:oauth:start"),
+                )
+                .child(open_from_github_button(theme)),
+        )
+}
+
+fn open_from_github_button(theme: &Theme) -> El {
+    secondary(
+        theme,
+        Label::OAuthOpenFromGitHub.text(),
+        true,
+        |state, tx| {
+            state.sync_oauth_start_open_from_github();
+            tx.focus("sync:oauth:continue", true);
+        },
+    )
+    .key("sync:oauth:open-from-github")
+}
+
+/// The fine-grained token and device code paths, for a strict single-repository grant.
+fn legacy_sign_in(theme: &Theme, state: &State) -> El {
     let (client_id, github_app) = super::client_id();
     let bundled = client_id == super::BUNDLED_APP_CLIENT_ID;
     let mut auth = col()
@@ -248,9 +348,10 @@ fn signed_out(theme: &Theme, state: &State) -> El {
         )));
     }
     col()
-        .key("sync:signed-out")
+        .key("sync:fallback")
         .w_full()
         .gap(12.0)
+        .child(muted(theme, "sync:fallback-help", Label::OAuthFallbackHelp))
         .child(
             col()
                 .key("sync:choose-repository")
@@ -266,14 +367,19 @@ fn signed_out(theme: &Theme, state: &State) -> El {
                 )))
                 .child(target_fields(theme, state)),
         )
-        .child(auth.child(
-            row().child(primary(theme, Label::GetCode.text(), true, |state, tx| {
-                state.sign_in_github();
-                if state.sync_ui.phase == Phase::RequestingCode {
-                    tx.focus("sync:cancel", true);
-                }
-            })),
-        ))
+        .child(
+            auth.child(
+                row().child(
+                    secondary(theme, Label::GetCode.text(), true, |state, tx| {
+                        state.sign_in_github();
+                        if state.sync_ui.phase == Phase::RequestingCode {
+                            tx.focus("sync:cancel", true);
+                        }
+                    })
+                    .key("sync:get-code"),
+                ),
+            ),
+        )
         .child(or_rule(theme))
         .child(
             col()
@@ -423,7 +529,13 @@ fn device_flow(theme: &Theme, state: &State) -> El {
 fn connected(theme: &Theme, state: &State) -> El {
     let ui = &state.sync_ui;
     let running = ui.phase == Phase::Running;
+    let oauth_link = ui.credential.uses_keyring();
+    let reconnect =
+        oauth_link && (ui.oauth.phase == OAuthPhase::NeedsReconnect || ui.oauth.reconnect_required);
     let mut body = col().key("sync:connected").w_full().gap(10.0);
+    if reconnect {
+        body = body.child(reconnect_banner(theme));
+    }
     if running {
         body = body
             .child(
@@ -443,10 +555,27 @@ fn connected(theme: &Theme, state: &State) -> El {
         "sync:account",
         Label::Account.text(),
         match ui.login() {
+            Some(login) if oauth_link => strings::fill(Label::SignedInHandle, login),
             Some(login) => strings::fill(Label::SignedInAs, login),
             None => Label::SignedIn.text().to_owned(),
         },
     ));
+    if oauth_link {
+        body = body
+            .child(info_row(
+                theme,
+                "sync:oauth:repository",
+                Label::Repository.text(),
+                strings::fill(Label::PrivateRepoName, ui.repository()),
+            ))
+            .child(info_row(
+                theme,
+                "sync:oauth:branch-info",
+                Label::Branch.text(),
+                ui.branch().to_owned(),
+            ))
+            .child(keyring_note(theme));
+    }
     body = body.child(info_row(
         theme,
         "sync:last",
@@ -478,7 +607,7 @@ fn connected(theme: &Theme, state: &State) -> El {
             notice.clone(),
         ));
     }
-    if !running && ui.is_linked() {
+    if !running && !reconnect && ui.is_linked() {
         if ui.last_synced_at().is_none() && ui.error.is_none() {
             body = body.child(muted(theme, "sync:first-sync", Label::FirstSync));
         } else if matches!(&ui.pending, Pending::Known(changes) if changes.total() > 0) {
@@ -517,7 +646,7 @@ fn connected(theme: &Theme, state: &State) -> El {
                     Label::SyncNow
                 }
                 .text(),
-                !running && ui.is_linked() && ui.public_repository.is_none(),
+                !running && !reconnect && ui.is_linked() && ui.public_repository.is_none(),
                 |state, tx| state.sync_now(tx),
             ))
             .child(
@@ -550,10 +679,14 @@ fn connected(theme: &Theme, state: &State) -> El {
     if !running {
         body = body.child(sync_details(theme, state));
     }
-    body = body.child(target_fields(theme, state));
-    body = body.child(scope_row(theme, state));
-    if let Some(action) = branch_action(theme, state) {
-        body = body.child(action);
+    if oauth_link {
+        body = body.child(oauth_link_actions(theme, state));
+    } else {
+        body = body.child(target_fields(theme, state));
+        body = body.child(scope_row(theme, state));
+        if let Some(action) = branch_action(theme, state) {
+            body = body.child(action);
+        }
     }
     if ui.is_linked() {
         let mut actions = row().key("sync:actions").w_full().gap(8.0).items_center();
@@ -568,6 +701,14 @@ fn connected(theme: &Theme, state: &State) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press_tx(|state: &mut State, tx: &mut Tx| state.open_note_history(tx)),
             );
+        }
+        if oauth_link {
+            // A repo-scoped OAuth token never travels by QR code; the web app signs in itself.
+            return body.child(actions).child(muted(
+                theme,
+                "sync:oauth:pair-note",
+                Label::OAuthPairNote,
+            ));
         }
         let mut pair = widgets::button(
             theme,
@@ -1496,6 +1637,1028 @@ fn close_button(theme: &Theme) -> El {
         )
 }
 
+// ---------------------------------------------------------------------------------------------
+// GitHub sign-in (OAuth) and vault linking.
+//
+// Account authorization and the vault link are separate steps: consent, the browser, a
+// repository picked from the account's private repositories, then an explicit review. Nothing
+// changes the vault's link before "Link & sync vault".
+// ---------------------------------------------------------------------------------------------
+
+/// The tallest the repository list grows before it scrolls.
+const REPO_LIST_HEIGHT: f32 = 220.0;
+
+/// The OAuth step on screen, or `None` while no sign-in or link change is in progress.
+fn oauth_flow(theme: &Theme, state: &State) -> Option<El> {
+    let oauth = &state.sync_ui.oauth;
+    Some(match &oauth.phase {
+        OAuthPhase::Idle | OAuthPhase::NeedsReconnect => return None,
+        OAuthPhase::ConsentReview => consent_view(theme, state),
+        OAuthPhase::Starting | OAuthPhase::WaitingForBrowser { .. } => waiting_view(theme, state),
+        OAuthPhase::Failed(failure) => failed_view(theme, state, failure),
+        OAuthPhase::LoadingRepos | OAuthPhase::SelectingRepo | OAuthPhase::CreatingRepo => {
+            picker_view(theme, state)
+        }
+        OAuthPhase::ReviewingLink => review_view(theme, state),
+        OAuthPhase::Linking => busy(theme, "sync:oauth:linking", Label::LinkingVault),
+        OAuthPhase::SigningOut => busy(theme, "sync:oauth:signing-out", Label::SigningOut),
+    })
+}
+
+/// A bordered surface for one step of the flow.
+fn card(theme: &Theme, key: &str) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .padding(16.0)
+        .radius(theme::SYNC_RADIUS)
+        .fill(theme.code_bg)
+        .border(1.0, theme.border)
+}
+
+fn busy(theme: &Theme, key: &str, label: Label) -> El {
+    banner(theme, key, label.text(), theme.text_normal).role("status")
+}
+
+/// A one-line bullet: a small accent dot and a wrapped sentence.
+fn point(theme: &Theme, key: &str, label: Label) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            el().size(5.0, 5.0)
+                .radius(2.5)
+                .fill(theme.accent)
+                .mt(7.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(label.text())
+                .font(theme.ui(400.0))
+                .color(theme.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+/// A text row that expands or collapses the section below it.
+fn disclosure(
+    theme: &Theme,
+    key: &str,
+    label: Label,
+    open: bool,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label.text())
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .hover_group_pointer()
+        .gap(6.0)
+        .py(4.0)
+        .px(6.0)
+        .mx(-6.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(theme.item_hover)
+        .press_fill(theme.item_active)
+        .focus_border(theme.text_faint)
+        .on_press_tx(press)
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(theme.text_faint)
+            .group_color(theme.text_muted),
+        )
+        .child(
+            text(label.text())
+                .font(theme.ui(500.0))
+                .color(theme.text_muted)
+                .group_color(theme.text_normal),
+        )
+}
+
+fn oauth_error(theme: &Theme, state: &State) -> Option<El> {
+    let failure = state.sync_ui.oauth.failure.as_ref()?;
+    if *failure == OAuthFailure::TargetSwitchBlocked {
+        return None;
+    }
+    Some(
+        banner(
+            theme,
+            "sync:oauth:error",
+            &state.sync_ui.redact(strings::oauth_failure(failure)),
+            theme.warning,
+        )
+        .role("alert"),
+    )
+}
+
+/// The disclosure before the browser opens: the scope GitHub asks for, the one repository
+/// Margen syncs, and where the sign-in is kept.
+fn consent_view(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let remote_first = ui.oauth.open_from_github_mode;
+    let mut view = card(theme, "sync:oauth:consent")
+        .role("group")
+        .label(Label::ConsentTitle.text())
+        .child(heading(theme, Label::ConsentTitle))
+        .child(point(
+            theme,
+            "sync:oauth:consent-scope",
+            Label::ConsentScope,
+        ))
+        .child(point(
+            theme,
+            "sync:oauth:consent-one-repo",
+            Label::ConsentOneRepo,
+        ))
+        .child(point(
+            theme,
+            "sync:oauth:consent-keyring",
+            Label::ConsentKeyring,
+        ));
+    if remote_first {
+        view = view.child(point(
+            theme,
+            "sync:oauth:consent-remote-first",
+            Label::ConsentRemoteFirst,
+        ));
+    }
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .mt(4.0)
+        .items_center()
+        .flex_wrap()
+        .child(
+            primary(theme, Label::ContinueInBrowser.text(), true, |state, tx| {
+                state.sync_oauth_start_login();
+                tx.focus("sync:oauth:cancel", true);
+            })
+            .key("sync:oauth:continue"),
+        )
+        .child(cancel_button(theme, Label::Back));
+    if !ui.is_linked() && ui.root().is_some() && !remote_first {
+        actions = actions.child(
+            widgets::button(
+                theme,
+                "sync:oauth:use-token",
+                Label::UseTokenInstead.text(),
+                widgets::Tier::Ghost,
+            )
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.sync_oauth_cancel();
+                state.sync_ui.oauth.show_pat_fallback = true;
+                tx.focus("sync:repository", true);
+            }),
+        );
+    }
+    view.child(actions)
+}
+
+/// Leaves the flow. An interrupted reconnect returns to its banner; nothing else changes.
+fn cancel_button(theme: &Theme, label: Label) -> El {
+    secondary(theme, label.text(), true, |state, tx| {
+        state.sync_oauth_cancel();
+        state.sync_ui.sync_oauth_fields();
+        tx.focus(
+            if state.sync_ui.is_linked() {
+                "sync:primary"
+            } else if state.sync_ui.root().is_some() {
+                "sync:oauth:start"
+            } else {
+                "sync:oauth:open-from-github"
+            },
+            true,
+        );
+    })
+    .key("sync:oauth:cancel")
+}
+
+fn waiting_view(theme: &Theme, state: &State) -> El {
+    let waiting = matches!(
+        state.sync_ui.oauth.phase,
+        OAuthPhase::WaitingForBrowser { .. }
+    );
+    let mut view = card(theme, "sync:oauth:waiting")
+        .role("status")
+        .label(if waiting {
+            Label::OAuthWaiting.text()
+        } else {
+            Label::ContactingGitHub.text()
+        })
+        .child(heading(
+            theme,
+            if waiting {
+                Label::OAuthWaiting
+            } else {
+                Label::ContactingGitHub
+            },
+        ));
+    if waiting {
+        view = view.child(muted(
+            theme,
+            "sync:oauth:waiting-help",
+            Label::OAuthWaitingHelp,
+        ));
+    }
+    let mut actions = row().w_full().gap(8.0).items_center().flex_wrap();
+    if waiting {
+        actions = actions.child(
+            secondary(theme, Label::ReopenBrowser.text(), true, |state, tx| {
+                state.sync_ui.oauth.browser_pending = true;
+                state.open_oauth_browser(tx);
+            })
+            .key("sync:oauth:reopen"),
+        );
+    }
+    view.child(actions.child(cancel_button(theme, Label::Cancel).autofocus()))
+}
+
+fn failed_view(theme: &Theme, state: &State, failure: &OAuthFailure) -> El {
+    let message = state.sync_ui.redact(strings::oauth_failure(failure));
+    card(theme, "sync:oauth:failed")
+        .child(heading(theme, Label::OAuthFailedTitle))
+        .child(banner(theme, "sync:oauth:error", &message, theme.warning).role("alert"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    primary(theme, Label::TryAgain.text(), true, |state, tx| {
+                        if state.sync_ui.oauth.open_from_github_mode {
+                            state.sync_oauth_start_open_from_github();
+                        } else {
+                            state.sync_oauth_open_consent();
+                        }
+                        state.sync_ui.sync_oauth_fields();
+                        tx.focus("sync:oauth:continue", true);
+                    })
+                    .key("sync:oauth:retry"),
+                )
+                .child(cancel_button(theme, Label::Back)),
+        )
+}
+
+/// The signed-in account with its two account-level actions.
+fn account_bar(theme: &Theme, state: &State) -> El {
+    let oauth = &state.sync_ui.oauth;
+    let login = oauth
+        .account
+        .as_ref()
+        .map_or_else(String::new, |account| account.login.clone());
+    let loading = matches!(
+        oauth.phase,
+        OAuthPhase::LoadingRepos | OAuthPhase::CreatingRepo
+    );
+    row()
+        .key("sync:oauth:account-bar")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().size(8.0, 8.0)
+                .radius(4.0)
+                .fill(theme.accent)
+                .a11y_hidden(),
+        )
+        .child(
+            text(strings::fill(Label::SignedInHandle, &login))
+                .key("sync:oauth:account")
+                .font(theme.ui(500.0))
+                .color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(
+            widgets::button(
+                theme,
+                "sync:oauth:refresh-repos",
+                Label::Refresh.text(),
+                widgets::Tier::Ghost,
+            )
+            .cursor(Cursor::Pointer)
+            .disabled(loading)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.sync_oauth_refresh_repos();
+                tx.focus("sync:oauth:cancel", true);
+            }),
+        )
+        .child(
+            widgets::button(
+                theme,
+                "sync:oauth:switch-account",
+                Label::SwitchAccount.text(),
+                widgets::Tier::Ghost,
+            )
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.sync_oauth_switch_account();
+                state.sync_ui.sync_oauth_fields();
+                tx.focus("sync:oauth:continue", true);
+            }),
+        )
+}
+
+/// The account's private repositories: a live filter, one row per repository, the discovery
+/// notes, and the explicit create form.
+fn picker_view(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let oauth = &ui.oauth;
+    let mut view = col()
+        .key("sync:oauth:picker")
+        .w_full()
+        .gap(12.0)
+        .child(account_bar(theme, state));
+    if let Some(error) = oauth_error(theme, state) {
+        view = view.child(error);
+    }
+    if oauth.phase == OAuthPhase::LoadingRepos {
+        return view
+            .child(busy(theme, "sync:oauth:loading", Label::LoadingRepos))
+            .child(row().child(cancel_button(theme, Label::Cancel).autofocus()));
+    }
+
+    view = view
+        .child(heading(theme, Label::PickRepo))
+        .child(muted(theme, "sync:oauth:pick-help", Label::PickRepoHelp))
+        .child(
+            controls::live_text_field(
+                theme,
+                "sync:oauth:repo-search",
+                Label::SearchRepos.text(),
+                &ui.oauth_fields.query,
+                Label::SearchRepos.text(),
+                oauth.phase == OAuthPhase::SelectingRepo,
+                |state| &mut state.sync_ui.oauth_fields.query,
+                |state, _| {
+                    let query = state.sync_ui.oauth_fields.query.text.clone();
+                    state.sync_ui.oauth.repo_query = query;
+                },
+                |_| {},
+            )
+            .w_full()
+            .autofocus(),
+        );
+
+    let repos = oauth.filtered_repos();
+    let mut list = col()
+        .key("sync:oauth:repos")
+        .role("list")
+        .label(Label::PickRepo.text())
+        .w_full()
+        .gap(2.0)
+        .max_h(REPO_LIST_HEIGHT)
+        .scroll(ScrollSpec::default());
+    if repos.is_empty() {
+        let message = if oauth.repos.is_empty() {
+            Label::NoRepos.text().to_owned()
+        } else {
+            strings::fill(Label::NoReposMatch, oauth.repo_query.trim())
+        };
+        list = list.child(
+            text(message)
+                .key("sync:oauth:empty")
+                .font(theme.palette_meta())
+                .color(theme.text_faint)
+                .w_full()
+                .py(6.0)
+                .wrap(),
+        );
+    }
+    let enabled = oauth.phase == OAuthPhase::SelectingRepo;
+    for (index, repo) in repos.iter().enumerate() {
+        list = list.child(repo_row(theme, index, repo, enabled));
+    }
+    view = view.child(list);
+
+    if let Some(note) = strings::skipped_repos(oauth.skipped_public, oauth.skipped_archived) {
+        view = view.child(
+            text(note)
+                .key("sync:oauth:skipped")
+                .font(theme.palette_footer())
+                .color(theme.text_faint)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if oauth.org_restricted {
+        view = view.child(
+            banner(
+                theme,
+                "sync:oauth:org-note",
+                Label::OrgRestrictedNote.text(),
+                theme.text_muted,
+            )
+            .role("note"),
+        );
+    }
+    view.child(create_section(theme, state)).child(
+        row()
+            .w_full()
+            .justify_end()
+            .child(cancel_button(theme, Label::Cancel)),
+    )
+}
+
+/// One repository: its full name, its default branch, and a read-only badge when the account
+/// cannot push. A read-only repository is listed but cannot be picked.
+fn repo_row(theme: &Theme, index: usize, repo: &core_github::RepoInfo, enabled: bool) -> El {
+    let writable = repo.can_push();
+    let full_name = repo.full_name.clone();
+    let mut item = row()
+        .key(format!("sync:oauth:repo:{index}"))
+        .role("button")
+        .label(if writable {
+            repo.full_name.clone()
+        } else {
+            strings::fill(Label::ReadOnlyRepo, &repo.full_name)
+        })
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .items_center()
+        .radius(theme::CONTROL_RADIUS)
+        .fill(Color::TRANSPARENT)
+        .child(
+            text(repo.full_name.clone())
+                .font(theme.ui(500.0))
+                .color(if writable {
+                    theme.text_normal
+                } else {
+                    theme.text_faint
+                })
+                .group_color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        );
+    if !writable {
+        item = item.child(pill(
+            theme,
+            &format!("sync:oauth:read-only:{index}"),
+            Label::ReadOnly.text(),
+            theme.warning,
+        ));
+    }
+    item = item.child(pill(
+        theme,
+        &format!("sync:oauth:default-branch:{index}"),
+        &repo.default_branch,
+        theme.text_muted,
+    ));
+    if writable && enabled {
+        item.focusable(true)
+            .press_on_return()
+            .hover_group_pointer()
+            .hover_fill(theme.item_hover)
+            .press_fill(theme.item_active)
+            .focus_border(theme.accent)
+            .press_scale(0.99)
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                state.sync_oauth_select_repo(&full_name);
+                state.sync_ui.sync_oauth_fields();
+                tx.focus("sync:oauth:confirm-link", true);
+            })
+    } else {
+        item.disabled(true)
+    }
+}
+
+fn pill(theme: &Theme, key: &str, label: &str, ink: Color) -> El {
+    row()
+        .key(key)
+        .px(7.0)
+        .h(18.0)
+        .items_center()
+        .radius(9.0)
+        .border(1.0, theme.border)
+        .child(
+            text(label.to_owned())
+                .font(theme.mono_at(10.5))
+                .color(ink)
+                .nowrap(),
+        )
+}
+
+/// Creating a repository is always a separate, explicit step; nothing is created on its own.
+fn create_section(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let open = ui.oauth_fields.create_open;
+    let creating = ui.oauth.phase == OAuthPhase::CreatingRepo;
+    let mut section = col()
+        .key("sync:oauth:create")
+        .w_full()
+        .gap(8.0)
+        .child(disclosure(
+            theme,
+            "sync:oauth:create-toggle",
+            Label::NewPrivateRepo,
+            open || creating,
+            |state, tx| {
+                let fields = &mut state.sync_ui.oauth_fields;
+                fields.create_open = !fields.create_open;
+                if fields.create_open {
+                    tx.focus("sync:oauth:create-name", true);
+                }
+            },
+        ));
+    if !(open || creating) {
+        return section;
+    }
+    if creating {
+        return section.child(busy(theme, "sync:oauth:creating", Label::CreatingRepo));
+    }
+    let name_ready = !ui.oauth.new_repo_name.trim().is_empty();
+    let mut submit = widgets::button(
+        theme,
+        "sync:oauth:create-submit",
+        Label::CreatePrivateRepo.text(),
+        widgets::Tier::Secondary,
+    )
+    .cursor(Cursor::Pointer);
+    if name_ready {
+        submit = submit.on_press_tx(|state: &mut State, _: &mut Tx| {
+            state.sync_oauth_create_private_repo();
+        });
+    } else {
+        submit = submit.disabled(true);
+    }
+    section = section
+        .child(muted(
+            theme,
+            "sync:oauth:create-help",
+            Label::CreateRepoHelp,
+        ))
+        .child(field_row(
+            theme,
+            Label::RepoName.text(),
+            controls::live_text_field(
+                theme,
+                "sync:oauth:create-name",
+                Label::RepoName.text(),
+                &ui.oauth_fields.repo_name,
+                "notes",
+                true,
+                |state| &mut state.sync_ui.oauth_fields.repo_name,
+                |state, _| {
+                    let name = state.sync_ui.oauth_fields.repo_name.text.clone();
+                    state.sync_ui.oauth.new_repo_name = name;
+                },
+                |_| {},
+            ),
+        ))
+        .child(field_row(
+            theme,
+            Label::RepoDescription.text(),
+            controls::live_text_field(
+                theme,
+                "sync:oauth:create-description",
+                Label::RepoDescription.text(),
+                &ui.oauth_fields.repo_description,
+                Label::Optional.text(),
+                true,
+                |state| &mut state.sync_ui.oauth_fields.repo_description,
+                |state, _| {
+                    let description = state.sync_ui.oauth_fields.repo_description.text.clone();
+                    state.sync_ui.oauth.new_repo_description = description;
+                },
+                |_| {},
+            ),
+        ));
+    section.child(row().w_full().justify_end().child(submit))
+}
+
+/// The last stop before the link changes: account, repository, branch and local vault.
+fn review_view(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let oauth = &ui.oauth;
+    let remote_first = oauth.open_from_github_mode;
+    let mut view = col()
+        .key("sync:oauth:review-step")
+        .w_full()
+        .gap(12.0)
+        .child(account_bar(theme, state));
+    if let Some(error) = oauth_error(theme, state) {
+        view = view.child(error);
+    }
+    let login = oauth
+        .account
+        .as_ref()
+        .map_or_else(String::new, |account| format!("@{}", account.login));
+    let repository = oauth
+        .selected_repo
+        .as_ref()
+        .map_or_else(String::new, |repo| {
+            strings::fill(Label::PrivateRepoName, &repo.full_name)
+        });
+    let default_branch = oauth
+        .selected_repo
+        .as_ref()
+        .map_or("main", |repo| repo.default_branch.as_str());
+    let mut summary = card(theme, "sync:oauth:review")
+        .role("group")
+        .label(Label::ReviewTitle.text())
+        .child(heading(theme, Label::ReviewTitle))
+        .child(info_row(
+            theme,
+            "sync:oauth:review-account",
+            Label::GitHubAccount.text(),
+            login,
+        ))
+        .child(info_row(
+            theme,
+            "sync:oauth:review-repo",
+            Label::Repository.text(),
+            repository,
+        ))
+        .child(info_row(
+            theme,
+            "sync:oauth:review-branch",
+            Label::Branch.text(),
+            oauth.selected_branch.clone(),
+        ));
+    if remote_first {
+        summary = summary
+            .child(field_row(
+                theme,
+                Label::DestinationFolder.text(),
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        controls::text_field(
+                            theme,
+                            "sync:oauth:folder",
+                            Label::DestinationFolder.text(),
+                            &ui.oauth_fields.folder,
+                            Label::FolderPlaceholder.text(),
+                            true,
+                            |state| &mut state.sync_ui.oauth_fields.folder,
+                            |_| {},
+                        )
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        widgets::button(
+                            theme,
+                            "sync:oauth:browse-folder",
+                            Label::BrowseFolder.text(),
+                            widgets::Tier::Secondary,
+                        )
+                        .h(controls::field_height(theme))
+                        .cursor(Cursor::Pointer)
+                        .on_press_tx(|_: &mut State, tx: &mut Tx| browse_folder(tx)),
+                    ),
+            ))
+            .child(muted(
+                theme,
+                "sync:oauth:destination-help",
+                Label::DestinationHelp,
+            ));
+    } else {
+        // A path has no spaces to break at, so it wraps anywhere instead of overflowing.
+        summary = summary.child(
+            row()
+                .key("sync:oauth:review-vault")
+                .w_full()
+                .gap(theme::SYNC_LABEL_GAP)
+                .items_start()
+                .child(
+                    text(Label::LocalVault.text())
+                        .font(theme.ui(400.0))
+                        .color(theme.text_faint)
+                        .w(theme::SYNC_LABEL_WIDTH)
+                        .wrap(),
+                )
+                .child(
+                    text(
+                        ui.root()
+                            .map(|root| root.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                    .font(theme.mono_at(11.5))
+                    .color(theme.text_normal)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+                ),
+        );
+    }
+
+    // The default branch is right for nearly every vault; the override hides until asked for.
+    summary = summary.child(disclosure(
+        theme,
+        "sync:oauth:advanced",
+        Label::Advanced,
+        oauth.advanced_open,
+        |state, tx| {
+            let oauth = &mut state.sync_ui.oauth;
+            oauth.advanced_open = !oauth.advanced_open;
+            if oauth.advanced_open {
+                tx.focus("sync:oauth:branch", true);
+            }
+        },
+    ));
+    if oauth.advanced_open {
+        summary = summary
+            .child(
+                text(strings::fill(Label::AdvancedHelp, default_branch))
+                    .key("sync:oauth:advanced-help")
+                    .font(theme.palette_meta())
+                    .color(theme.text_faint)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(field_row(
+                theme,
+                Label::Branch.text(),
+                controls::live_text_field(
+                    theme,
+                    "sync:oauth:branch",
+                    Label::Branch.text(),
+                    &ui.oauth_fields.branch,
+                    default_branch,
+                    true,
+                    |state| &mut state.sync_ui.oauth_fields.branch,
+                    |state, _| {
+                        let branch = state.sync_ui.oauth_fields.branch.text.clone();
+                        state.sync_ui.oauth.selected_branch = branch;
+                    },
+                    |_| {},
+                ),
+            ));
+    }
+    view = view.child(summary);
+
+    let ready = !oauth.selected_branch.trim().is_empty()
+        && (!remote_first || !ui.oauth_fields.folder.text.trim().is_empty());
+    let change_repo = widgets::button(
+        theme,
+        "sync:oauth:change-repo",
+        Label::ChooseAnotherRepo.text(),
+        widgets::Tier::Ghost,
+    )
+    .cursor(Cursor::Pointer)
+    .on_press_tx(|state: &mut State, tx: &mut Tx| {
+        let oauth = &mut state.sync_ui.oauth;
+        oauth.selected_repo = None;
+        oauth.pending_switch_warning = false;
+        oauth.failure = None;
+        oauth.phase = OAuthPhase::SelectingRepo;
+        tx.focus("sync:oauth:repo-search", true);
+    });
+
+    if oauth.pending_switch_warning {
+        return view.child(switch_warning(theme)).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(cancel_button(theme, Label::Cancel).autofocus())
+                .child(
+                    widgets::button(
+                        theme,
+                        "sync:oauth:confirm-switch",
+                        Label::ConfirmSwitch.text(),
+                        widgets::Tier::Danger,
+                    )
+                    .cursor(Cursor::Pointer)
+                    .disabled(!ready)
+                    .on_press_tx(|state: &mut State, _: &mut Tx| {
+                        state.sync_oauth_confirm_link(true);
+                    }),
+                )
+                .child(change_repo),
+        );
+    }
+    view.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .flex_wrap()
+            .child(
+                primary(
+                    theme,
+                    if remote_first {
+                        Label::OpenAndSync
+                    } else {
+                        Label::LinkAndSync
+                    }
+                    .text(),
+                    ready,
+                    |state, _| {
+                        if state.sync_ui.oauth.open_from_github_mode {
+                            let folder = state.sync_ui.oauth_fields.folder.text.trim().to_owned();
+                            state.sync_oauth_finish_open_from_github(PathBuf::from(folder));
+                        } else {
+                            state.sync_oauth_confirm_link(false);
+                        }
+                    },
+                )
+                .key("sync:oauth:confirm-link"),
+            )
+            .child(change_repo)
+            .child(el().grow(1.0))
+            .child(cancel_button(theme, Label::Cancel)),
+    )
+}
+
+fn browse_folder(tx: &mut Tx) {
+    tx.open_folder(
+        rune::FileDialogOptions {
+            title: Label::DestinationFolder.text().into(),
+            ..Default::default()
+        },
+        |state: &mut State, result, tx| {
+            if let Ok(Some(path)) = result {
+                state
+                    .sync_ui
+                    .oauth_fields
+                    .folder
+                    .replace_text(path.display().to_string());
+            }
+            tx.focus("sync:oauth:folder", true);
+        },
+    );
+}
+
+fn switch_warning(theme: &Theme) -> El {
+    col()
+        .key("sync:oauth:switch-warning")
+        .role("alert")
+        .label(Label::SwitchWarningTitle.text())
+        .w_full()
+        .gap(4.0)
+        .padding(12.0)
+        .radius(theme::SYNC_RADIUS)
+        .fill(theme.warning.alpha(0.08))
+        .border(1.0, theme.warning.alpha(0.55))
+        .child(
+            text(Label::SwitchWarningTitle.text())
+                .font(theme.ui(600.0))
+                .color(theme.warning)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(Label::SwitchWarning.text())
+                .font(theme.palette_meta())
+                .color(theme.text_muted)
+                .w_full()
+                .wrap(),
+        )
+}
+
+/// Expired or revoked authorization. The link and every local edit stay; only syncing waits.
+fn reconnect_banner(theme: &Theme) -> El {
+    row()
+        .key("sync:oauth:reconnect-banner")
+        .role("alert")
+        .label(Label::ReconnectBanner.text())
+        .w_full()
+        .gap(12.0)
+        .padding(12.0)
+        .items_center()
+        .radius(theme::SYNC_RADIUS)
+        .fill(theme.warning.alpha(0.08))
+        .border(1.0, theme.warning.alpha(0.55))
+        .child(
+            text(Label::ReconnectBanner.text())
+                .font(theme.palette_meta())
+                .color(theme.text_normal)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            widgets::button(
+                theme,
+                "sync:oauth:reconnect",
+                Label::Reconnect.text(),
+                widgets::Tier::Primary,
+            )
+            .cursor(Cursor::Pointer)
+            .autofocus()
+            .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                state.sync_oauth_reconnect();
+                tx.focus("sync:oauth:continue", true);
+            }),
+        )
+}
+
+fn keyring_note(theme: &Theme) -> El {
+    row()
+        .key("sync:oauth:keyring-note")
+        .w_full()
+        .gap(theme::SYNC_LABEL_GAP)
+        .items_center()
+        .child(el().w(theme::SYNC_LABEL_WIDTH).a11y_hidden())
+        .child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(icon(&icons::CHECK, 12.0).color(theme.accent).a11y_hidden())
+                .child(
+                    text(Label::KeyringNote.text())
+                        .font(theme.palette_meta())
+                        .color(theme.text_muted),
+                ),
+        )
+}
+
+/// The OAuth link's own controls: change the repository through review, switch accounts, and
+/// the two ways to sign out.
+fn oauth_link_actions(theme: &Theme, state: &State) -> El {
+    let ui = &state.sync_ui;
+    let idle = !ui.phase.is_running() && !ui.phase.is_waiting();
+    let reconnect = ui.oauth.phase == OAuthPhase::NeedsReconnect || ui.oauth.reconnect_required;
+    let ghost = |key: &str, label: Label| {
+        widgets::button(theme, key, label.text(), widgets::Tier::Secondary).cursor(Cursor::Pointer)
+    };
+    col()
+        .key("sync:oauth:link-actions")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .flex_wrap()
+                .child(
+                    ghost("sync:oauth:change-target", Label::ChangeRepo)
+                        .disabled(!idle || reconnect)
+                        .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                            change_target(state);
+                            tx.focus("sync:oauth:cancel", true);
+                        }),
+                )
+                .child(
+                    ghost("sync:oauth:switch-account", Label::SwitchAccount)
+                        .disabled(!idle)
+                        .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                            state.sync_oauth_switch_account();
+                            tx.focus("sync:oauth:continue", true);
+                        }),
+                )
+                .child(
+                    widgets::button(
+                        theme,
+                        "sync:oauth:sign-out-revoke",
+                        Label::SignOutRevoke.text(),
+                        widgets::Tier::Danger,
+                    )
+                    .cursor(Cursor::Pointer)
+                    .disabled(!idle)
+                    .on_press_tx(|state: &mut State, _: &mut Tx| {
+                        state.sync_oauth_sign_out(true);
+                    }),
+                ),
+        )
+        .child(muted(theme, "sync:oauth:sign-out-help", Label::SignOutHelp))
+}
+
+/// Re-opens the picker for the stored account, so a new repository or branch goes through review.
+fn change_target(state: &mut State) {
+    let ui = &mut state.sync_ui;
+    let Some(id) = ui.credential.account_id else {
+        return;
+    };
+    ui.oauth.account = Some(core_github::User {
+        login: ui.credential.login.clone().unwrap_or_default(),
+        id,
+        name: None,
+    });
+    ui.oauth
+        .credential_ref
+        .clone_from(&ui.credential.credential_ref);
+    ui.oauth.open_from_github_mode = false;
+    state.sync_oauth_refresh_repos();
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
@@ -1519,6 +2682,12 @@ mod tests {
 
         rt.update(|state, tx| state.open_sync_panel(tx));
         rt.frame(0.0);
+        assert!(rt.find("sync:oauth:start").is_some());
+        assert!(
+            rt.find("sync:pat-field").is_none(),
+            "the token path starts collapsed"
+        );
+        click(&mut rt, "sync:pat-toggle");
         assert!(rt.find("sync:pat-field").is_some());
         assert!(rt.find("sync:pat-submit").is_some());
 

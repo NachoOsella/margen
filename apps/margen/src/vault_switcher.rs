@@ -421,7 +421,7 @@ mod tests {
         click(&mut rt, "vault-switcher:browse");
         rt.resolve_file_dialog(Some(dir.path().to_owned())).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while rt.find("sync:repository").is_none() && Instant::now() < deadline {
+        while rt.find("sync:oauth:start").is_none() && Instant::now() < deadline {
             rt.frame(1.0 / 60.0);
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -429,7 +429,7 @@ mod tests {
         assert!(rt.state.persist);
         assert!(!rt.state.is_sync(), "desktop loads run off the UI thread");
         assert_eq!(rt.state.sync_ui.phase, crate::sync::Phase::SignedOut);
-        assert!(rt.find("sync:repository").is_some());
+        assert!(rt.find("sync:oauth:start").is_some());
         assert!(!rt.state.vault_switcher.open);
     }
 

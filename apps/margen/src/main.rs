@@ -3124,6 +3124,109 @@ fn scene_sync_pairing_light(state: &mut State) {
     state.open_sync_panel(&mut tx);
 }
 
+/// A synthetic private repository for the OAuth scenes; nothing here reaches GitHub.
+fn scene_oauth_repo(full_name: &str, branch: &str, push: bool) -> core_github::RepoInfo {
+    core_github::RepoInfo {
+        name: full_name.rsplit('/').next().unwrap_or(full_name).to_owned(),
+        full_name: full_name.to_owned(),
+        private: true,
+        default_branch: branch.to_owned(),
+        permissions: Some(core_github::Permissions {
+            admin: false,
+            push,
+            pull: true,
+        }),
+        archived: false,
+        disabled: false,
+        owner_login: None,
+    }
+}
+
+fn scene_sync_oauth_consent(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+    state.sync_oauth_open_consent();
+}
+
+/// Signed in as a synthetic account with its private repositories listed. The browser step is
+/// skipped by setting the phase directly, so the scene never asks to open a URL.
+fn scene_sync_oauth_repos(state: &mut State) {
+    scene_sync_oauth_consent(state);
+    if !state.sync {
+        return;
+    }
+    state.sync_ui.oauth.phase = sync::OAuthPhase::WaitingForBrowser {
+        authorize_url: "https://github.com/login/oauth/authorize?state=scene".to_owned(),
+        handoff_id: "scene".to_owned(),
+    };
+    let _ = state.sync_ui.apply(sync::Event::OAuthSignedIn {
+        user: core_github::User {
+            login: "octocat".to_owned(),
+            id: 42,
+            name: None,
+        },
+        credential_ref: "scene-credential".to_owned(),
+        scopes: vec!["repo".to_owned()],
+    });
+    let _ = state.sync_ui.apply(sync::Event::OAuthReposLoaded(
+        core_github::PrivateRepoList {
+            repos: vec![
+                scene_oauth_repo("octocat/notes", "journal", true),
+                scene_oauth_repo("octocat/research-vault", "main", true),
+                scene_oauth_repo("margen-labs/handbook", "trunk", false),
+            ],
+            skipped_public: 3,
+            skipped_archived: 1,
+            org_restricted: true,
+        },
+    ));
+    state.sync_ui.sync_oauth_fields();
+}
+
+fn scene_sync_oauth_review(state: &mut State) {
+    scene_sync_oauth_repos(state);
+    if !state.sync {
+        return;
+    }
+    state.sync_oauth_select_repo("octocat/notes");
+    state.sync_ui.oauth.advanced_open = true;
+    state.sync_ui.sync_oauth_fields();
+}
+
+fn scene_sync_oauth_reconnect(state: &mut State) {
+    if !state.sync {
+        return;
+    }
+    let _ = state.open_sync(PITCH_NOTE);
+    let _ = state
+        .sync_ui
+        .apply(sync::Event::LinkLoaded(Ok(core_config::GithubCredential {
+            repository: "octocat/notes".to_owned(),
+            branch: "journal".to_owned(),
+            login: Some("octocat".to_owned()),
+            auth_kind: core_config::GithubAuthKind::OAuthKeyring,
+            account_id: Some(42),
+            credential_ref: Some("scene-credential".to_owned()),
+            scopes: vec!["repo".to_owned()],
+            ..core_config::GithubCredential::default()
+        })));
+    state.sync_ui.phase = sync::Phase::Idle;
+    state.sync_ui.pending = sync::Pending::Known(sync::PendingChanges {
+        modified: 2,
+        ..sync::PendingChanges::default()
+    });
+    let _ = state.sync_ui.apply(sync::Event::OAuthRuntimeReconnect {
+        credential_ref: "scene-credential".to_owned(),
+        generation: 0,
+    });
+    let mut tx = Tx::default();
+    state.open_sync_panel(&mut tx);
+}
+
 fn scene_notes_menu(state: &mut State) {
     if !state.sync {
         return;
@@ -3695,6 +3798,14 @@ fn main() {
             ("sync-sign-in", scene_sync_sign_in),
             ("sync-pair", scene_sync_pairing),
             ("sync-pair-light", scene_sync_pairing_light),
+            ("sync-oauth-consent", scene_sync_oauth_consent),
+            ("sync-oauth-repos", scene_sync_oauth_repos),
+            ("sync-oauth-review", scene_sync_oauth_review),
+            ("sync-oauth-reconnect", scene_sync_oauth_reconnect),
+            ("sync-oauth-repos-es", |state| {
+                scene_sync_oauth_repos(state);
+                state.settings.config.general.language = core_config::Language::Es;
+            }),
             ("settings-light", scene_settings_light),
             ("settings-search", scene_settings_search),
             ("settings-es", scene_settings_spanish),

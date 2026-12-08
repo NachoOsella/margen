@@ -13,6 +13,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use crate::{
     engine::{Action, Command, Issue, SyncStatus, Vault, WebEvent},
     explorer::FileRows,
+    oauth::{AuthUi, SwitchIntent},
     render_md::ReaderDocument,
 };
 
@@ -234,24 +235,6 @@ fn chunk_starts(source: &str) -> Vec<usize> {
     bounded
 }
 
-#[cfg(test)]
-mod draft_tests {
-    use super::*;
-
-    #[test]
-    fn the_source_editor_bounds_a_long_unicode_line_without_changing_it() {
-        let line = "é文".repeat(EDITOR_CHUNK_BYTES);
-        let source = format!("# Header\r\n\r\n{line}\r\n");
-        let draft = Draft::new(&source);
-
-        assert!(draft.chunks() > 1);
-        assert!((0..draft.chunks()).all(|i| draft.chunk(i).text.len() <= EDITOR_CHUNK_BYTES * 2));
-        assert_eq!(draft.text(), source);
-        assert_eq!(draft.words(), source.split_whitespace().count());
-        assert!(!draft.changed());
-    }
-}
-
 pub struct WebAppState {
     pub(crate) spanish: bool,
     pub(crate) light: bool,
@@ -260,6 +243,11 @@ pub struct WebAppState {
     pub(crate) connected: bool,
     pub(crate) syncing: bool,
     pub(crate) offline: bool,
+    /// The OAuth cookie expired. Unlike signing out, this keeps every cached note and review.
+    pub(crate) expired: bool,
+    pub(crate) auth: AuthUi,
+    /// A switch the user asked for while work was queued, waiting on "Sync first" or "Cancel".
+    pub(crate) switch_guard: Option<SwitchIntent>,
     pub(crate) local_action: Option<Action>,
     pub(crate) issue: Option<Issue>,
     pub(crate) gpu_fallback: bool,
@@ -285,6 +273,8 @@ pub struct WebAppState {
     pub(crate) next_poll: f64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) preview: core_web::WebVaultStore<core_web::MemoryCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) service: crate::engine::preview::PreviewService,
 }
 
 impl Default for WebAppState {
@@ -297,6 +287,9 @@ impl Default for WebAppState {
             connected: false,
             syncing: false,
             offline: false,
+            expired: false,
+            auth: AuthUi::default(),
+            switch_guard: None,
             local_action: None,
             issue: None,
             gpu_fallback: false,
@@ -322,6 +315,8 @@ impl Default for WebAppState {
             next_poll: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             preview: core_web::WebVaultStore::new(core_web::MemoryCache::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            service: Default::default(),
         }
     }
 }
@@ -335,10 +330,7 @@ impl WebAppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use crate::engine::{
-                execute,
-                preview::{DemoHttp, ready},
-            };
+            use crate::engine::{execute, preview::ready};
             let now = if self.connected {
                 crate::demo_now()
             } else {
@@ -347,7 +339,7 @@ impl WebAppState {
             let event = ready(execute(
                 &mut self.preview,
                 command,
-                &DemoHttp,
+                &self.service,
                 now,
                 self.vault.today.map(|date| (date, self.vault.revision)),
             ));
@@ -362,8 +354,12 @@ impl WebAppState {
             vault,
             status,
             connected,
+            auth,
         } = event;
         self.sync_status = status;
+        if self.sync_status.pending == 0 {
+            self.switch_guard = None;
+        }
         if self.sync_status.conflicts.is_empty() {
             self.conflicts_open = false;
         }
@@ -388,12 +384,27 @@ impl WebAppState {
                 self.syncing = false;
                 self.offline = result == Err(Issue::Offline);
             }
+            Action::Auth => {
+                self.auth.busy = None;
+                self.local_action = None;
+            }
             _ => self.local_action = None,
+        }
+        if matches!(action, Action::Sync | Action::Session) {
+            // Expiry is never a sign-out: the vault stays connected and its queue stays put.
+            self.expired = connected && result == Err(Issue::SessionExpired);
+            if result.is_ok() && connected {
+                self.auth.choosing = false;
+                self.auth.review = false;
+            }
         }
         match (action, result) {
             (Action::SignOut, Ok(())) => {
                 let (spanish, light, narrow, gpu_fallback) =
                     (self.spanish, self.light, self.narrow, self.gpu_fallback);
+                let service = self.auth.service;
+                #[cfg(not(target_arch = "wasm32"))]
+                let fake = std::mem::take(&mut self.service);
                 #[cfg(target_arch = "wasm32")]
                 let handle = self.handle.take();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -410,8 +421,11 @@ impl WebAppState {
                     preview,
                     #[cfg(target_arch = "wasm32")]
                     handle,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    service: fake,
                     ..Self::default()
                 };
+                self.auth.service = service;
             }
             (Action::Save, Ok(())) => {
                 self.draft = None;
@@ -429,17 +443,35 @@ impl WebAppState {
                     tx.focus_when_shown("menu-sync", false);
                 }
             }
-            (Action::Sync | Action::Session, Err(Issue::Offline)) if connected => {}
+            (Action::Sync | Action::Session, Err(Issue::Offline | Issue::SessionExpired))
+                if connected => {}
+            (_, Err(Issue::SessionExpired)) => {
+                // Not connected: the picker needs a fresh sign-in, which keeps any cache.
+                self.auth.user = None;
+                self.auth.review = false;
+                self.issue = Some(Issue::SessionExpired);
+            }
             (_, Err(issue)) => self.issue = Some(issue),
+            (Action::Auth, Ok(())) => {
+                if matches!(self.issue, Some(Issue::Offline | Issue::RepoName)) {
+                    self.issue = None;
+                }
+            }
             (Action::Sync | Action::Session, Ok(())) => {
                 if matches!(
                     self.issue,
-                    Some(Issue::Offline | Issue::Sync | Issue::Denied)
-                ) || (self.issue == Some(Issue::PendingSignOut) && self.sync_status.pending == 0)
+                    Some(Issue::Offline | Issue::Sync | Issue::Denied | Issue::SessionExpired)
+                ) || (matches!(
+                    self.issue,
+                    Some(Issue::PendingSignOut | Issue::TargetPending)
+                ) && self.sync_status.pending == 0)
                 {
                     self.issue = None;
                 }
             }
+        }
+        if let Some(update) = auth {
+            self.apply_auth(update, tx);
         }
         tx.instant();
     }
@@ -477,12 +509,21 @@ impl WebAppState {
         self.dispatch(Command::Sync, tx);
     }
 
-    pub(crate) fn sign_out(&mut self, discard_pending: bool, tx: &mut Tx) {
+    /// Signs this browser out. `revoke_github` also revokes Margen's grant on GitHub; both
+    /// keep the pending-changes gate before the cache is cleared.
+    pub(crate) fn sign_out(&mut self, discard_pending: bool, revoke_github: bool, tx: &mut Tx) {
         if self.local_action.is_some() || self.draft.is_some() {
             return;
         }
+        self.switch_guard = None;
         self.local_action = Some(Action::SignOut);
-        self.dispatch(Command::SignOut { discard_pending }, tx);
+        self.dispatch(
+            Command::SignOut {
+                discard_pending,
+                revoke_github,
+            },
+            tx,
+        );
     }
 
     pub(crate) fn open(&mut self, path: VaultPath, tx: &mut Tx) {
@@ -690,11 +731,21 @@ pub fn on_key(state: &mut WebAppState, event: KeyEvent, tx: &mut Tx) -> bool {
     if state.menu_open {
         if event.key == Key::Escape {
             state.menu_open = false;
+            state.switch_guard = None;
             return true;
         }
         return false;
     }
+    if state.auth.choosing && event.key == Key::Escape {
+        if state.auth.review {
+            state.auth.review = false;
+        } else if state.connected {
+            state.cancel_choosing();
+        }
+        return true;
+    }
     if !state.connected
+        || state.auth.choosing
         || state.pane != Pane::Study
         || state.conflicts_open
         || !matches!(state.study, Study::Session { .. })
@@ -720,4 +771,22 @@ pub fn on_key(state: &mut WebAppState, event: KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     }
     true
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn the_source_editor_bounds_a_long_unicode_line_without_changing_it() {
+        let line = "é文".repeat(EDITOR_CHUNK_BYTES);
+        let source = format!("# Header\r\n\r\n{line}\r\n");
+        let draft = Draft::new(&source);
+
+        assert!(draft.chunks() > 1);
+        assert!((0..draft.chunks()).all(|i| draft.chunk(i).text.len() <= EDITOR_CHUNK_BYTES * 2));
+        assert_eq!(draft.text(), source);
+        assert_eq!(draft.words(), source.split_whitespace().count());
+        assert!(!draft.changed());
+    }
 }

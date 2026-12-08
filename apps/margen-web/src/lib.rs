@@ -7,6 +7,7 @@ mod explorer;
 mod icons;
 mod menu;
 mod note_view;
+mod oauth;
 mod render_md;
 mod signin_view;
 mod state;
@@ -44,12 +45,12 @@ pub fn app_view(state: &WebAppState, cx: &mut Cx<WebAppState>) -> El {
                 tx.instant();
             }
         })
-        .child(if state.connected {
+        .child(if state.connected && !state.auth.choosing {
             workspace::view(state, theme, state.narrow, bottom)
         } else {
             signin(state, theme, bottom)
         });
-    if state.connected && state.menu_open {
+    if state.connected && !state.auth.choosing && state.menu_open {
         root = root.child(menu::view(state, theme, state.narrow, top));
     }
     root
@@ -81,7 +82,18 @@ pub fn scene(name: &str, state: &mut WebAppState) {
     state.light = name.ends_with("-light");
     state.narrow = !name.starts_with("desktop-");
     #[cfg(not(target_arch = "wasm32"))]
-    if !name.starts_with("signin") {
+    if name.contains("signin-repos") || name.contains("signin-review") {
+        // Signed in with GitHub, before a vault is linked: the picker, then the review.
+        state.service.sign_in_demo();
+        let mut tx = Tx::default();
+        state.check_session(&mut tx);
+        if name.contains("signin-review") {
+            state.select_repo("demo-user/notes");
+            state.review_target(&mut tx);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !name.contains("signin") {
         use core_github::{Repo, Token};
         use core_vault::VaultPath;
         use core_web::WebSession;
@@ -90,12 +102,26 @@ pub fn scene(name: &str, state: &mut WebAppState) {
 
         let date = demo_now().date();
         state.preview.load_demo_fixture(date);
-        state.preview.session = Some(WebSession::new(
-            &Repo::parse("demo/vault").expect("valid demo repo"),
-            "main".to_owned(),
-            &Token::new("preview-only"),
-            None,
-        ));
+        let repo = Repo::parse("demo/vault").expect("valid demo repo");
+        let oauth = name.contains("oauth") || name.starts_with("mobile-expired");
+        state.preview.session = Some(if oauth {
+            state.service.sign_in_demo();
+            state.service.state.borrow_mut().bound = Some(("demo/vault".into(), "main".into()));
+            WebSession::oauth(
+                &repo,
+                "main".to_owned(),
+                "demo-user".to_owned(),
+                7,
+                String::new(),
+            )
+        } else {
+            WebSession::new(&repo, "main".to_owned(), &Token::new("preview-only"), None)
+        });
+        state
+            .preview
+            .meta
+            .sync_state
+            .retarget(core_sync::SyncTarget::new("demo/vault", "main"));
         state.vault = engine::Vault::from_store(&state.preview, date);
         state.sync_status = engine::SyncStatus::from_store(&state.preview);
         state.connected = true;
@@ -112,7 +138,31 @@ pub fn scene(name: &str, state: &mut WebAppState) {
         let mut tx = Tx::default();
         match name {
             "mobile-search" => state.query = TextEdit::new("Rust"),
-            "mobile-menu" => state.menu_open = true,
+            "mobile-menu" | "mobile-menu-oauth" => state.menu_open = true,
+            "mobile-expired" | "mobile-legacy" => {
+                // A queued edit and a queued review, so the notices have something to protect.
+                let path = VaultPath::new("Welcome.md").expect("fixture path");
+                let source = format!(
+                    "{}\nEdited offline.\n",
+                    state.preview.read_note(path.as_str()).unwrap_or_default()
+                );
+                engine::preview::ready(state.preview.save_note(&path, &source))
+                    .expect("memory cache");
+                if let Some(card) = state.vault.queue.due.first().cloned() {
+                    engine::preview::ready(state.preview.record_review(
+                        &card.card_id,
+                        core_review::Rating::Good,
+                        demo_now(),
+                    ))
+                    .expect("memory cache");
+                }
+                state.vault = engine::Vault::from_store(&state.preview, date);
+                state.sync_status = engine::SyncStatus::from_store(&state.preview);
+                if name == "mobile-expired" {
+                    state.service.state.borrow_mut().expired = true;
+                    state.sync(&mut tx);
+                }
+            }
             "mobile-edit" => state.edit(&mut tx),
             "mobile-study-card" | "mobile-study-light" | "desktop-study" => {
                 state.start_review(None, &mut tx);

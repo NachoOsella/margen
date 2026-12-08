@@ -10,7 +10,7 @@ use core_github::PairingScopeReport;
 use super::connect::BranchError;
 use super::engine::{Progress, SyncWarning};
 use super::history::{RestoreError, VersionError};
-use super::{Pending, SyncStatus, SyncSummary};
+use super::{OAuthFailure, Pending, SyncStatus, SyncSummary};
 use crate::i18n::{Lang, active};
 
 /// The language of the UI thread.
@@ -263,6 +263,104 @@ labels! {
     BranchEmpty => "The repository has no commits yet; run a sync first to seed it.",
         "El repositorio aún no tiene commits; ejecuta una sincronización primero.";
     SelectVersion => "Show version {}", "Ver la versión {}";
+    OAuthSignIn => "Sign in with GitHub", "Iniciar sesión con GitHub";
+    OAuthSignInHelp => "Approve Margen in your browser, then pick one of your private repositories. No code or token to copy.",
+        "Autoriza Margen en el navegador y elige uno de tus repositorios privados. Sin códigos ni tokens que copiar.";
+    OAuthOpenFromGitHub => "Open from GitHub", "Abrir desde GitHub";
+    OAuthOpenFromGitHubHelp => "Setting up another computer? Download a vault you already sync into a folder here.",
+        "¿Configuras otro ordenador? Descarga en una carpeta una bóveda que ya sincronizas.";
+    OAuthFallbackShow => "Use a fine-grained token or device code instead", "Usar un token de grano fino o un código de dispositivo";
+    OAuthFallbackHide => "Hide token and device code options", "Ocultar las opciones de token y código";
+    OAuthFallbackHelp => "A fine-grained token can be limited to one repository, and only such a token can pair a browser by QR code.",
+        "Un token de grano fino puede limitarse a un solo repositorio, y solo ese token puede emparejar un navegador con código QR.";
+    ConsentTitle => "Before you continue", "Antes de continuar";
+    ConsentScope => "GitHub asks you to approve the repo scope. It lets Margen read and write every private repository your account can reach.",
+        "GitHub te pedirá aprobar el alcance repo. Permite a Margen leer y escribir en todos los repositorios privados a los que accede tu cuenta.";
+    ConsentOneRepo => "Margen only syncs the one repository you choose for this vault.",
+        "Margen solo sincroniza el repositorio que elijas para esta bóveda.";
+    ConsentKeyring => "The sign-in is kept in the system credential store, never in the vault's .app/local/github.toml.",
+        "La sesión se guarda en el almacén de credenciales del sistema, nunca en .app/local/github.toml de la bóveda.";
+    ConsentRemoteFirst => "After signing in, choose the repository and a folder on this computer to download it into.",
+        "Después de iniciar sesión, elige el repositorio y una carpeta de este ordenador donde descargarlo.";
+    ContinueInBrowser => "Continue in browser", "Continuar en el navegador";
+    UseTokenInstead => "Use a fine-grained token instead", "Usar un token de grano fino";
+    OAuthWaiting => "Finish signing in in your browser…", "Termina de iniciar sesión en el navegador…";
+    OAuthWaitingHelp => "Approve Margen on GitHub, then come back. Margen continues on its own.",
+        "Autoriza Margen en GitHub y vuelve. Margen continúa por su cuenta.";
+    ReopenBrowser => "Reopen browser", "Volver a abrir el navegador";
+    OAuthFailedTitle => "Sign-in did not finish", "No se completó el inicio de sesión";
+    OAuthDeclined => "You declined access on GitHub. Nothing changed in this vault.",
+        "Rechazaste el acceso en GitHub. No cambió nada en esta bóveda.";
+    OAuthExpired => "The sign-in expired before it finished. Start again to get a fresh one.",
+        "El inicio de sesión caducó antes de terminar. Vuelve a empezar para obtener uno nuevo.";
+    OAuthRemote => "Could not reach GitHub or the Margen sign-in service. Check the connection and try again.",
+        "No se pudo contactar con GitHub ni con el servicio de inicio de sesión de Margen. Revisa la conexión y vuelve a intentarlo.";
+    OAuthKeyring => "The system credential store could not keep the sign-in.",
+        "El almacén de credenciales del sistema no pudo guardar la sesión.";
+    OAuthLocal => "Margen could not finish the link.", "Margen no pudo completar el enlace.";
+    OAuthRuleset => "A GitHub ruleset blocks updates to this branch. Choose another branch or ask a repository admin to allow the push.",
+        "Una regla de GitHub bloquea los cambios en esta rama. Elige otra rama o pide a un administrador del repositorio que permita el envío.";
+    OAuthOrgRestricted => "This organization restricts OAuth apps. An organization owner must approve Margen before it can reach these repositories.",
+        "Esta organización restringe las aplicaciones OAuth. Un propietario de la organización debe aprobar Margen antes de que acceda a estos repositorios.";
+    OAuthTargetBlocked => "This vault has edits that have not synced yet. Review them before changing the GitHub account or repository.",
+        "Esta bóveda tiene cambios sin sincronizar. Revísalos antes de cambiar la cuenta o el repositorio de GitHub.";
+    TryAgain => "Try again", "Volver a intentarlo";
+    SignedInHandle => "Signed in as @{}", "Sesión iniciada como @{}";
+    SwitchAccount => "Switch account", "Cambiar de cuenta";
+    Refresh => "Refresh", "Actualizar";
+    LoadingRepos => "Loading your private repositories…", "Cargando tus repositorios privados…";
+    PickRepo => "Choose a private repository", "Elige un repositorio privado";
+    PickRepoHelp => "This vault syncs with the repository you pick. Only private repositories are listed.",
+        "Esta bóveda se sincroniza con el repositorio que elijas. Solo aparecen repositorios privados.";
+    SearchRepos => "Search repositories", "Buscar repositorios";
+    NoRepos => "No private repositories yet. Create one below.", "Aún no hay repositorios privados. Crea uno abajo.";
+    NoReposMatch => "No repository matches “{}”.", "Ningún repositorio coincide con «{}».";
+    ReadOnly => "Read-only", "Solo lectura";
+    ReadOnlyRepo => "{}, read-only: your account cannot push", "{}, solo lectura: tu cuenta no puede enviar cambios";
+    SkippedPublic => "{} public", "{} públicos";
+    SkippedArchived => "{} archived", "{} archivados";
+    SkippedRepos => "Not listed: {}.", "No se muestran: {}.";
+    OrgRestrictedNote => "Some organization repositories may need an organization admin to approve the OAuth app.",
+        "Algunos repositorios de organizaciones pueden requerir que un administrador apruebe la aplicación OAuth.";
+    NewPrivateRepo => "New private repository…", "Nuevo repositorio privado…";
+    CreateRepoHelp => "Margen creates it only when you press Create. It is always private.",
+        "Margen solo lo crea cuando pulsas Crear. Siempre será privado.";
+    RepoName => "Name", "Nombre";
+    RepoDescription => "Description", "Descripción";
+    Optional => "Optional", "Opcional";
+    CreatePrivateRepo => "Create private repository", "Crear repositorio privado";
+    CreatingRepo => "Creating the private repository…", "Creando el repositorio privado…";
+    Advanced => "Advanced", "Avanzado";
+    AdvancedHelp => "Margen uses the default branch, {}. Change it only if this vault syncs another branch.",
+        "Margen usa la rama predeterminada, {}. Cámbiala solo si esta bóveda sincroniza otra rama.";
+    ReviewTitle => "Review the link", "Revisa el enlace";
+    GitHubAccount => "GitHub account", "Cuenta de GitHub";
+    PrivateRepoName => "{} (private)", "{} (privado)";
+    LocalVault => "Local vault", "Bóveda local";
+    DestinationFolder => "Download into", "Descargar en";
+    DestinationHelp => "Choose an empty folder on this computer. Margen downloads the repository there and opens it as a vault.",
+        "Elige una carpeta vacía de este ordenador. Margen descargará allí el repositorio y lo abrirá como bóveda.";
+    FolderPlaceholder => "/path/to/folder", "/ruta/a/la/carpeta";
+    BrowseFolder => "Browse…", "Examinar…";
+    ChooseAnotherRepo => "Choose another repository", "Elegir otro repositorio";
+    LinkAndSync => "Link & sync vault", "Enlazar y sincronizar";
+    OpenAndSync => "Download & open vault", "Descargar y abrir la bóveda";
+    SwitchWarningTitle => "This vault has edits that have not synced", "Esta bóveda tiene cambios sin sincronizar";
+    SwitchWarning => "Margen will not silently send them to a different repository or account. Cancel to sync them to the current target first, or confirm to change the link.",
+        "Margen no los enviará en silencio a otro repositorio ni a otra cuenta. Cancela para sincronizarlos primero con el destino actual, o confirma para cambiar el enlace.";
+    ConfirmSwitch => "Change link anyway", "Cambiar el enlace de todos modos";
+    LinkingVault => "Linking the vault…", "Enlazando la bóveda…";
+    SigningOut => "Signing out…", "Cerrando sesión…";
+    KeyringNote => "Stored in OS credential store", "Guardado en el llavero del sistema";
+    ReconnectBanner => "GitHub authorization expired or was revoked. Your local notes and pending edits are untouched.",
+        "La autorización de GitHub caducó o se revocó. Tus notas locales y cambios pendientes siguen intactos.";
+    Reconnect => "Reconnect", "Reconectar";
+    ChangeRepo => "Change repository", "Cambiar de repositorio";
+    SignOutRevoke => "Sign out & revoke GitHub access", "Cerrar sesión y revocar el acceso a GitHub";
+    SignOutHelp => "Sign out forgets the sign-in on this computer. Revoking also removes Margen's GitHub access on every device.",
+        "Cerrar sesión olvida la sesión en este ordenador. Revocar también retira el acceso de Margen a GitHub en todos los dispositivos.";
+    OAuthPairNote => "Accounts signed in with GitHub do not pair by QR code. On Margen Web, choose Sign in with GitHub. QR pairing stays available for fine-grained single-repository tokens.",
+        "Las cuentas que inician sesión con GitHub no se emparejan con código QR. En Margen Web, elige Iniciar sesión con GitHub. El emparejamiento QR sigue disponible para tokens de grano fino de un solo repositorio.";
 }
 
 /// The text of `key` in the active language.
@@ -494,6 +592,42 @@ pub fn restore_error(error: &RestoreError) -> String {
 /// The notice after a version is written back.
 pub fn restored(sha: &str) -> String {
     fill(Label::RestoredFrom, sha)
+}
+
+/// A sign-in or link failure in the active language. A remote or local detail follows the
+/// localized lead so the person still sees what GitHub or the system said.
+pub fn oauth_failure(failure: &OAuthFailure) -> String {
+    let with_detail = |lead: Label, detail: &str| {
+        if detail.is_empty() {
+            lead.text().to_owned()
+        } else {
+            format!("{} ({detail})", lead.text())
+        }
+    };
+    match failure {
+        OAuthFailure::Declined => Label::OAuthDeclined.text().to_owned(),
+        OAuthFailure::Expired => Label::OAuthExpired.text().to_owned(),
+        OAuthFailure::NeedsReconnect => Label::ReconnectBanner.text().to_owned(),
+        OAuthFailure::TargetSwitchBlocked => Label::OAuthTargetBlocked.text().to_owned(),
+        OAuthFailure::RulesetBlocked => Label::OAuthRuleset.text().to_owned(),
+        OAuthFailure::OrgOAuthRestricted => Label::OAuthOrgRestricted.text().to_owned(),
+        OAuthFailure::Keyring(detail) => with_detail(Label::OAuthKeyring, detail),
+        OAuthFailure::Remote(detail) => with_detail(Label::OAuthRemote, detail),
+        OAuthFailure::Local(detail) => with_detail(Label::OAuthLocal, detail),
+    }
+}
+
+/// The note under the repository list naming what discovery left out, if anything.
+pub fn skipped_repos(public: usize, archived: usize) -> Option<String> {
+    let parts: Vec<String> = [
+        (public, Label::SkippedPublic),
+        (archived, Label::SkippedArchived),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, key)| fill(key, &count.to_string()))
+    .collect();
+    (!parts.is_empty()).then(|| fill(Label::SkippedRepos, &parts.join(" · ")))
 }
 
 #[cfg(test)]

@@ -89,7 +89,6 @@ glyph!(
     "web-pencil",
     r#"<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/>"#
 );
-glyph!(CHECK, "web-check", r#"<path d="M20 6 9 17l-5-5"/>"#);
 glyph!(
     EXTERNAL,
     "web-external-link",
@@ -135,3 +134,30 @@ glyph!(
     "web-arrow-left",
     r#"<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>"#
 );
+glyph!(
+    GITHUB,
+    "web-github",
+    r#"<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>"#
+);
+glyph!(
+    LOCK,
+    "web-lock",
+    r#"<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#
+);
+glyph!(
+    SHIELD,
+    "web-shield",
+    r#"<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>"#
+);
+glyph!(PLUS, "web-plus", r#"<path d="M12 5v14M5 12h14"/>"#);
+glyph!(
+    USER,
+    "web-user",
+    r#"<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>"#
+);
+glyph!(
+    SWITCH,
+    "web-switch",
+    r#"<path d="m16 3 4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/>"#
+);
+glyph!(CHECK, "web-check", r#"<path d="M20 6 9 17l-5-5"/>"#);

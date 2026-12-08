@@ -50,12 +50,17 @@ fn has_text(rt: &Runtime<WebAppState>, expected: &str) -> bool {
 
 #[test]
 fn signin_validates_fields_and_switches_language_and_theme() {
-    let mut rt = runtime("signin", (390.0, 844.0));
+    let mut rt = runtime("signin", TALL);
+    assert!(
+        rt.find("connect").is_none(),
+        "the token form starts collapsed"
+    );
+    click(&mut rt, "token-toggle");
     assert!(has_text(&rt, "Scan the pairing QR"));
     click(&mut rt, "connect");
     assert!(has_text(&rt, "Enter a repository, branch, and token."));
     click(&mut rt, "language");
-    assert!(has_text(&rt, "Conectar"));
+    assert!(has_text(&rt, "Conectar con token"));
     assert!(has_text(
         &rt,
         "Introduce el repositorio, la rama y el token."
@@ -75,7 +80,9 @@ fn signin_validates_fields_and_switches_language_and_theme() {
 fn pairing_masks_credentials_and_sign_out_wipes_the_cache() {
     const SECRET: &str = "synthetic-secret-for-headless";
     let mut rt = runtime("signin", (390.0, 844.0));
-    click(&mut rt, "token");
+    click(&mut rt, "token-toggle");
+    rt.update(|_, tx| tx.focus("token", false));
+    rt.frame(0.0);
     type_text(&mut rt, SECRET);
     assert_eq!(rt.state.token.text, SECRET);
     assert!(!format!("{:?}", rt.elements()).contains(SECRET));
@@ -97,7 +104,12 @@ fn pairing_masks_credentials_and_sign_out_wipes_the_cache() {
     rt.update(|state, tx| state.dispatch(Command::Boot(Ok(Some(payload))), tx));
     rt.frame(0.0);
     assert!(rt.find("workspace").is_some());
-    assert!(has_text(&rt, "Example"));
+    // A cache without a session is not adopted by a new pairing: it starts from a clean vault.
+    assert!(
+        ready(rt.state.preview.cache.get_file("Example.md"))
+            .unwrap()
+            .is_none()
+    );
     assert!(!format!("{:?}", rt.elements()).contains(SECRET));
     assert!(
         ready(rt.state.preview.cache.get_meta(SESSION_META_KEY))
@@ -408,8 +420,19 @@ fn search_clear_button_empties_the_query() {
 #[test]
 fn every_scene_renders_its_key_landmarks() {
     for (name, size, key) in [
-        ("signin", (390.0, 844.0), "connect"),
-        ("signin-es", (390.0, 844.0), "connect"),
+        ("signin", (390.0, 844.0), "oauth-sign-in"),
+        ("signin-es", (390.0, 844.0), "oauth-sign-in"),
+        ("signin-repos", (390.0, 844.0), "repo-search"),
+        ("signin-repos-es", (390.0, 844.0), "create-repo-toggle"),
+        ("signin-review", (390.0, 844.0), "oauth-connect"),
+        (
+            "desktop-signin-repos",
+            (1280.0, 800.0),
+            "repo:demo-user/notes",
+        ),
+        ("mobile-expired", (390.0, 844.0), "reconnect-oauth"),
+        ("mobile-legacy", (390.0, 844.0), "migration-notice"),
+        ("mobile-menu-oauth", (390.0, 844.0), "sign-out-revoke"),
         ("mobile-note", (390.0, 844.0), "note-body"),
         ("mobile-note-light", (390.0, 844.0), "note-body"),
         ("mobile-edit", (390.0, 844.0), "editor"),
@@ -654,4 +677,373 @@ fn heading_links_from_another_note_reveal_a_windowed_row() {
         "heading is in view: {rect:?}"
     );
     assert!(!has_text(&rt, "Backlinks"));
+}
+
+/// Sign-in flows are taller than a phone screen; a tall viewport keeps every control on it.
+const TALL: (f32, f32) = (390.0, 1600.0);
+
+fn queue_offline_edit(rt: &mut Runtime<WebAppState>) -> (VaultPath, String) {
+    let path = VaultPath::new("Welcome.md").unwrap();
+    let source = "# Offline change\n\nThis edit has not reached GitHub.\n".to_owned();
+    ready(rt.state.preview.save_note(&path, &source)).unwrap();
+    rt.update(|state, _| {
+        state.sync_status = crate::engine::SyncStatus::from_store(&state.preview);
+    });
+    rt.frame(0.0);
+    (path, source)
+}
+
+#[test]
+fn default_sign_in_offers_github_with_a_scope_disclosure_and_a_token_fallback() {
+    let mut rt = runtime("signin", TALL);
+    assert!(rt.find("oauth-sign-in").is_some());
+    assert!(has_text(&rt, "Sign in with GitHub"));
+    assert!(rt.find("oauth-disclosure").is_some());
+    assert!(has_text(&rt, "GitHub asks for the repo scope"));
+    assert!(has_text(&rt, "private ones included"));
+    assert!(has_text(
+        &rt,
+        "Your GitHub token never reaches this browser"
+    ));
+    assert!(rt.find("token-toggle").is_some());
+    assert!(rt.find("token").is_none(), "the token form is secondary");
+
+    click(&mut rt, "token-toggle");
+    assert!(rt.find("token").is_some());
+    assert!(rt.find("create-token").is_some());
+    click(&mut rt, "token-toggle");
+    assert!(rt.find("token").is_none());
+
+    click(&mut rt, "oauth-sign-in");
+    let url = rt
+        .state
+        .auth
+        .redirect
+        .clone()
+        .expect("sign-in leaves for GitHub");
+    assert!(url.starts_with("https://github.com/login/oauth/authorize?"));
+    assert!(!url.contains("token"));
+    assert!(rt.find("redirecting").is_some());
+
+    let mut rt = runtime("signin-es", TALL);
+    assert!(has_text(&rt, "Iniciar sesión con GitHub"));
+    assert!(has_text(&rt, "GitHub pedirá el permiso repo"));
+    click(&mut rt, "token-toggle");
+    assert!(has_text(&rt, "Conectar con token"));
+}
+
+#[test]
+fn an_address_without_the_session_service_falls_back_to_the_token_form() {
+    let mut rt = runtime("signin", (390.0, 844.0));
+    rt.state.service.state.borrow_mut().unavailable = true;
+    rt.update(|state, tx| state.check_session(tx));
+    rt.frame(0.0);
+    assert!(rt.find("oauth-sign-in").is_none());
+    assert!(rt.find("oauth-unavailable").is_some());
+    assert!(rt.find("token").is_some(), "the token form opens by itself");
+}
+
+#[test]
+fn signed_in_accounts_pick_a_private_repository_and_review_before_linking() {
+    let mut rt = runtime("signin-repos", TALL);
+    assert!(!rt.state.connected);
+    assert!(rt.find("oauth-account").is_some());
+    assert!(has_text(&rt, "@demo-user"));
+    assert!(rt.find("oauth-switch-account").is_some());
+    assert!(rt.find("repo-search").is_some());
+    assert!(rt.find("repo:demo-user/notes").is_some());
+    assert!(rt.find("read-only:demo-user/team-handbook").is_some());
+    assert!(has_text(&rt, "4 public and 1 archived are hidden"));
+    assert!(rt.find("create-repo-toggle").is_some());
+    assert!(
+        rt.find("oauth-branch").is_none(),
+        "the branch hides under Advanced"
+    );
+
+    // Nothing is selected, so there is nothing to review.
+    click(&mut rt, "oauth-review");
+    assert!(!rt.state.auth.review);
+
+    // Live search over the private list.
+    click(&mut rt, "repo-search");
+    type_text(&mut rt, "study");
+    assert!(rt.find("repo:demo-user/study-vault").is_some());
+    assert!(rt.find("repo:demo-user/notes").is_none());
+    rt.update(|state, _| state.auth.filter.clear());
+    rt.frame(0.0);
+
+    // A read-only repository cannot be chosen.
+    click(&mut rt, "repo:demo-user/team-handbook");
+    assert!(rt.state.auth.selected.is_none());
+
+    // The branch follows the repository's default branch, not `main`.
+    click(&mut rt, "repo:demo-user/notes");
+    assert_eq!(rt.state.auth.branch.text, "trunk");
+    click(&mut rt, "advanced-toggle");
+    assert!(rt.find("oauth-branch").is_some());
+
+    click(&mut rt, "oauth-review");
+    assert!(rt.state.auth.review);
+    assert!(rt.find("oauth-review-step").is_some());
+    assert!(has_text(&rt, "demo-user/notes"));
+    assert!(has_text(&rt, "trunk"));
+    assert!(has_text(&rt, "@demo-user"));
+    assert!(
+        rt.state.service.state.borrow().bound.is_none(),
+        "the review step links nothing"
+    );
+
+    click(&mut rt, "oauth-back");
+    assert!(rt.find("repo-search").is_some());
+    click(&mut rt, "oauth-review");
+    click(&mut rt, "oauth-connect");
+    assert!(rt.state.connected);
+    assert!(rt.find("workspace").is_some());
+    assert_eq!(
+        rt.state.service.state.borrow().bound,
+        Some(("demo-user/notes".to_owned(), "trunk".to_owned()))
+    );
+    let session = rt.state.preview.session.as_ref().unwrap();
+    assert!(session.is_oauth());
+    assert_eq!(session.branch, "trunk");
+    let stored = ready(rt.state.preview.cache.get_meta(SESSION_META_KEY))
+        .unwrap()
+        .unwrap();
+    let stored = String::from_utf8(stored).unwrap();
+    assert!(!stored.contains("token"), "no GitHub credential is cached");
+}
+
+#[test]
+fn creating_a_private_repository_selects_it() {
+    let mut rt = runtime("signin-repos", TALL);
+    click(&mut rt, "create-repo-toggle");
+    assert!(rt.find("create-repo-drawer").is_some());
+
+    click(&mut rt, "new-repo-name");
+    type_text(&mut rt, "bad name");
+    click(&mut rt, "create-repo");
+    assert!(rt.state.issue == Some(crate::engine::Issue::RepoName));
+    assert!(rt.state.service.state.borrow().created.is_empty());
+
+    rt.update(|state, _| state.auth.new_name = rune::TextEdit::new("notes"));
+    click(&mut rt, "create-repo");
+    assert!(rt.state.issue == Some(crate::engine::Issue::RepoExists));
+    assert!(has_text(&rt, "already exists"));
+
+    rt.update(|state, _| state.auth.new_name = rune::TextEdit::new("margen-vault"));
+    click(&mut rt, "new-repo-description");
+    type_text(&mut rt, "Synthetic vault");
+    click(&mut rt, "create-repo");
+    assert!(rt.state.issue.is_none());
+    assert_eq!(
+        rt.state.service.state.borrow().created,
+        vec!["margen-vault".to_owned()]
+    );
+    assert_eq!(
+        rt.state
+            .auth
+            .selected
+            .as_ref()
+            .map(|r| r.full_name.as_str()),
+        Some("demo-user/margen-vault")
+    );
+    assert_eq!(rt.state.auth.branch.text, "main");
+    assert!(rt.find("create-repo-drawer").is_none());
+    assert!(rt.find("repo:demo-user/margen-vault").is_some());
+}
+
+#[test]
+fn session_expiry_offers_reconnect_and_keeps_notes_and_reviews() {
+    let mut rt = runtime("mobile-expired", (390.0, 844.0));
+    assert!(rt.state.expired);
+    assert!(rt.state.connected, "expiry is not a sign-out");
+    assert!(rt.find("session-expired").is_some());
+    assert!(rt.find("reconnect-oauth").is_some());
+    assert!(has_text(&rt, "Your GitHub session expired."));
+    assert!(has_text(
+        &rt,
+        "Pending edits and reviews are safe on this device."
+    ));
+    assert!(has_text(&rt, "Reconnect to sync"));
+    assert!(rt.find("migration-notice").is_none());
+    let pending = rt.state.preview.dirty_paths().clone();
+    assert!(pending.contains("Welcome.md"));
+    assert!(
+        pending.iter().any(|p| p.starts_with(".app/study/")),
+        "a review is queued too"
+    );
+    assert!(rt.state.sync_status.reviews > 0);
+    assert!(
+        ready(rt.state.preview.cache.get_file("Welcome.md"))
+            .unwrap()
+            .is_some()
+    );
+    let target = rt.state.preview.meta.sync_state.target().cloned();
+
+    click(&mut rt, "reconnect-oauth");
+    assert!(
+        rt.state
+            .auth
+            .redirect
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://github.com/login/oauth/authorize"))
+    );
+    assert!(rt.state.connected);
+    assert_eq!(rt.state.preview.dirty_paths(), &pending);
+
+    // Back from GitHub with a fresh cookie that is not bound to a repository yet.
+    {
+        let mut service = rt.state.service.state.borrow_mut();
+        service.expired = false;
+        service.bound = None;
+    }
+    rt.state.preview.meta.etag = Some("\"fixture\"".to_owned());
+    rt.update(|state, tx| state.dispatch(Command::Reconnect, tx));
+    rt.frame(0.0);
+    assert!(!rt.state.expired);
+    assert!(rt.find("session-expired").is_none());
+    assert_eq!(
+        rt.state.service.state.borrow().bound,
+        Some(("demo/vault".to_owned(), "main".to_owned())),
+        "the same target is bound again"
+    );
+    assert_eq!(
+        rt.state.preview.meta.sync_state.target().cloned(),
+        target,
+        "the sync baseline is kept"
+    );
+    assert!(
+        pending
+            .iter()
+            .all(|p| rt.state.preview.dirty_paths().contains(p)),
+        "the queue survives until it is pushed"
+    );
+}
+
+#[test]
+fn switching_with_pending_work_warns_instead_of_redirecting_edits() {
+    let mut rt = runtime("mobile-menu-oauth", (390.0, 844.0));
+    queue_offline_edit(&mut rt);
+
+    click(&mut rt, "change-repo");
+    assert!(rt.find("switch-guard").is_some());
+    assert!(!rt.state.auth.choosing);
+    assert!(has_text(&rt, "never sent to a different repository"));
+    click(&mut rt, "switch-cancel");
+    assert!(rt.find("switch-guard").is_none());
+
+    click(&mut rt, "switch-account");
+    assert!(rt.find("switch-guard").is_some());
+    assert!(rt.state.service.state.borrow().logouts.is_empty());
+    assert!(rt.state.auth.redirect.is_none());
+    assert!(rt.state.connected);
+    click(&mut rt, "switch-sync");
+    assert!(rt.find("switch-guard").is_none());
+
+    // The engine refuses a different target too, whatever the UI does.
+    let other = core_github::Repo::parse("demo-user/notes").unwrap();
+    rt.update(|state, tx| {
+        state.dispatch(
+            Command::OpenOAuth {
+                repo: other,
+                branch: "trunk".to_owned(),
+            },
+            tx,
+        )
+    });
+    rt.frame(0.0);
+    assert!(rt.state.issue == Some(crate::engine::Issue::TargetPending));
+    assert_eq!(
+        rt.state.preview.session.as_ref().unwrap().repo_slug,
+        "demo/vault"
+    );
+    assert!(rt.state.preview.dirty_paths().contains("Welcome.md"));
+}
+
+#[test]
+fn changing_repository_without_pending_work_opens_the_picker() {
+    let mut rt = runtime("mobile-menu-oauth", (390.0, 844.0));
+    click(&mut rt, "change-repo");
+    assert!(rt.state.auth.choosing);
+    assert!(rt.find("repo-search").is_some());
+    assert!(rt.find("oauth-cancel").is_some());
+    assert!(rt.find("workspace").is_none());
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.auth.choosing);
+    assert!(rt.find("workspace").is_some());
+}
+
+#[test]
+fn sign_out_and_revoke_send_the_right_flag() {
+    let mut rt = runtime("mobile-menu-oauth", (390.0, 844.0));
+    assert!(has_text(&rt, "@demo-user"));
+    click(&mut rt, "sign-out");
+    assert!(!rt.state.connected);
+    assert_eq!(rt.state.service.state.borrow().logouts, vec![false]);
+    assert!(
+        ready(rt.state.preview.cache.get_meta(SESSION_META_KEY))
+            .unwrap()
+            .is_none()
+    );
+
+    let mut rt = runtime("mobile-menu-oauth", (390.0, 844.0));
+    click(&mut rt, "sign-out-revoke");
+    assert!(!rt.state.connected);
+    assert_eq!(rt.state.service.state.borrow().logouts, vec![true]);
+
+    // Pending work keeps the confirmation gate for both.
+    let mut rt = runtime("mobile-menu-oauth", (390.0, 844.0));
+    let (path, source) = queue_offline_edit(&mut rt);
+    click(&mut rt, "sign-out-revoke");
+    assert!(rt.state.connected);
+    assert!(rt.state.service.state.borrow().logouts.is_empty());
+    assert_eq!(
+        ready(rt.state.preview.cache.get_file(path.as_str()))
+            .unwrap()
+            .as_deref(),
+        Some(source.as_bytes())
+    );
+    click(&mut rt, "discard-sign-out-revoke");
+    assert!(!rt.state.connected);
+    assert_eq!(rt.state.service.state.borrow().logouts, vec![true]);
+}
+
+#[test]
+fn token_vaults_have_no_revoke_option() {
+    let mut rt = runtime("mobile-menu", (390.0, 844.0));
+    assert!(rt.find("sign-out").is_some());
+    assert!(rt.find("sign-out-revoke").is_none());
+    assert!(rt.find("change-repo").is_none());
+    click(&mut rt, "sign-out");
+    assert!(rt.state.service.state.borrow().logouts.is_empty());
+}
+
+#[test]
+fn the_legacy_token_route_warns_before_migrating_with_pending_work() {
+    let mut rt = runtime("mobile-legacy", (390.0, 844.0));
+    assert!(rt.find("migration-notice").is_some());
+    assert!(has_text(&rt, "Sync before moving to GitHub sign-in"));
+    assert!(has_text(
+        &rt,
+        "Your token is never copied to the new address."
+    ));
+    assert!(has_text(&rt, "unsynced edit and reviews"));
+    assert!(rt.find("migration-sync").is_some());
+
+    // On the new address, a token vault has nowhere to migrate to.
+    rt.update(|state, _| state.auth.service = crate::oauth::Service::Available);
+    rt.frame(0.0);
+    assert!(rt.find("migration-notice").is_none());
+
+    // Nothing pending, nothing to warn about.
+    let rt = runtime("mobile-note", (390.0, 844.0));
+    assert!(rt.find("migration-notice").is_none());
+
+    let mut rt = runtime("mobile-legacy", (390.0, 844.0));
+    rt.update(|state, _| state.spanish = true);
+    rt.frame(0.0);
+    assert!(has_text(
+        &rt,
+        "Sincroniza antes de pasar al inicio de sesión con GitHub"
+    ));
 }

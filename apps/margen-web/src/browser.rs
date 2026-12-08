@@ -1,7 +1,9 @@
 use std::{cell::RefCell, collections::VecDeque};
 
-use core_github::{FetchHttp, PairingPayload};
-use core_web::{IndexedDbCache, WebVaultStore, clock::now_utc};
+use core_github::{
+    FetchHttp, HttpClient, HttpRequest, HttpResponse, PairingPayload, TransportError,
+};
+use core_web::{IndexedDbCache, SameOriginFetchHttp, WebVaultStore, clock::now_utc};
 use rune::{App, AppHandle, Tx};
 use wasm_bindgen_futures::spawn_local;
 
@@ -18,6 +20,39 @@ struct WebEngine {
     running: bool,
     sync_requested: bool,
     snapshot: Option<(time::Date, u64)>,
+}
+
+/// Sends GitHub API calls (the token route) straight to GitHub, and everything else, which is
+/// the session service and the vault requests it forwards, to this origin with its cookie.
+struct WebHttp;
+
+impl HttpClient for WebHttp {
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if request.url.starts_with("https://") {
+            FetchHttp.request(request).await
+        } else {
+            SameOriginFetchHttp.request(request).await
+        }
+    }
+}
+
+/// Leaves for GitHub's authorization page. The engine only passes `github.com` URLs.
+pub(crate) fn redirect(url: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = window.location().assign(url);
+    }
+}
+
+/// The current path and query, without the fragment, for GitHub to return to.
+pub(crate) fn return_path() -> String {
+    web_sys::window()
+        .map(|window| {
+            let location = window.location();
+            let mut path = location.pathname().unwrap_or_else(|_| "/".to_owned());
+            path.push_str(&location.search().unwrap_or_default());
+            path
+        })
+        .unwrap_or_else(|| "/".to_owned())
 }
 
 thread_local! {
@@ -57,15 +92,26 @@ async fn drain(handle: AppHandle<WebAppState>) {
             break;
         };
         let restored = matches!(command, Command::Boot(Ok(None)));
+        let booting = matches!(command, Command::Boot(_));
         if matches!(command, Command::Sync) {
             handle.update(|state, _| state.syncing = true);
         }
         let snapshot = WEB_ENGINE.with_borrow(|e| e.snapshot);
-        let event = execute(&mut store, command, &FetchHttp, now_utc(), snapshot).await;
+        let event = execute(&mut store, command, &WebHttp, now_utc(), snapshot).await;
+        let oauth = event.status.oauth;
         if restored && event.connected && event.result.is_ok() {
             // The list is published with the cached files; the index and the cards follow in
             // chunks that yield between frames.
             WEB_ENGINE.with_borrow_mut(|e| e.commands.push_front(Command::FinishWarmStart));
+            if oauth {
+                // Back from GitHub, or a warm start: resume the same vault with its baseline
+                // and queue. A missing cookie shows Reconnect, never a sign-out.
+                WEB_ENGINE.with_borrow_mut(|e| e.commands.push_back(Command::Reconnect));
+            }
+        }
+        if booting && (!event.connected || !oauth) {
+            // Learn whether this address offers GitHub sign-in and who is signed in.
+            WEB_ENGINE.with_borrow_mut(|e| e.commands.push_back(Command::AuthStatus));
         }
         if let Some(vault) = &event.vault {
             WEB_ENGINE
@@ -78,7 +124,7 @@ async fn drain(handle: AppHandle<WebAppState>) {
                 e.snapshot = None;
             });
         }
-        if event.should_sync() || (restored && event.connected) {
+        if event.should_sync() || (restored && event.connected && !oauth) {
             WEB_ENGINE.with_borrow_mut(|e| e.sync_requested = true);
         }
         handle.update(move |state, tx| state.apply_web_event(event, tx));
@@ -102,6 +148,8 @@ fn poll(state: &mut WebAppState, clock: f64, tx: &mut Tx) -> bool {
     if due
         && state.handle.as_ref().is_some_and(AppHandle::is_visible)
         && state.connected
+        && !state.expired
+        && !state.auth.choosing
         && !state.syncing
         && !matches!(state.local_action, Some(Action::SignOut))
     {
