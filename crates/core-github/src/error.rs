@@ -84,6 +84,14 @@ pub enum GithubError {
     /// The token is valid but lacks access (`403`). A rate limit also answers with this status;
     /// read [`GithubClient::last_rate_limit`](crate::GithubClient::last_rate_limit).
     Forbidden { message: String },
+    /// Organization policy or SSO restricts this OAuth credential.
+    OrgOAuthRestricted,
+    /// A repository ruleset or branch protection refused a ref update.
+    RulesetBlocked,
+    /// The requested new repository name is already in use.
+    RepoAlreadyExists(String),
+    /// The authentication service could not complete a request.
+    AuthService(String),
     /// The repository, ref, commit, tree or blob does not exist, or the token cannot see it
     /// (`404`).
     NotFound { message: String },
@@ -125,12 +133,13 @@ impl GithubError {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Unauthorized { .. } => Some(401),
-            Self::Forbidden { .. } => Some(403),
+            Self::Forbidden { .. } | Self::OrgOAuthRestricted => Some(403),
             Self::NotFound { .. } => Some(404),
             Self::EmptyRepository { .. } | Self::Conflict { .. } => Some(409),
             Self::NotFastForward { .. }
             | Self::ReferenceExists { .. }
-            | Self::Unprocessable { .. } => Some(422),
+            | Self::Unprocessable { .. }
+            | Self::RepoAlreadyExists(_) => Some(422),
             Self::Api { status, .. } => Some(*status),
             _ => None,
         }
@@ -165,6 +174,14 @@ impl fmt::Display for GithubError {
                 write!(f, "GitHub rejected the token: {message}")
             }
             Self::Forbidden { message } => write!(f, "GitHub denied access: {message}"),
+            Self::OrgOAuthRestricted => f.write_str("GitHub organization policy restricts access"),
+            Self::RulesetBlocked => {
+                f.write_str("GitHub branch protection or a ruleset blocked the ref update")
+            }
+            Self::RepoAlreadyExists(name) => {
+                write!(f, "the repository name {name:?} is already in use")
+            }
+            Self::AuthService(message) => write!(f, "GitHub sign-in service: {message}"),
             Self::NotFound { message } => write!(f, "GitHub found nothing: {message}"),
             Self::EmptyRepository { message } => {
                 write!(f, "the repository has no commits yet: {message}")
@@ -219,55 +236,122 @@ impl From<DeviceFlowError> for GithubError {
 
 /// Maps a non-success response to the matching error variant.
 pub(crate) fn from_response(response: &crate::HttpResponse) -> GithubError {
-    let message = message_of(&response.body);
+    let remote = remote_message(response);
+    let fixed = str::to_owned;
     match response.status {
-        401 => GithubError::Unauthorized { message },
-        403 => GithubError::Forbidden { message },
-        404 => GithubError::NotFound { message },
-        409 if is_empty_repository(&message) => GithubError::EmptyRepository { message },
-        409 => GithubError::Conflict { message },
-        422 if is_not_fast_forward(&message) => GithubError::NotFastForward { message },
-        422 if reference_exists(&message) => GithubError::ReferenceExists { message },
-        422 => GithubError::Unprocessable { message },
-        status => GithubError::Api { status, message },
+        401 => GithubError::Unauthorized {
+            message: fixed("Bad credentials"),
+        },
+        403 if org_oauth_restricted(response) => GithubError::OrgOAuthRestricted,
+        403 => GithubError::Forbidden {
+            message: fixed(if remote.contains("rate limit") {
+                "rate limit exceeded"
+            } else {
+                "Forbidden"
+            }),
+        },
+        404 => GithubError::NotFound {
+            message: fixed("Not Found"),
+        },
+        409 if remote.contains("repository is empty") => GithubError::EmptyRepository {
+            message: fixed("Git Repository is empty."),
+        },
+        409 => GithubError::Conflict {
+            message: fixed("Conflict"),
+        },
+        422 if remote.contains("fast forward") || remote.contains("fast-forward") => {
+            GithubError::NotFastForward {
+                message: fixed("Update is not a fast forward"),
+            }
+        }
+        422 if remote.contains("reference already exists") => GithubError::ReferenceExists {
+            message: fixed("Reference already exists"),
+        },
+        422 => GithubError::Unprocessable {
+            message: fixed(if remote == "invalid ref name" {
+                "Invalid ref name"
+            } else {
+                "Validation failed"
+            }),
+        },
+        status => GithubError::Api {
+            status,
+            message: fixed("Unexpected HTTP status"),
+        },
     }
 }
 
-/// GitHub answers Git Data calls in an empty repository with `Git Repository is empty.`
-fn is_empty_repository(message: &str) -> bool {
-    message.to_ascii_lowercase().contains("empty")
+pub(crate) fn org_oauth_restricted(response: &crate::HttpResponse) -> bool {
+    if response
+        .header("x-github-sso")
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return true;
+    }
+    if response.status != 403 {
+        return false;
+    }
+    let message = remote_message(response);
+    message.contains("saml enforcement")
+        || message.contains("saml sso")
+        || message.contains("oauth app access restriction")
+        || (message.contains("organization")
+            && message.contains("oauth app")
+            && (message.contains("restrict") || message.contains("approv")))
 }
 
-/// GitHub answers ref updates with `Update is not a fast forward`.
-fn is_not_fast_forward(message: &str) -> bool {
-    let folded = message.to_ascii_lowercase();
-    folded.contains("fast forward") || folded.contains("fast-forward")
+pub(crate) fn ruleset_blocked(response: &crate::HttpResponse) -> bool {
+    if !matches!(response.status, 403 | 422) {
+        return false;
+    }
+    let message = remote_message(response);
+    [
+        "gh006",
+        "gh013",
+        "protected branch",
+        "branch protection",
+        "repository rule",
+        "ruleset",
+    ]
+    .iter()
+    .any(|signal| message.contains(signal))
 }
 
-/// GitHub answers a ref create with `Reference already exists`. A missing base is `Object does
-/// not exist`, which stays [`GithubError::Unprocessable`].
-fn reference_exists(message: &str) -> bool {
-    message.to_ascii_lowercase().contains("already exists")
+pub(crate) fn repo_name_conflict(response: &crate::HttpResponse) -> bool {
+    if response.status != 422 {
+        return false;
+    }
+    let is_conflict = |message: &str| {
+        let message = message.to_ascii_lowercase();
+        message.contains("already exists") || message.contains("already taken")
+    };
+    let message = remote_message(response);
+    if (message.contains("repository") || message.contains("name")) && is_conflict(&message) {
+        return true;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return false;
+    };
+    body["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|error| {
+            error["field"].as_str() == Some("name")
+                && (error["code"].as_str() == Some("already_exists")
+                    || error["message"].as_str().is_some_and(is_conflict))
+        })
+    })
 }
 
-fn message_of(body: &[u8]) -> String {
+// Remote text may echo credentials. Use it to classify failures, never to render them.
+fn remote_message(response: &crate::HttpResponse) -> String {
     #[derive(serde::Deserialize)]
     struct Body {
         message: String,
     }
 
-    match serde_json::from_slice::<Body>(body) {
-        Ok(body) => body.message,
-        Err(_) => {
-            // Keep a proxy's HTML error page out of the log. Long bodies are truncated on a
-            // character boundary so a multibyte note never panics.
-            let text = String::from_utf8_lossy(body);
-            let trimmed = text.trim();
-            match trimmed.char_indices().nth(300) {
-                Some((cut, _)) => format!("{}...", &trimmed[..cut]),
-                None => trimmed.to_owned(),
-            }
-        }
+    if let Ok(body) = serde_json::from_slice::<Body>(&response.body) {
+        body.message.to_ascii_lowercase()
+    } else {
+        String::from_utf8_lossy(&response.body).to_ascii_lowercase()
     }
 }
 
@@ -276,23 +360,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_plain_text_body_is_kept_as_the_message() {
-        let response = crate::HttpResponse {
-            status: 502,
-            headers: Vec::new(),
-            body: b"bad gateway".to_vec(),
-        };
-        let error = from_response(&response);
-        assert_eq!(error.status(), Some(502));
-        assert_eq!(error.message(), Some("bad gateway"));
-    }
-
-    #[test]
-    fn a_long_body_is_truncated_on_a_character_boundary() {
-        let body = "ñ".repeat(400);
-        let message = message_of(body.as_bytes());
-        assert_eq!(message.chars().count(), 303);
-        assert!(message.ends_with("..."));
+    fn errors_do_not_echo_plain_text_or_json_bodies() {
+        for body in [
+            b"bad gateway shared-secret".as_slice(),
+            br#"{"message":"shared-secret"}"#,
+        ] {
+            let error = from_response(&crate::HttpResponse {
+                status: 502,
+                headers: Vec::new(),
+                body: body.to_vec(),
+            });
+            assert_eq!(error.status(), Some(502));
+            assert!(!format!("{error} {error:?}").contains("shared-secret"));
+        }
     }
 
     #[test]

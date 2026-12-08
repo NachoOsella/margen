@@ -318,6 +318,9 @@ mod tests {
             full_name: "margen/vault".to_owned(),
             private,
             default_branch: "main".to_owned(),
+            archived: false,
+            disabled: false,
+            owner_login: None,
             permissions: push.map(|push| Permissions {
                 admin: false,
                 push,
@@ -363,6 +366,17 @@ mod tests {
             PairingScopeReport::PublicRepository,
             "a public repository is refused whatever the token can do"
         );
+    }
+
+    #[test]
+    fn an_oauth_repo_grant_never_passes_the_pairing_gate() {
+        let scopes = parse_scopes(Some("repo"));
+        let report = PairingScopeReport::classify(scopes, &info(true, Some(true)));
+        assert_eq!(
+            report,
+            PairingScopeReport::BroadClassicScopes(vec!["repo".into()])
+        );
+        assert!(!report.is_safe());
     }
 
     fn payload() -> PairingPayload {

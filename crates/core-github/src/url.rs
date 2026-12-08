@@ -49,6 +49,54 @@ fn encode_segment(segment: &str, encoded: &mut String) {
     }
 }
 
+/// The origin and original authority boundary of a strict absolute HTTP(S) URL.
+/// Reject credentials and ambiguous separators before passing a URL to a transport.
+pub(crate) fn http_origin(url: &str) -> Option<(&str, &str, u16, usize)> {
+    if url.contains(['\\', '#']) || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return None;
+    };
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (address, suffix) = ipv6.split_once(']')?;
+        address.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (address, port)
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return None;
+        }
+        (host, port)
+    };
+    let port = match port {
+        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            port.parse().ok()?
+        }
+        Some(_) => return None,
+        None => default_port,
+    };
+    Some((scheme, host, port, scheme.len() + 3 + end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

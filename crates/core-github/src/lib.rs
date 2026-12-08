@@ -73,7 +73,11 @@
 //! [`DeviceFlow`] requests a device code and polls it for an access token, mapping
 //! `authorization_pending`, `slow_down`, `expired_token` and `access_denied` to [`TokenPoll`].
 //! The caller owns the timer and the UI. A fine-grained token can also be passed straight to
-//! [`GithubClient::new`].
+//! [`GithubClient::new`]. [`AuthServiceClient`] starts a desktop browser sign-in and collects
+//! the credential through a PKCE-protected handoff.
+//!
+//! [`GithubClient::list_private_repos`] reads active private repositories without writing to
+//! them. [`GithubClient::create_private_repo`] creates an empty private repository on request.
 //!
 //! # Transport
 //!
@@ -87,10 +91,12 @@ mod device;
 mod error;
 mod git;
 mod http;
+pub mod oauth;
 mod pairing;
 mod qr;
 mod rate_limit;
 mod repo;
+mod sha256;
 mod token;
 mod url;
 
@@ -100,7 +106,7 @@ mod reqwest_http;
 #[cfg(all(feature = "fetch", target_arch = "wasm32"))]
 mod fetch_http;
 
-pub use account::{Permissions, RepoInfo, User};
+pub use account::{CreateRepoRequest, Permissions, PrivateRepoList, RepoInfo, User};
 pub use client::{GithubClient, RefResponse};
 pub use device::{DeviceCode, DeviceFlow, TokenPoll};
 pub use error::{DeviceFlowError, GithubError, Result, TransportError};
@@ -109,6 +115,10 @@ pub use git::{
     NewCommit, NewTree, NewTreeEntry, PathCommit, Tree, TreeEntry,
 };
 pub use http::{HttpClient, HttpRequest, HttpResponse, Method};
+pub use oauth::{
+    AuthServiceClient, DEFAULT_AUTH_SERVICE_URL, DesktopHandoff, DesktopPickupPoll,
+    OAuthTokenBundle, s256_challenge, validate_service_url,
+};
 pub use pairing::{
     DEFAULT_MARGEN_WEB_URL, PairingError, PairingPayload, PairingScopeReport, validate_base_url,
 };

@@ -24,12 +24,28 @@ impl ReqwestHttp {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let destination = attempt.url();
+                // A 307/308 can replay a request body containing an OAuth credential.
+                let same_origin = attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|original| original.origin() == destination.origin());
+                if !same_origin {
+                    attempt.stop()
+                } else if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .map_err(transport_error)?;
         Ok(Self { client })
     }
 
     /// Wraps a client the caller configured, for a proxy, timeouts or a custom TLS setup.
+    /// For OAuth, the custom client must not follow redirects to another origin.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self { client }
     }

@@ -57,7 +57,7 @@ impl fmt::Display for Repo {
 
 /// Repository names use letters, digits, `-`, `_` and `.`; anything else would need escaping in
 /// the URL path.
-fn validate_part(part: &str, slug: &str) -> Result<()> {
+pub(crate) fn validate_part(part: &str, slug: &str) -> Result<()> {
     let valid = !part.is_empty()
         && part.len() <= 100
         && part

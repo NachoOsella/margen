@@ -7,7 +7,7 @@
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Request, RequestInit, RequestMode, Response};
+use web_sys::{Request, RequestInit, RequestMode, RequestRedirect, Response};
 
 use crate::error::TransportError;
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
@@ -29,6 +29,7 @@ impl HttpClient for FetchHttp {
         init.set_headers(&headers);
 
         if let Some(body) = &request.body {
+            init.set_redirect(RequestRedirect::Error);
             let bytes = js_sys::Uint8Array::from(body.as_slice());
             init.set_body(&bytes);
         }

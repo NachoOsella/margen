@@ -6,8 +6,10 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::account::{RepoInfo, User};
-use crate::error::{GithubError, Result, from_response};
+use crate::account::{CreateRepoRequest, PrivateRepoList, RepoInfo, User};
+use crate::error::{
+    GithubError, Result, from_response, org_oauth_restricted, repo_name_conflict, ruleset_blocked,
+};
 use crate::git::{
     Batch, BatchOutcome, Blob, BlobWrite, CommitInfo, CreatedObject, GitObject, GitRef,
     InitialCommit, NewCommit, NewTree, NewTreeEntry, PathCommit, Tree,
@@ -15,9 +17,9 @@ use crate::git::{
 use crate::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use crate::pairing::{PairingScopeReport, parse_scopes};
 use crate::rate_limit::RateLimit;
-use crate::repo::{Repo, validate_path, validate_ref_part};
+use crate::repo::{Repo, validate_part, validate_path, validate_ref_part};
 use crate::token::Token;
-use crate::url::{encode_path, encode_query};
+use crate::url::{encode_path, encode_query, http_origin};
 
 const API_URL: &str = "https://api.github.com";
 const USER_AGENT: &str = "margen";
@@ -26,6 +28,7 @@ const API_VERSION: &str = "2022-11-28";
 const RAW_MEDIA_TYPE: &str = "application/vnd.github.raw+json";
 /// GitHub caps a commits page at 100 entries.
 const MAX_PER_PAGE: u32 = 100;
+const MAX_REPO_PAGES: usize = 20;
 
 /// The answer to a branch poll.
 ///
@@ -107,6 +110,73 @@ impl<H: HttpClient> GithubClient<H> {
     pub async fn repo(&self, repo: &Repo) -> Result<RepoInfo> {
         let request = self.api_request(Method::Get, self.repo_url(repo, ""), None);
         let response = self.send(request).await?;
+        parse_success(&response)
+    }
+
+    /// Lists active private repositories visible to the account, across at most `max_pages`
+    /// pages (capped at 20). A page blocked by organization policy ends discovery without
+    /// discarding the repositories already found.
+    pub async fn list_private_repos(&self, max_pages: usize) -> Result<PrivateRepoList> {
+        let mut url = self.root_url(&format!(
+            "user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={MAX_PER_PAGE}"
+        ));
+        let mut list = PrivateRepoList::default();
+        let pages = max_pages.min(MAX_REPO_PAGES);
+        for page in 0..pages {
+            let request = self.api_request(Method::Get, url.clone(), None);
+            let response = self.send(request).await?;
+            let restricted = org_oauth_restricted(&response);
+            list.org_restricted |= restricted;
+            if response.status == 403 && restricted {
+                break;
+            }
+            for repo in parse_success::<Vec<RepoInfo>>(&response)? {
+                if !repo.private {
+                    list.skipped_public += 1;
+                } else if !repo.is_selectable_private() {
+                    list.skipped_archived += 1;
+                } else {
+                    list.repos.push(repo);
+                }
+            }
+            if page + 1 == pages {
+                break;
+            }
+            let Some(next) = next_page_link(&response) else {
+                break;
+            };
+            url = same_origin_page(&self.base_url, &url, next).ok_or_else(|| GithubError::Api {
+                status: response.status,
+                message: "GitHub returned an unsafe repository pagination link".to_owned(),
+            })?;
+        }
+        Ok(list)
+    }
+
+    /// Creates an uninitialized, private repository in the authenticated user's account.
+    pub async fn create_private_repo(&self, req: &CreateRepoRequest) -> Result<RepoInfo> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            private: bool,
+            auto_init: bool,
+        }
+
+        validate_part(&req.name, &req.name)?;
+        let body = serde_json::to_vec(&Body {
+            name: &req.name,
+            description: req.description.as_deref(),
+            private: true,
+            auto_init: false,
+        })
+        .map_err(GithubError::Json)?;
+        let request = self.api_request(Method::Post, self.root_url("user/repos"), Some(body));
+        let response = self.send(request).await?;
+        if repo_name_conflict(&response) {
+            return Err(GithubError::RepoAlreadyExists(req.name.clone()));
+        }
         parse_success(&response)
     }
 
@@ -416,7 +486,8 @@ impl<H: HttpClient> GithubClient<H> {
     ///
     /// Forcing is not offered: a force update would discard commits another device pushed. When
     /// the branch moved, GitHub answers `422` and this returns
-    /// [`GithubError::NotFastForward`], so the caller reconciles and commits again.
+    /// [`GithubError::NotFastForward`], so the caller reconciles and commits again. A ruleset
+    /// or branch protection rejection instead returns [`GithubError::RulesetBlocked`].
     pub async fn update_ref(&self, repo: &Repo, branch: &str, commit: &str) -> Result<GitRef> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -436,6 +507,9 @@ impl<H: HttpClient> GithubClient<H> {
             Some(body),
         );
         let response = self.send(request).await?;
+        if ruleset_blocked(&response) {
+            return Err(GithubError::RulesetBlocked);
+        }
         parse_success(&response)
     }
 
@@ -679,6 +753,70 @@ impl<H: HttpClient> GithubClient<H> {
     }
 }
 
+fn next_page_link(response: &HttpResponse) -> Option<&str> {
+    response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+        .flat_map(|(_, value)| split_link(value, ','))
+        .find_map(|link| {
+            let (target, params) = link.trim().strip_prefix('<')?.split_once('>')?;
+            let is_next = split_link(params, ';').any(|param| {
+                let Some((name, rel)) = param.trim().split_once('=') else {
+                    return false;
+                };
+                let rel = rel.trim();
+                let rel = rel
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(rel);
+                name.trim().eq_ignore_ascii_case("rel")
+                    && rel
+                        .split_ascii_whitespace()
+                        .any(|value| value.eq_ignore_ascii_case("next"))
+            });
+            is_next.then_some(target)
+        })
+}
+
+fn split_link(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let (mut target, mut quoted, mut escaped) = (false, false, false);
+    value.split(move |c| {
+        if target {
+            target = c != '>';
+        } else if escaped {
+            escaped = false;
+        } else if quoted {
+            escaped = c == '\\';
+            quoted = c != '"';
+        } else if c == '"' {
+            quoted = true;
+        } else if c == '<' {
+            target = true;
+        } else if c == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+fn same_origin_page(base: &str, current: &str, next: &str) -> Option<String> {
+    let (scheme, host, port, end) = http_origin(base)?;
+    let url = if next.starts_with('/') && !next.starts_with("//") {
+        format!("{}{next}", &base[..end])
+    } else if next.starts_with('?') {
+        let path = current.split_once('?').map_or(current, |(path, _)| path);
+        format!("{path}{next}")
+    } else {
+        next.to_owned()
+    };
+    let (next_scheme, next_host, next_port, _) = http_origin(&url)?;
+    (scheme.eq_ignore_ascii_case(next_scheme)
+        && host.eq_ignore_ascii_case(next_host)
+        && port == next_port)
+        .then_some(url)
+}
+
 #[derive(serde::Deserialize)]
 struct BlobBody {
     sha: String,
@@ -703,7 +841,8 @@ fn parse_success<T: DeserializeOwned>(response: &HttpResponse) -> Result<T> {
     if !(200..300).contains(&response.status) {
         return Err(from_response(response));
     }
-    serde_json::from_slice(&response.body).map_err(GithubError::Json)
+    serde_json::from_slice(&response.body)
+        .map_err(|_| GithubError::Json(serde::de::Error::custom("invalid GitHub response body")))
 }
 
 /// Git writes blob base64 with a newline every 60 characters; the engine decodes a continuous
