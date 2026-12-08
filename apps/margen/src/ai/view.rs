@@ -2308,11 +2308,13 @@ fn composer_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up
             if plain && state.ai.prompt.text.is_empty() && !state.ai.ui.last_prompt.is_empty() =>
         {
+            // Edit the field in place: a new `TextEdit` is a new field to Rune, which would
+            // drop the keyboard focus out of the composer.
             let last = state.ai.ui.last_prompt.clone();
-            let caret = last.len();
-            state.ai.prompt = TextEdit::new(last);
-            state.ai.prompt.set_caret(caret);
+            state.ai.prompt.replace_text(&last);
+            state.ai.prompt.set_caret(last.len());
             state.ai_update_composer_popup();
+            tx.focus("ai:prompt", tx.focus_visible());
             true
         }
         Key::Escape if plain => {

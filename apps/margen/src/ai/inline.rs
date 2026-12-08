@@ -281,6 +281,9 @@ fn prompt_row(theme: &Theme, state: &State, busy: bool) -> El {
         .color(theme.text_normal)
         .caret(theme.accent, theme.accent.alpha(0.24))
         .on_edit(|state: &mut State| &mut state.ai.ui.inline.prompt)
+        // The field would take Escape to blur itself before the bar's `on_key` sees it,
+        // leaving the bar open with nothing focused.
+        .on_input_key(bar_key)
         .on_submit(enter);
     let action = if busy {
         widgets::button_at(

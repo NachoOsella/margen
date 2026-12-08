@@ -204,7 +204,13 @@ impl AgentToolName {
                         "citations": { "type": "array", "items": { "type": "string" }, "description": "Source notes as [[wikilinks]]." },
                         "suggested_cards": { "type": "array", "items": flashcard_schema() }
                     }),
-                    &["score_level", "strengths", "gaps", "citations", "suggested_cards"],
+                    &[
+                        "score_level",
+                        "strengths",
+                        "gaps",
+                        "citations",
+                        "suggested_cards",
+                    ],
                 ),
             ),
         };
@@ -427,9 +433,7 @@ impl AgentToolCall {
             AgentToolName::ProposeFlashcards => {
                 Self::ProposeFlashcards(parse_flashcards_proposal(arguments)?)
             }
-            AgentToolName::ProposeQuizQuestion => {
-                Self::ProposeQuizQuestion(parse_args(arguments)?)
-            }
+            AgentToolName::ProposeQuizQuestion => Self::ProposeQuizQuestion(parse_args(arguments)?),
             AgentToolName::GradeStudentAnswer => {
                 Self::GradeStudentAnswer(parse_student_grade(arguments)?)
             }

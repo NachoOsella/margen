@@ -299,7 +299,11 @@ fn model_rank(id: &str) -> (u8, (u32, u32), u8) {
         && rest.starts_with(|c: char| c.is_ascii_digit())
     {
         let version = leading_version(rest);
-        if version.0 >= 3 { (1, version) } else { (5, version) }
+        if version.0 >= 3 {
+            (1, version)
+        } else {
+            (5, version)
+        }
     } else {
         (4, (0, 0))
     };
@@ -516,7 +520,9 @@ impl ResponsesDecoder {
                 }
             }
             Some("response.completed") => {
-                if let Some(output) = payload.pointer("/response/output").and_then(Value::as_array)
+                if let Some(output) = payload
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
                 {
                     for item in output.iter().filter(|item| item["type"] == "function_call") {
                         self.upsert(item, out, true)?;

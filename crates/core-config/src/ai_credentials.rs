@@ -127,7 +127,8 @@ mod tests {
         assert_eq!(defaults.base_url, "");
         assert_eq!(defaults.flashcard_target, FlashcardTarget::CentralFile);
 
-        let old = Settings::parse("[ai]\nenabled = true\nmodel = 'm'", Platform::current()).unwrap();
+        let old =
+            Settings::parse("[ai]\nenabled = true\nmodel = 'm'", Platform::current()).unwrap();
         assert!(!old.has_warnings(), "{:?}", old.warnings);
 
         let loaded = Settings::parse(
@@ -149,7 +150,10 @@ mod tests {
 
         let saved = loaded.value.to_toml().unwrap();
         assert_eq!(
-            Settings::parse(&saved, Platform::current()).unwrap().value.ai,
+            Settings::parse(&saved, Platform::current())
+                .unwrap()
+                .value
+                .ai,
             loaded.value.ai
         );
     }

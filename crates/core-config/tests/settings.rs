@@ -116,7 +116,7 @@ ui_font_size = 14
 code_font_size = 12.5
 
 [hotkeys]
-"switcher:open" = "Mod+K"
+"switcher:open" = "Mod+Shift+K"
 "workspace:next-tab" = []
 "editor:demo" = ["Ctrl+J Ctrl+T", "Alt+D"]
 "##,
@@ -151,7 +151,7 @@ code_font_size = 12.5
 
     assert_eq!(
         settings.hotkeys.bindings_for(commands::QUICK_SWITCHER),
-        [KeySequence::parse("Mod+K").expect("a valid hotkey")]
+        [KeySequence::parse("Mod+Shift+K").expect("a valid hotkey")]
     );
     assert!(settings.hotkeys.bindings_for(commands::NEXT_TAB).is_empty());
     let demo: Vec<String> = settings
@@ -330,7 +330,7 @@ fn settings_round_trip_through_toml() {
     settings.daily_notes.folder = "Journal".to_owned();
     settings.hotkeys.bind(
         "editor:demo",
-        vec![KeySequence::parse("Ctrl+K Ctrl+T").expect("valid")],
+        vec![KeySequence::parse("Ctrl+J Ctrl+T").expect("valid")],
     );
     settings.hotkeys.bind(commands::NEXT_TAB, Vec::new());
 
@@ -340,7 +340,7 @@ fn settings_round_trip_through_toml() {
     assert!(text.contains("\"app:go-back\" = \"Mod+Alt+Left\""));
     assert!(!text.contains("Ctrl+O"));
     assert!(text.contains("\"workspace:next-tab\" = []"));
-    assert!(text.contains("\"editor:demo\" = \"Ctrl+K Ctrl+T\""));
+    assert!(text.contains("\"editor:demo\" = \"Ctrl+J Ctrl+T\""));
 
     let loaded = load(&text);
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);

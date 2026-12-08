@@ -627,15 +627,13 @@ fn entry_row(style: &RowStyle, state: &State, node: &ExplorerRow) -> El {
 }
 
 /// One AI action of the explorer's context menu, for `notes_ops`' menu to draw as a row.
-#[allow(
-    dead_code,
-    reason = "the file menu in notes_ops draws these rows once it is wired"
-)]
+pub type AiMenuCallback = Box<dyn Fn(&mut State, &mut rune::Tx)>;
+
 pub struct AiMenuAction {
     pub key: &'static str,
     pub label: &'static str,
     pub glyph: &'static rune::Icon,
-    pub run: Box<dyn Fn(&mut State, &mut rune::Tx)>,
+    pub run: AiMenuCallback,
 }
 
 /// The AI rows of the explorer's context menu on `path`, empty while the assistant is off.

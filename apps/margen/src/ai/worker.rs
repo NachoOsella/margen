@@ -389,7 +389,7 @@ struct Out<'a> {
 impl Out<'_> {
     fn send(&self, event: WorkerEvent) {
         let mut emit = self.emit.borrow_mut();
-        (&mut **emit)(event);
+        (**emit)(event);
     }
 }
 

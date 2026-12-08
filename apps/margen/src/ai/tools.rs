@@ -289,6 +289,8 @@ impl VaultToolExecutor {
         }
     }
 
+    /// The folded snapshot the tools read, for tests that check unsaved buffers were merged.
+    #[cfg(test)]
     pub fn snapshot(&self) -> &VaultSnapshot {
         &self.snapshot
     }

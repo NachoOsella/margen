@@ -15,7 +15,7 @@
 //! font_size = 18
 //!
 //! [hotkeys]
-//! "switcher:open" = "Mod+K"
+//! "switcher:open" = "Mod+Shift+K"
 //! "#,
 //!     Platform::Other,
 //! )
@@ -25,7 +25,7 @@
 //! assert_eq!(loaded.value.editor.line_width, 760.0);
 //! assert_eq!(
 //!     loaded.value.hotkeys.bindings_for("switcher:open"),
-//!     [KeySequence::parse("Mod+K").unwrap()]
+//!     [KeySequence::parse("Mod+Shift+K").unwrap()]
 //! );
 //! assert!(!loaded.has_warnings());
 //! ```
@@ -127,7 +127,7 @@ pub use keys::{
 };
 pub use settings::{
     AI_MAX_AGENT_STEPS, AI_MIN_AGENT_STEPS, Ai, AiMode, AiPedagogy, Appearance, DailyNotes, Editor,
-    FlashcardTarget, Files, General, Language, LinkFormat, MotionPreference, NewNoteLocation,
+    Files, FlashcardTarget, General, Language, LinkFormat, MotionPreference, NewNoteLocation,
     Settings, Study, ThemeMode, ViewMode,
 };
 pub use theme::{

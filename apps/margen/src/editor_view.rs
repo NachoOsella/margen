@@ -2401,7 +2401,7 @@ pub fn ai_menu(theme: &Theme, state: &State) -> Option<El> {
                     .group_color(theme.text_normal),
             )
             .child(
-                text(label.to_owned())
+                rune::text(label.to_owned())
                     .font(theme.ui(400.0))
                     .color(theme.text_normal)
                     .grow(1.0)
@@ -2410,7 +2410,7 @@ pub fn ai_menu(theme: &Theme, state: &State) -> Option<El> {
             );
         if let Some(keys) = keys {
             item = item.child(
-                text(keys)
+                rune::text(keys)
                     .font(theme.ui_small(400.0))
                     .color(theme.text_faint)
                     .nowrap(),

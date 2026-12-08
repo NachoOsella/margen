@@ -190,6 +190,7 @@ pub struct RequestInput {
     pub request: ChatRequest,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum AiEffect {
     LoadCredential,
     StartOAuth {

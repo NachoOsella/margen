@@ -104,7 +104,10 @@ impl fmt::Debug for ProviderAuth {
             }
             Self::OpenAiApiKey { api_key, base_url } => f
                 .debug_struct("OpenAiApiKey")
-                .field("api_key", &if api_key.is_empty() { "" } else { "<redacted>" })
+                .field(
+                    "api_key",
+                    &if api_key.is_empty() { "" } else { "<redacted>" },
+                )
                 .field("base_url", base_url)
                 .finish(),
             Self::Ollama { base_url } => f

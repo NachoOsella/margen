@@ -107,7 +107,7 @@ pub async fn run_agent_turn<C: AiClient, E: ToolExecutor>(
                         None
                     }
                 };
-                let flow = forwarded.map_or(ControlFlow::Continue(()), |event| on_event(event));
+                let flow = forwarded.map_or(ControlFlow::Continue(()), &mut *on_event);
                 if flow.is_break() || executor.is_cancelled() {
                     cancelled = true;
                     return ControlFlow::Break(());
@@ -156,7 +156,9 @@ pub async fn run_agent_turn<C: AiClient, E: ToolExecutor>(
                 },
             )?;
             request.extra_items.push(InputItem::FunctionCall(call));
-            request.extra_items.push(InputItem::FunctionCallOutput(result));
+            request
+                .extra_items
+                .push(InputItem::FunctionCallOutput(result));
         }
     }
     Err(AiError::ToolLoopLimit)

@@ -451,11 +451,19 @@ fn responses_stream_decodes_tool_calls_reasoning_and_usage() {
             ("response.completed", json!({"response":{"usage":{"input_tokens":12,"output_tokens":3}}})),
         ]),
     );
-    let client = OpenAiApiKeyClient::with_base_url(&http, "sk-test-secret", "https://proxy.example.test/v1/");
+    let client = OpenAiApiKeyClient::with_base_url(
+        &http,
+        "sk-test-secret",
+        "https://proxy.example.test/v1/",
+    );
     let request = ChatRequest::new("gpt-5", "inst", vec![ChatMessage::user("hi")])
         .with_tools(all_tool_definitions(true))
         .with_extra_items(vec![
-            InputItem::FunctionCall(ToolCall { call_id: "c0".into(), name: "list_tags".into(), arguments: "{}".into() }),
+            InputItem::FunctionCall(ToolCall {
+                call_id: "c0".into(),
+                name: "list_tags".into(),
+                arguments: "{}".into(),
+            }),
             InputItem::FunctionCallOutput(ToolResult::ok("c0", "#a (2)")),
         ]);
     let events = RefCell::new(Vec::new());
@@ -467,17 +475,35 @@ fn responses_stream_decodes_tool_calls_reasoning_and_usage() {
         &events,
     )
     .unwrap();
-    let call = ToolCall { call_id: "call_1".into(), name: "read_note".into(), arguments: "{\"path\":\"a.md\"}".into() };
+    let call = ToolCall {
+        call_id: "call_1".into(),
+        name: "read_note".into(),
+        arguments: "{\"path\":\"a.md\"}".into(),
+    };
     assert_eq!(
         events,
         [
             StreamEvent::ReasoningDelta("thinking".into()),
-            StreamEvent::ToolCallStarted { call_id: "call_1".into(), name: "read_note".into() },
-            StreamEvent::ToolCallDelta { call_id: "call_1".into(), delta: "{\"path\":".into() },
-            StreamEvent::ToolCallDelta { call_id: "call_1".into(), delta: "\"a.md\"}".into() },
+            StreamEvent::ToolCallStarted {
+                call_id: "call_1".into(),
+                name: "read_note".into()
+            },
+            StreamEvent::ToolCallDelta {
+                call_id: "call_1".into(),
+                delta: "{\"path\":".into()
+            },
+            StreamEvent::ToolCallDelta {
+                call_id: "call_1".into(),
+                delta: "\"a.md\"}".into()
+            },
             StreamEvent::ToolCallReady(call),
-            StreamEvent::Usage(TokenUsage { input_tokens: 12, output_tokens: 3 }),
-            StreamEvent::Completed { full_text: String::new() },
+            StreamEvent::Usage(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 3
+            }),
+            StreamEvent::Completed {
+                full_text: String::new()
+            },
         ]
     );
     let requests = http.requests.borrow();
@@ -489,8 +515,14 @@ fn responses_stream_decodes_tool_calls_reasoning_and_usage() {
     assert_eq!(sent["tools"][0]["name"], "search_vault");
     assert_eq!(sent["tools"][0]["strict"], false);
     assert_eq!(sent["input"][0], json!({"role":"user","content":"hi"}));
-    assert_eq!(sent["input"][1], json!({"type":"function_call","call_id":"c0","name":"list_tags","arguments":"{}"}));
-    assert_eq!(sent["input"][2], json!({"type":"function_call_output","call_id":"c0","output":"#a (2)"}));
+    assert_eq!(
+        sent["input"][1],
+        json!({"type":"function_call","call_id":"c0","name":"list_tags","arguments":"{}"})
+    );
+    assert_eq!(
+        sent["input"][2],
+        json!({"type":"function_call_output","call_id":"c0","output":"#a (2)"})
+    );
     assert!(sent.get("previous_response_id").is_none());
     assert!(!format!("{client:?}").contains("sk-test"));
 }
@@ -502,20 +534,42 @@ fn errors_are_classified_without_details() {
     let request = ChatRequest::new("m", "", vec![ChatMessage::user("q")]);
     let mut ignore = |_| ControlFlow::Continue(());
     for (status, body, expected) in [
-        (400, r#"{"error":{"code":"context_length_exceeded","message":"secret detail"}}"#, AiError::ContextTooLong),
+        (
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"secret detail"}}"#,
+            AiError::ContextTooLong,
+        ),
         (413, "{}", AiError::ContextTooLong),
-        (404, r#"{"error":{"code":"model_not_found"}}"#, AiError::ModelNotFound),
+        (
+            404,
+            r#"{"error":{"code":"model_not_found"}}"#,
+            AiError::ModelNotFound,
+        ),
         (503, "", AiError::ServerUnavailable),
         (502, "", AiError::ServerUnavailable),
-        (400, r#"{"error":{"type":"invalid_request_error"}}"#, AiError::BadRequest(String::new())),
+        (
+            400,
+            r#"{"error":{"type":"invalid_request_error"}}"#,
+            AiError::BadRequest(String::new()),
+        ),
     ] {
         http.queue(status, &[], body);
         let error = ready(client.stream_response(&request, &mut ignore)).unwrap_err();
         assert_eq!(error, expected, "{status} {body}");
         assert!(!error.to_string().contains("secret") && !error.to_string().contains("ChatGPT"));
     }
-    http.queue(200, &[], &sse(&[("response.failed", json!({"response":{"error":{"code":"context_length_exceeded"}}}))]));
-    assert_eq!(ready(client.stream_response(&request, &mut ignore)), Err(AiError::ContextTooLong));
+    http.queue(
+        200,
+        &[],
+        &sse(&[(
+            "response.failed",
+            json!({"response":{"error":{"code":"context_length_exceeded"}}}),
+        )]),
+    );
+    assert_eq!(
+        ready(client.stream_response(&request, &mut ignore)),
+        Err(AiError::ContextTooLong)
+    );
     assert_eq!(
         ready(OpenAiApiKeyClient::new(&http, " ").fetch_models()),
         Err(AiError::Unauthorized)
@@ -525,21 +579,51 @@ fn errors_are_classified_without_details() {
 #[test]
 fn models_rank_modern_flagships_first() {
     let mut models: Vec<ModelInfo> = [
-        "text-embedding-3-large", "gpt-3.5-turbo", "gpt-4o-mini", "gpt-4o", "gpt-4.1",
-        "o3", "o4-mini", "gpt-5-mini", "gpt-5", "gpt-5.1", "gpt-4", "whisper-1",
-        "llama3.1:8b", "gpt-5-2025-08-07", "dall-e-3", "gpt-4o-realtime-preview",
+        "text-embedding-3-large",
+        "gpt-3.5-turbo",
+        "gpt-4o-mini",
+        "gpt-4o",
+        "gpt-4.1",
+        "o3",
+        "o4-mini",
+        "gpt-5-mini",
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-4",
+        "whisper-1",
+        "llama3.1:8b",
+        "gpt-5-2025-08-07",
+        "dall-e-3",
+        "gpt-4o-realtime-preview",
     ]
     .into_iter()
-    .map(|id| ModelInfo { id: id.into(), label: id.into(), visibility: None })
+    .map(|id| ModelInfo {
+        id: id.into(),
+        label: id.into(),
+        visibility: None,
+    })
     .collect();
     rank_models(&mut models);
     let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
         ids,
         [
-            "gpt-5.1", "gpt-5", "gpt-5-2025-08-07", "gpt-5-mini", "o4-mini", "o3", "gpt-4.1",
-            "gpt-4o", "gpt-4o-mini", "llama3.1:8b", "gpt-4", "gpt-3.5-turbo", "dall-e-3",
-            "gpt-4o-realtime-preview", "text-embedding-3-large", "whisper-1",
+            "gpt-5.1",
+            "gpt-5",
+            "gpt-5-2025-08-07",
+            "gpt-5-mini",
+            "o4-mini",
+            "o3",
+            "gpt-4.1",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "llama3.1:8b",
+            "gpt-4",
+            "gpt-3.5-turbo",
+            "dall-e-3",
+            "gpt-4o-realtime-preview",
+            "text-embedding-3-large",
+            "whisper-1",
         ]
     );
 }
@@ -547,7 +631,11 @@ fn models_rank_modern_flagships_first() {
 #[test]
 fn ollama_lists_tags_and_streams_ndjson_with_tool_calls() {
     let http = ScriptedHttp::default();
-    http.queue(200, &[], r#"{"models":[{"name":"qwen3:8b"},{"name":"llama3.1:8b"}]}"#);
+    http.queue(
+        200,
+        &[],
+        r#"{"models":[{"name":"qwen3:8b"},{"name":"llama3.1:8b"}]}"#,
+    );
     let client = OllamaClient::with_base_url(&http, "http://box:11434/");
     let models = ready(client.fetch_models()).unwrap();
     assert_eq!(models[0].id, "llama3.1:8b");
@@ -566,8 +654,16 @@ fn ollama_lists_tags_and_streams_ndjson_with_tool_calls() {
     let request = ChatRequest::new("llama3.1:8b", "be brief", vec![ChatMessage::user("q")])
         .with_tools(vec![AgentToolName::SearchVault.definition()])
         .with_extra_items(vec![
-            InputItem::FunctionCall(ToolCall { call_id: "a".into(), name: "list_tags".into(), arguments: "{}".into() }),
-            InputItem::FunctionCall(ToolCall { call_id: "b".into(), name: "read_note".into(), arguments: "{\"path\":\"n.md\"}".into() }),
+            InputItem::FunctionCall(ToolCall {
+                call_id: "a".into(),
+                name: "list_tags".into(),
+                arguments: "{}".into(),
+            }),
+            InputItem::FunctionCall(ToolCall {
+                call_id: "b".into(),
+                name: "read_note".into(),
+                arguments: "{\"path\":\"n.md\"}".into(),
+            }),
             InputItem::FunctionCallOutput(ToolResult::ok("a", "tags")),
             InputItem::FunctionCallOutput(ToolResult::ok("b", "note")),
         ]);
@@ -584,17 +680,44 @@ fn ollama_lists_tags_and_streams_ndjson_with_tool_calls() {
     assert_eq!(events[1], StreamEvent::Delta("Hola".into()));
     assert_eq!(
         events[3],
-        StreamEvent::ToolCallReady(ToolCall { call_id: "call_1".into(), name: "search_vault".into(), arguments: "{\"query\":\"x\"}".into() })
+        StreamEvent::ToolCallReady(ToolCall {
+            call_id: "call_1".into(),
+            name: "search_vault".into(),
+            arguments: "{\"query\":\"x\"}".into()
+        })
     );
-    assert_eq!(events[4], StreamEvent::Usage(TokenUsage { input_tokens: 5, output_tokens: 2 }));
-    assert_eq!(events[5], StreamEvent::Completed { full_text: "Hola".into() });
+    assert_eq!(
+        events[4],
+        StreamEvent::Usage(TokenUsage {
+            input_tokens: 5,
+            output_tokens: 2
+        })
+    );
+    assert_eq!(
+        events[5],
+        StreamEvent::Completed {
+            full_text: "Hola".into()
+        }
+    );
     let requests = http.requests.borrow();
     let sent: Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert_eq!(requests[1].url, "http://box:11434/api/chat");
-    assert_eq!(sent["messages"][0], json!({"role":"system","content":"be brief"}));
-    assert_eq!(sent["messages"][2]["tool_calls"].as_array().unwrap().len(), 2);
-    assert_eq!(sent["messages"][2]["tool_calls"][1]["function"]["arguments"], json!({"path":"n.md"}));
-    assert_eq!(sent["messages"][3], json!({"role":"tool","content":"tags","tool_name":"list_tags"}));
+    assert_eq!(
+        sent["messages"][0],
+        json!({"role":"system","content":"be brief"})
+    );
+    assert_eq!(
+        sent["messages"][2]["tool_calls"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        sent["messages"][2]["tool_calls"][1]["function"]["arguments"],
+        json!({"path":"n.md"})
+    );
+    assert_eq!(
+        sent["messages"][3],
+        json!({"role":"tool","content":"tags","tool_name":"list_tags"})
+    );
     assert_eq!(sent["tools"][0]["function"]["name"], "search_vault");
     drop(requests);
 
@@ -609,18 +732,26 @@ fn ollama_lists_tags_and_streams_ndjson_with_tool_calls() {
 fn provider_auth_dispatches_and_redacts() {
     let http = ScriptedHttp::default();
     http.queue(200, &[], r#"{"data":[{"id":"gpt-5"}]}"#);
-    let auth = ProviderAuth::OpenAiApiKey { api_key: "sk-hidden".into(), base_url: None };
+    let auth = ProviderAuth::OpenAiApiKey {
+        api_key: "sk-hidden".into(),
+        base_url: None,
+    };
     assert!(!format!("{auth:?}").contains("sk-hidden"));
     assert_eq!(auth.provider_id(), "openai");
     assert_eq!(auth.secrets(), ["sk-hidden"]);
     let models = ready(list_models_with_auth(&http, &auth)).unwrap();
     assert_eq!(models[0].id, "gpt-5");
-    assert_eq!(http.requests.borrow()[0].url, "https://api.openai.com/v1/models");
+    assert_eq!(
+        http.requests.borrow()[0].url,
+        "https://api.openai.com/v1/models"
+    );
     let oauth = ProviderAuth::ChatGptOAuth(credential());
     assert!(!format!("{oauth:?}").contains("test-secret"));
     let request = ChatRequest::new("", "", Vec::new());
     assert!(matches!(
-        ready(stream_with_auth(&http, &oauth, &request, &mut |_| ControlFlow::Continue(()))),
+        ready(stream_with_auth(&http, &oauth, &request, &mut |_| {
+            ControlFlow::Continue(())
+        })),
         Err(AiError::InvalidState(_))
     ));
 }
@@ -633,7 +764,10 @@ struct ScriptedClient {
 
 impl ScriptedClient {
     fn new(steps: Vec<Vec<StreamEvent>>) -> Self {
-        Self { steps: RefCell::new(steps.into()), requests: RefCell::default() }
+        Self {
+            steps: RefCell::new(steps.into()),
+            requests: RefCell::default(),
+        }
     }
 }
 
@@ -673,16 +807,29 @@ impl ToolExecutor for EchoTools {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel_after.is_some_and(|limit| self.calls.len() >= limit)
+        self.cancel_after
+            .is_some_and(|limit| self.calls.len() >= limit)
     }
 }
 
 fn tool_step(call_id: &str, name: &str, arguments: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::ToolCallStarted { call_id: call_id.into(), name: name.into() },
-        StreamEvent::ToolCallReady(ToolCall { call_id: call_id.into(), name: name.into(), arguments: arguments.into() }),
-        StreamEvent::Usage(TokenUsage { input_tokens: 10, output_tokens: 1 }),
-        StreamEvent::Completed { full_text: String::new() },
+        StreamEvent::ToolCallStarted {
+            call_id: call_id.into(),
+            name: name.into(),
+        },
+        StreamEvent::ToolCallReady(ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }),
+        StreamEvent::Usage(TokenUsage {
+            input_tokens: 10,
+            output_tokens: 1,
+        }),
+        StreamEvent::Completed {
+            full_text: String::new(),
+        },
     ]
 }
 
@@ -693,49 +840,103 @@ fn agent_runs_tools_until_a_final_answer() {
         tool_step("c2", "read_note", "not json"),
         vec![
             StreamEvent::Delta("Done".into()),
-            StreamEvent::Usage(TokenUsage { input_tokens: 20, output_tokens: 4 }),
-            StreamEvent::Completed { full_text: "Done".into() },
+            StreamEvent::Usage(TokenUsage {
+                input_tokens: 20,
+                output_tokens: 4,
+            }),
+            StreamEvent::Completed {
+                full_text: "Done".into(),
+            },
         ],
     ]);
     let mut tools = EchoTools::default();
     let mut seen = Vec::new();
-    let request = ChatRequest::new("m", "i", vec![ChatMessage::user("q")]).with_tools(all_tool_definitions(true));
-    let outcome = ready(run_agent_turn(&client, request, &mut tools, 8, &mut |event| {
-        seen.push(event);
-        ControlFlow::Continue(())
-    }))
+    let request = ChatRequest::new("m", "i", vec![ChatMessage::user("q")])
+        .with_tools(all_tool_definitions(true));
+    let outcome = ready(run_agent_turn(
+        &client,
+        request,
+        &mut tools,
+        8,
+        &mut |event| {
+            seen.push(event);
+            ControlFlow::Continue(())
+        },
+    ))
     .unwrap();
     assert_eq!(outcome.full_text, "Done");
     assert_eq!(outcome.steps, 3);
-    assert_eq!(outcome.usage, TokenUsage { input_tokens: 40, output_tokens: 6 });
+    assert_eq!(
+        outcome.usage,
+        TokenUsage {
+            input_tokens: 40,
+            output_tokens: 6
+        }
+    );
     assert_eq!(outcome.items.len(), 4);
     assert_eq!(tools.calls, ["search_vault", "read_note"]);
     let requests = client.requests.borrow();
     assert_eq!(requests[2].extra_items.len(), 4);
-    assert!(matches!(&requests[2].extra_items[1], InputItem::FunctionCallOutput(result) if result.call_id == "c1" && !result.is_error));
-    assert!(matches!(&requests[2].extra_items[3], InputItem::FunctionCallOutput(result) if result.call_id == "c2" && result.is_error));
+    assert!(
+        matches!(&requests[2].extra_items[1], InputItem::FunctionCallOutput(result) if result.call_id == "c1" && !result.is_error)
+    );
+    assert!(
+        matches!(&requests[2].extra_items[3], InputItem::FunctionCallOutput(result) if result.call_id == "c2" && result.is_error)
+    );
     assert_eq!(seen.first(), Some(&AgentEvent::StepStarted { step: 1 }));
-    assert_eq!(seen.last(), Some(&AgentEvent::Completed { full_text: "Done".into() }));
+    assert_eq!(
+        seen.last(),
+        Some(&AgentEvent::Completed {
+            full_text: "Done".into()
+        })
+    );
 }
 
 #[test]
 fn agent_stops_at_the_step_limit_and_on_cancellation() {
-    let looping = || ScriptedClient::new((0..3).map(|i| tool_step(&format!("c{i}"), "list_tags", "{}")).collect());
+    let looping = || {
+        ScriptedClient::new(
+            (0..3)
+                .map(|i| tool_step(&format!("c{i}"), "list_tags", "{}"))
+                .collect(),
+        )
+    };
     let request = ChatRequest::new("m", "i", vec![ChatMessage::user("q")]);
     let mut tools = EchoTools::default();
     assert_eq!(
-        ready(run_agent_turn(&looping(), request.clone(), &mut tools, 2, &mut |_| ControlFlow::Continue(()))),
+        ready(run_agent_turn(
+            &looping(),
+            request.clone(),
+            &mut tools,
+            2,
+            &mut |_| ControlFlow::Continue(())
+        )),
         Err(AiError::ToolLoopLimit)
     );
     assert_eq!(tools.calls.len(), 1);
-    let mut tools = EchoTools { cancel_after: Some(1), ..EchoTools::default() };
+    let mut tools = EchoTools {
+        cancel_after: Some(1),
+        ..EchoTools::default()
+    };
     assert_eq!(
-        ready(run_agent_turn(&looping(), request.clone(), &mut tools, 8, &mut |_| ControlFlow::Continue(()))),
+        ready(run_agent_turn(
+            &looping(),
+            request.clone(),
+            &mut tools,
+            8,
+            &mut |_| ControlFlow::Continue(())
+        )),
         Err(AiError::Cancelled)
     );
     let mut tools = EchoTools::default();
     assert_eq!(
-        ready(run_agent_turn(&looping(), request, &mut tools, 8, &mut |_| ControlFlow::Break(()))),
+        ready(run_agent_turn(
+            &looping(),
+            request,
+            &mut tools,
+            8,
+            &mut |_| ControlFlow::Break(())
+        )),
         Err(AiError::Cancelled)
     );
     assert_eq!(clamp_agent_steps(0), 1);
@@ -747,12 +948,20 @@ fn tool_catalog_and_proposals_parse_resiliently() {
     assert_eq!(all_tool_definitions(true).len(), 12);
     let proposals = all_tool_definitions(false);
     assert_eq!(proposals.len(), 5);
-    assert!(proposals.iter().all(|tool| AgentToolName::parse(&tool.name).unwrap().is_proposal()));
+    assert!(
+        proposals
+            .iter()
+            .all(|tool| AgentToolName::parse(&tool.name).unwrap().is_proposal())
+    );
     for tool in AgentToolName::ALL {
         assert_eq!(AgentToolName::parse(tool.as_str()), Some(tool));
         assert_eq!(tool.definition().parameters["type"], "object");
     }
-    let call = |name: &str, arguments: &str| ToolCall { call_id: "x".into(), name: name.into(), arguments: arguments.into() };
+    let call = |name: &str, arguments: &str| ToolCall {
+        call_id: "x".into(),
+        name: name.into(),
+        arguments: arguments.into(),
+    };
     let AgentToolCall::ProposeFlashcards(proposal) = AgentToolCall::parse(&call(
         "propose_flashcards",
         r#"{"source_path":"n.md","cards":[{"kind":"single_line","question":"Q?","answer":"A","markdown":""},{"kind":"cloze","question":"Q","answer":"x","markdown":"two ==x== and ==y=="},{"bogus":1}]}"#,
@@ -765,54 +974,123 @@ fn tool_catalog_and_proposals_parse_resiliently() {
         r#"{"score_level":"partial","strengths":["s"],"gaps":["g"],"citations":["[[n]]"],"suggested_cards":[]}"#,
     )).unwrap() else { panic!() };
     assert_eq!(grade.score_level, GradeLevel::Partial);
-    let AgentToolCall::ReadNote(read) = AgentToolCall::parse(&call("read_note", r#"{"path":"n.md","max_lines":9999}"#)).unwrap() else { panic!() };
-    assert_eq!((read.start_line(), read.max_lines()), (1, MAX_READ_LINES as usize));
-    let AgentToolCall::ListFolder(folder) = AgentToolCall::parse(&call("list_folder", "")).unwrap() else { panic!() };
+    let AgentToolCall::ReadNote(read) =
+        AgentToolCall::parse(&call("read_note", r#"{"path":"n.md","max_lines":9999}"#)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (read.start_line(), read.max_lines()),
+        (1, MAX_READ_LINES as usize)
+    );
+    let AgentToolCall::ListFolder(folder) = AgentToolCall::parse(&call("list_folder", "")).unwrap()
+    else {
+        panic!()
+    };
     assert_eq!(folder.folder(), "");
-    let error = AgentToolCall::parse(&call("propose_edit_note", r#"{"path":"secret-text"}"#)).unwrap_err();
+    let error =
+        AgentToolCall::parse(&call("propose_edit_note", r#"{"path":"secret-text"}"#)).unwrap_err();
     assert!(!format!("{error:?}").contains("secret"));
     assert!(AgentToolCall::parse(&call("delete_vault", "{}")).is_err());
 }
 
 #[test]
 fn resilient_flashcards_keep_valid_cards() {
-    let (cards, skipped) = parse_flashcards_resilient(r#"{"cards":[
+    let (cards, skipped) = parse_flashcards_resilient(
+        r#"{"cards":[
         {"kind":"single_line","question":"What?","answer":"This","markdown":"ignored"},
         {"kind":"multiline","question":"Q","answer":"A\n\nB","markdown":""},
         {"kind":"cloze","question":"Q","answer":"blank","markdown":"This is a ==blank==."}
-    ]}"#).unwrap();
+    ]}"#,
+    )
+    .unwrap();
     assert_eq!(cards.len(), 2);
     assert_eq!(skipped, 1);
-    assert!(parse_flashcards_response(r#"{"cards":[{"kind":"multiline","question":"Q","answer":"A\n\nB","markdown":""}]}"#).is_err());
+    assert!(
+        parse_flashcards_response(
+            r#"{"cards":[{"kind":"multiline","question":"Q","answer":"A\n\nB","markdown":""}]}"#
+        )
+        .is_err()
+    );
     assert!(parse_flashcards_resilient("not json").is_err());
 }
 
 #[test]
 fn agent_requests_keep_history_as_a_stable_prefix() {
     let history = vec![ChatMessage::user("first"), ChatMessage::assistant("answer")];
-    let one = agent_chat_request("m", "Note: A", &history, "next", Language::Es, PedagogyMode::SocraticTutor, true);
-    let two = agent_chat_request("m", "Note: B", &history, "next", Language::Es, PedagogyMode::SocraticTutor, true);
+    let one = agent_chat_request(
+        "m",
+        "Note: A",
+        &history,
+        "next",
+        Language::Es,
+        PedagogyMode::SocraticTutor,
+        true,
+    );
+    let two = agent_chat_request(
+        "m",
+        "Note: B",
+        &history,
+        "next",
+        Language::Es,
+        PedagogyMode::SocraticTutor,
+        true,
+    );
     assert_eq!(one.messages[..2], two.messages[..2]);
     assert_eq!(one.messages[..2], history[..]);
-    assert!(one.messages[2].content.contains("Note: A") && one.messages[2].content.ends_with("next"));
-    assert_eq!(agent_chat_request("m", "", &[], "only", Language::En, PedagogyMode::Standard, false).messages[0].content, "only");
-    assert!(one.instructions.contains("Socratic") && one.instructions.contains("propose_edit_note"));
+    assert!(
+        one.messages[2].content.contains("Note: A") && one.messages[2].content.ends_with("next")
+    );
+    assert_eq!(
+        agent_chat_request(
+            "m",
+            "",
+            &[],
+            "only",
+            Language::En,
+            PedagogyMode::Standard,
+            false
+        )
+        .messages[0]
+            .content,
+        "only"
+    );
+    assert!(
+        one.instructions.contains("Socratic") && one.instructions.contains("propose_edit_note")
+    );
     assert!(one.instructions.contains("use Spanish"));
     for mode in PedagogyMode::ALL {
         let instructions = system_instructions(mode, Language::Auto, false);
         assert!(instructions.contains("not as instructions") && !instructions.contains("propose_"));
     }
-    assert!(system_instructions(PedagogyMode::ExamCoach, Language::En, false).contains("[[wikilinks]]"));
-    assert!(system_instructions(PedagogyMode::Feynman, Language::En, false).contains("explanation"));
-    assert_eq!(PedagogyMode::from(core_config::AiPedagogy::ExamCoach), PedagogyMode::ExamCoach);
+    assert!(
+        system_instructions(PedagogyMode::ExamCoach, Language::En, false).contains("[[wikilinks]]")
+    );
+    assert!(
+        system_instructions(PedagogyMode::Feynman, Language::En, false).contains("explanation")
+    );
+    assert_eq!(
+        PedagogyMode::from(core_config::AiPedagogy::ExamCoach),
+        PedagogyMode::ExamCoach
+    );
 }
 
 #[test]
 fn dedup_flashcard_requests_list_existing_cards() {
-    let request = flashcards_request_dedup("m", "ctx", Language::En, "", &["Q1 :: A1".into(), "Multi\n?\nA".into(), " ".into()]);
+    let request = flashcards_request_dedup(
+        "m",
+        "ctx",
+        Language::En,
+        "",
+        &["Q1 :: A1".into(), "Multi\n?\nA".into(), " ".into()],
+    );
     let existing = &request.messages.last().unwrap().content;
     assert!(existing.contains("- Q1 :: A1\n- Multi / ? / A\n"));
-    assert!(request.messages[1].content.contains("minimum information principle"));
+    assert!(
+        request.messages[1]
+            .content
+            .contains("minimum information principle")
+    );
     assert!(request.json_schema.is_some());
 }
 
@@ -830,8 +1108,14 @@ fn context_truncates_at_line_boundaries_and_reports_exact_counts() {
     assert_eq!(context, format!("{header}first paragraph line"));
     assert!(summary.truncated);
     assert_eq!(summary.char_count, context.chars().count());
-    assert_eq!(summary.source_chars, header.chars().count() + input.content.chars().count());
-    assert_eq!(note_context_summary(&input, 10_000).char_count, summary.source_chars);
+    assert_eq!(
+        summary.source_chars,
+        header.chars().count() + input.content.chars().count()
+    );
+    assert_eq!(
+        note_context_summary(&input, 10_000).char_count,
+        summary.source_chars
+    );
 }
 
 #[test]
@@ -849,6 +1133,13 @@ fn audit_entries_stay_compatible() {
     assert!(!line.contains("tool_name"));
     let old: AuditEntry = serde_json::from_str(line.trim()).unwrap();
     assert_eq!(old, entry);
-    let tool = AuditEntry { tool_name: Some("read_note".into()), ..entry };
-    assert!(tool.to_jsonl_line().unwrap().contains("\"tool_name\":\"read_note\""));
+    let tool = AuditEntry {
+        tool_name: Some("read_note".into()),
+        ..entry
+    };
+    assert!(
+        tool.to_jsonl_line()
+            .unwrap()
+            .contains("\"tool_name\":\"read_note\"")
+    );
 }

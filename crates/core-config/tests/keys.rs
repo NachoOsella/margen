@@ -241,8 +241,8 @@ fn custom_hotkeys_replace_defaults_and_report_conflicts() {
     let loaded = Settings::parse(
         r#"
 [hotkeys]
-"switcher:open" = "Mod+K"
-"custom:cmd" = "Mod+K"
+"switcher:open" = "Mod+Shift+K"
+"custom:cmd" = "Mod+Shift+K"
 "editor:demo" = "Ctrl+J Ctrl+T"
 "#,
         other(),
@@ -252,7 +252,7 @@ fn custom_hotkeys_replace_defaults_and_report_conflicts() {
     let settings = loaded.value;
     assert_eq!(
         settings.hotkeys.bindings_for(commands::QUICK_SWITCHER),
-        [sequence("Mod+K")]
+        [sequence("Mod+Shift+K")]
     );
     assert_eq!(
         settings.hotkeys.bindings_for("editor:demo"),

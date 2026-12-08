@@ -214,7 +214,8 @@ pub(crate) fn chat_payload(request: &ChatRequest) -> Value {
                 names.push((call.call_id.as_str(), call.name.as_str()));
                 let arguments: Value =
                     serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-                let tool_call = json!({ "function": { "name": call.name, "arguments": arguments } });
+                let tool_call =
+                    json!({ "function": { "name": call.name, "arguments": arguments } });
                 // Consecutive calls belong to one assistant message.
                 let last = messages.last_mut().filter(|last| {
                     last["role"] == "assistant"

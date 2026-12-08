@@ -360,7 +360,8 @@ pub fn detect_popup(text: &str, cursor_byte: usize, index: &Index, lang_es: bool
         };
     }
     let start = before
-        .rchar_indices()
+        .char_indices()
+        .rev()
         .find(|(_, ch)| ch.is_whitespace())
         .map_or(0, |(at, ch)| at + ch.len_utf8());
     let Some(query) = before[start..].strip_prefix('@') else {
@@ -581,7 +582,8 @@ pub fn build_chips_context(
             )),
         };
         if let Some(header) = header {
-            push_bounded(&mut out, &mut remaining, &separated(&out, &header));
+            let chunk = separated(&out, &header);
+            push_bounded(&mut out, &mut remaining, &chunk);
         }
         for path in notes {
             if remaining == 0 {
@@ -594,7 +596,8 @@ pub fn build_chips_context(
                 continue;
             };
             let block = format!("Note: {path}\n\n{}", body.trim_end());
-            push_bounded(&mut out, &mut remaining, &separated(&out, &block));
+            let chunk = separated(&out, &block);
+            push_bounded(&mut out, &mut remaining, &chunk);
         }
     }
     (out, included.len())

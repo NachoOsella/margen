@@ -5,7 +5,9 @@ pub enum AiError {
     Unauthorized,
     InvalidGrant,
     QuotaExceeded,
-    RateLimited { retry_after_secs: Option<u64> },
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
     BadRequest(String),
     Network(String),
     Cancelled,

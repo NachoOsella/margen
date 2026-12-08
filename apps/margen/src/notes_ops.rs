@@ -2431,12 +2431,7 @@ fn menu_view(theme: &Theme, state: &State, menu: &Menu) -> El {
         menu_view = menu_view.child(bookmark);
     }
     if !ai_actions.is_empty() {
-        menu_view = menu_view.child(
-            el().w_full()
-                .h(1.0)
-                .my(divider_margin)
-                .fill(theme.border_subtle),
-        );
+        menu_view = menu_view.child(el().w_full().h(1.0).my(divider_margin).fill(theme.border));
         for action in ai_actions {
             let run = action.run;
             menu_view = menu_view.child(menu_row(

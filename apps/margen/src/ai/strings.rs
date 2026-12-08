@@ -20,6 +20,7 @@ macro_rules! labels {
     ($($variant:ident => $en:literal, $es:literal;)*) => {
         /// One label of the AI panel.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[allow(clippy::enum_variant_names)]
         pub enum Label {
             $($variant),*
         }

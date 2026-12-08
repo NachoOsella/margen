@@ -19,10 +19,10 @@ pub mod tools;
 
 mod sha256;
 
-pub use context::*;
-pub use error::{AiError, TransportError};
 pub use agent::*;
 pub use client::*;
+pub use context::*;
+pub use error::{AiError, TransportError};
 pub use ollama::{OLLAMA_DEFAULT_BASE, OllamaClient};
 pub use openai::{OPENAI_API_BASE, OpenAiApiKeyClient, OpenAiSiwcClient, SiwcSession, rank_models};
 pub use pedagogy::*;
