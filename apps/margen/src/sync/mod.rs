@@ -23,6 +23,12 @@
 mod connect;
 mod engine;
 mod history;
+#[allow(
+    dead_code,
+    reason = "memory keyring is available for headless integrations"
+)]
+pub mod keyring;
+mod oauth;
 mod redact;
 pub mod strings;
 pub mod view;
@@ -31,7 +37,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use core_config::{GithubCredential, commands as ids};
+use core_config::{GithubAuthKind, GithubCredential, commands as ids};
 use core_github::{DeviceCode, PairingScopeReport, Repo, Token, TokenPoll};
 
 use connect::BranchError;
@@ -44,6 +50,7 @@ use crate::State;
 use crate::commands::Command;
 
 pub use engine::{PendingChanges, Progress, SyncSummary};
+pub use oauth::{LinkSelection, OAuthFailure, OAuthLinkState, OAuthPhase};
 
 /// The environment variable that overrides the GitHub OAuth app's public client id.
 ///
@@ -346,6 +353,25 @@ pub enum Event {
     /// A branch was created on GitHub. The pair is the repository it was created in and the
     /// branch name, in that order.
     BranchCreated(Result<(String, String), BranchError>),
+    OAuthUrlReady(OAuthPhase),
+    OAuthPickupPending,
+    OAuthSignedIn {
+        user: core_github::User,
+        credential_ref: String,
+        scopes: Vec<String>,
+    },
+    OAuthReposLoaded(core_github::PrivateRepoList),
+    OAuthRepoCreated(core_github::RepoInfo),
+    OAuthLinked {
+        credential: GithubCredential,
+        folder: Option<PathBuf>,
+    },
+    OAuthSignedOut,
+    OAuthFailed(OAuthFailure),
+    OAuthRuntimeReconnect {
+        credential_ref: String,
+        generation: u64,
+    },
 }
 
 /// Work the shell starts after [`SyncUi::apply`] returns.
@@ -355,6 +381,25 @@ pub enum Event {
 pub enum Effect {
     /// Ask GitHub for a device code.
     RequestCode,
+    StartOAuthLogin,
+    PollOAuthPickup,
+    ListOAuthRepos {
+        credential_ref: String,
+        account_id: u64,
+    },
+    CreateOAuthPrivateRepo {
+        credential_ref: String,
+        account_id: u64,
+        name: String,
+        description: Option<String>,
+    },
+    LinkOAuthTarget {
+        selection: Box<LinkSelection>,
+        folder: Option<PathBuf>,
+    },
+    SignOutOAuth {
+        revoke_github: bool,
+    },
     /// Poll the current device code once, `after` seconds from now.
     Poll {
         /// Seconds to wait first.
@@ -429,6 +474,9 @@ pub struct SyncUi {
     pub open: bool,
     /// The state machine's current phase.
     pub phase: Phase,
+    pub oauth: OAuthLinkState,
+    /// The OAuth picker's text inputs, mirrored into [`OAuthLinkState`].
+    pub oauth_fields: OAuthFields,
     /// The GitHub link: repository, branch, account and token.
     credential: GithubCredential,
     /// Local changes waiting to be pushed.
@@ -500,6 +548,44 @@ impl Default for SyncUi {
     }
 }
 
+/// The editable inputs of the OAuth link flow. Typing writes through to [`OAuthLinkState`];
+/// [`SyncUi::sync_oauth_fields`] rebuilds an input when the state changed underneath it.
+#[derive(Default)]
+pub struct OAuthFields {
+    pub query: TextEdit,
+    pub branch: TextEdit,
+    pub repo_name: TextEdit,
+    pub repo_description: TextEdit,
+    /// The destination folder typed for Open from GitHub.
+    pub folder: TextEdit,
+    /// Whether the create-a-private-repository form is expanded.
+    pub create_open: bool,
+}
+
+impl SyncUi {
+    /// Brings the OAuth inputs back in line with the link state after a reset or a selection.
+    pub fn sync_oauth_fields(&mut self) {
+        let oauth = &self.oauth;
+        let fields = &mut self.oauth_fields;
+        for (edit, value) in [
+            (&mut fields.query, &oauth.repo_query),
+            (&mut fields.branch, &oauth.selected_branch),
+            (&mut fields.repo_name, &oauth.new_repo_name),
+            (&mut fields.repo_description, &oauth.new_repo_description),
+        ] {
+            if edit.text != *value {
+                *edit = edit_of(value);
+            }
+        }
+        if matches!(oauth.phase, OAuthPhase::Idle | OAuthPhase::NeedsReconnect) {
+            fields.create_open = false;
+            if !fields.folder.text.is_empty() {
+                fields.folder = TextEdit::default();
+            }
+        }
+    }
+}
+
 fn edit_of(value: &str) -> TextEdit {
     let mut edit = TextEdit::default();
     edit.replace_text(value);
@@ -513,6 +599,8 @@ impl SyncUi {
         Self {
             open: false,
             phase: Phase::SignedOut,
+            oauth: OAuthLinkState::default(),
+            oauth_fields: OAuthFields::default(),
             repository_field: edit_of(&credential.repository),
             branch_field: edit_of(&credential.branch),
             pat_field: TextEdit::default().secure(),
@@ -570,6 +658,9 @@ impl SyncUi {
     pub fn attach(&mut self, root: PathBuf, persist: bool) {
         self.root = Some(root.clone());
         self.persist = persist;
+        self.auth_attempt += 1;
+        self.worker.oauth.reset(self.auth_attempt);
+        self.oauth = OAuthLinkState::default();
         self.worker = self.worker.fresh();
         self.poll_in_flight = false;
         self.idle_push_at = None;
@@ -610,6 +701,11 @@ impl SyncUi {
         self.credential.is_linked() && !self.credential.repository.is_empty()
     }
 
+    #[allow(dead_code, reason = "used by the desktop OAuth view when wired")]
+    pub fn github_auth_kind(&self) -> GithubAuthKind {
+        self.credential.auth_kind
+    }
+
     /// The account login, when GitHub reported one.
     pub fn login(&self) -> Option<&str> {
         self.credential.login.as_deref()
@@ -641,7 +737,7 @@ impl SyncUi {
             self.pending = Pending::Counting;
         }
         let mut effects = vec![Effect::Scan];
-        if self.is_linked() && !matches!(self.scope, Scope::Checked(_)) {
+        if self.can_check_pairing_scope() && !matches!(self.scope, Scope::Checked(_)) {
             // The scope only moves with the token or the target, so a known answer stays.
             self.scope = Scope::Checking;
             self.scope_error = None;
@@ -668,7 +764,7 @@ impl SyncUi {
                     Phase::SignedOut
                 };
                 let mut effects = vec![Effect::Scan];
-                if linked && self.open {
+                if self.can_check_pairing_scope() && self.open {
                     // The panel opened before the credential file was read; check its scope now.
                     self.scope = Scope::Checking;
                     self.scope_error = None;
@@ -719,7 +815,7 @@ impl SyncUi {
                 self.error = None;
                 self.pending = Pending::Counting;
                 let mut effects = vec![Effect::Scan];
-                if self.is_linked() {
+                if self.can_check_pairing_scope() {
                     self.scope = Scope::Checking;
                     effects.push(Effect::CheckScope);
                 }
@@ -752,7 +848,7 @@ impl SyncUi {
                 match result {
                     Ok(()) => {
                         self.error = None;
-                        if self.scope == Scope::Checking && self.is_linked() {
+                        if self.scope == Scope::Checking && self.can_check_pairing_scope() {
                             return vec![Effect::CheckScope];
                         }
                     }
@@ -1006,6 +1102,11 @@ impl SyncUi {
             Event::BranchCreated(result) => {
                 self.creating_branch = false;
                 match result {
+                    Ok((_, branch)) if self.credential.uses_keyring() => {
+                        // Branch creation does not approve moving the vault's sync target.
+                        self.notice = Some(strings::branch_created(&branch));
+                        self.error = None;
+                    }
                     Ok((repository, branch)) => {
                         let moved = self.credential.repository != repository;
                         self.credential.repository = repository.clone();
@@ -1031,6 +1132,15 @@ impl SyncUi {
                 }
                 vec![]
             }
+            oauth @ (Event::OAuthUrlReady(_)
+            | Event::OAuthPickupPending
+            | Event::OAuthSignedIn { .. }
+            | Event::OAuthReposLoaded(_)
+            | Event::OAuthRepoCreated(_)
+            | Event::OAuthLinked { .. }
+            | Event::OAuthSignedOut
+            | Event::OAuthFailed(_)
+            | Event::OAuthRuntimeReconnect { .. }) => self.apply_oauth(oauth),
         }
     }
 
@@ -1065,7 +1175,14 @@ impl SyncUi {
                 self.phase = Phase::Saving;
                 let credential = GithubCredential {
                     token: token.expose().to_owned(),
-                    scopes: scope.split_whitespace().map(str::to_owned).collect(),
+                    scopes: scope
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    auth_kind: GithubAuthKind::DeviceFlow,
+                    account_id: None,
+                    credential_ref: None,
                     login: None,
                     ..self.credential.clone()
                 };
@@ -1079,7 +1196,7 @@ impl SyncUi {
     pub fn submit_pat(&mut self) -> Vec<Effect> {
         let token = self.pat_field.text.trim().to_owned();
         self.pat_field.replace_text("");
-        if self.phase.is_running() || self.phase.is_waiting() {
+        if self.credential.uses_keyring() || self.phase.is_running() || self.phase.is_waiting() {
             return vec![];
         }
         if token.is_empty() {
@@ -1104,6 +1221,10 @@ impl SyncUi {
         {
             credential.last_synced_at = None;
         }
+        self.oauth_cancel();
+        credential.auth_kind = GithubAuthKind::FineGrainedPat;
+        credential.account_id = None;
+        credential.credential_ref = None;
         credential.token = token;
         credential.login = None;
         credential.scopes.clear();
@@ -1116,7 +1237,7 @@ impl SyncUi {
 
     /// Starts the device flow. Refused while a sync runs or a write is under way.
     pub fn request_sign_in(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() || self.phase.is_waiting() {
+        if self.credential.uses_keyring() || self.phase.is_running() || self.phase.is_waiting() {
             return vec![];
         }
         self.error = None;
@@ -1127,7 +1248,7 @@ impl SyncUi {
             self.fail(message);
             return vec![];
         }
-        self.auth_attempt += 1;
+        self.oauth_cancel();
         self.phase = Phase::RequestingCode;
         vec![Effect::RequestCode]
     }
@@ -1185,8 +1306,14 @@ impl SyncUi {
             self.fail(Label::SignInFirst.text());
             return vec![];
         }
-        // A target typed but not committed still counts: the person pressed Sync, not Return.
-        if let Err(message) = self.capture_target() {
+        if self.oauth.reconnect_required {
+            self.fail(OAuthFailure::NeedsReconnect.to_string());
+            return vec![];
+        }
+        // Only the legacy flow accepts target fields without separate link review.
+        if !self.credential.uses_keyring()
+            && let Err(message) = self.capture_target()
+        {
             self.phase = Phase::Failed;
             self.fail(message);
             return vec![];
@@ -1232,9 +1359,13 @@ impl SyncUi {
 
     /// Removes the credential. Refused while a sync runs.
     pub fn request_sign_out(&mut self) -> Vec<Effect> {
+        if self.credential.uses_keyring() {
+            return self.oauth_sign_out(false);
+        }
         if self.phase.is_running() || self.phase.is_waiting() {
             return vec![];
         }
+        self.oauth_cancel();
         self.pairing.close();
         self.phase = Phase::Saving;
         vec![Effect::Forget]
@@ -1242,7 +1373,11 @@ impl SyncUi {
 
     /// Applies the repository and branch fields, writing the device file.
     pub fn save_target(&mut self) -> Vec<Effect> {
-        if self.phase.is_running() || self.phase.is_waiting() || !self.credential.is_linked() {
+        if self.phase.is_running()
+            || self.phase.is_waiting()
+            || !self.credential.is_linked()
+            || self.credential.uses_keyring()
+        {
             return vec![];
         }
         if let Err(message) = self.capture_target() {
@@ -1284,6 +1419,12 @@ impl SyncUi {
         }
         if let Err(message) = parse_target(&repository, &branch) {
             self.fail(message);
+            return vec![];
+        }
+        if self.credential.uses_keyring()
+            && !self.credential.repository.eq_ignore_ascii_case(&repository)
+        {
+            self.fail("Link the repository before creating a branch");
             return vec![];
         }
         if !self.credential.is_linked() {
@@ -1340,13 +1481,23 @@ impl SyncUi {
     /// Only a fine-grained token that can push to this private repository may travel to a
     /// browser, and only while nothing else is running or waiting on GitHub.
     pub fn can_pair_browser(&self) -> bool {
-        self.is_linked()
+        self.can_check_pairing_scope()
+            && !self
+                .credential
+                .scopes
+                .iter()
+                .flat_map(|scope| scope.split(|c: char| c == ',' || c.is_whitespace()))
+                .any(|scope| scope.eq_ignore_ascii_case("repo"))
             && !self.phase.is_running()
             && !self.phase.is_waiting()
             && matches!(
                 self.scope,
                 Scope::Checked(PairingScopeReport::SafeSingleRepo)
             )
+    }
+
+    fn can_check_pairing_scope(&self) -> bool {
+        self.is_linked() && !self.credential.uses_keyring()
     }
 
     /// Opens the pairing view. A credential or phase that may not pair leaves it closed.
@@ -1503,6 +1654,7 @@ impl SyncUi {
         self.auto_sync
             && self.is_linked()
             && self.can_start_sync()
+            && !self.oauth.reconnect_required
             && self.public_repository.is_none()
     }
 
@@ -1550,6 +1702,7 @@ impl SyncUi {
         let pending = matches!(&self.pending, Pending::Known(changes) if changes.total() > 0);
         if self.is_linked()
             && self.can_start_sync()
+            && !self.oauth.reconnect_required
             && self.public_repository.is_none()
             && (pending || self.idle_push_at.is_some())
         {
@@ -1689,9 +1842,9 @@ impl SyncUi {
             repository: "margen/notes".to_owned(),
             branch: "main".to_owned(),
             login: Some("octocat".to_owned()),
-            scopes: vec!["repo".to_owned()],
             token: "preview-token".to_owned(),
             last_synced_at: Some(now.saturating_sub(420)),
+            ..GithubCredential::default()
         });
         self.phase = Phase::Idle;
         self.pending = Pending::Known(PendingChanges {
@@ -1726,7 +1879,6 @@ impl SyncUi {
     /// placeholder credential [`SyncUi::preview_demo`] installs.
     pub fn preview_pairing(&mut self) {
         self.preview_demo();
-        self.scope = Scope::Checked(PairingScopeReport::SafeSingleRepo);
         self.open_pairing();
     }
 
@@ -1860,6 +2012,142 @@ pub fn commands() -> Vec<Command> {
     ]
 }
 
+#[allow(dead_code, reason = "used by the desktop OAuth view when wired")]
+impl State {
+    pub fn sync_oauth_open_consent(&mut self) {
+        self.sync_ui.oauth_consent(false);
+    }
+
+    pub fn sync_oauth_start_login(&mut self) {
+        for effect in self.sync_ui.oauth_start() {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    pub fn sync_oauth_cancel(&mut self) {
+        self.sync_ui.oauth_cancel();
+    }
+
+    pub fn sync_oauth_switch_account(&mut self) {
+        let remote_first = self.sync_ui.oauth.open_from_github_mode;
+        self.sync_ui.oauth_consent(remote_first);
+        if self.sync_ui.oauth.phase == OAuthPhase::ConsentReview {
+            self.sync_ui.oauth.choose_account = true;
+        }
+    }
+
+    pub fn sync_oauth_refresh_repos(&mut self) {
+        let oauth = &mut self.sync_ui.oauth;
+        if oauth.editing_link()
+            || matches!(
+                oauth.phase,
+                OAuthPhase::LoadingRepos | OAuthPhase::CreatingRepo | OAuthPhase::NeedsReconnect
+            )
+        {
+            return;
+        }
+        let Some((credential_ref, account)) =
+            oauth.credential_ref.clone().zip(oauth.account.as_ref())
+        else {
+            return;
+        };
+        let account_id = account.id;
+        oauth.phase = OAuthPhase::LoadingRepos;
+        oauth.failure = None;
+        self.run_sync_effect(Effect::ListOAuthRepos {
+            credential_ref,
+            account_id,
+        });
+    }
+
+    pub fn sync_oauth_select_repo(&mut self, full_name: &str) {
+        let oauth = &mut self.sync_ui.oauth;
+        if matches!(
+            oauth.phase,
+            OAuthPhase::SelectingRepo | OAuthPhase::ReviewingLink
+        ) && let Some(repo) = oauth
+            .repos
+            .iter()
+            .find(|repo| repo.full_name.eq_ignore_ascii_case(full_name))
+            .cloned()
+        {
+            let changed = self.sync_ui.credential.is_linked()
+                && (!self
+                    .sync_ui
+                    .credential
+                    .same_target(&repo.full_name, &repo.default_branch)
+                    || self.sync_ui.credential.account_id
+                        != oauth.account.as_ref().map(|account| account.id));
+            oauth.select(repo);
+            oauth.pending_switch_warning = changed
+                && matches!(&self.sync_ui.pending, Pending::Known(changes) if changes.total() > 0);
+        }
+    }
+
+    pub fn sync_oauth_create_private_repo(&mut self) {
+        let oauth = &mut self.sync_ui.oauth;
+        if !matches!(
+            oauth.phase,
+            OAuthPhase::SelectingRepo | OAuthPhase::ReviewingLink
+        ) {
+            return;
+        }
+        let Some((credential_ref, account)) =
+            oauth.credential_ref.clone().zip(oauth.account.as_ref())
+        else {
+            return;
+        };
+        let name = oauth.new_repo_name.trim().to_owned();
+        let description = oauth.new_repo_description.trim();
+        let account_id = account.id;
+        let description = (!description.is_empty()).then(|| description.to_owned());
+        oauth.phase = OAuthPhase::CreatingRepo;
+        self.run_sync_effect(Effect::CreateOAuthPrivateRepo {
+            credential_ref,
+            account_id,
+            name,
+            description,
+        });
+    }
+
+    pub fn sync_oauth_confirm_link(&mut self, allow_target_change: bool) {
+        if self
+            .panes
+            .iter()
+            .flat_map(|pane| &pane.tabs)
+            .any(|tab| tab.editor.dirty || tab.editor.in_flight != 0 || tab.editor.conflict)
+        {
+            self.sync_ui.oauth.failure = Some(OAuthFailure::Local(
+                "Save the open notes before changing the GitHub link".into(),
+            ));
+            return;
+        }
+        if let Some(effect) = self.sync_ui.oauth_link_effect(None, allow_target_change) {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    pub fn sync_oauth_start_open_from_github(&mut self) {
+        self.sync_ui.oauth_consent(true);
+    }
+
+    pub fn sync_oauth_finish_open_from_github(&mut self, folder: PathBuf) {
+        if let Some(effect) = self.sync_ui.oauth_link_effect(Some(folder), false) {
+            self.run_sync_effect(effect);
+        }
+    }
+
+    pub fn sync_oauth_reconnect(&mut self) {
+        self.sync_oauth_open_consent();
+    }
+
+    pub fn sync_oauth_sign_out(&mut self, revoke_github: bool) {
+        for effect in self.sync_ui.oauth_sign_out(revoke_github) {
+            self.run_sync_effect(effect);
+        }
+    }
+}
+
 impl State {
     /// Adds the sync events to the shell's poll. Returns whether anything changed.
     pub(crate) fn poll_sync(&mut self) -> bool {
@@ -1877,6 +2165,7 @@ impl State {
             }
         }
         self.sync_ui.now = engine::unix_now();
+        self.sync_ui.sync_oauth_fields();
         if self.sync_ui.take_refresh() {
             self.refresh_after_sync();
         }
@@ -1888,6 +2177,10 @@ impl State {
         self.sync_ui.clock = now;
         let previous = self.sync_ui.phase;
         let mut changed = self.poll_sync();
+        self.open_oauth_browser(tx);
+        if let Some(folder) = self.sync_ui.oauth.open_folder.take() {
+            self.switch_vault(folder, tx);
+        }
         if self.sync_ui.open && previous.is_waiting() && previous != self.sync_ui.phase {
             self.focus_sync_panel(tx);
         }
@@ -1905,6 +2198,38 @@ impl State {
             }
         }
         changed
+    }
+
+    fn open_oauth_browser(&mut self, tx: &mut Tx) {
+        if !std::mem::take(&mut self.sync_ui.oauth.browser_pending) {
+            return;
+        }
+        let OAuthPhase::WaitingForBrowser { authorize_url, .. } = &self.sync_ui.oauth.phase else {
+            return;
+        };
+        let attempt = self.sync_ui.auth_attempt;
+        let result = tx.open_url_then(authorize_url, move |state: &mut State, result, _| {
+            if result.is_err() {
+                state.oauth_browser_failed(attempt);
+            }
+        });
+        if result.is_err() {
+            self.oauth_browser_failed(attempt);
+        }
+    }
+
+    fn oauth_browser_failed(&mut self, attempt: u64) {
+        if self.sync_ui.auth_attempt == attempt
+            && matches!(
+                self.sync_ui.oauth.phase,
+                OAuthPhase::WaitingForBrowser { .. }
+            )
+        {
+            self.sync_ui.oauth_cancel();
+            self.sync_ui.oauth.fail(OAuthFailure::Local(
+                "Could not open GitHub in the browser".into(),
+            ));
+        }
     }
 
     /// Shows the panel and focuses its primary action.
@@ -1927,7 +2252,12 @@ impl State {
 
     fn focus_sync_panel(&self, tx: &mut Tx) {
         let key = match self.sync_ui.phase {
-            Phase::SignedOut if self.sync_ui.root().is_some() => "sync:repository",
+            Phase::SignedOut
+                if self.sync_ui.root().is_some() && self.sync_ui.oauth.show_pat_fallback =>
+            {
+                "sync:repository"
+            }
+            Phase::SignedOut if self.sync_ui.root().is_some() => "sync:oauth:start",
             Phase::LoadingLink | Phase::Saving => "sync:close",
             Phase::RequestingCode => "sync:cancel",
             Phase::Awaiting => "sync:open-page",
@@ -2185,12 +2515,13 @@ impl State {
             device: engine::device_name(),
             now: std::time::SystemTime::now(),
         };
-        let token = Token::new(credential.token.clone());
+        let sync_credential = credential.clone();
+        let worker = self.sync_ui.worker();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new()
             .name("margen-sync-flush".to_owned())
             .spawn(move || {
-                let _ = done_tx.send(sync_task(&run, token, |_| {}));
+                let _ = done_tx.send(sync_task(&worker, &run, &sync_credential, |_| {}));
             })
             .is_ok()
             && let Ok(result) = done_rx.recv_timeout(std::time::Duration::from_secs(3))
@@ -2211,10 +2542,27 @@ impl State {
         if !self.persist {
             return;
         }
-        let Some(root) = self.sync_ui.root().map(Path::to_path_buf) else {
-            return;
-        };
+        let root = self.sync_ui.root().map(Path::to_path_buf);
         let worker = self.sync_ui.worker();
+        if matches!(
+            effect,
+            Effect::StartOAuthLogin
+                | Effect::PollOAuthPickup
+                | Effect::ListOAuthRepos { .. }
+                | Effect::CreateOAuthPrivateRepo { .. }
+                | Effect::LinkOAuthTarget { .. }
+                | Effect::SignOutOAuth { .. }
+        ) {
+            oauth::spawn_job(
+                worker,
+                self.sync_ui.auth_attempt,
+                root,
+                self.sync_ui.credential.clone(),
+                effect,
+            );
+            return;
+        }
+        let Some(root) = root else { return };
         match effect {
             Effect::RequestCode => spawn_request_code(worker, self.sync_ui.auth_attempt),
             Effect::Poll { after } => {
@@ -2251,6 +2599,7 @@ impl State {
             Effect::CreateBranch { repository, branch } => {
                 spawn_create_branch(worker, self.sync_ui.credential.clone(), repository, branch)
             }
+            _ => unreachable!("OAuth effects are dispatched separately"),
         }
     }
 }
@@ -2260,6 +2609,7 @@ impl State {
 pub struct Worker {
     inner: Arc<Mutex<WorkerInner>>,
     credential: CredentialGate,
+    oauth: Arc<oauth::LoginAttempt>,
 }
 
 /// Serialises every write and removal of the credential file.
@@ -2289,6 +2639,25 @@ impl CredentialGate {
             return Ok(false);
         }
         engine::write_credential(root, credential).map(|()| true)
+    }
+
+    fn link_oauth(
+        &self,
+        root: &Path,
+        secret: &keyring::StoredOAuthSecret,
+        selection: &LinkSelection,
+    ) -> Result<GithubCredential, OAuthFailure> {
+        let started = self.generation();
+        let credential = engine::oauth_link(root, secret, selection)?;
+        let mut generation = self.generation.lock().unwrap();
+        if *generation != started {
+            return Err(OAuthFailure::Local(
+                "The GitHub link changed during review".into(),
+            ));
+        }
+        engine::write_credential(root, &credential).map_err(OAuthFailure::Local)?;
+        *generation += 1;
+        Ok(credential)
     }
 
     /// Removes the credential file and supersedes every write started before.
@@ -2397,12 +2766,45 @@ fn poll_task(client_id: String, code: &DeviceCode) -> Result<TokenPoll, String> 
 }
 
 fn sync_task(
+    worker: &Worker,
     run: &engine::Run,
-    token: Token,
+    credential: &GithubCredential,
     progress: impl FnMut(engine::Progress),
 ) -> Result<SyncSummary, engine::SyncFailure> {
-    let http = http().map_err(engine::SyncFailure::Local)?;
-    blocking(engine::sync(http, token, run, progress)).map_err(engine::SyncFailure::Local)?
+    let token = Token::new(credential.token.clone());
+    let result = if credential.uses_keyring() {
+        with_runtime_http(worker, credential, |http| {
+            blocking(engine::sync_with_policy(http, token, run, true, progress))
+        })
+        .and_then(|result| result)
+    } else {
+        http().and_then(|http| blocking(engine::sync(http, token, run, progress)))
+    };
+    result.map_err(engine::SyncFailure::Local)?
+}
+
+fn with_runtime_http<T>(
+    worker: &Worker,
+    credential: &GithubCredential,
+    run: impl FnOnce(&oauth::OAuthHttp<'_, core_github::ReqwestHttp>) -> T,
+) -> Result<T, String> {
+    let reference = credential
+        .credential_ref
+        .as_deref()
+        .filter(|_| credential.uses_keyring());
+    let transport = oauth::desktop_http(reference, credential.account_id)
+        .map_err(|failure| failure.to_string())?;
+    let generation = worker.credential.generation();
+    let result = run(&transport);
+    if transport.needs_reconnect()
+        && let Some(reference) = reference
+    {
+        worker.deliver(Event::OAuthRuntimeReconnect {
+            credential_ref: reference.to_owned(),
+            generation,
+        });
+    }
+    Ok(result)
 }
 
 /// Redacts a task-thread message with the token that produced it.
@@ -2563,10 +2965,9 @@ fn spawn_sync(worker: Worker, root: PathBuf, credential: GithubCredential) {
         device: engine::device_name(),
         now: std::time::SystemTime::now(),
     };
-    let token = Token::new(credential.token.clone());
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-run", move || {
-        let event = match sync_task(&run, token, |progress| {
+        let event = match sync_task(&task, &run, &credential, |progress| {
             task.deliver(Event::SyncProgress(progress));
         }) {
             Ok(mut summary) => {
@@ -2618,23 +3019,29 @@ async fn check_remote<H: core_github::HttpClient>(
 
 fn spawn_remote_check(worker: Worker, credential: GithubCredential, etag: Option<String>) {
     let task = worker.clone();
-    let result =
-        rune::task::spawn("margen-sync-ref", move || {
-            let checked = http().and_then(|http| {
-                blocking(async {
-                    tokio::time::timeout(
-                        REF_REQUEST_TIMEOUT,
-                        check_remote(http, &credential, etag.as_deref()),
-                    )
-                    .await
-                    .map_err(|_| "GitHub request failed: remote check timed out".to_owned())?
-                    .map_err(|error| error.to_string())
-                })?
-            });
-            task.deliver(checked.unwrap_or_else(|message| {
+    let result = rune::task::spawn("margen-sync-ref", move || {
+        let checked = with_runtime_http(&task, &credential, |http| {
+            blocking(async {
+                let check = check_remote(http, &credential, etag.as_deref());
+                if credential.uses_keyring() {
+                    // The transport bounds each request. Do not cancel a refresh between
+                    // rotating the token and storing its replacement.
+                    check.await
+                } else {
+                    tokio::time::timeout(REF_REQUEST_TIMEOUT, check)
+                        .await
+                        .map_err(|_| "GitHub request failed: remote check timed out".to_owned())?
+                }
+                .map_err(|error| error.to_string())
+            })?
+        })
+        .and_then(|result| result);
+        task.deliver(
+            checked.unwrap_or_else(|message| {
                 Event::RemoteCheckFailed(redact_with(&credential, message))
-            }));
-        });
+            }),
+        );
+    });
     if let Err(error) = result {
         worker.deliver(Event::RemoteCheckFailed(error.to_string()));
     }
@@ -2742,15 +3149,18 @@ fn spawn_history(worker: Worker, credential: GithubCredential, path: String) {
     let request_path = path.clone();
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-history", move || {
-        let loaded = flatten(http().and_then(|http| {
-            blocking(history::list_commits(
-                http,
-                token,
-                &repo,
-                &branch,
-                &request_path,
-            ))
-        }));
+        let loaded = flatten(
+            with_runtime_http(&task, &credential, |http| {
+                blocking(history::list_commits(
+                    http,
+                    token,
+                    &repo,
+                    &branch,
+                    &request_path,
+                ))
+            })
+            .and_then(|result| result),
+        );
         let event = match loaded {
             Ok(entries) => Event::HistoryLoaded {
                 path: request_path,
@@ -2792,7 +3202,7 @@ fn spawn_version(
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-version", move || {
         let loaded = flatten_error(
-            http().and_then(|http| {
+            with_runtime_http(&task, &credential, |http| {
                 blocking(history::version_at(
                     http,
                     token,
@@ -2801,7 +3211,8 @@ fn spawn_version(
                     &loaded_sha,
                     &current,
                 ))
-            }),
+            })
+            .and_then(|result| result),
             VersionError::Remote,
         );
         let event = match loaded {
@@ -2864,8 +3275,10 @@ fn spawn_create_branch(
     let task = worker.clone();
     let result = rune::task::spawn("margen-sync-branch", move || {
         let created = flatten_error(
-            http()
-                .and_then(|http| blocking(connect::create_branch(http, token, &repo, &requested))),
+            with_runtime_http(&task, &credential, |http| {
+                blocking(connect::create_branch(http, token, &repo, &requested))
+            })
+            .and_then(|result| result),
             BranchError::Remote,
         );
         let event = match created {

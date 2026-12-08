@@ -6,7 +6,45 @@
 //! can name the first two in the active language and only pass the remote text through the
 //! redaction step.
 
-use core_github::{GithubClient, GithubError, HttpClient, PairingScopeReport, Repo, Token};
+use core_github::{
+    CreateRepoRequest, GithubClient, GithubError, HttpClient, PairingScopeReport, PrivateRepoList,
+    Repo, RepoInfo, Token,
+};
+
+pub(super) async fn list_private_repos(
+    http: impl HttpClient,
+) -> core_github::Result<PrivateRepoList> {
+    GithubClient::new(http, Token::new(""))
+        .list_private_repos(20)
+        .await
+}
+
+pub(super) async fn create_private_repo(
+    http: impl HttpClient,
+    request: &CreateRepoRequest,
+) -> core_github::Result<RepoInfo> {
+    GithubClient::new(http, Token::new(""))
+        .create_private_repo(request)
+        .await
+}
+
+pub(super) async fn verify_private_repo(
+    http: impl HttpClient,
+    slug: &str,
+    branch: &str,
+) -> core_github::Result<RepoInfo> {
+    let repo = Repo::parse(slug)?;
+    let client = GithubClient::new(http, Token::new(""));
+    let info = client.repo(&repo).await?;
+    if info.is_selectable_private() && (info.permissions.is_none() || info.can_push()) {
+        match client.get_ref(&repo, branch, None).await {
+            Ok(_) => {}
+            Err(GithubError::EmptyRepository { .. }) if branch == info.default_branch => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(info)
+}
 
 /// Why a branch could not be created from the panel.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -24,7 +24,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_config::{GITHUB_CREDENTIAL_PATH, GithubCredential};
+use core_config::{GITHUB_CREDENTIAL_PATH, GithubAuthKind, GithubCredential};
 use core_github::{Batch, FileChange, GithubClient, GithubError, HttpClient, Repo, Token, Tree};
 use core_sync::{
     BlobCache, Change, ChangeKind, MERGEABLE_EXTENSIONS, PlanAction, PlanInput, Side, StateUpdate,
@@ -33,7 +33,8 @@ use core_sync::{
 };
 use core_vault::{LocalFs, ReplaceOutcome, Storage, VaultPath};
 
-use super::ConflictChoice;
+use super::keyring::StoredOAuthSecret;
+use super::{ConflictChoice, OAuthFailure};
 
 use crate::vault::block_on;
 
@@ -339,6 +340,96 @@ pub fn write_credential(root: &Path, credential: &GithubCredential) -> Result<()
     restrict_to_owner(root)
 }
 
+/// Validates a reviewed link without modifying the existing baseline or notes.
+pub(super) fn oauth_link(
+    root: &Path,
+    secret: &StoredOAuthSecret,
+    selection: &super::oauth::LinkSelection,
+) -> Result<GithubCredential, OAuthFailure> {
+    let super::oauth::LinkSelection {
+        credential_ref,
+        repo,
+        branch,
+        account,
+        allow_target_change,
+        remote_first,
+    } = selection;
+    if secret.account_id != Some(account.id)
+        || *credential_ref != super::keyring::credential_ref_for_account(account.id)
+    {
+        return Err(OAuthFailure::NeedsReconnect);
+    }
+    let parsed = Repo::parse(&repo.full_name)?;
+    if !repo.is_selectable_private() {
+        return Err(OAuthFailure::Local(
+            "Select an active private repository".into(),
+        ));
+    }
+    check_push_access(&parsed, repo).map_err(|error| OAuthFailure::Local(error.to_string()))?;
+    super::parse_target(&repo.full_name, branch).map_err(OAuthFailure::Local)?;
+
+    let previous = read_credential(root).map_err(OAuthFailure::Local)?;
+    let fs = LocalFs::open(root).map_err(|error| OAuthFailure::Local(error.to_string()))?;
+    let state = read_state(&fs).map_err(|error| OAuthFailure::Local(error.to_string()))?;
+    let same_account = previous.account_id.map_or_else(
+        || {
+            previous
+                .login
+                .as_deref()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&account.login))
+        },
+        |id| id == account.id,
+    );
+    let same_target = previous.same_target(&repo.full_name, branch);
+    let target = state.target().filter(|target| {
+        target.repository.eq_ignore_ascii_case(&repo.full_name) && target.branch == *branch
+    });
+    let baseline_moves = state.target().is_some() && target.is_none();
+    if *remote_first
+        || !allow_target_change
+            && (baseline_moves || previous.is_linked() && !(same_target && same_account))
+    {
+        let ignore = read_ignore(&fs).map_err(|error| OAuthFailure::Local(error.to_string()))?;
+        let local = collect_local(root, &ignore).map_err(OAuthFailure::Local)?;
+        if *remote_first {
+            if previous.is_linked()
+                || state.target().is_some()
+                || !local.complete
+                || !local.files.is_empty()
+            {
+                return Err(OAuthFailure::Local(
+                    "Choose a new or empty vault folder".into(),
+                ));
+            }
+        } else {
+            let blobs = local
+                .files
+                .into_iter()
+                .map(|(path, bytes)| (path, blob_sha(&bytes)))
+                .collect();
+            let previous_target =
+                SyncTarget::new(previous.repository.clone(), previous.branch.clone());
+            let baseline = state.target().unwrap_or(&previous_target);
+            if !local.complete || count_pending(&blobs, &state, baseline, &ignore).total() > 0 {
+                return Err(OAuthFailure::TargetSwitchBlocked);
+            }
+        }
+    }
+    Ok(GithubCredential {
+        auth_kind: GithubAuthKind::OAuthKeyring,
+        credential_ref: Some(credential_ref.clone()),
+        account_id: Some(account.id),
+        login: Some(account.login.clone()),
+        repository: target.map_or_else(|| parsed.slug(), |target| target.repository.clone()),
+        branch: branch.clone(),
+        scopes: secret.scopes.clone(),
+        last_synced_at: (same_target && same_account && !baseline_moves)
+            .then_some(previous.last_synced_at)
+            .flatten(),
+        token: String::new(),
+    })
+}
+
 /// Where the repositories this device may upload to although they are public are listed.
 pub const PUBLIC_CONFIRMATION_PATH: &str = ".app/local/public-repositories.txt";
 
@@ -582,7 +673,7 @@ pub async fn account<H: HttpClient>(
 fn check_push_access(repo: &Repo, info: &core_github::RepoInfo) -> Result<(), SyncFailure> {
     if info
         .permissions
-        .is_some_and(|permissions| !permissions.push)
+        .is_some_and(|permissions| !permissions.push && !permissions.admin)
     {
         return Err(SyncFailure::Refused(format!(
             "the account cannot push to {repo}"
@@ -596,6 +687,16 @@ pub async fn sync<H: HttpClient>(
     http: H,
     token: Token,
     run: &Run,
+    progress: impl FnMut(Progress),
+) -> Result<SyncSummary, SyncFailure> {
+    sync_with_policy(http, token, run, false, progress).await
+}
+
+pub(super) async fn sync_with_policy<H: HttpClient>(
+    http: H,
+    token: Token,
+    run: &Run,
+    private_only: bool,
     mut progress: impl FnMut(Progress),
 ) -> Result<SyncSummary, SyncFailure> {
     progress(Progress::ReadingVault);
@@ -617,6 +718,11 @@ pub async fn sync<H: HttpClient>(
     progress(Progress::CheckingGitHub);
     let info = client.repo(&run.repo).await?;
     check_push_access(&run.repo, &info)?;
+    if private_only && !info.is_selectable_private() {
+        return Err(SyncFailure::Refused(
+            "An OAuth link requires an active private repository".to_owned(),
+        ));
+    }
     if !info.private && !public_confirmed(root, &run.repo) {
         return Err(SyncFailure::PublicRepository(run.repo.to_string()));
     }

@@ -1048,3 +1048,182 @@ fn decode_component(value: &str) -> String {
         .replace("%20", " ")
         .replace("%23", "#")
 }
+
+fn oauth_selection(
+    account_id: u64,
+    slug: &str,
+    branch: &str,
+) -> (super::super::oauth::LinkSelection, StoredOAuthSecret) {
+    let account = core_github::User {
+        id: account_id,
+        login: format!("account-{account_id}"),
+        name: None,
+    };
+    let repo = serde_json::from_value(
+        json!({"name": "vault", "full_name": slug, "private": true, "default_branch": branch}),
+    )
+    .unwrap();
+    let secret = StoredOAuthSecret {
+        access_token: "synthetic-access".into(),
+        refresh_token: Some("synthetic-refresh".into()),
+        expires_at: None,
+        refresh_expires_at: None,
+        account_id: Some(account_id),
+        login: Some(account.login.clone()),
+        scopes: vec!["repo".into()],
+    };
+    (
+        super::super::oauth::LinkSelection {
+            credential_ref: super::super::keyring::credential_ref_for_account(account_id),
+            repo,
+            branch: branch.into(),
+            account,
+            allow_target_change: false,
+            remote_first: false,
+        },
+        secret,
+    )
+}
+
+#[test]
+fn oauth_reauthorization_preserves_the_baseline_for_the_same_target() {
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path();
+    let (selection, mut secret) = oauth_selection(42, "o/vault", "journal");
+    let gate = super::super::CredentialGate::default();
+    let mut link = gate.link_oauth(root, &secret, &selection).unwrap();
+    link.last_synced_at = Some(NOW);
+    write_credential(root, &link).unwrap();
+    let mut state = SyncState::new();
+    state.set_target(SyncTarget::new("o/vault", "journal"));
+    state.set_blob(&VaultPath::new("Note.md").unwrap(), blob_sha(b"synced"));
+    write_state(&LocalFs::open(root).unwrap(), &state).unwrap();
+    let baseline = read(root, core_sync::SYNC_STATE_PATH).unwrap();
+    write(root, "Note.md", "pending local edit");
+    secret.access_token = "rotated-access".into();
+    let (different_case, _) = oauth_selection(42, "O/Vault", "journal");
+    let renewed = gate.link_oauth(root, &secret, &different_case).unwrap();
+    assert_eq!(renewed, link);
+    assert_eq!(
+        read(root, core_sync::SYNC_STATE_PATH).as_deref(),
+        Some(baseline.as_str())
+    );
+    assert_eq!(read(root, "Note.md").as_deref(), Some("pending local edit"));
+}
+
+#[test]
+fn oauth_link_checks_pending_edits_before_a_repo_branch_or_account_switch() {
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path();
+    let (old, secret) = oauth_selection(42, "o/vault", "main");
+    let gate = super::super::CredentialGate::default();
+    let link = gate.link_oauth(root, &secret, &old).unwrap();
+    let mut state = SyncState::new();
+    state.set_target(SyncTarget::new("o/vault", "main"));
+    // A pending deletion must also block a switch, even if the folder has no files.
+    state.set_blob(&VaultPath::new("Deleted.md").unwrap(), blob_sha(b"synced"));
+    write_state(&LocalFs::open(root).unwrap(), &state).unwrap();
+    for (id, slug, branch) in [
+        (43, "o/vault", "main"),
+        (42, "o/other", "main"),
+        (42, "o/vault", "next"),
+    ] {
+        let (selection, secret) = oauth_selection(id, slug, branch);
+        assert_eq!(
+            gate.link_oauth(root, &secret, &selection),
+            Err(OAuthFailure::TargetSwitchBlocked)
+        );
+        assert_eq!(read_credential(root).unwrap(), link);
+    }
+    let (mut selection, secret) = oauth_selection(42, "o/other", "next");
+    selection.allow_target_change = true;
+    let changed = gate.link_oauth(root, &secret, &selection).unwrap();
+    assert_eq!(changed.repository, "o/other");
+    assert_eq!(changed.branch, "next");
+    assert_eq!(
+        read_state(&LocalFs::open(root).unwrap()).unwrap().target(),
+        state.target()
+    );
+}
+
+#[test]
+fn remote_first_oauth_link_refuses_nonempty_vaults() {
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path();
+    write(root, "Local.md", "not for upload");
+    let (mut selection, secret) = oauth_selection(42, "o/vault", "main");
+    selection.remote_first = true;
+    assert!(matches!(
+        oauth_link(root, &secret, &selection),
+        Err(OAuthFailure::Local(_))
+    ));
+    assert!(!root.join(GITHUB_CREDENTIAL_PATH).exists());
+}
+
+struct OAuthRepoApi;
+
+impl HttpClient for OAuthRepoApi {
+    async fn request(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let private = json!({"name": "vault", "full_name": "o/vault", "private": true, "default_branch": "journal"});
+        match request.method {
+            Method::Get if request.url.ends_with("?page=2") => Ok(reply_with(
+                403,
+                json!({"message": "organization OAuth App access restrictions"}),
+                vec![("X-GitHub-SSO".into(), "required".into())],
+            )),
+            Method::Get => {
+                assert!(
+                    request
+                        .url
+                        .starts_with("https://api.github.com/user/repos?")
+                );
+                Ok(reply_with(
+                    200,
+                    json!([
+                        private,
+                        {"name": "archived", "full_name": "o/archived", "private": true, "archived": true, "default_branch": "main"},
+                        {"name": "public", "full_name": "o/public", "private": false, "default_branch": "main"}
+                    ]),
+                    vec![(
+                        "Link".into(),
+                        "<https://api.github.com/user/repos?page=2>; rel=\"next\"".into(),
+                    )],
+                ))
+            }
+            Method::Post => {
+                assert_eq!(request.url, "https://api.github.com/user/repos");
+                assert_eq!(
+                    body_of(&request),
+                    json!({"name": "vault", "description": "Notes", "private": true, "auto_init": false})
+                );
+                Ok(reply(201, private))
+            }
+            _ => panic!("unexpected request: {request:?}"),
+        }
+    }
+}
+
+#[test]
+fn oauth_repository_picker_loads_private_repos_and_creates_only_on_request() {
+    let repos = block_on(super::super::connect::list_private_repos(OAuthRepoApi)).unwrap();
+    assert_eq!(repos.repos.len(), 1);
+    assert_eq!(repos.repos[0].full_name, "o/vault");
+    assert_eq!(repos.skipped_public, 1);
+    assert_eq!(repos.skipped_archived, 1);
+    assert!(repos.org_restricted);
+    let created = block_on(super::super::connect::create_private_repo(
+        OAuthRepoApi,
+        &core_github::CreateRepoRequest {
+            name: "vault".into(),
+            description: Some("Notes".into()),
+        },
+    ))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (mut selection, secret) = oauth_selection(42, "o/vault", &created.default_branch);
+    selection.repo = created;
+    let link = super::super::CredentialGate::default()
+        .link_oauth(root.path(), &secret, &selection)
+        .unwrap();
+    assert_eq!(link.branch, "journal");
+}
