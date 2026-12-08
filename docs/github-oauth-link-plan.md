@@ -2,6 +2,31 @@
 
 Status: proposal. This changes the [no-server assumption in the PRD](prd.md#design-principles). It does not change where vaults are stored or how conflicts are resolved.
 
+## Implementation status
+
+Implemented on `feat/github-oauth-link`, not yet released. The scope change to the PRD is still a proposal until the release checks below pass.
+
+| Area | Where |
+| --- | --- |
+| Authentication service: web and desktop login, single-use desktop handoff, refresh, revoke, sessions, repository listing and creation, restricted vault proxy | [`services/github-auth/`](../services/github-auth/README.md) |
+| Desktop service client, S256 PKCE, private repository discovery and creation, ruleset and organization-restriction errors | `crates/core-github` |
+| `auth_kind = "oauth_keyring"` link metadata in `github.toml`, without tokens | `crates/core-config` |
+| `OAuthCookie` web sessions, `ServiceHttp` vault transport, session API client | `crates/core-web` |
+| Desktop sign-in, OS credential store, serialized refresh, picker, review, **Reconnect**, switch guard | `apps/margen/src/sync` |
+| Web sign-in, picker, **Create private repository**, **Advanced**, **Switch account**, **Reconnect**, sign-out with or without revocation | `apps/margen-web` |
+
+User documentation: [desktop sync](sync.md#sign-in-with-github) and [web sign-in](web.md#direct-github-sign-in).
+
+**Automated checks in the repository.** `npm --prefix services/github-auth test` runs the Worker against the D1 migration in in-memory SQLite with a fake GitHub. Rust tests cover the OAuth client and repository setup (`crates/core-github/tests/oauth.rs`, `repository_setup.rs`), the cookie transport (`crates/core-web/tests/oauth_http_tests.rs`), credential metadata round trips, and the desktop and web sign-in state. Headless Rune scenes in `apps/margen-web` cover the web sign-in, repository picker, review, and OAuth menu in English and Spanish, and desktop headless scenes in `apps/margen` (`sync-oauth-consent`, `sync-oauth-repos`, `sync-oauth-review`, `sync-oauth-reconnect`, `sync-oauth-repos-es`) cover the desktop OAuth flow. None of these talk to GitHub or Cloudflare.
+
+**Still required before production.**
+
+- Register real staging and production GitHub OAuth Apps and check the actual access and refresh token lifetimes with `offline_access`.
+- Deploy the Worker and D1 schema to staging and run the [service staging checklist](../services/github-auth/README.md#staging-checklist) with two test accounts, including organization restrictions, revocation, and replayed handoffs.
+- Sign in on a real phone browser: redirects, the `HttpOnly` cookie, **Reconnect** with unsynced notes and reviews, and both sign-out options. Confirm that no URL, IndexedDB entry, or log contains the token.
+- Measure sync volume, attachment sizes, and concurrent tabs against Workers and D1 limits before promising free operation, and add edge rate limits for `/api/auth/*`.
+- Run the desktop flow against staging on macOS, Linux, and Windows to exercise each credential store.
+
 ## What users do
 
 1. Select **Sign in with GitHub** in desktop Margen or Margen Web. GitHub shows its sign-in screen if needed and asks the user to authorize Margen on the first connection. No GitHub App installation, device code, personal token, or pairing QR is required in this flow.
