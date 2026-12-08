@@ -3137,6 +3137,215 @@ fn scene_notes_menu(state: &mut State) {
     );
 }
 
+/// The assistant's answer as chat Markdown: a heading, a fenced block with Copy and Insert,
+/// a `[[wikilink]]`, and `@` context chips waiting in the composer.
+fn scene_ai_panel(state: &mut State) {
+    ai::shell::scene(state, false);
+    if let Some(turn) = state.ai.ui.turns.first_mut() {
+        turn.context_label =
+            Some("Local LLMs make note-taking private again · 2,431 chars".to_owned());
+        turn.response = concat!(
+            "## The pitch in one line\n\n",
+            "Local models are now **good enough** to summarize and search notes on a laptop, ",
+            "so the privacy trade of cloud AI is optional.\n\n",
+            "- Hook: a privacy-conscious professional\n",
+            "- Shift: 7–12B models run on a two-year-old laptop\n\n",
+            "```sh\nollama run llama3.2 \"Summarize my note\"\n```\n\n",
+            "Compare it with [[Self-hosting is a design problem]].",
+        )
+        .to_owned();
+    }
+    state.ai.ui.context_chips = vec![
+        ai::mentions::ContextChip::Folder("Pitches".to_owned()),
+        ai::mentions::ContextChip::Tag("#privacy".to_owned()),
+    ];
+}
+
+/// An Agent turn with its tool trace expanded and an edit waiting for review as a diff.
+fn scene_ai_agent(state: &mut State) {
+    use ai::proposals::{ProposalStatus, ToolTraceItem};
+    ai::shell::scene(state, false);
+    state.ai.ui.mode = Some(core_config::AiMode::Agent);
+    let source = state
+        .active_editor()
+        .map(|editor| editor.text.text.clone())
+        .unwrap_or_default();
+    let old_text = "That peace is about to break.";
+    let edit = core_ai::EditNoteProposal {
+        path: PITCH_NOTE.to_owned(),
+        old_text: old_text.to_owned(),
+        new_text: "That peace is about to break, and the reason is hardware, not policy."
+            .to_owned(),
+        rationale: "States the thesis up front.".to_owned(),
+    };
+    let Ok(diff) = ai::diff::compute_edit_diff(PITCH_NOTE, &source, old_text, &edit.new_text)
+    else {
+        return;
+    };
+    let step = |call_id: &str, name: &str, summary: &str, detail: Option<&str>| ToolTraceItem {
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        summary: summary.to_owned(),
+        detail: detail.map(str::to_owned),
+        is_error: false,
+        in_progress: false,
+    };
+    state.ai.ui.turns = vec![ai::ChatTurn {
+        prompt: "Tighten the second paragraph".to_owned(),
+        display_prompt: "Tighten the second paragraph".to_owned(),
+        context_label: Some("Local LLMs make note-taking private again".to_owned()),
+        response: "I read the note and its backlinks. The second paragraph buries the thesis; \
+                   here is a sharper opening line for your review."
+            .to_owned(),
+        completed: true,
+        tool_steps: vec![
+            step(
+                "c1",
+                "read_note",
+                "Read the pitch · 38 lines",
+                Some("Pitches/Local LLMs…"),
+            ),
+            step("c2", "get_backlinks", "2 backlinks", None),
+            step("c3", "propose_edit_note", "Proposed an edit", None),
+        ],
+        trace_expanded: true,
+        proposals: vec![ai::UiProposal {
+            id: 1,
+            kind: ai::tools::ToolProposal::EditNote(edit, diff),
+            status: ProposalStatus::Pending,
+            revealed_hints: 0,
+            cards_queued: false,
+            applying: false,
+        }],
+        ..ai::ChatTurn::default()
+    }];
+}
+
+/// An Exam coach turn: a quiz question with one hint shown, then the rubric grade of an answer.
+fn scene_ai_quiz(state: &mut State) {
+    ai::shell::scene(state, false);
+    state.ai.ui.pedagogy = Some(core_config::AiPedagogy::ExamCoach);
+    let quiz = core_ai::QuizQuestionProposal {
+        question: "Why is local inference a business problem rather than a technical one?"
+            .to_owned(),
+        source_paths: vec![PITCH_NOTE.to_owned()],
+        hints: vec![
+            "Think about how cloud features are billed.".to_owned(),
+            "Who pays for the silicon?".to_owned(),
+        ],
+        rubric_points: vec!["metering".to_owned(), "user hardware".to_owned()],
+    };
+    let grade = core_ai::StudentGradeProposal {
+        score_level: core_ai::GradeLevel::Partial,
+        strengths: vec!["Named subscriptions as the incentive".to_owned()],
+        gaps: vec!["Did not mention that local features cannot be metered".to_owned()],
+        citations: vec!["[[Local LLMs make note-taking private again]]".to_owned()],
+        suggested_cards: vec![core_ai::SuggestedFlashcard {
+            kind: core_ai::SuggestedCardKind::SingleLine,
+            question: "Why are local AI features hard to monetize?".to_owned(),
+            answer: "They run on the user's hardware and cannot be metered".to_owned(),
+            markdown: String::new(),
+        }],
+        skipped_cards: 0,
+    };
+    let proposal = |id, kind, revealed_hints| ai::UiProposal {
+        id,
+        kind,
+        status: ai::proposals::ProposalStatus::Pending,
+        revealed_hints,
+        cards_queued: false,
+        applying: false,
+    };
+    state.ai.ui.turns = vec![
+        ai::ChatTurn {
+            prompt: "/quiz".to_owned(),
+            display_prompt: "/quiz".to_owned(),
+            response: "Answer in your own words, then I will grade it.".to_owned(),
+            completed: true,
+            proposals: vec![proposal(1, ai::tools::ToolProposal::QuizQuestion(quiz), 1)],
+            ..ai::ChatTurn::default()
+        },
+        ai::ChatTurn {
+            prompt: "Because subscriptions pay better".to_owned(),
+            display_prompt: "Because subscriptions pay better".to_owned(),
+            response: "A good start. Here is how it maps to the rubric.".to_owned(),
+            completed: true,
+            proposals: vec![proposal(2, ai::tools::ToolProposal::StudentGrade(grade), 0)],
+            ..ai::ChatTurn::default()
+        },
+    ];
+}
+
+/// The `Mod+K` bar over a selection, with the rewrite previewed as a diff.
+fn scene_ai_inline(state: &mut State) {
+    ai::shell::scene(state, false);
+    state.set_right_open(false, &mut Tx::default());
+    let needle = "That peace is about to break.";
+    let replacement = "That peace is about to end.";
+    let Some((source, start)) = state.active_editor().and_then(|editor| {
+        let source = editor.text.text.clone();
+        let start = source.find(needle)?;
+        Some((source, start))
+    }) else {
+        return;
+    };
+    let range = start..start + needle.len();
+    if let Some(tab) = state.active_tab_mut() {
+        tab.editor.text.set_selection(range.start, range.end);
+    }
+    let diff = ai::diff::compute_edit_diff(PITCH_NOTE, &source, needle, replacement).ok();
+    state.ai.ui.inline = ai::InlineAiState {
+        open: true,
+        note_path: VaultPath::new(PITCH_NOTE).ok(),
+        selection_range: Some(range),
+        selected_text: needle.to_owned(),
+        prompt: rune::TextEdit::new("make it final"),
+        instruction: "make it final".to_owned(),
+        streaming_text: replacement.to_owned(),
+        diff,
+        ..ai::InlineAiState::default()
+    };
+}
+
+/// Flashcards from a folder while it runs: the progress bar and the first note's suggestions.
+fn scene_ai_folder(state: &mut State) {
+    ai::shell::folder_scene(state);
+    let input = ai::RequestInput {
+        vault_root: state.root.clone(),
+        context: None,
+        request: core_ai::ChatRequest::default(),
+    };
+    if !state.ai.ui.begin(&ai::AiEffect::SuggestFlashcards(input)) {
+        return;
+    }
+    let Ok(source) = VaultPath::new(PITCH_NOTE) else {
+        return;
+    };
+    let card = |question: &str, answer: &str| {
+        (
+            source.clone(),
+            core_ai::SuggestedFlashcard {
+                kind: core_ai::SuggestedCardKind::SingleLine,
+                question: question.to_owned(),
+                answer: answer.to_owned(),
+                markdown: String::new(),
+            },
+        )
+    };
+    let _ = state.ai.ui.apply(ai::AiEvent::FolderProgress {
+        current: 2,
+        total: 5,
+        note_path: "Pitches/Open source design tools grew up in 2026.md".to_owned(),
+    });
+    let _ = state.ai.ui.apply(ai::AiEvent::FlashcardsChunk {
+        cards: vec![
+            card("What did cloud AI trade away?", "Privacy"),
+            card("Which runtime made local installs easy?", "Ollama"),
+        ],
+        skipped: 1,
+    });
+}
+
 fn scene_notes_rename(state: &mut State) {
     if !state.sync {
         return;
@@ -3527,9 +3736,13 @@ fn main() {
             ("study-planner", scene_study_planner),
             ("study-calendar", scene_study_calendar),
             ("study-calendar-light", scene_study_calendar_light),
-            ("ai-panel", |state| ai::shell::scene(state, false)),
+            ("ai-panel", scene_ai_panel),
+            ("ai-agent", scene_ai_agent),
+            ("ai-quiz", scene_ai_quiz),
             ("ai-cards", |state| ai::shell::scene(state, true)),
-            ("ai-folder", ai::shell::folder_scene),
+            ("ai-inline", scene_ai_inline),
+            ("ai-folder", scene_ai_folder),
+            ("ai-folder-form", ai::shell::folder_scene),
             ("graph", scene_graph),
             ("graph-local", scene_graph_local),
             ("graph-local-light", scene_graph_local_light),
