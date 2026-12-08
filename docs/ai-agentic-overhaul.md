@@ -1,6 +1,6 @@
 # Margen AI: Auditoría, Arquitectura Agéntica Nativa y Mejoras Pedagógicas
 
-> **Estado:** Propuesta y plan de implementación técnica (expande el alcance P2 de `docs/prd.md` preservando todos los principios de Margen: Markdown como fuente de verdad, `core-ai` libre de Rune y compatible con `wasm32-unknown-unknown`, privacidad opt-in con aprobación explícita de escrituras, localización EN/ES y UI sin bloqueos).
+> **Estado:** Implementado en la rama `feat/ai-agentic-overhaul` (Waves 0–3 completas). Este documento conserva la auditoría original (sección 1, que describe el código *anterior* al overhaul) y el plan por oleadas como registro de diseño. La referencia vigente está en [`architecture.md`](architecture.md#ai-assistant-optional-desktop) (núcleo `core-ai`, worker, tools, permisos, sesiones y configuración `[ai]`) y en [`study.md`](study.md#studying-with-ai) (flujos pedagógicos de Study Mode). Expande el alcance P2 de `docs/prd.md` preservando sus principios: Markdown como fuente de verdad, `core-ai` libre de Rune y compatible con `wasm32-unknown-unknown`, privacidad opt-in con aprobación explícita de escrituras, localización EN/ES y UI sin bloqueos.
 
 ---
 
@@ -129,7 +129,7 @@
   - `pedagogy.rs`: prompts y contratos tipados para `PedagogyMode`, rúbricas de evaluación (`QuizQuestion`, `StudentGrade`), deduplicación y reglas de atomicidad de flashcards.
   - `agent.rs`: loop agéntico puro async `run_agent_turn` sobre `AiProvider` + `ToolExecutor` con cancelación y límite de pasos.
   - `tasks.rs` & `context.rs`: contexto por turno sin mutar prefijo de historial, `backlink_snippets`, recorte por límites de línea, `parse_flashcards_resilient`.
-  - `core-config`: nuevos campos `[ai]` (`mode`, `pedagogy_mode`, `allow_vault_reads`, `max_agent_steps`, `base_url`, `flashcard_target`) y hotkeys `OPEN_AI` (`Mod+Shift+A`), `AI_INLINE` (`Mod+K`), `AI_NEW_CHAT`, `AI_TOGGLE_MODE`.
+  - `core-config`: nuevos campos `[ai]` (`provider`, `mode`, `pedagogy`, `allow_vault_reads`, `max_agent_steps`, `base_url`, `flashcard_target`) y hotkeys `OPEN_AI` (`Mod+Shift+A`), `AI_INLINE` (`Mod+K`), `AI_NEW_CHAT`, `AI_TOGGLE_MODE`.
   - **Gate:** `cargo test -p core-ai -p core-config` + `cargo check -p core-ai -p core-config --target wasm32-unknown-unknown`.
 
 ### Wave 1 — Motor, Tools, Renderizado y Config UI (4 Subagentes en paralelo)
@@ -163,6 +163,6 @@
   - Tests unitarios y de integración de worker, `SignOut` concurrente, 401/429, sesiones, tools, diffs, pedagogía/rúbricas y deduplicación de flashcards.
   - Tests headless Rune (`ui_tests.rs`) para todos los flujos nuevos y navegación por teclado.
   - Escenas headless (`ai-panel`, `ai-agent`, `ai-quiz`, `ai-cards`, `ai-inline`, `ai-folder`) verificadas con `--snap` y `--tree`.
-- **Agent 3B (`docs/architecture.md`, `docs/study.md`):**
+- **Agent 3B (`docs/architecture.md`, `docs/study.md`, `docs/ai-agentic-overhaul.md`):**
   - Verificación completa: `cargo test --workspace`, `cargo check --target wasm32-unknown-unknown` de los crates core, `cargo clippy --workspace --all-targets`, `cargo fmt --check`.
-  - Actualización de `docs/architecture.md` y `docs/study.md`.
+  - Actualización de `docs/architecture.md`, `docs/study.md` y del estado de este documento.

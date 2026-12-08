@@ -42,11 +42,40 @@ Duplicate texts do not inherit by order: with `Q :: First` and `Q :: Second`, ed
 
 An older build wrote `cards.tsv` lines of three fields: note path, a hash of the card kind, question and occurrence, and the id. Those lines stay in the file and are read for migration only. A card takes such an id when its question is unique in the note, unchanged, and no current-format line records the id; it is then recorded again in the current format. Cards whose question repeats in the note do not migrate, because the old hash told them apart by order. Migration never writes a note.
 
-## Flashcards from a folder with AI
+## Flashcards with AI
 
-On desktop, right-click a folder and choose **Flashcards from a folder**, or use the same action in the AI sidebar. Enter optional instructions such as `Focus on definitions and use short answers`, then choose **Generate flashcards**. Margen sends the folder's Markdown notes, including subfolders, to ChatGPT one note at a time. Cards follow the language of their source unless you ask for another language.
+On desktop, right-click a folder and choose **Flashcards from a folder**, or use the same action in the AI sidebar. The field accepts a folder (subfolders included), an empty value or `/` for the whole vault, or `#tag` for every note carrying the tag or a nested one. Enter optional instructions such as `Focus on definitions and use short answers`, then choose **Generate flashcards**. Margen sends the notes to the configured provider one note at a time, splitting long notes into bounded chunks, and shows progress as each note finishes. A note that fails is reported and skipped; the cards already generated stay. Cards follow the language of their source unless you ask for another language.
 
-Review the suggestions and uncheck any you don't want. **Save to AI Flashcards** adds the selected cards to `AI Flashcards.md` at the root of the vault. Suggestions from a single note go to the same file. Each group links to its source note. Study mode reads the AI cards from the central file; handwritten cards stay where they are.
+Before asking for new cards, Margen reads the cards that already exist (`get_existing_cards`, extracted with `core-study`) and tells the model not to repeat them. The model follows minimum-information rules: one idea per card, unambiguous questions, short answers, a single `==blank==` per cloze, and only facts from the source. Each suggested card is validated with `core-study` on its own, so a malformed card is dropped without discarding the rest of the batch.
+
+Review the suggestions and uncheck any you don't want. `[ai].flashcard_target` decides where accepted cards go. With `central_file` (the default), **Save to AI Flashcards** adds them to `AI Flashcards.md` at the root of the vault, tagged `#flashcards`, with each group linking to its source note. With `current_note`, they are appended to the note they came from. Margen checks for concurrent edits before writing and never replaces an unrelated file. Handwritten cards stay where they are.
+
+## Studying with AI
+
+These workflows are optional and appear only when `[ai].enabled` is on. They read FSRS state and exams through the agent's `get_study_overview` tool, which summarizes due, new and mature cards, retention, the notes with the most Again ratings and upcoming exams with their pace. Like every AI action, they never write a note without a proposal the user accepts, and they never write to `reviews.jsonl` or `exams.jsonl`.
+
+- **Explain with AI (`e`).** During a review session, `e` (or the **Explain with AI** button, palette command `ai:explain-card`) is available once the answer is revealed, and for the card just rated Again after the session moves on. It is not offered during a mock exam. The session closes the way Escape closes it, so a rating that is not yet in the log stays pending with its Retry and Discard bar, and the AI panel opens with the card and its source note attached. The assistant explains why the answer is right with an example or analogy, names a common confusion, and suggests a better card when the original is ambiguous or tests more than one idea.
+- **Practice weak topics with AI.** The Study Hub button, the AI panel's empty state and the `ai:weak-topics` command start a practice session on the weakest notes in the review history, one question at a time with progressive hints. When the panel's empty state shows an upcoming exam, the session is limited to that exam's scope.
+- **AI mock oral exam.** Each exam in the planner offers a mock oral exam within its scope, graded with a rubric. Unlike the timed mock exam, it does not use cards or a clock, and like it, it never changes the schedule.
+- **Prioritize with AI.** When an exam is behind its pace, the planner offers a triage: the assistant looks at the exam's due and new cards, the days left, the weakest notes and flashcard coverage, and recommends notes to prioritize (which the user can add to `priority_notes`), topics without cards and a plan for the days left.
+
+### Study styles and slash commands
+
+The AI panel's pedagogy selector sets `[ai].pedagogy`: `standard` (assistant), `socratic_tutor` (progressive hints, without giving the answer away), `feynman` (checks your own explanation against your notes) or `exam_coach` (exam practice with rubric grading). Slash commands in the composer start a specific workflow with either style; English aliases are accepted.
+
+| Command | What it does |
+| --- | --- |
+| `/tutor` | Socratic tutoring on the attached notes, one guiding question at a time. |
+| `/feynman` | Asks you to explain the topic in simple words, then checks the explanation against your notes. |
+| `/quiz`, `/examen` | Open-ended exam practice: one applied question with progressive hints, then rubric grading of your answer. The rubric card shows strengths, gaps with `[[wikilinks]]` to the source notes, and a one-click button that turns the gaps into proposed flashcards. |
+| `/cobertura` | Audits flashcard coverage and lists important topics no card covers, by note. |
+| `/debiles` | Practices the weakest topics from the FSRS review history. |
+| `/autoevaluar` | Proposes collapsed `> [!question]-` callouts with self-test questions after the relevant sections. |
+| `/esquema` | Draws a concept map as a Mermaid diagram, which the chat and notes render. |
+| `/ordenar` | Proposes a restructured note: heading hierarchy, grouped ideas, `[[wikilinks]]` only to notes that exist and YAML properties, without rewriting facts. |
+| `/tarjetas` | Suggests new atomic flashcards after checking the existing ones. |
+
+Edits from `/autoevaluar` and `/ordenar` arrive as diff cards. Accepting one in an open note applies it as a single undo step.
 
 ## Reviews and exams
 
